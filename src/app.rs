@@ -24622,7 +24622,20 @@ If you step every basis for a                          type and NONE of them mat
                         missing_donor |=
                             !Self::append_wind_replacement_rules(&mut rules, motion, p, h);
                     } else {
-                        let (fs, fe) = win(p.active_start);
+                        // An ordinary ATTACK edit with a unique ID does not need a motion
+                        // frame window: animation rate can shift the actual ACMD call outside
+                        // the static script's rounding bucket. Keep the existing frame match
+                        // for repeated IDs, other families and structural edits.
+                        let unique_attack = p.category == 0
+                            && matches!(p.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+                            && p.func == h.func
+                            && pristine.iter().filter(|hit| hit.category == 0 && hit.id == p.id).count() == 1
+                            && current.iter().filter(|hit| hit.category == 0 && hit.id == p.id).count() == 1;
+                        let (fs, fe) = if unique_attack {
+                            (None, None)
+                        } else {
+                            win(p.active_start)
+                        };
                         rules.push(crate::game_link::HitboxRuleWire {
                             motion,
                             category: crate::game_link::wire_category(p.category),
