@@ -67,6 +67,12 @@ pub struct GeneratedSource {
 /// project. Effect-call deltas are not sufficient by themselves because the generated script
 /// replaces the entire original effect script.
 pub fn source_project(project: &ModProjectFile) -> Result<Option<GeneratedSource>> {
+    if project.fighters.values().any(|fighter| !fighter.shield_pushback.is_empty()) {
+        anyhow::bail!("Shield pushback edits are live-only in this build; standalone source export is not implemented.");
+    }
+    if project.fighters.values().any(|fighter| !fighter.shieldstun.is_empty()) {
+        anyhow::bail!("Shieldstun edits are live-only in this build; standalone source export is not implemented.");
+    }
     if project.fighters.values().any(|fighter| !fighter.self_damage.is_empty()) {
         anyhow::bail!("Self Damage edits are live-only in this build; standalone source export is not implemented.");
     }
@@ -820,7 +826,31 @@ pub fn validate_project(project: &ModProjectFile) -> Result<()> {
     let mut count = 0;
     let mut recoil_claims = std::collections::HashSet::new();
     let mut recoil_count = 0;
+    let mut shield_claims = std::collections::HashSet::new();
+    let mut shield_count = 0;
+    let mut pushback_claims = std::collections::HashSet::new();
+    let mut pushback_count = 0;
     for (fighter, edits) in &project.fighters {
+        for edit in &edits.shieldstun {
+            shield_count += 1;
+            let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown Shieldstun fighter {fighter}"); };
+            if shield_count > 2048 || edit.wire().is_none()
+                || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
+                || !edit.binding.scope.slots.iter().all(|slot| shield_claims.insert((kind, *slot, edit.motion)))
+            {
+                bail!("invalid or overlapping Shieldstun edits for {fighter}");
+            }
+        }
+        for edit in &edits.shield_pushback {
+            pushback_count += 1;
+            let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown Shield pushback fighter {fighter}"); };
+            if pushback_count > 2048 || edit.wire().is_none()
+                || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
+                || !edit.binding.scope.slots.iter().all(|slot| pushback_claims.insert((kind, *slot, edit.motion)))
+            {
+                bail!("invalid or overlapping Shield pushback edits for {fighter}");
+            }
+        }
         for edit in &edits.self_damage {
             recoil_count += 1;
             let Some(kind) = crate::app::fighter_kind_id(fighter) else {bail!("unknown Self Damage fighter {fighter}");};

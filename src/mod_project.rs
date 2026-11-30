@@ -23,7 +23,9 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 6: independent ACMD workspaces for each verified logical character.
 /// 7: project-owned hurtbox geometry and joint rules.
 /// 8: scoped self damage edits.
-pub const PROJECT_VERSION: u32 = 8;
+/// 9: scoped shieldstun overrides.
+/// 10: scoped shield pushback overrides.
+pub const PROJECT_VERSION: u32 = 10;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -198,6 +200,8 @@ fn scoped_fighter(
         let motion = name.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok())
             .unwrap_or_else(|| hash40::hash40(&name.to_lowercase()).0);
         scoped.self_damage.retain(|edit| edit.motion == motion);
+        scoped.shieldstun.retain(|edit| edit.motion == motion);
+        scoped.shield_pushback.retain(|edit| edit.motion == motion);
     }
     scoped.live_tweaks = fighter
         .live_tweaks
@@ -253,6 +257,8 @@ impl ModProjectFile {
                 && f.cancel_rules.is_empty()
                 && f.hurtbox_geometry.is_empty()
                 && f.self_damage.is_empty()
+                && f.shieldstun.is_empty()
+                && f.shield_pushback.is_empty()
                 && f.params.is_empty()
         }) && self.roster.is_empty()
     }
@@ -601,6 +607,137 @@ pub fn take_acmd_bank(
     Some(first.map(|index| banks.remove(index).edits).unwrap_or_default())
 }
 
+/// Live, move-wide override; the native game owns the multiplier when this edit is absent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShieldstunEdit {
+    pub binding: crate::cancel_rules::CancelBinding,
+    pub motion: u64,
+    pub multiplier: f32,
+}
+
+impl ShieldstunEdit {
+    pub fn wire(&self) -> Option<crate::game_link::HitboxRuleWire> {
+        use crate::game_link::{HbOverridesWire, HitboxRuleWire, CAT_SHIELDSTUN};
+        let slots = &self.binding.scope.slots;
+        if self.motion == 0 || self.motion > 0xffffffffff
+            || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1])
+            || !self.multiplier.is_finite() || !(0.1..=100.0).contains(&self.multiplier)
+        {
+            return None;
+        }
+        Some(HitboxRuleWire {
+            motion: self.motion, category: CAT_SHIELDSTUN, hitbox_id: None,
+            suppress: false, frame_start: None, frame_end: None,
+            overrides: Some(HbOverridesWire { atk_mod_value: Some(self.multiplier), ..Default::default() }),
+            inject: None, func: None,
+        })
+    }
+}
+
+/// Live, move-wide scale of the defender's native horizontal guard recoil.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShieldPushbackEdit {
+    pub binding: crate::cancel_rules::CancelBinding,
+    pub motion: u64,
+    pub multiplier: f32,
+}
+
+impl ShieldPushbackEdit {
+    pub fn wire(&self) -> Option<crate::game_link::HitboxRuleWire> {
+        use crate::game_link::{HbOverridesWire, HitboxRuleWire, CAT_SHIELD_PUSHBACK};
+        let slots = &self.binding.scope.slots;
+        if self.motion == 0 || self.motion > 0xffffffffff
+            || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1])
+            || !self.multiplier.is_finite() || !(0.0..=100.0).contains(&self.multiplier)
+        {
+            return None;
+        }
+        Some(HitboxRuleWire {
+            motion: self.motion, category: CAT_SHIELD_PUSHBACK, hitbox_id: None,
+            suppress: false, frame_start: None, frame_end: None,
+            overrides: Some(HbOverridesWire { atk_mod_value: Some(self.multiplier), ..Default::default() }),
+            inject: None, func: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod shieldstun_tests {
+    use super::*;
+
+    #[test]
+    fn shieldstun_is_saved_and_has_a_bounded_move_wide_wire_rule() {
+        let mut edit = ShieldstunEdit {
+            binding: crate::cancel_rules::CancelBinding {
+                scope: crate::roster::edit_scope::EditScope {
+                    key: crate::roster::RosterKey::fighter("mario"),
+                    fighter: "mario".into(), slots: vec![0, 1],
+                },
+                authored_name_id: None,
+            },
+            motion: hash40::hash40("attack_s3_s").0,
+            multiplier: 2.0,
+        };
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().shieldstun.push(edit.clone());
+        assert!(!project.is_empty());
+        let json = serde_json::to_string(&project).unwrap();
+        let restored: ModProjectFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.fighters["mario"].shieldstun, vec![edit.clone()]);
+        let rule = edit.wire().unwrap();
+        assert_eq!(rule.category, crate::game_link::CAT_SHIELDSTUN);
+        assert!(rule.hitbox_id.is_none() && rule.frame_start.is_none() && rule.frame_end.is_none());
+        assert_eq!(rule.overrides.unwrap().atk_mod_value, Some(2.0));
+        for value in [0.1, 5.0, 10.0, 100.0] {
+            edit.multiplier = value;
+            assert_eq!(edit.wire().unwrap().overrides.unwrap().atk_mod_value, Some(value));
+        }
+        for value in [f32::NAN, f32::INFINITY, 0.0, 0.09, 100.1] {
+            edit.multiplier = value;
+            assert!(edit.wire().is_none());
+        }
+        edit.multiplier = 1.0;
+        edit.binding.scope.slots = vec![0, 0];
+        assert!(edit.wire().is_none());
+    }
+
+    #[test]
+    fn shield_pushback_is_saved_and_has_a_bounded_move_wide_wire_rule() {
+        let mut edit = ShieldPushbackEdit {
+            binding: crate::cancel_rules::CancelBinding {
+                scope: crate::roster::edit_scope::EditScope {
+                    key: crate::roster::RosterKey::fighter("mario"),
+                    fighter: "mario".into(), slots: vec![0, 1],
+                },
+                authored_name_id: None,
+            },
+            motion: hash40::hash40("attack_s3_s").0,
+            multiplier: 2.0,
+        };
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().shield_pushback.push(edit.clone());
+        assert!(!project.is_empty());
+        let json = serde_json::to_string(&project).unwrap();
+        let restored: ModProjectFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.fighters["mario"].shield_pushback, vec![edit.clone()]);
+        let rule = edit.wire().unwrap();
+        assert_eq!(rule.category, crate::game_link::CAT_SHIELD_PUSHBACK);
+        assert!(rule.hitbox_id.is_none() && rule.frame_start.is_none() && rule.frame_end.is_none());
+        assert_eq!(rule.overrides.unwrap().atk_mod_value, Some(2.0));
+        for value in [0.0, 0.1, 5.0, 10.0, 100.0] {
+            edit.multiplier = value;
+            assert_eq!(edit.wire().unwrap().overrides.unwrap().atk_mod_value, Some(value));
+        }
+        for value in [f32::NAN, f32::INFINITY, -0.01, 100.1] {
+            edit.multiplier = value;
+            assert!(edit.wire().is_none());
+        }
+        edit.multiplier = 1.0;
+        edit.binding.scope.slots = vec![0, 0];
+        assert!(edit.wire().is_none());
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FighterMod {
     /// Live hurtbox edits with exact logical character and costume ownership.
@@ -608,6 +745,10 @@ pub struct FighterMod {
     pub hurtbox_geometry: Vec<(crate::cancel_rules::CancelBinding, crate::game_link::HurtboxGeometryWire)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub self_damage: Vec<crate::self_damage::Edit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shieldstun: Vec<ShieldstunEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shield_pushback: Vec<ShieldPushbackEdit>,
     /// Independent ACMD banks; the historical maps below remain unassigned until
     /// the user explicitly moves them to a verified character.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

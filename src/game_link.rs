@@ -780,6 +780,8 @@ pub const CAT_ATTACK_LIFETIME: u8 = 37;
 pub const CAT_SELF_DAMAGE_ACMD: u8 = 38;
 pub const CAT_SELF_DAMAGE_PARAM: u8 = 39;
 pub const CAT_SELF_DAMAGE_ADD: u8 = 40;
+pub const CAT_SHIELDSTUN: u8 = 41;
+pub const CAT_SHIELD_PUSHBACK: u8 = 42;
 
 /// The wire category a modifier's rules go out under.
 pub fn attack_mod_category(kind: crate::data::AttackModKind) -> u8 {

@@ -293,6 +293,8 @@ pub const CAT_ATTACK_LIFETIME: u8 = 37;
 pub const CAT_SELF_DAMAGE_ACMD: u8 = 38;
 pub const CAT_SELF_DAMAGE_PARAM: u8 = 39;
 pub const CAT_SELF_DAMAGE_ADD: u8 = 40;
+pub const CAT_SHIELDSTUN: u8 = 41;
+pub const CAT_SHIELD_PUSHBACK: u8 = 42;
 
 /// Targetless rule key for `SET_AIR`. Must equal `game_link::KINETIC_KEY_SET_AIR`.
 const KINETIC_KEY_SET_AIR: u64 = u64::MAX - 2;
@@ -1591,12 +1593,16 @@ mod fighter_scope_tests {
 
 static RULES: LazyLock<Mutex<Vec<HitboxRule>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static HAVE_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HAVE_SHIELDSTUN_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HAVE_SHIELD_PUSHBACK_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_NATIVE_HURT_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Full-list replace (same semantics as effect spawn rules).
 pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
+    let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);
+    let have_shield_pushback = rules.iter().any(|rule| rule.category == CAT_SHIELD_PUSHBACK);
     let have_native_ranges = rules.iter().any(|rule| rule.category == CAT_HURT
         && rule.inject.as_ref().is_some_and(is_native_hurtbox_rule));
     {
@@ -1608,6 +1614,8 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
     if !have_native_ranges {
         NATIVE_HURT_PLAYBACK.lock().clear();
     }
+    HAVE_SHIELDSTUN_RULES.store(have_shieldstun, std::sync::atomic::Ordering::Release);
+    HAVE_SHIELD_PUSHBACK_RULES.store(have_shield_pushback, std::sync::atomic::Ordering::Release);
     HAVE_RULES.store(n != 0, std::sync::atomic::Ordering::Release);
     // Categories, not just a count. "2 rule(s)" is true whether they are two hitbox rules or a
     // hitbox rule and a sound rule, and those need different answers when a live edit does
@@ -1666,6 +1674,8 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
                     CAT_SELF_DAMAGE_ACMD => "self_damage_acmd",
                     CAT_SELF_DAMAGE_PARAM => "self_damage_param",
                     CAT_SELF_DAMAGE_ADD => "self_damage_add",
+                    CAT_SHIELDSTUN => "shieldstun",
+                    CAT_SHIELD_PUSHBACK => "shield_pushback",
                     _ => "unknown",
                 };
                 format!("{name}={count}")
@@ -3034,6 +3044,243 @@ unsafe fn rewrite_attack_fp_args(lua_state: u64, ov: &HbOverrides, args: &[LuaAr
     rewrite_args(lua_state, &vals);
 }
 
+fn shieldstun_id(arg: &LuaArg) -> Option<i32> {
+    match arg {
+        LuaArg::Int(id) if (0..=7).contains(id) => Some(*id as i32),
+        LuaArg::Num(id) if id.is_finite() && (0.0..=7.0).contains(id)
+            && id.fract() == 0.0 => Some(*id as i32),
+        _ => None,
+    }
+}
+
+fn valid_shieldstun(multiplier: f32) -> bool {
+    multiplier.is_finite() && (0.1..=100.0).contains(&multiplier)
+}
+
+unsafe fn shieldstun_multiplier(
+    boma: *mut smash::app::BattleObjectModuleAccessor,
+    motion: u64,
+    frame: f32,
+) -> Option<f32> {
+    if !HAVE_SHIELDSTUN_RULES.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let (false, Some(overrides)) = action_for(boma, CAT_SHIELDSTUN, motion, 0, frame)? else {
+        return None;
+    };
+    overrides.atk_mod_value.filter(|value| valid_shieldstun(*value))
+}
+
+// ATTACK has already consumed its own arguments. Use the same live ACMD context to
+// apply the native per-attack command, rather than a global AttackModule multiplier.
+unsafe fn apply_shieldstun(lua_state: u64, id: i32, multiplier: f32) {
+    let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
+        as *mut smash::app::BattleObjectModuleAccessor;
+    if boma.is_null() || !smash::app::lua_bind::AttackModule::is_attack(boma, id, false) {
+        return;
+    }
+    let _guard = (!is_injecting()).then(InjectGuard::new);
+    rewrite_args(lua_state, &[LuaArg::Int(id as i64), LuaArg::Num(multiplier)]);
+    smash::app::sv_animcmd::ATK_SET_SHIELD_SETOFF_MUL(lua_state);
+}
+
+// In main 13.0.5 the base command and arg3/4/5 all consume the last value as
+// the multiplier and the preceding values as attack IDs (AttackModule vtable +0x358).
+fn shieldstun_rewritten_args(args: &[LuaArg], multiplier: f32) -> Option<Vec<LuaArg>> {
+    if !(2..=9).contains(&args.len()) || !valid_shieldstun(multiplier) {
+        return None;
+    }
+    let (last, ids) = args.split_last()?;
+    if !matches!(last, LuaArg::Int(_) | LuaArg::Num(_))
+        || !ids.iter().all(|arg| shieldstun_id(arg).is_some())
+    {
+        return None;
+    }
+    let mut rewritten = ids.to_vec();
+    rewritten.push(LuaArg::Num(multiplier));
+    Some(rewritten)
+}
+
+unsafe fn override_shieldstun_call(lua_state: u64, capture: Option<&'static str>) -> bool {
+    if is_injecting() || !HAVE_SHIELDSTUN_RULES.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
+        as *mut smash::app::BattleObjectModuleAccessor;
+    if boma.is_null() {
+        return false;
+    }
+    let motion = smash::app::lua_bind::MotionModule::motion_kind(boma);
+    let frame = smash::app::lua_bind::MotionModule::frame(boma);
+    let Some(multiplier) = shieldstun_multiplier(boma, motion, frame) else { return false; };
+    let args = read_args_typed(lua_state, 10);
+    let Some(rewritten) = shieldstun_rewritten_args(&args, multiplier) else { return false; };
+    if let Some(func) = capture {
+        record(lua_state, func, &args);
+    }
+    rewrite_args(lua_state, &rewritten);
+    true
+}
+
+#[cfg(test)]
+mod shieldstun_tests {
+    use super::*;
+
+    #[test]
+    fn shieldstun_multiplier_bounds() {
+        let args = [LuaArg::Int(0), LuaArg::Num(1.0)];
+        for value in [0.1, 5.0, 10.0, 100.0] {
+            assert_eq!(shieldstun_rewritten_args(&args, value).unwrap()[1], LuaArg::Num(value));
+        }
+        for value in [f32::NAN, f32::INFINITY, 0.0, 0.09, 100.1] {
+            assert!(shieldstun_rewritten_args(&args, value).is_none());
+        }
+    }
+
+    #[test]
+    fn shieldstun_rewrites_only_the_last_numeric_argument() {
+        for count in 1..=4 {
+            let mut args: Vec<_> = (0..count).map(LuaArg::Int).collect();
+            args.push(LuaArg::Num(1.875));
+            let changed = shieldstun_rewritten_args(&args, 2.0).unwrap();
+            assert_eq!(changed[..count as usize], args[..count as usize]);
+            assert_eq!(changed[count as usize], LuaArg::Num(2.0));
+        }
+        assert!(shieldstun_rewritten_args(&[LuaArg::Int(8), LuaArg::Num(1.0)], 2.0).is_none());
+        assert!(shieldstun_rewritten_args(&[LuaArg::Int(0), LuaArg::Num(1.0)], f32::NAN).is_none());
+        assert!(shieldstun_rewritten_args(&[LuaArg::Int(0)], 2.0).is_none());
+    }
+}
+
+fn guard_reset_rewritten_args(args: &[LuaArg], multiplier: f32) -> Option<Vec<LuaArg>> {
+    if !multiplier.is_finite() || !(0.0..=100.0).contains(&multiplier)
+        || !(7..=8).contains(&args.len())
+        || args[..7].iter().any(|arg| numeric_arg_f32(arg).is_none())
+    {
+        return None;
+    }
+    let speed = numeric_arg_f32(&args[2])? * multiplier;
+    if !speed.is_finite() {
+        return None;
+    }
+    let mut rewritten = args.to_vec();
+    rewritten[2] = LuaArg::Num(speed);
+    Some(rewritten)
+}
+
+fn pushback_multiplier_for(target: RuntimeTarget, motion: u64) -> Option<f32> {
+    let rules = RULES.try_lock()?;
+    let mut matching = rules.iter().filter(|rule| {
+        rule.category == CAT_SHIELD_PUSHBACK && rule.motion == motion
+            && target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
+            && rule.inject.is_none() && rule.hitbox_id.is_none()
+            && rule.frame_start.is_none() && rule.frame_end.is_none()
+    });
+    let rule = matching.next()?;
+    if matching.next().is_some() || rule.suppress {
+        return None;
+    }
+    rule.overrides.as_ref()?.atk_mod_value
+        .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
+}
+
+// The guard status work slot carries the battle object involved in this guard hit.
+// Never guess from player order, distance, or the last globally observed ATTACK.
+unsafe fn guard_source(
+    defender: *mut smash::app::BattleObjectModuleAccessor,
+    source_id: u32,
+) -> Option<(*mut smash::app::BattleObjectModuleAccessor, RuntimeTarget, u64)> {
+    use smash::app::{sv_battle_object, lua_bind::MotionModule};
+    use smash::lib::lua_const::*;
+    if source_id == *BATTLE_OBJECT_ID_INVALID as u32
+        || source_id == (*defender).battle_object_id
+        || !sv_battle_object::is_active(source_id)
+    {
+        return None;
+    }
+    let attacker = sv_battle_object::module_accessor(source_id);
+    if attacker.is_null() || (*attacker).battle_object_id != source_id {
+        return None;
+    }
+    let target = rule_target(attacker)?;
+    let motion = MotionModule::motion_kind(attacker);
+    Some((attacker, target, motion))
+}
+
+unsafe fn guard_reset_action(lua_state: u64) {
+    use smash::app::lua_bind::{AttackModule, StatusModule, WorkModule};
+    use smash::lib::lua_const::*;
+    use std::sync::atomic::Ordering::Acquire;
+    if lua_state == 0 || !HAVE_SHIELD_PUSHBACK_RULES.load(Acquire) {
+        return;
+    }
+    let args = read_args_typed(lua_state, 4);
+    let [energy, reset, x, y] = args.as_slice() else { return; };
+    if numeric_arg_f32(energy) != Some(*FIGHTER_KINETIC_ENERGY_ID_DAMAGE as f32)
+        || numeric_arg_f32(reset) != Some(*ENERGY_STOP_RESET_TYPE_GUARD_DAMAGE as f32)
+    {
+        return;
+    }
+    if numeric_arg_f32(x).is_none() || numeric_arg_f32(y).is_none() { return; }
+    let defender = smash::app::sv_system::battle_object_module_accessor(lua_state)
+        as *mut smash::app::BattleObjectModuleAccessor;
+    if rule_target(defender).is_none() { return; }
+    let status = StatusModule::status_kind(defender);
+    if status != *FIGHTER_STATUS_KIND_GUARD_DAMAGE
+        || WorkModule::is_flag(defender, *FIGHTER_STATUS_GUARD_ON_WORK_FLAG_JUST_SHIELD)
+    {
+        return;
+    }
+    let source_id = WorkModule::get_int(defender, *FIGHTER_STATUS_GUARD_DAMAGE_WORK_INT_OBJECT_ID) as u32;
+    let source = guard_source(defender, source_id);
+    // If the attacker no longer has a live attack, the current motion is not a safe
+    // attribution for an old collision. Leave vanilla recoil in that case.
+    let active_attack = source.is_some_and(|(attacker, _, _)| {
+        (0..8).any(|id| AttackModule::is_attack(attacker, id, false))
+    });
+    if !active_attack {
+        return;
+    }
+    let Some(multiplier) = source.and_then(|(_, target, motion)| pushback_multiplier_for(target, motion)) else { return; };
+    if multiplier == 1.0 {
+        return;
+    }
+    // Preserve all native arguments including the optional eighth flag.
+    let full_args = read_args_typed(lua_state, 9);
+    if let Some(rewritten) = guard_reset_rewritten_args(&full_args, multiplier) {
+        rewrite_args(lua_state, &rewritten);
+    }
+}
+
+#[skyline::hook(replace = smash::app::sv_kinetic_energy::reset_energy)]
+unsafe fn hook_guard_reset(lua_state: u64) {
+    guard_reset_action(lua_state);
+    original!()(lua_state);
+}
+
+#[cfg(test)]
+mod shield_pushback_tests {
+    use super::*;
+
+    #[test]
+    fn only_horizontal_recoil_changes() {
+        let args = vec![LuaArg::Int(4), LuaArg::Int(12), LuaArg::Num(-0.75),
+            LuaArg::Num(0.0), LuaArg::Num(0.0), LuaArg::Num(0.0), LuaArg::Num(0.0),
+            LuaArg::Bool(false)];
+        for multiplier in [0.0, 1.0, 2.0, 100.0] {
+            let rewritten = guard_reset_rewritten_args(&args, multiplier).unwrap();
+            assert_eq!(rewritten[2], LuaArg::Num(-0.75 * multiplier));
+            assert_eq!(&rewritten[..2], &args[..2]);
+            assert_eq!(&rewritten[3..], &args[3..]);
+        }
+        for multiplier in [-1.0, f32::NAN, f32::INFINITY, 100.1] {
+            assert!(guard_reset_rewritten_args(&args, multiplier).is_none());
+        }
+        assert!(guard_reset_rewritten_args(&args[..6], 2.0).is_none());
+        assert!(guard_reset_rewritten_args(&args[..7], 2.0).is_some());
+    }
+}
+
 macro_rules! attack_hook {
     ($hook_name:ident, $target:path, $func:literal) => {
         #[skyline::hook(replace = $target)]
@@ -3041,6 +3288,7 @@ macro_rules! attack_hook {
             // Read (non-destructively) BEFORE original consumes the stack. Fixed arity:
             // sphere hitboxes push Void capsule slots mid-args.
             let args = read_args_exact(lua_state, ATTACK_ARGC);
+            let mut shieldstun = None;
             if args.len() >= 12 {
                 // Capture the PRISTINE script line (even when suppressed/modified).
                 record(lua_state, $func, &args);
@@ -3065,10 +3313,16 @@ macro_rules! attack_hook {
                                 rewrite_attack_args(lua_state, &ov, &args);
                             }
                         }
+                        if let Some(id) = args.first().and_then(shieldstun_id) {
+                            shieldstun = shieldstun_multiplier(boma, motion, frame).map(|multiplier| (id, multiplier));
+                        }
                     }
                 }
             }
             original!()(lua_state);
+            if let Some((id, multiplier)) = shieldstun {
+                apply_shieldstun(lua_state, id, multiplier);
+            }
         }
     };
 }
@@ -3789,6 +4043,10 @@ unsafe fn hook_atk_power(lua_state: u64) {
 
 #[skyline::hook(replace = smash::app::sv_animcmd::ATK_SET_SHIELD_SETOFF_MUL)]
 unsafe fn hook_atk_set_shield_setoff_mul(lua_state: u64) {
+    if is_injecting() || override_shieldstun_call(lua_state, Some("ATK_SET_SHIELD_SETOFF_MUL")) {
+        original!()(lua_state);
+        return;
+    }
     let args = read_args_exact(lua_state, 2);
     if args.len() >= 2
         && attack_mod_action(
@@ -3802,6 +4060,21 @@ unsafe fn hook_atk_set_shield_setoff_mul(lua_state: u64) {
     }
     original!()(lua_state)
 }
+
+// The arg3/4/5 exports are separate native functions even though their bodies
+// dispatch through the same setter. Preserve all IDs and replace only the multiplier.
+macro_rules! shieldstun_variant_hook {
+    ($hook:ident, $target:path) => {
+        #[skyline::hook(replace = $target)]
+        unsafe fn $hook(lua_state: u64) {
+            override_shieldstun_call(lua_state, None);
+            original!()(lua_state)
+        }
+    };
+}
+shieldstun_variant_hook!(hook_shieldstun_arg3, smash::app::sv_animcmd::ATK_SET_SHIELD_SETOFF_MUL_arg3);
+shieldstun_variant_hook!(hook_shieldstun_arg4, smash::app::sv_animcmd::ATK_SET_SHIELD_SETOFF_MUL_arg4);
+shieldstun_variant_hook!(hook_shieldstun_arg5, smash::app::sv_animcmd::ATK_SET_SHIELD_SETOFF_MUL_arg5);
 
 /// The two argument-less members. Recorded so the editor can see where a move gives its
 /// hurtboxes back — without them a captured state would run to the end of the timeline.
@@ -4618,6 +4891,9 @@ pub fn install() {
         hook_native_hit_status_all,
         hook_atk_power,
         hook_atk_set_shield_setoff_mul,
+        hook_shieldstun_arg3,
+        hook_shieldstun_arg4,
+        hook_shieldstun_arg5,
         hook_rumble_hit,
         hook_quake,
         hook_ft_attack_abs_camera_quake,
@@ -4654,6 +4930,8 @@ pub fn install() {
     // fixed list, and the sound family is twelve more names for a surface that has nothing to
     // do with collisions. Its own banner also makes "did the sound hooks load" answerable from
     // the log without counting names.
+    skyline::install_hooks!(hook_guard_reset);
+    crate::slight::diag::note("SHIELD_PUSHBACK scoped hook installed");
     sound_hooks::install();
     rate_hooks::install();
     self_damage::install();
