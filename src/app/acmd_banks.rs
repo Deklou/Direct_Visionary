@@ -96,6 +96,10 @@ impl VisionaryApp {
     }
 
     pub(super) fn validate_acmd_export_bindings(&mut self, project: &ModProjectFile) -> bool {
+        if project.fighters.values().any(|fighter| !fighter.self_damage.is_empty()) {
+            self.state.status = "Self Damage is live-only in this build; standalone export is not implemented.".into();
+            return false;
+        }
         for bank in project.fighters.values().flat_map(|fighter| &fighter.scoped_acmd) {
             if bank.edits.has_edits() && !self.verified_acmd_binding(&bank.binding) {
                 self.state.status = format!("Export refused: {} no longer has its saved costume ownership.",

@@ -22,7 +22,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// reopen them and publish those rules for every costume.
 /// 6: independent ACMD workspaces for each verified logical character.
 /// 7: project-owned hurtbox geometry and joint rules.
-pub const PROJECT_VERSION: u32 = 7;
+/// 8: scoped self damage edits.
+pub const PROJECT_VERSION: u32 = 8;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -193,6 +194,11 @@ fn scoped_fighter(
     // The source-only ACMD exporter cannot install live cancel hooks.
     scoped.cancel_rules.clear();
     scoped.hurtbox_geometry.clear();
+    if let Some(name) = selected_move {
+        let motion = name.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .unwrap_or_else(|| hash40::hash40(&name.to_lowercase()).0);
+        scoped.self_damage.retain(|edit| edit.motion == motion);
+    }
     scoped.live_tweaks = fighter
         .live_tweaks
         .iter()
@@ -246,6 +252,7 @@ impl ModProjectFile {
                 && f.live_tweaks.is_empty()
                 && f.cancel_rules.is_empty()
                 && f.hurtbox_geometry.is_empty()
+                && f.self_damage.is_empty()
                 && f.params.is_empty()
         }) && self.roster.is_empty()
     }
@@ -599,6 +606,8 @@ pub struct FighterMod {
     /// Live hurtbox edits with exact logical character and costume ownership.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hurtbox_geometry: Vec<(crate::cancel_rules::CancelBinding, crate::game_link::HurtboxGeometryWire)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub self_damage: Vec<crate::self_damage::Edit>,
     /// Independent ACMD banks; the historical maps below remain unassigned until
     /// the user explicitly moves them to a verified character.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
