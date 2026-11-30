@@ -78,7 +78,8 @@ unsafe fn calc_out(ctx: &skyline::hooks::InlineCtx) {
 // At main+0x406fd8 the first hitstop calculation returns. The next instruction
 // stores w0 into the caller's result (*x19). The defender's calculation is a
 // separate call (main+0x404654, confirmed in game).
-// x23 = attacking BOMA, x24 = live AttackData, x27 = collision record.
+// x23 = attacking BOMA, x24 = live AttackData, x22 = event (collision at +0x10).
+// x27 is reused for a byte in the direct-hit branch, so do not dereference it here.
 // Test the hypothesis that changing this result changes only the attacker's stop.
 #[skyline::hook(offset = 0x406fdc, inline)]
 unsafe fn attack_result(ctx: &mut skyline::hooks::InlineCtx) {
@@ -87,8 +88,12 @@ unsafe fn attack_result(ctx: &mut skyline::hooks::InlineCtx) {
     }
     let boma = ctx.registers[23].x() as *mut BattleObjectModuleAccessor;
     let data = ctx.registers[24].x() as usize;
-    let collision = ctx.registers[27].x() as usize;
-    if boma.is_null() || data == 0 || collision == 0 {
+    let event = ctx.registers[22].x() as usize;
+    if boma.is_null() || data == 0 || event == 0 {
+        return;
+    }
+    let collision = *((event + 0x10) as *const usize);
+    if collision == 0 {
         return;
     }
     let boid = (*boma).battle_object_id;
