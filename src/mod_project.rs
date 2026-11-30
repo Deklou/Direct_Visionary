@@ -618,7 +618,7 @@ impl ShieldstunEdit {
         let slots = &self.binding.scope.slots;
         if self.motion == 0 || self.motion > 0xffffffffff
             || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1])
-            || !self.multiplier.is_finite() || !(0.1..=5.0).contains(&self.multiplier)
+            || !self.multiplier.is_finite() || !(0.1..=100.0).contains(&self.multiplier)
         {
             return None;
         }
@@ -658,7 +658,11 @@ mod shieldstun_tests {
         assert_eq!(rule.category, crate::game_link::CAT_SHIELDSTUN);
         assert!(rule.hitbox_id.is_none() && rule.frame_start.is_none() && rule.frame_end.is_none());
         assert_eq!(rule.overrides.unwrap().atk_mod_value, Some(2.0));
-        for value in [f32::NAN, f32::INFINITY, 0.0, 5.1] {
+        for value in [0.1, 5.0, 10.0, 100.0] {
+            edit.multiplier = value;
+            assert_eq!(edit.wire().unwrap().overrides.unwrap().atk_mod_value, Some(value));
+        }
+        for value in [f32::NAN, f32::INFINITY, 0.0, 0.09, 100.1] {
             edit.multiplier = value;
             assert!(edit.wire().is_none());
         }

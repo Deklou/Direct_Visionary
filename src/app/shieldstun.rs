@@ -56,7 +56,7 @@ impl VisionaryApp {
         changed |= ui.add_enabled(
             enabled,
             egui::DragValue::new(&mut multiplier)
-                .range(0.1..=5.0).speed(0.05).max_decimals(3).suffix("×"),
+                .range(0.1..=100.0).speed(0.05).max_decimals(3).suffix("×"),
         ).changed();
         ui.weak("Absolute multiplier for all supported attack phases; overrides native shield setoff calls. Disable to use the game's values on the next playback. Live only.");
         if !changed {

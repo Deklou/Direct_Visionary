@@ -3051,7 +3051,7 @@ fn shieldstun_id(arg: &LuaArg) -> Option<i32> {
 }
 
 fn valid_shieldstun(multiplier: f32) -> bool {
-    multiplier.is_finite() && (0.1..=5.0).contains(&multiplier)
+    multiplier.is_finite() && (0.1..=100.0).contains(&multiplier)
 }
 
 unsafe fn shieldstun_multiplier(
@@ -3128,6 +3128,17 @@ unsafe fn override_shieldstun_call(lua_state: u64, capture: Option<&'static str>
 #[cfg(test)]
 mod shieldstun_tests {
     use super::*;
+
+    #[test]
+    fn shieldstun_multiplier_bounds() {
+        let args = [LuaArg::Int(0), LuaArg::Num(1.0)];
+        for value in [0.1, 5.0, 10.0, 100.0] {
+            assert_eq!(shieldstun_rewritten_args(&args, value).unwrap()[1], LuaArg::Num(value));
+        }
+        for value in [f32::NAN, f32::INFINITY, 0.0, 0.09, 100.1] {
+            assert!(shieldstun_rewritten_args(&args, value).is_none());
+        }
+    }
 
     #[test]
     fn shieldstun_rewrites_only_the_last_numeric_argument() {
