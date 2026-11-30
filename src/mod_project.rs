@@ -699,6 +699,55 @@ impl AttackerHitlagEdit {
 }
 
 #[cfg(test)]
+mod attacker_hitlag_tests {
+    use super::*;
+
+    #[test]
+    fn attacker_hitlag_is_saved_scoped_and_validated() {
+        let mut edit = AttackerHitlagEdit {
+            binding: crate::cancel_rules::CancelBinding {
+                scope: crate::roster::edit_scope::EditScope {
+                    key: crate::roster::RosterKey::fighter("marth"),
+                    fighter: "marth".into(), slots: vec![0, 1],
+                },
+                authored_name_id: None,
+            },
+            motion: hash40::hash40("attack_s3_s").0,
+            hitbox_id: 2, active_start: 8, active_end: 11,
+            multiplier: 0.0,
+        };
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("marth".into()).or_default().attacker_hitlag.push(edit.clone());
+        assert!(!project.is_empty());
+        let json = serde_json::to_string(&project).unwrap();
+        let restored: ModProjectFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.fighters["marth"].attacker_hitlag, vec![edit.clone()]);
+        let rule = edit.wire().unwrap();
+        assert_eq!(rule.category, crate::game_link::CAT_ATTACKER_HITLAG);
+        assert_eq!(rule.hitbox_id, Some(2));
+        assert_eq!(rule.frame_start, Some(6.5));
+        assert_eq!(rule.frame_end, Some(10.5));
+        assert_eq!(rule.overrides.unwrap().atk_mod_value, Some(0.0));
+        for value in [0.5, 1.25, 5.0] {
+            edit.multiplier = value;
+            assert!(edit.wire().is_some());
+        }
+        for value in [-1.0, 5.01, f32::NAN, f32::INFINITY] {
+            edit.multiplier = value;
+            assert!(edit.wire().is_none());
+        }
+        edit.multiplier = 1.0;
+        edit.hitbox_id = 8;
+        assert!(edit.wire().is_none());
+        edit.hitbox_id = 2;
+        edit.active_end = 7;
+        assert!(edit.wire().is_none());
+        let old: FighterMod = serde_json::from_str("{}").unwrap();
+        assert!(old.attacker_hitlag.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod shieldstun_tests {
     use super::*;
 

@@ -96,6 +96,10 @@ impl VisionaryApp {
     }
 
     pub(super) fn validate_acmd_export_bindings(&mut self, project: &ModProjectFile) -> bool {
+        if project.fighters.values().any(|fighter| !fighter.attacker_hitlag.is_empty()) {
+            self.state.status = "Independent attacker hitlag is live-only in this build; standalone export is not implemented.".into();
+            return false;
+        }
         if project.fighters.values().any(|fighter| !fighter.shield_pushback.is_empty()) {
             self.state.status = "Shield pushback is live-only in this build; standalone export is not implemented.".into();
             return false;
