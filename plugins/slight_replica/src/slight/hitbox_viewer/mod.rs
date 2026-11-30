@@ -1595,10 +1595,6 @@ static RULES: LazyLock<Mutex<Vec<HitboxRule>>> = LazyLock::new(|| Mutex::new(Vec
 static HAVE_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_SHIELDSTUN_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_SHIELD_PUSHBACK_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static HAVE_SHIELD_DAMAGE_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static SHIELD_DAMAGE_DIAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static SHIELD_PUSHBACK_DIAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static SHIELDSTUN_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_NATIVE_HURT_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -1607,8 +1603,6 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
     let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);
     let have_shield_pushback = rules.iter().any(|rule| rule.category == CAT_SHIELD_PUSHBACK);
-    let have_shield_damage = rules.iter().any(|rule| rule.category == CAT_ATTACK
-        && rule.overrides.as_ref().is_some_and(|ov| ov.add_attack.is_some()));
     let have_native_ranges = rules.iter().any(|rule| rule.category == CAT_HURT
         && rule.inject.as_ref().is_some_and(is_native_hurtbox_rule));
     {
@@ -1622,8 +1616,6 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
     }
     HAVE_SHIELDSTUN_RULES.store(have_shieldstun, std::sync::atomic::Ordering::Release);
     HAVE_SHIELD_PUSHBACK_RULES.store(have_shield_pushback, std::sync::atomic::Ordering::Release);
-    HAVE_SHIELD_DAMAGE_RULES.store(have_shield_damage, std::sync::atomic::Ordering::Release);
-    SHIELDSTUN_REPORTED.store(false, std::sync::atomic::Ordering::Relaxed);
     HAVE_RULES.store(n != 0, std::sync::atomic::Ordering::Release);
     // Categories, not just a count. "2 rule(s)" is true whether they are two hitbox rules or a
     // hitbox rule and a sound rule, and those need different answers when a live edit does
@@ -3090,12 +3082,6 @@ unsafe fn apply_shieldstun(lua_state: u64, id: i32, multiplier: f32) {
     let _guard = (!is_injecting()).then(InjectGuard::new);
     rewrite_args(lua_state, &[LuaArg::Int(id as i64), LuaArg::Num(multiplier)]);
     smash::app::sv_animcmd::ATK_SET_SHIELD_SETOFF_MUL(lua_state);
-    if !SHIELDSTUN_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        let motion = smash::app::lua_bind::MotionModule::motion_kind(boma);
-        crate::slight::diag::note(format!(
-            "shieldstun applied: motion {motion:#x} hitbox {id} multiplier {multiplier:.3}"
-        ));
-    }
 }
 
 // In main 13.0.5 the base command and arg3/4/5 all consume the last value as
@@ -3166,51 +3152,6 @@ mod shieldstun_tests {
     }
 }
 
-// Temporary bounded diagnostics: no changes to the native guard reset or Lua arguments.
-const SHIELD_DIAG_LIMIT: usize = 48;
-
-fn shield_diag_slot(counter: &std::sync::atomic::AtomicUsize) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    counter.fetch_update(Relaxed, Relaxed, |n| (n < SHIELD_DIAG_LIMIT).then_some(n + 1)).is_ok()
-}
-
-unsafe fn note_shield_damage_rule(
-    boma: *mut smash::app::BattleObjectModuleAccessor,
-    motion: u64,
-    id: u64,
-    frame: f32,
-    args: &[LuaArg],
-    action: Option<&(bool, Option<HbOverrides>)>,
-) {
-    use std::sync::atomic::Ordering::{Acquire, Relaxed};
-    if !HAVE_SHIELD_DAMAGE_RULES.load(Acquire)
-        || SHIELD_DAMAGE_DIAG.load(Relaxed) >= SHIELD_DIAG_LIMIT
-        || is_injecting()
-    {
-        return;
-    }
-    let Some(target) = rule_target(boma) else { return; };
-    let Some(rules) = RULES.try_lock() else { return; };
-    let Some(rule) = rules.iter().find(|rule| {
-        rule.category == CAT_ATTACK && rule.motion == motion && rule.inject.is_none()
-            && target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
-            && rule.hitbox_id.is_none_or(|hitbox| hitbox == id)
-            && rule.overrides.as_ref().is_some_and(|ov| ov.add_attack.is_some())
-    }) else { return; };
-    let expected = rule.overrides.as_ref().and_then(|ov| ov.add_attack);
-    let window = (rule.frame_start, rule.frame_end);
-    drop(rules);
-    let selected = action.and_then(|(suppress, overrides)| {
-        if *suppress { None } else { overrides.as_ref().and_then(|ov| ov.add_attack) }
-    });
-    if shield_diag_slot(&SHIELD_DAMAGE_DIAG) {
-        crate::slight::diag::note(format!(
-            "SHIELD_DAMAGE kind={} costume={} motion={motion:#x} id={id} frame={frame:.4} original={:?} expected={expected:?} first_window={window:?} selected={selected:?}",
-            target.fighter_kind, target.costume, args.get(20)
-        ));
-    }
-}
-
 fn guard_reset_rewritten_args(args: &[LuaArg], multiplier: f32) -> Option<Vec<LuaArg>> {
     if !multiplier.is_finite() || !(0.0..=100.0).contains(&multiplier)
         || !(7..=8).contains(&args.len())
@@ -3269,9 +3210,8 @@ unsafe fn guard_source(
 unsafe fn guard_reset_action(lua_state: u64) {
     use smash::app::lua_bind::{AttackModule, StatusModule, WorkModule};
     use smash::lib::lua_const::*;
-    use std::sync::atomic::Ordering::{Acquire, Relaxed};
-    let have_rules = HAVE_SHIELD_PUSHBACK_RULES.load(Acquire);
-    if lua_state == 0 || (!have_rules && SHIELD_PUSHBACK_DIAG.load(Relaxed) >= SHIELD_DIAG_LIMIT) {
+    use std::sync::atomic::Ordering::Acquire;
+    if lua_state == 0 || !HAVE_SHIELD_PUSHBACK_RULES.load(Acquire) {
         return;
     }
     let args = read_args_typed(lua_state, 4);
@@ -3281,10 +3221,10 @@ unsafe fn guard_reset_action(lua_state: u64) {
     {
         return;
     }
-    let (Some(x), Some(y)) = (numeric_arg_f32(x), numeric_arg_f32(y)) else { return; };
+    if numeric_arg_f32(x).is_none() || numeric_arg_f32(y).is_none() { return; }
     let defender = smash::app::sv_system::battle_object_module_accessor(lua_state)
         as *mut smash::app::BattleObjectModuleAccessor;
-    let Some(target) = rule_target(defender) else { return; };
+    if rule_target(defender).is_none() { return; }
     let status = StatusModule::status_kind(defender);
     if status != *FIGHTER_STATUS_KIND_GUARD_DAMAGE
         || WorkModule::is_flag(defender, *FIGHTER_STATUS_GUARD_ON_WORK_FLAG_JUST_SHIELD)
@@ -3298,38 +3238,22 @@ unsafe fn guard_reset_action(lua_state: u64) {
     let active_attack = source.is_some_and(|(attacker, _, _)| {
         (0..8).any(|id| AttackModule::is_attack(attacker, id, false))
     });
-    let multiplier = if have_rules && active_attack {
-        source.and_then(|(_, target, motion)| pushback_multiplier_for(target, motion))
-    } else {
-        None
-    };
-    let mut applied = None;
-    let mut speed_out = x;
-    if let Some(multiplier) = multiplier {
-        if multiplier == 1.0 {
-            applied = Some(multiplier);
-        } else {
-            // Preserve all native arguments including the optional eighth flag.
-            let full_args = read_args_typed(lua_state, 9);
-            if let Some(rewritten) = guard_reset_rewritten_args(&full_args, multiplier) {
-                speed_out = numeric_arg_f32(&rewritten[2]).unwrap_or(x);
-                rewrite_args(lua_state, &rewritten);
-                applied = Some(multiplier);
-            }
-        }
+    if !active_attack {
+        return;
     }
-    if shield_diag_slot(&SHIELD_PUSHBACK_DIAG) {
-        let stiff = WorkModule::get_int(defender, *FIGHTER_STATUS_GUARD_DAMAGE_WORK_INT_STIFF_FRAME);
-        let source_details = source.map(|(_, target, motion)| (target.fighter_kind, target.costume, motion));
-        crate::slight::diag::note(format!(
-            "SHIELD_PUSHBACK defender={:#x} kind={} costume={} source={source_id:#x} source_details={source_details:?} active={active_attack} multiplier={multiplier:?} applied={applied:?} speed_x={x:.5} speed_out={speed_out:.5} speed_y={y:.5} stiff={stiff}",
-            (*defender).battle_object_id, target.fighter_kind, target.costume
-        ));
+    let Some(multiplier) = source.and_then(|(_, target, motion)| pushback_multiplier_for(target, motion)) else { return; };
+    if multiplier == 1.0 {
+        return;
+    }
+    // Preserve all native arguments including the optional eighth flag.
+    let full_args = read_args_typed(lua_state, 9);
+    if let Some(rewritten) = guard_reset_rewritten_args(&full_args, multiplier) {
+        rewrite_args(lua_state, &rewritten);
     }
 }
 
 #[skyline::hook(replace = smash::app::sv_kinetic_energy::reset_energy)]
-unsafe fn hook_guard_reset_diag(lua_state: u64) {
+unsafe fn hook_guard_reset(lua_state: u64) {
     guard_reset_action(lua_state);
     original!()(lua_state);
 }
@@ -3379,9 +3303,9 @@ macro_rules! attack_hook {
                             Some(LuaArg::Int(i)) => *i as u64,
                             _ => u64::MAX,
                         };
-                        let action = action_for(boma, CAT_ATTACK, motion, id, frame);
-                        note_shield_damage_rule(boma, motion, id, frame, &args, action.as_ref());
-                        if let Some((suppress, overrides)) = action {
+                        if let Some((suppress, overrides)) =
+                            action_for(boma, CAT_ATTACK, motion, id, frame)
+                        {
                             if suppress {
                                 return; // hitbox never comes out
                             }
@@ -5006,7 +4930,7 @@ pub fn install() {
     // fixed list, and the sound family is twelve more names for a surface that has nothing to
     // do with collisions. Its own banner also makes "did the sound hooks load" answerable from
     // the log without counting names.
-    skyline::install_hooks!(hook_guard_reset_diag);
+    skyline::install_hooks!(hook_guard_reset);
     crate::slight::diag::note("SHIELD_PUSHBACK scoped hook installed");
     sound_hooks::install();
     rate_hooks::install();
