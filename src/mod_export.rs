@@ -67,6 +67,9 @@ pub struct GeneratedSource {
 /// project. Effect-call deltas are not sufficient by themselves because the generated script
 /// replaces the entire original effect script.
 pub fn source_project(project: &ModProjectFile) -> Result<Option<GeneratedSource>> {
+    if project.fighters.values().any(|fighter| !fighter.attacker_hitlag.is_empty()) {
+        anyhow::bail!("Independent attacker hitlag is live-only in this build; standalone source export is not implemented.");
+    }
     if project.fighters.values().any(|fighter| !fighter.shield_pushback.is_empty()) {
         anyhow::bail!("Shield pushback edits are live-only in this build; standalone source export is not implemented.");
     }
@@ -830,7 +833,19 @@ pub fn validate_project(project: &ModProjectFile) -> Result<()> {
     let mut shield_count = 0;
     let mut pushback_claims = std::collections::HashSet::new();
     let mut pushback_count = 0;
+    let mut hitlag_claims = std::collections::HashSet::new();
+    let mut hitlag_count = 0;
     for (fighter, edits) in &project.fighters {
+        for edit in &edits.attacker_hitlag {
+            hitlag_count += 1;
+            let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown attacker hitlag fighter {fighter}"); };
+            if hitlag_count > 2048 || edit.wire().is_none()
+                || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
+                || !edit.binding.scope.slots.iter().all(|slot| hitlag_claims.insert((kind, *slot, edit.motion, edit.hitbox_id)))
+            {
+                bail!("invalid or overlapping attacker hitlag edits for {fighter}");
+            }
+        }
         for edit in &edits.shieldstun {
             shield_count += 1;
             let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown Shieldstun fighter {fighter}"); };

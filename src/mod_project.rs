@@ -25,7 +25,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 8: scoped self damage edits.
 /// 9: scoped shieldstun overrides.
 /// 10: scoped shield pushback overrides.
-pub const PROJECT_VERSION: u32 = 10;
+/// 11: scoped per-hitbox attacker hitlag overrides.
+pub const PROJECT_VERSION: u32 = 11;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -202,6 +203,7 @@ fn scoped_fighter(
         scoped.self_damage.retain(|edit| edit.motion == motion);
         scoped.shieldstun.retain(|edit| edit.motion == motion);
         scoped.shield_pushback.retain(|edit| edit.motion == motion);
+        scoped.attacker_hitlag.retain(|edit| edit.motion == motion);
     }
     scoped.live_tweaks = fighter
         .live_tweaks
@@ -259,6 +261,7 @@ impl ModProjectFile {
                 && f.self_damage.is_empty()
                 && f.shieldstun.is_empty()
                 && f.shield_pushback.is_empty()
+                && f.attacker_hitlag.is_empty()
                 && f.params.is_empty()
         }) && self.roster.is_empty()
     }
@@ -661,6 +664,40 @@ impl ShieldPushbackEdit {
     }
 }
 
+/// Independent absolute attacker multiplier; the native ACMD hitlag remains the victim/shared value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AttackerHitlagEdit {
+    pub binding: crate::cancel_rules::CancelBinding,
+    pub motion: u64,
+    pub hitbox_id: u32,
+    pub active_start: u32,
+    pub active_end: u32,
+    pub multiplier: f32,
+}
+
+impl AttackerHitlagEdit {
+    pub fn wire(&self) -> Option<crate::game_link::HitboxRuleWire> {
+        use crate::game_link::{HbOverridesWire, HitboxRuleWire, CAT_ATTACKER_HITLAG};
+        let slots = &self.binding.scope.slots;
+        if self.motion == 0 || self.motion > 0xffffffffff
+            || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1])
+            || self.hitbox_id >= 8 || self.active_start > self.active_end
+            || self.active_end > 100_000
+            || !self.multiplier.is_finite() || !(0.0..=5.0).contains(&self.multiplier)
+        {
+            return None;
+        }
+        Some(HitboxRuleWire {
+            motion: self.motion, category: CAT_ATTACKER_HITLAG,
+            hitbox_id: Some(self.hitbox_id as u64), suppress: false,
+            frame_start: Some((crate::data::script_to_motion_frame(self.active_start) - 0.5).max(0.0)),
+            frame_end: Some(crate::data::script_to_motion_frame(self.active_end) + 0.5),
+            overrides: Some(HbOverridesWire { atk_mod_value: Some(self.multiplier), ..Default::default() }),
+            inject: None, func: None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod shieldstun_tests {
     use super::*;
@@ -749,6 +786,8 @@ pub struct FighterMod {
     pub shieldstun: Vec<ShieldstunEdit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shield_pushback: Vec<ShieldPushbackEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attacker_hitlag: Vec<AttackerHitlagEdit>,
     /// Independent ACMD banks; the historical maps below remain unassigned until
     /// the user explicitly moves them to a verified character.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
