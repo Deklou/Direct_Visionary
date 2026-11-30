@@ -61,24 +61,30 @@ impl VisionaryApp {
         }
 
         ui.separator();
-        ui.heading("Shield behavior");
-        self.draw_shieldstun(ui);
-        self.draw_shield_pushback(ui);
+        super::editor_collapsing(
+            ui,
+            "Shield behavior",
+            "Shieldstun and shield pushback for the move, and additional shield damage for the selected hitbox.",
+            |ui| {
+                self.draw_shieldstun(ui);
+                self.draw_shield_pushback(ui);
 
-        if has_attack {
-            if let Some(hitbox) = self.selected_hitbox
-                .and_then(|index| self.state.hitboxes.get_mut(index))
-                .filter(|hitbox| hitbox.category == 0)
-            {
-                ui.weak(format!("Selected hitbox {} (frame {})", hitbox.id, hitbox.active_start));
-                ui.add(
-                    egui::DragValue::new(&mut hitbox.is_add_attack)
-                        .prefix("Additional shield damage: "),
-                ).on_hover_text("Additional shield HP damage for this hitbox only.");
-            } else {
-                ui.weak("Select an attack hitbox to edit its additional shield damage.");
-            }
-        }
+                if has_attack {
+                    if let Some(hitbox) = self.selected_hitbox
+                        .and_then(|index| self.state.hitboxes.get_mut(index))
+                        .filter(|hitbox| hitbox.category == 0)
+                    {
+                        ui.weak(format!("Selected hitbox {} (frame {})", hitbox.id, hitbox.active_start));
+                        ui.add(
+                            egui::DragValue::new(&mut hitbox.is_add_attack)
+                                .prefix("Additional shield damage: "),
+                        ).on_hover_text("Additional shield HP damage for this hitbox only.");
+                    } else {
+                        ui.weak("Select an attack hitbox to edit its additional shield damage.");
+                    }
+                }
+            },
+        );
     }
 
     fn draw_shieldstun(&mut self, ui: &mut Ui) {
