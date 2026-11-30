@@ -4,6 +4,7 @@ use egui::{Color32, RichText, ScrollArea, Ui};
 mod recovery_rate;
 mod self_damage;
 mod shieldstun;
+mod attacker_hitlag;
 mod cancels;
 mod acmd_banks;
 mod hitbox_lifetime;
@@ -3208,6 +3209,7 @@ pub struct VisionaryApp {
     self_damage_edits: Vec<crate::self_damage::Edit>,
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
     shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
+    attacker_hitlag_edits: Vec<crate::mod_project::AttackerHitlagEdit>,
     hurtbox_warnings: Vec<crate::data::HurtboxLoadWarning>,
     /// Persistent viewport preference; it remains true across fighters even when a fighter has
     /// no parameter data, while the checkbox itself is disabled for that fighter.
@@ -3701,6 +3703,7 @@ impl VisionaryApp {
             self_damage_edits: Vec::new(),
             shieldstun_edits: Vec::new(),
             shield_pushback_edits: Vec::new(),
+            attacker_hitlag_edits: Vec::new(),
             hurtbox_warnings: Vec::new(),
             show_hurtboxes: load_hurtbox_visibility(),
             live_collision_flags: [false; 4],
@@ -4167,6 +4170,7 @@ impl VisionaryApp {
         self.self_damage_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shieldstun_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shield_pushback_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
+        self.attacker_hitlag_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.send_live_hitbox_rules();
         self.send_live_hurtbox_rules();
         self.legacy_acmd_costumes.remove(&fighter);
@@ -11052,6 +11056,7 @@ impl VisionaryApp {
                                     &self.state.script.to_work_module_set_events(),
                                 ))
                                 .max(FIRST_GAME_FRAME);
+                            let mut hitlag = self.attacker_hitlag_controls(idx);
                             if let Some(hb) = self.state.hitboxes.get_mut(idx) {
                                 ui.separator();
                                 let (cat_label, cat_color, cat_description) = match hb.category {
@@ -11488,12 +11493,9 @@ impl VisionaryApp {
                                         "Hit behavior",
                                         "How the attack interacts after contact: hitlag, SDI, rehit timing, facing checks, clanging, reflection, absorption, shields, and finish-camera behavior.",
                                         |ui| {
-                                        wide_slider_f32(
-                                            ui,
-                                            &mut hb.hitlag_mult,
-                                            0.0..=5.0,
-                                            "Hitlag Mult",
-                                        );
+                                        if let Some(controls) = hitlag.as_mut() {
+                                            controls.draw(ui, hb);
+                                        }
                                         wide_slider_f32(
                                             ui,
                                             &mut hb.sdi_mult,
@@ -11632,6 +11634,9 @@ impl VisionaryApp {
                                     FIRST_GAME_FRAME..=max_frame,
                                     "End Frame",
                                 );
+                            }
+                            if let Some(controls) = hitlag {
+                                self.apply_attacker_hitlag(idx, controls);
                             }
                         }
                     });
@@ -18618,6 +18623,7 @@ If you step every basis for a                          type and NONE of them mat
         let mut extra = self.self_damage_wire_rules();
         extra.extend(self.shieldstun_wire_rules());
         extra.extend(self.shield_pushback_wire_rules());
+        extra.extend(self.attacker_hitlag_wire_rules());
         self.send_scoped_acmd_union(&self.hitbox_rules_store, |bank| &bank.hitboxes, |rules| {
             let mut union: Vec<(i32, &[u8], &crate::game_link::HitboxRuleWire)> = rules.to_vec();
             union.extend(extra.iter().map(|(kind, slots, rule)| (*kind, *slots, rule)));
@@ -18875,7 +18881,8 @@ If you step every basis for a                          type and NONE of them mat
         };
         self.self_damage_context().is_some_and(|(binding, _, motion)| self.self_damage_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.shieldstun_edits.iter().any(|e| e.binding == binding && e.motion == motion)
-            || self.shield_pushback_edits.iter().any(|e| e.binding == binding && e.motion == motion))
+            || self.shield_pushback_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+            || self.attacker_hitlag_edits.iter().any(|e| e.binding == binding && e.motion == motion))
             || self.state.hitboxes != self.state.hitboxes_pristine
             || self.state.effects != self.state.effects_pristine
             || self.state.sounds != self.state.sounds_pristine
@@ -18907,6 +18914,7 @@ If you step every basis for a                          type and NONE of them mat
             self.self_damage_edits.retain(|e| !(e.binding == binding && e.motion == motion));
             self.shieldstun_edits.retain(|e| !(e.binding == binding && e.motion == motion));
             self.shield_pushback_edits.retain(|e| !(e.binding == binding && e.motion == motion));
+            self.attacker_hitlag_edits.retain(|e| !(e.binding == binding && e.motion == motion));
             self.send_live_hitbox_rules();
         }
         // Capture-only moves do not retain an original source body. The first history entry is
@@ -19309,6 +19317,9 @@ If you step every basis for a                          type and NONE of them mat
         }
         for edit in &self.shield_pushback_edits {
             project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().shield_pushback.push(edit.clone());
+        }
+        for edit in &self.attacker_hitlag_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().attacker_hitlag.push(edit.clone());
         }
         // Trait edits are authored in the Roster window and have no edit-log entry, so a
         // fighter whose only change is a value edit would otherwise be absent from the project
@@ -21259,6 +21270,7 @@ If you step every basis for a                          type and NONE of them mat
             self.self_damage_edits.append(&mut fm.self_damage);
             self.shieldstun_edits.append(&mut fm.shieldstun);
             self.shield_pushback_edits.append(&mut fm.shield_pushback);
+            self.attacker_hitlag_edits.append(&mut fm.attacker_hitlag);
             if !fm.costume_slots.is_empty() {
                 self.legacy_acmd_costumes.insert(fighter.clone(), fm.costume_slots.clone());
             }
@@ -21786,6 +21798,7 @@ If you step every basis for a                          type and NONE of them mat
         self.self_damage_edits.clear();
         self.shieldstun_edits.clear();
         self.shield_pushback_edits.clear();
+        self.attacker_hitlag_edits.clear();
         self.hurtbox_volumes = self.hurtbox_original_volumes.clone();
         self.game_link.send_hurtbox_geometry_rules(&[]);
         self.parked_live_acmd.clear();
