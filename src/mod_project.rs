@@ -676,6 +676,11 @@ pub struct AttackerHitlagEdit {
 }
 
 impl AttackerHitlagEdit {
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.motion == other.motion && self.hitbox_id == other.hitbox_id
+            && self.active_start <= other.active_end && other.active_start <= self.active_end
+    }
+
     pub fn wire(&self) -> Option<crate::game_link::HitboxRuleWire> {
         use crate::game_link::{HbOverridesWire, HitboxRuleWire, CAT_ATTACKER_HITLAG};
         let slots = &self.binding.scope.slots;
@@ -742,6 +747,15 @@ mod attacker_hitlag_tests {
         edit.hitbox_id = 2;
         edit.active_end = 7;
         assert!(edit.wire().is_none());
+        let mut early = edit.clone();
+        early.active_start = 9;
+        early.active_end = 23;
+        let mut late = early.clone();
+        late.active_start = 34;
+        late.active_end = 34;
+        assert!(!early.overlaps(&late));
+        late.active_start = 23;
+        assert!(early.overlaps(&late));
         let old: FighterMod = serde_json::from_str("{}").unwrap();
         assert!(old.attacker_hitlag.is_empty());
     }

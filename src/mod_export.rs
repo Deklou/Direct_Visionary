@@ -833,7 +833,7 @@ pub fn validate_project(project: &ModProjectFile) -> Result<()> {
     let mut shield_count = 0;
     let mut pushback_claims = std::collections::HashSet::new();
     let mut pushback_count = 0;
-    let mut hitlag_claims = std::collections::HashSet::new();
+    let mut hitlag_claims: std::collections::HashMap<(i32, u8, u64, u32), Vec<(u32, u32)>> = std::collections::HashMap::new();
     let mut hitlag_count = 0;
     for (fighter, edits) in &project.fighters {
         for edit in &edits.attacker_hitlag {
@@ -841,7 +841,14 @@ pub fn validate_project(project: &ModProjectFile) -> Result<()> {
             let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown attacker hitlag fighter {fighter}"); };
             if hitlag_count > 2048 || edit.wire().is_none()
                 || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
-                || !edit.binding.scope.slots.iter().all(|slot| hitlag_claims.insert((kind, *slot, edit.motion, edit.hitbox_id)))
+                || !edit.binding.scope.slots.iter().all(|slot| {
+                    let windows = hitlag_claims.entry((kind, *slot, edit.motion, edit.hitbox_id)).or_default();
+                    if windows.iter().any(|&(start, end)| start <= edit.active_end && edit.active_start <= end) {
+                        return false;
+                    }
+                    windows.push((edit.active_start, edit.active_end));
+                    true
+                })
             {
                 bail!("invalid or overlapping attacker hitlag edits for {fighter}");
             }

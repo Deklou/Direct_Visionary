@@ -14,6 +14,7 @@ const COPY_WORDS: usize = 0xe0 / 8;
 static HAVE_RULES: AtomicBool = AtomicBool::new(false);
 static TEXT: AtomicUsize = AtomicUsize::new(0);
 static REPORTS: AtomicU32 = AtomicU32::new(0);
+static LAST_RULES: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
 
 struct Pending {
     data: Box<[u64; COPY_WORDS]>,
@@ -21,6 +22,7 @@ struct Pending {
     victim: u32,
     id: u8,
     motion: u64,
+    frame: f32,
     previous: f32,
     multiplier: f32,
 }
@@ -28,7 +30,17 @@ static PENDING: LazyLock<Mutex<HashMap<usize, Pending>>> = LazyLock::new(|| Mute
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
     HAVE_RULES.store(rules.iter().any(|r| r.category == CAT_ATTACKER_HITLAG), Release);
-    REPORTS.store(0, Relaxed);
+    let summary = rules.iter().filter(|r| r.category == CAT_ATTACKER_HITLAG)
+        .map(|r| format!("kind={:?} slots={:?} motion={:#x} id={:?} frames={:?}..{:?} mul={:?}",
+            r.fighter_kind, r.costume_slots, r.motion, r.hitbox_id, r.frame_start, r.frame_end,
+            r.overrides.as_ref().and_then(|o| o.atk_mod_value)))
+        .collect::<Vec<_>>().join("; ");
+    let mut last = LAST_RULES.lock();
+    if *last != summary {
+        REPORTS.store(0, Relaxed);
+        crate::slight::diag::note(format!("HITLAG RULES {summary}"));
+        *last = summary;
+    }
 }
 
 fn report(message: impl FnOnce() -> String) {
@@ -39,11 +51,22 @@ fn report(message: impl FnOnce() -> String) {
 
 fn multiplier_for(target: super::RuntimeTarget, motion: u64, id: u8, frame: f32) -> Option<f32> {
     let rules = RULES.try_lock()?;
-    let mut matching = rules.iter().filter(|r| {
-        r.hitbox_id == Some(id as u64) && r.frame_start.is_some() && r.frame_end.is_some()
-            && r.inject.is_none() && r.matches(target, CAT_ATTACKER_HITLAG, motion, id as u64, frame)
+    let same_move = |r: &&HitboxRule| {
+        r.category == CAT_ATTACKER_HITLAG && r.motion == motion
+            && target.matches(r.fighter_kind, r.costume_slots.as_deref())
+    };
+    let mut matching = rules.iter().filter(same_move).filter(|r| {
+        r.hitbox_id == Some(id as u64) && r.inject.is_none()
+            && r.frame_start.is_some_and(|start| frame >= start)
+            && r.frame_end.is_some_and(|end| frame < end)
     });
-    let rule = matching.next()?;
+    let Some(rule) = matching.next() else {
+        if rules.iter().any(|r| same_move(&r)) {
+            report(|| format!("HITLAG MISS kind={} costume={} motion={motion:#x} id={id} frame={frame:.3}",
+                target.fighter_kind, target.costume));
+        }
+        return None;
+    };
     if matching.next().is_some() || rule.suppress { return None; }
     rule.overrides.as_ref()?.atk_mod_value.filter(|v| v.is_finite() && (0.0..=5.0).contains(v))
 }
@@ -78,7 +101,11 @@ unsafe fn calc_in(ctx: &mut skyline::hooks::InlineCtx) {
     if !frame.is_finite() { return; }
     let Some(multiplier) = multiplier_for(target, motion, id, frame) else { return; };
     let previous = ((data + 0x3c) as *const f32).read_unaligned();
-    if !previous.is_finite() || (multiplier != 0.0 && previous == multiplier) { return; }
+    if !previous.is_finite() { return; }
+    if multiplier != 0.0 && previous == multiplier {
+        report(|| format!("HITLAG MATCH native value unchanged kind={} motion={motion:#x} id={id} frame={frame:.3} mul={multiplier:.3}", target.fighter_kind));
+        return;
+    }
     // Preserve native disable_hitlag for nonzero overrides. Zero explicitly uses the
     // calculator's native early return. Never modify the live or defender AttackData.
     if *((data + 0x6d) as *const u8) != 0 { return; }
@@ -89,7 +116,7 @@ unsafe fn calc_in(ctx: &mut skyline::hooks::InlineCtx) {
     let ptr = copy.as_mut_ptr() as usize;
     ((ptr + 0x3c) as *mut f32).write_unaligned(multiplier);
     if multiplier == 0.0 { *((ptr + 0x6d) as *mut u8) = 1; }
-    pending.insert(fp, Pending { data: copy, boid, victim, id, motion, previous, multiplier });
+    pending.insert(fp, Pending { data: copy, boid, victim, id, motion, frame, previous, multiplier });
     ctx.registers[1].set_x(ptr as u64);
 }
 
@@ -103,8 +130,8 @@ unsafe fn calc_out(ctx: &skyline::hooks::InlineCtx) {
     if let Some(item) = item {
         let frames = ctx.registers[21].w();
         report(|| format!(
-            "HITLAG ATTACKER boid={:#x} victim={:#x} motion={:#x} id={} native={:.3} override={:.3} frames={}",
-            item.boid, item.victim, item.motion, item.id, item.previous, item.multiplier, frames
+            "HITLAG ATTACKER boid={:#x} victim={:#x} motion={:#x} id={} frame={:.3} native={:.3} override={:.3} frames={}",
+            item.boid, item.victim, item.motion, item.id, item.frame, item.previous, item.multiplier, frames
         ));
         drop(item.data);
     }
