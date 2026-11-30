@@ -28,7 +28,12 @@ impl VisionaryApp {
     }
 
     pub(super) fn draw_shieldstun(&mut self, ui: &mut Ui) {
-        let Some((binding, _, motion)) = self.self_damage_context() else { return; };
+        let Some((binding, _, motion)) = self.self_damage_context() else {
+            if self.state.hitboxes.iter().any(|hitbox| hitbox.category == 0) {
+                ui.weak("Shieldstun unavailable: select a verified character and move.");
+            }
+            return;
+        };
         let original = self.shieldstun_edits.iter()
             .find(|edit| edit.binding == binding && edit.motion == motion)
             .map(|edit| edit.multiplier);

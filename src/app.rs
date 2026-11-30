@@ -10851,6 +10851,7 @@ impl VisionaryApp {
         }
 
         if matches!(self.primary_tab, PrimaryEditorTab::Collisions) {
+            self.draw_shieldstun(ui);
             ui.vertical(|ui| {
                 let master_height =
                     hitbox_selector_height(self.state.hitboxes.len(), ui.available_height());
@@ -11636,7 +11637,6 @@ impl VisionaryApp {
                         }
                     });
             });
-            self.draw_shieldstun(ui);
             self.draw_attack_mod_section(ui);
         }
         if matches!(self.primary_tab, PrimaryEditorTab::MotionState) {
