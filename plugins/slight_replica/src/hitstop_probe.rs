@@ -1,4 +1,4 @@
-//! Temporary read-only probe for fighter hitstop (main 13.0.5).
+//! Temporary hitstop experiment (main 13.0.5): Marth F-tilt tipper, direct hit only.
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use smash::app::{lua_bind::{AttackModule, MotionModule, StopModule}, sv_battle_object, BattleObjectModuleAccessor};
@@ -15,10 +15,14 @@ static IN_COUNT: AtomicU32 = AtomicU32::new(0);
 static OUT_COUNT: AtomicU32 = AtomicU32::new(0);
 static RECEIVER_COUNT: AtomicU32 = AtomicU32::new(0);
 static SAMPLE_COUNT: AtomicU32 = AtomicU32::new(0);
+static ATTACK_COUNT: AtomicU32 = AtomicU32::new(0);
+const SAMPLE_LIMIT: u32 = 4800;
 
 const CALC_IN: usize = 0x4067c8;
 const CALC_OUT: usize = 0x4067e0;
 const RECEIVER_SET: usize = 0x4048a4;
+const ATTACK_RESULT: usize = 0x406fdc;
+const ATTACK_S3_S: u64 = 0x0b7dd72b57;
 
 fn tick() -> u64 {
     frame_context::match_ticks()
@@ -69,6 +73,55 @@ unsafe fn calc_out(ctx: &skyline::hooks::InlineCtx) {
     diag::note(format!(
         "HITSTOP CALC_OUT tick={} fp={fp:#x} caller={caller:?} frames={frames}", tick()
     ));
+}
+
+// At main+0x406fd8 the first hitstop calculation returns. The next instruction
+// stores w0 into the caller's result (*x19). The defender's calculation is a
+// separate call (main+0x404654, confirmed in game).
+// x23 = attacking BOMA, x24 = live AttackData, x27 = collision record.
+// Test the hypothesis that changing this result changes only the attacker's stop.
+#[skyline::hook(offset = 0x406fdc, inline)]
+unsafe fn attack_result(ctx: &mut skyline::hooks::InlineCtx) {
+    if !ARMED.load(Relaxed) {
+        return;
+    }
+    let boma = ctx.registers[23].x() as *mut BattleObjectModuleAccessor;
+    let data = ctx.registers[24].x() as usize;
+    let collision = ctx.registers[27].x() as usize;
+    if boma.is_null() || data == 0 || collision == 0 {
+        return;
+    }
+    let boid = (*boma).battle_object_id;
+    if !sv_battle_object::is_active(boid) || sv_battle_object::module_accessor(boid) != boma {
+        return;
+    }
+    let collision_kind = *((collision + 0x2f) as *const u8);
+    let id = *((collision + 0x33) as *const u8);
+    let part = *((collision + 0x35) as *const u8);
+    let victim = ((collision + 0x24) as *const u32).read_unaligned();
+    let before = ctx.registers[0].w();
+    let category = sv_battle_object::category(boid);
+    let kind = if category == 0 { smash::app::utility::get_kind(&mut *boma) } else { -1 };
+    let motion = if kind == *FIGHTER_KIND_MARTH { MotionModule::motion_kind(boma) } else { 0 };
+    let target = category == 0
+        && kind == *FIGHTER_KIND_MARTH
+        && motion == ATTACK_S3_S
+        && collision_kind == 1
+        && id == 2 && part == 0
+        && sv_battle_object::is_active(victim)
+        && sv_battle_object::category(victim) == 0
+        && AttackModule::is_attack(boma, 2, false)
+        && AttackModule::attack_data(boma, 2, false) as usize == data;
+    if target {
+        ctx.registers[0].set_w(0);
+    }
+    if allow(&ATTACK_COUNT, 512) {
+        let (_, caller) = origin(ctx);
+        diag::note(format!(
+            "HITSTOP ATTACK_RESULT tick={} caller={caller:?} boid={boid:#x} kind={kind} victim={victim:#x} motion={motion:#x} collision={collision_kind} id={id} part={part} data={data:#x} before={before} after={} applied={}",
+            tick(), ctx.registers[0].w(), target as u8
+        ));
+    }
 }
 
 // Damage path: x19 is receiver BOMA, w1 is the final StopModule frame argument,
@@ -125,7 +178,7 @@ pub fn sample(records: &[AgentRecord], after_win: bool) {
         }
         let armed = fighters.iter().any(|(rec, _)| rec.kind == marth);
         ARMED.store(armed, Relaxed);
-        if !armed || SAMPLE_COUNT.load(Relaxed) >= 1800 {
+        if !armed || SAMPLE_COUNT.load(Relaxed) >= SAMPLE_LIMIT {
             return;
         }
         if !REPORTED.swap(true, Relaxed) {
@@ -164,7 +217,7 @@ pub fn sample(records: &[AgentRecord], after_win: bool) {
             return;
         }
         for (rec, boma, id, data) in attacks {
-            if !allow(&SAMPLE_COUNT, 1800) {
+            if !allow(&SAMPLE_COUNT, SAMPLE_LIMIT) {
                 break;
             }
             let motion = MotionModule::motion_kind(boma);
@@ -175,7 +228,7 @@ pub fn sample(records: &[AgentRecord], after_win: bool) {
             ));
         }
         for (rec, boma, frames, hit, damage) in states {
-            if !allow(&SAMPLE_COUNT, 1800) {
+            if !allow(&SAMPLE_COUNT, SAMPLE_LIMIT) {
                 break;
             }
             let motion = MotionModule::motion_kind(boma);
@@ -202,6 +255,7 @@ pub fn install() {
             (CALC_IN, [0x28, 0xb4, 0x41, 0x39, 0xa8, 0x01, 0x00, 0x34]),
             (CALC_OUT, [0xe0, 0x03, 0x15, 0x2a, 0xed, 0x33, 0x42, 0x6d]),
             (RECEIVER_SET, [0xe2, 0x03, 0x00, 0x32, 0x00, 0x01, 0x3f, 0xd6]),
+            (ATTACK_RESULT, [0x60, 0x02, 0x00, 0xb9, 0xfd, 0x7b, 0x46, 0xa9]),
         ];
         for (offset, expected) in sites {
             let Some(addr) = text.checked_add(offset) else { return; };
@@ -215,9 +269,9 @@ pub fn install() {
         }
         TEXT.store(text, Relaxed);
         RODATA.store(rodata, Relaxed);
-        skyline::install_hooks!(calc_in, calc_out, receiver_set);
+        skyline::install_hooks!(calc_in, calc_out, receiver_set, attack_result);
     }
     ENABLED.store(true, Relaxed);
-    diag::note("HITSTOP probe installed (read-only; caller/setter/vtable offsets in decimal)");
+    diag::note("HITSTOP probe installed (Marth F-tilt tipper experiment; caller/setter/vtable offsets in decimal)");
     skyline::println!("[SLight] HITSTOP probe installed");
 }
