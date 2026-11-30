@@ -45,6 +45,8 @@ mod project_hub;
 mod renderer;
 mod roster;
 mod scratch_dirs;
+mod self_damage;
+mod self_damage_catalog;
 mod texture_import;
 mod theme;
 mod ui;

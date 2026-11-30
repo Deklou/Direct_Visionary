@@ -67,6 +67,9 @@ pub struct GeneratedSource {
 /// project. Effect-call deltas are not sufficient by themselves because the generated script
 /// replaces the entire original effect script.
 pub fn source_project(project: &ModProjectFile) -> Result<Option<GeneratedSource>> {
+    if project.fighters.values().any(|fighter| !fighter.self_damage.is_empty()) {
+        anyhow::bail!("Self Damage edits are live-only in this build; standalone source export is not implemented.");
+    }
     if project.fighters.values().any(|fighter| fighter.scoped_acmd.iter().any(|bank| bank.edits.has_edits())) {
         return source_project_scoped(project);
     }
@@ -815,7 +818,18 @@ pub fn validate_project(project: &ModProjectFile) -> Result<()> {
     }
     let mut claims = std::collections::HashSet::new();
     let mut count = 0;
+    let mut recoil_claims = std::collections::HashSet::new();
+    let mut recoil_count = 0;
     for (fighter, edits) in &project.fighters {
+        for edit in &edits.self_damage {
+            recoil_count += 1;
+            let Some(kind) = crate::app::fighter_kind_id(fighter) else {bail!("unknown Self Damage fighter {fighter}");};
+            let Some(rule) = edit.wire(kind) else {bail!("invalid Self Damage edit for {fighter}");};
+            if recoil_count > 2048 || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
+                || !edit.binding.scope.slots.iter().all(|slot| recoil_claims.insert((kind,*slot,rule.motion,rule.category,rule.hitbox_id,rule.frame_start.map(f32::to_bits)))) {
+                bail!("invalid or overlapping Self Damage edits for {fighter}");
+            }
+        }
         for (binding, rule) in &edits.hurtbox_geometry {
             count += 1;
             if count > 128 || !binding.scope.fighter.eq_ignore_ascii_case(fighter)

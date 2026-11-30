@@ -35,6 +35,7 @@ use smash::lib::{L2CValue, L2CValueType};
 mod capture_archive;
 mod rate_hooks;
 mod sound_hooks;
+mod self_damage;
 
 // ── Typed lua args (wire + capture form) ─────────────────────────────────────
 
@@ -289,6 +290,9 @@ pub const CAT_MOTION_MODULE_SET_FRAME_PARTIAL: u8 = 36;
 
 /// Live ATTACK lifetime control: preserve one ID across clear_all or clear that ID later.
 pub const CAT_ATTACK_LIFETIME: u8 = 37;
+pub const CAT_SELF_DAMAGE_ACMD: u8 = 38;
+pub const CAT_SELF_DAMAGE_PARAM: u8 = 39;
+pub const CAT_SELF_DAMAGE_ADD: u8 = 40;
 
 /// Targetless rule key for `SET_AIR`. Must equal `game_link::KINETIC_KEY_SET_AIR`.
 const KINETIC_KEY_SET_AIR: u64 = u64::MAX - 2;
@@ -1597,6 +1601,7 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
         && rule.inject.as_ref().is_some_and(is_native_hurtbox_rule));
     {
         let mut guard = RULES.lock();
+        self_damage::note_rules(&rules);
         *guard = rules;
     }
     HAVE_NATIVE_HURT_RANGES.store(have_native_ranges, std::sync::atomic::Ordering::Release);
@@ -1658,6 +1663,9 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
                     CAT_WORK_MODULE_SET => "work_module_set",
                     CAT_WORK_MODULE_INC_INT => "work_module_inc_int",
                     CAT_ATTACK_LIFETIME => "attack_lifetime",
+                    CAT_SELF_DAMAGE_ACMD => "self_damage_acmd",
+                    CAT_SELF_DAMAGE_PARAM => "self_damage_param",
+                    CAT_SELF_DAMAGE_ADD => "self_damage_add",
                     _ => "unknown",
                 };
                 format!("{name}={count}")
@@ -2826,6 +2834,7 @@ fn injections_for(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<(u64, u
             target.matches(r.fighter_kind, r.costume_slots.as_deref())
                 && r.motion == motion
                 && r.inject.is_some()
+                && r.category != CAT_SELF_DAMAGE_ADD
                 && (!matches!(r.category, CAT_MOTION_MODULE_SET_RATE | CAT_ATTACK_LIFETIME)
                     || r.frame_end.map(|end| frame <= end).unwrap_or(true))
         })
@@ -3477,7 +3486,7 @@ unsafe fn hook_attack_abs(lua_state: u64) {
 // and a rule's target is pushed back as the typed value it arrived as rather than coerced.
 
 /// Push a whole argument vector back onto the lua stack, replacing what the script wrote.
-pub(crate) unsafe fn rewrite_args(lua_state: u64, args: &[LuaArg]) {
+unsafe fn rewrite_args(lua_state: u64, args: &[LuaArg]) {
     let mut agent = smash::lib::L2CAgent::new(lua_state);
     agent.clear_lua_stack();
     for arg in args {
@@ -4581,6 +4590,10 @@ pub unsafe fn inject_tick(lua_state: u64) {
     }
 }
 
+pub unsafe fn self_damage_tick(boma: *mut smash::app::BattleObjectModuleAccessor) {
+    self_damage::tick(boma);
+}
+
 pub fn install() {
     capture_archive::init();
     skyline::install_hooks!(
@@ -4643,6 +4656,7 @@ pub fn install() {
     // the log without counting names.
     sound_hooks::install();
     rate_hooks::install();
+    self_damage::install();
     // **After the hooks, not before.** This used to be the first statement in the function, which
     // was harmless while it only reported a stage — and became a lie the moment it started
     // reporting `sound_hooks`, because that flag is set by the call two lines up. It read `false`

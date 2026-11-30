@@ -2,6 +2,7 @@ use crate::data::{fighter_display_name, AppState, Hitbox, MoveEntry};
 use crate::renderer::{HitboxRenderState, ViewportCallback};
 use egui::{Color32, RichText, ScrollArea, Ui};
 mod recovery_rate;
+mod self_damage;
 mod cancels;
 mod acmd_banks;
 mod hitbox_lifetime;
@@ -452,6 +453,7 @@ mod linked_acmd_index_tests {
 enum PrimaryEditorTab {
     Collisions,
     Hurtboxes,
+    SelfDamage,
     MotionState,
     Cancels,
     AudioFeedback,
@@ -463,6 +465,7 @@ impl PrimaryEditorTab {
         match self {
             Self::Collisions => "Collisions",
             Self::Hurtboxes => "Hurtboxes",
+            Self::SelfDamage => "Self Damage",
             Self::MotionState => "Motion & state",
             Self::Cancels => "Cancels",
             Self::AudioFeedback => "Sound & feedback",
@@ -478,6 +481,7 @@ impl PrimaryEditorTab {
             Self::Hurtboxes => {
                 "Parameter-defined hurtbox capsules, intangibility, invincibility, OFF states, and damage-reaction armor for the selected move."
             }
+            Self::SelfDamage => "Modify captured recoil, native parameters, and add damage to the selected move.",
             Self::MotionState => {
                 "Facing, velocity, kinetic, animation-timing, ground/air, and stored script-state commands from the move's game_ script."
             }
@@ -592,6 +596,7 @@ struct MoveEditHistory {
 enum TimelineCategory {
     Collisions,
     Hurtboxes,
+    SelfDamage,
     Effects,
     MotionState,
     AudioFeedback,
@@ -602,6 +607,7 @@ impl TimelineCategory {
         match self {
             Self::Collisions => "Collisions",
             Self::Hurtboxes => "Hurtboxes",
+            Self::SelfDamage => "Self Damage",
             Self::Effects => "Visual effects",
             Self::MotionState => "Motion & state",
             Self::AudioFeedback => "Sound & feedback",
@@ -617,6 +623,7 @@ impl TimelineCategory {
                 "Show or hide hurtbox status, intangibility, invincibility, reset, and damage-reaction armor events on the timeline."
             }
             Self::Effects => "Show or hide visual-effect and effect-control events on the timeline.",
+            Self::SelfDamage => "Show or hide captured and added self damage events on the timeline.",
             Self::MotionState => {
                 "Show or hide movement, kinetic, animation-timing, and stored state events on the timeline."
             }
@@ -935,6 +942,7 @@ struct TimelineFilters {
     effects: bool,
     motion_state: bool,
     audio_feedback: bool,
+    self_damage: bool,
 }
 
 impl Default for TimelineFilters {
@@ -945,6 +953,7 @@ impl Default for TimelineFilters {
             effects: true,
             motion_state: true,
             audio_feedback: true,
+            self_damage: true,
         }
     }
 }
@@ -957,6 +966,7 @@ impl TimelineFilters {
             TimelineCategory::Effects => self.effects,
             TimelineCategory::MotionState => self.motion_state,
             TimelineCategory::AudioFeedback => self.audio_feedback,
+            TimelineCategory::SelfDamage => self.self_damage,
         }
     }
 }
@@ -2428,7 +2438,7 @@ fn effect_call_is_trail(call: &crate::data::EffectCall) -> bool {
 /// Runtime fighter kind for an extracted fighter directory name. Live ACMD capture is global;
 /// filtering by this id prevents another fighter performing the same motion (for example
 /// `catch_dash`) from contaminating the selected fighter's timeline.
-fn fighter_kind_id(name: &str) -> Option<i32> {
+pub(crate) fn fighter_kind_id(name: &str) -> Option<i32> {
     Some(match name.to_ascii_lowercase().as_str() {
         "mario" => 0x00,
         "donkey" => 0x01,
@@ -3194,6 +3204,7 @@ pub struct VisionaryApp {
     hurtbox_original_volumes: Vec<crate::data::HurtboxVolume>,
     // Project-owned rules retain the exact verified logical owner that created them.
     hurtbox_geometry_rules: Vec<(crate::cancel_rules::CancelBinding, crate::game_link::HurtboxGeometryWire)>,
+    self_damage_edits: Vec<crate::self_damage::Edit>,
     hurtbox_warnings: Vec<crate::data::HurtboxLoadWarning>,
     /// Persistent viewport preference; it remains true across fighters even when a fighter has
     /// no parameter data, while the checkbox itself is disabled for that fighter.
@@ -3684,6 +3695,7 @@ impl VisionaryApp {
             hurtbox_volumes: Vec::new(),
             hurtbox_original_volumes: Vec::new(),
             hurtbox_geometry_rules: Vec::new(),
+            self_damage_edits: Vec::new(),
             hurtbox_warnings: Vec::new(),
             show_hurtboxes: load_hurtbox_visibility(),
             live_collision_flags: [false; 4],
@@ -4147,6 +4159,8 @@ impl VisionaryApp {
         self.hurtbox_geometry_rules.retain(|(binding, _)| {
             !binding.scope.fighter.eq_ignore_ascii_case(&fighter)
         });
+        self.self_damage_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
+        self.send_live_hitbox_rules();
         self.send_live_hurtbox_rules();
         self.legacy_acmd_costumes.remove(&fighter);
 
@@ -10566,6 +10580,7 @@ impl VisionaryApp {
             for tab in [
                 PrimaryEditorTab::Collisions,
                 PrimaryEditorTab::Hurtboxes,
+                PrimaryEditorTab::SelfDamage,
                 PrimaryEditorTab::MotionState,
                 PrimaryEditorTab::Cancels,
                 PrimaryEditorTab::AudioFeedback,
@@ -10658,14 +10673,14 @@ impl VisionaryApp {
                 self.show_add_hitbox = !self.show_add_hitbox;
             }
             if ui
-                .add_enabled(self.has_undo(), egui::Button::new("Undo"))
+                .add_enabled(self.primary_tab != PrimaryEditorTab::SelfDamage && self.has_undo(), egui::Button::new("Undo"))
                 .on_hover_text("Undo the last edit in this move (Ctrl+Z)")
                 .clicked()
             {
                 self.queue_history_action(HistoryAction::Undo);
             }
             if ui
-                .add_enabled(self.has_redo(), egui::Button::new("Redo"))
+                .add_enabled(self.primary_tab != PrimaryEditorTab::SelfDamage && self.has_redo(), egui::Button::new("Redo"))
                 .on_hover_text("Redo the last undone edit in this move (Ctrl+Shift+Z)")
                 .clicked()
             {
@@ -10679,6 +10694,11 @@ impl VisionaryApp {
 
         if self.state.selected_move.is_none() && self.primary_tab != PrimaryEditorTab::Hurtboxes {
             ui.weak("Select a move to edit");
+            return;
+        }
+
+        if matches!(self.primary_tab, PrimaryEditorTab::SelfDamage) {
+            self.draw_self_damage(ui);
             return;
         }
 
@@ -18591,8 +18611,11 @@ If you step every basis for a                          type and NONE of them mat
     }
 
     fn send_live_hitbox_rules(&self) {
+        let extra = self.self_damage_wire_rules();
         self.send_scoped_acmd_union(&self.hitbox_rules_store, |bank| &bank.hitboxes, |rules| {
-            self.game_link.send_scoped_hitbox_rules(rules);
+            let mut union: Vec<(i32, &[u8], &crate::game_link::HitboxRuleWire)> = rules.to_vec();
+            union.extend(extra.iter().map(|(kind, slots, rule)| (*kind, *slots, rule)));
+            self.game_link.send_scoped_hitbox_rules(&union);
         });
     }
 
@@ -18844,7 +18867,8 @@ If you step every basis for a                          type and NONE of them mat
         let Some(key) = self.current_move_key() else {
             return false;
         };
-        self.state.hitboxes != self.state.hitboxes_pristine
+        self.self_damage_context().is_some_and(|(binding, _, motion)| self.self_damage_edits.iter().any(|e| e.binding == binding && e.motion == motion))
+            || self.state.hitboxes != self.state.hitboxes_pristine
             || self.state.effects != self.state.effects_pristine
             || self.state.sounds != self.state.sounds_pristine
             || self.state.expressions != self.state.expressions_pristine
@@ -18871,6 +18895,10 @@ If you step every basis for a                          type and NONE of them mat
         let Some(key) = self.current_move_key() else {
             return;
         };
+        if let Some((binding, _, motion)) = self.self_damage_context() {
+            self.self_damage_edits.retain(|e| !(e.binding == binding && e.motion == motion));
+            self.send_live_hitbox_rules();
+        }
         // Capture-only moves do not retain an original source body. The first history entry is
         // nevertheless an exact baseline for edits made during this session, including motion
         // statements that cannot be reconstructed from the hitbox list alone.
@@ -19262,6 +19290,9 @@ If you step every basis for a                          type and NONE of them mat
         for (binding, rule) in &self.hurtbox_geometry_rules {
             project.fighters.entry(binding.scope.fighter.clone()).or_default()
                 .hurtbox_geometry.push((binding.clone(), rule.clone()));
+        }
+        for edit in &self.self_damage_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().self_damage.push(edit.clone());
         }
         // Trait edits are authored in the Roster window and have no edit-log entry, so a
         // fighter whose only change is a value edit would otherwise be absent from the project
@@ -21209,6 +21240,7 @@ If you step every basis for a                          type and NONE of them mat
         let mut n_eff = 0;
         for (fighter, mut fm) in project.fighters {
             self.hurtbox_geometry_rules.append(&mut fm.hurtbox_geometry);
+            self.self_damage_edits.append(&mut fm.self_damage);
             if !fm.costume_slots.is_empty() {
                 self.legacy_acmd_costumes.insert(fighter.clone(), fm.costume_slots.clone());
             }
@@ -21733,6 +21765,7 @@ If you step every basis for a                          type and NONE of them mat
         self.effect_control_rules_store.clear();
         self.hitbox_rules_store.clear();
         self.hurtbox_geometry_rules.clear();
+        self.self_damage_edits.clear();
         self.hurtbox_volumes = self.hurtbox_original_volumes.clone();
         self.game_link.send_hurtbox_geometry_rules(&[]);
         self.parked_live_acmd.clear();
@@ -23838,6 +23871,10 @@ If you step every basis for a                          type and NONE of them mat
                         arg1: line.args.first()?.as_f32()?,
                         arg2: line.args.get(1)?.as_f32()?,
                     }))
+                }
+                "FT_ADD_DAMAGE" if line.args.len() == 1 => {
+                    let value = line.args.first()?.as_f32()?;
+                    value.is_finite().then(|| ExcuteStmt::Raw(format!("macros::FT_ADD_DAMAGE(agent, {value});")))
                 }
                 "FT_START_ADJUST_MOTION_FRAME_arg1" if line.args.len() == 1 => {
                     Some(ExcuteStmt::FtStartAdjustMotionFrame(
@@ -33618,7 +33655,7 @@ If you step every basis for a                          type and NONE of them mat
             )
             .max()
             .unwrap_or(0);
-        collision_extent.max(hurtbox_extent).max(FIRST_GAME_FRAME)
+        collision_extent.max(hurtbox_extent).max(self.self_damage_extent()).max(FIRST_GAME_FRAME)
     }
 
     fn command_row(
@@ -33972,6 +34009,7 @@ If you step every basis for a                          type and NONE of them mat
                 Color32::from_rgb(170, 220, 190),
             );
         }
+        self.self_damage_timeline_rows(&mut rows);
         rows.sort_by_key(timeline_row_sort_key);
         if let Some(drag) = &self.timeline_drag {
             if let (Some((start, end)), [item]) = (drag.hurtbox_preview, drag.items.as_slice()) {
@@ -34038,6 +34076,7 @@ If you step every basis for a                          type and NONE of them mat
                     match row.category {
                         TimelineCategory::Collisions => PrimaryEditorTab::Collisions,
                         TimelineCategory::Hurtboxes => PrimaryEditorTab::Hurtboxes,
+                        TimelineCategory::SelfDamage => PrimaryEditorTab::SelfDamage,
                         TimelineCategory::MotionState => PrimaryEditorTab::MotionState,
                         TimelineCategory::AudioFeedback => PrimaryEditorTab::AudioFeedback,
                         TimelineCategory::Effects => self.primary_tab,
@@ -34103,6 +34142,7 @@ If you step every basis for a                          type and NONE of them mat
             for category in [
                 TimelineCategory::Collisions,
                 TimelineCategory::Hurtboxes,
+                TimelineCategory::SelfDamage,
                 TimelineCategory::Effects,
                 TimelineCategory::MotionState,
                 TimelineCategory::AudioFeedback,
@@ -34117,6 +34157,7 @@ If you step every basis for a                          type and NONE of them mat
                         TimelineCategory::Collisions => self.timeline_filters.collisions = !shown,
                         TimelineCategory::Hurtboxes => self.timeline_filters.hurtboxes = !shown,
                         TimelineCategory::Effects => self.timeline_filters.effects = !shown,
+                        TimelineCategory::SelfDamage => self.timeline_filters.self_damage = !shown,
                         TimelineCategory::MotionState => {
                             self.timeline_filters.motion_state = !shown
                         }
@@ -39914,12 +39955,13 @@ fn save_timeline_filters(filters: TimelineFilters) {
         let _ = std::fs::create_dir_all(parent);
     }
     let body = format!(
-        "v2,{},{},{},{},{}",
+        "v3,{},{},{},{},{},{}",
         u8::from(filters.hurtboxes),
         u8::from(filters.collisions),
         u8::from(filters.effects),
         u8::from(filters.motion_state),
-        u8::from(filters.audio_feedback)
+        u8::from(filters.audio_feedback),
+        u8::from(filters.self_damage)
     );
     let _ = std::fs::write(dest, body);
 }
@@ -39943,6 +39985,7 @@ fn load_timeline_filters() -> TimelineFilters {
             effects: *effects,
             motion_state: *motion_state,
             audio_feedback: *audio_feedback,
+            self_damage: true,
         },
         ("v2", [hurtboxes, collisions, effects, motion_state, audio_feedback]) => TimelineFilters {
             collisions: *collisions,
@@ -39950,6 +39993,11 @@ fn load_timeline_filters() -> TimelineFilters {
             effects: *effects,
             motion_state: *motion_state,
             audio_feedback: *audio_feedback,
+            self_damage: true,
+        },
+        ("v3", [hurtboxes, collisions, effects, motion_state, audio_feedback, self_damage]) => TimelineFilters {
+            collisions: *collisions, hurtboxes: *hurtboxes, effects: *effects,
+            motion_state: *motion_state, audio_feedback: *audio_feedback, self_damage: *self_damage,
         },
         _ => TimelineFilters::default(),
     }

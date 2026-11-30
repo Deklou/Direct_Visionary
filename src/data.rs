@@ -3085,6 +3085,13 @@ impl AcmdScript {
     /// These are deliberately separate from [`ExpressionEvent`]: the parser has no measured
     /// boolean value for the native binding's fourth argument, so the editor may report the
     /// authored line but must not offer a live or typed edit for it.
+    pub fn self_damage_source_points(&self) -> Vec<(u32, f32)> {
+        let mut hitboxes = Vec::new();
+        let mut acc = WalkAccum::default();
+        eval_stmts(&self.stmts, 0.0, &mut hitboxes, &mut acc);
+        acc.self_damage_points
+    }
+
     pub fn to_raw_partial_frame_events(&self) -> Vec<RawPartialFrameEvent> {
         let mut hitboxes: Vec<Hitbox> = Vec::new();
         let mut acc = WalkAccum::default();
@@ -5276,6 +5283,7 @@ struct WalkAccum {
     sounds: Vec<SoundEvent>,
     expressions: Vec<ExpressionEvent>,
     raw_partial_frames: Vec<RawPartialFrameEvent>,
+    self_damage_points: Vec<(u32, f32)>,
     reverse_lrs: Vec<ReverseLrEvent>,
     speed_exs: Vec<SetSpeedExEvent>,
     speeds: Vec<SetSpeedEvent>,
@@ -6202,6 +6210,16 @@ impl WalkAccum {
 }
 
 fn record_raw_partial_frame(line: &str, frame: f32, hurt: &mut WalkAccum) {
+    // Preserve the original source text; only recognize the exact numeric macro shape.
+    if let Some(value) = line.trim().strip_prefix("macros::FT_ADD_DAMAGE(")
+        .and_then(|s| s.strip_suffix(");"))
+        .and_then(|s| s.split_once(','))
+        .filter(|(agent, _)| agent.trim() == "agent")
+        .and_then(|(_, value)| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+    {
+        hurt.self_damage_points.push((script_frame(frame), value));
+    }
     // Keep both native partial-frame wrapper spellings source-only. The exact `(` after each
     // name keeps the shorter family from swallowing the `_sync_anim_cmd` variant.
     if line.contains("MotionModule::set_frame_partial(")

@@ -777,6 +777,9 @@ pub const CAT_MOTION_MODULE_SET_FRAME_PARTIAL: u8 = 36;
 /// Live ATTACK lifetime controls: per-ID clear injection and selective clear_all preservation.
 /// Must match the Skyline plugin's wire category.
 pub const CAT_ATTACK_LIFETIME: u8 = 37;
+pub const CAT_SELF_DAMAGE_ACMD: u8 = 38;
+pub const CAT_SELF_DAMAGE_PARAM: u8 = 39;
+pub const CAT_SELF_DAMAGE_ADD: u8 = 40;
 
 /// The wire category a modifier's rules go out under.
 pub fn attack_mod_category(kind: crate::data::AttackModKind) -> u8 {
