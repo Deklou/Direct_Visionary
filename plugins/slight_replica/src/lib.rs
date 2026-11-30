@@ -3,6 +3,7 @@
 // does not call directly. They are documented and audited in AUDIT.md.
 #![allow(dead_code)]
 
+mod hitstop_probe;
 mod rust_extender;
 mod slight;
 
@@ -14,6 +15,7 @@ pub fn smashline_install() {
     skyline::println!("[SLight] Start preinstall");
     slight::smash_utils::ensure_slight_dirs();
     slight::diag::start_session();
+    hitstop_probe::install();
     // The disabled set belongs in the boot log, not diag.txt: diag only flushes from the
     // per-frame driver, so a boot that never reaches a match leaves no other record of which
     // subsystems this run actually installed.

@@ -157,6 +157,9 @@ fn dispatch_frame(weapon: bool, after_win: bool) {
     // replaces the old 512-iteration lookup() loop (512 lock/clone cycles per frame per path).
     let mut all = crate::slight::agents::all_records();
     all.sort_by_key(|rec| rec.boid);
+    if !weapon {
+        crate::hitstop_probe::sample(&all, after_win);
+    }
     let agents: Vec<AgentRecord> = all
         .into_iter()
         .filter(|rec| rec.category == target_category)
