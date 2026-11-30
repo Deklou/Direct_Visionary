@@ -1593,6 +1593,9 @@ mod fighter_scope_tests {
 static RULES: LazyLock<Mutex<Vec<HitboxRule>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static HAVE_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_SHIELDSTUN_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HAVE_SHIELD_DAMAGE_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHIELD_DAMAGE_DIAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SHIELD_PUSHBACK_DIAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SHIELDSTUN_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_NATIVE_HURT_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -1601,6 +1604,8 @@ static HAVE_NATIVE_HURT_RANGES: std::sync::atomic::AtomicBool =
 pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
     let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);
+    let have_shield_damage = rules.iter().any(|rule| rule.category == CAT_ATTACK
+        && rule.overrides.as_ref().is_some_and(|ov| ov.add_attack.is_some()));
     let have_native_ranges = rules.iter().any(|rule| rule.category == CAT_HURT
         && rule.inject.as_ref().is_some_and(is_native_hurtbox_rule));
     {
@@ -1613,6 +1618,7 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
         NATIVE_HURT_PLAYBACK.lock().clear();
     }
     HAVE_SHIELDSTUN_RULES.store(have_shieldstun, std::sync::atomic::Ordering::Release);
+    HAVE_SHIELD_DAMAGE_RULES.store(have_shield_damage, std::sync::atomic::Ordering::Release);
     SHIELDSTUN_REPORTED.store(false, std::sync::atomic::Ordering::Relaxed);
     HAVE_RULES.store(n != 0, std::sync::atomic::Ordering::Release);
     // Categories, not just a count. "2 rule(s)" is true whether they are two hitbox rules or a
@@ -3155,6 +3161,87 @@ mod shieldstun_tests {
     }
 }
 
+// Temporary bounded diagnostics: no changes to the native guard reset or Lua arguments.
+const SHIELD_DIAG_LIMIT: usize = 48;
+
+fn shield_diag_slot(counter: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    counter.fetch_update(Relaxed, Relaxed, |n| (n < SHIELD_DIAG_LIMIT).then_some(n + 1)).is_ok()
+}
+
+unsafe fn note_shield_damage_rule(
+    boma: *mut smash::app::BattleObjectModuleAccessor,
+    motion: u64,
+    id: u64,
+    frame: f32,
+    args: &[LuaArg],
+    action: Option<&(bool, Option<HbOverrides>)>,
+) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if !HAVE_SHIELD_DAMAGE_RULES.load(Acquire)
+        || SHIELD_DAMAGE_DIAG.load(Relaxed) >= SHIELD_DIAG_LIMIT
+        || is_injecting()
+    {
+        return;
+    }
+    let Some(target) = rule_target(boma) else { return; };
+    let Some(rules) = RULES.try_lock() else { return; };
+    let Some(rule) = rules.iter().find(|rule| {
+        rule.category == CAT_ATTACK && rule.motion == motion && rule.inject.is_none()
+            && target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
+            && rule.hitbox_id.is_none_or(|hitbox| hitbox == id)
+            && rule.overrides.as_ref().is_some_and(|ov| ov.add_attack.is_some())
+    }) else { return; };
+    let expected = rule.overrides.as_ref().and_then(|ov| ov.add_attack);
+    let window = (rule.frame_start, rule.frame_end);
+    drop(rules);
+    let selected = action.and_then(|(suppress, overrides)| {
+        if *suppress { None } else { overrides.as_ref().and_then(|ov| ov.add_attack) }
+    });
+    if shield_diag_slot(&SHIELD_DAMAGE_DIAG) {
+        crate::slight::diag::note(format!(
+            "SHIELD_DAMAGE kind={} costume={} motion={motion:#x} id={id} frame={frame:.4} original={:?} expected={expected:?} first_window={window:?} selected={selected:?}",
+            target.fighter_kind, target.costume, args.get(20)
+        ));
+    }
+}
+
+unsafe fn note_guard_reset(lua_state: u64) {
+    use smash::app::lua_bind::{StatusModule, WorkModule};
+    use smash::lib::lua_const::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    if lua_state == 0 || SHIELD_PUSHBACK_DIAG.load(Relaxed) >= SHIELD_DIAG_LIMIT {
+        return;
+    }
+    let args = read_args_typed(lua_state, 4);
+    let [energy, reset, x, y] = args.as_slice() else { return; };
+    if numeric_arg_f32(energy) != Some(*FIGHTER_KINETIC_ENERGY_ID_DAMAGE as f32)
+        || numeric_arg_f32(reset) != Some(*ENERGY_STOP_RESET_TYPE_GUARD_DAMAGE as f32)
+    {
+        return;
+    }
+    let (Some(x), Some(y)) = (numeric_arg_f32(x), numeric_arg_f32(y)) else { return; };
+    let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
+        as *mut smash::app::BattleObjectModuleAccessor;
+    let Some(target) = rule_target(boma) else { return; };
+    let status = StatusModule::status_kind(boma);
+    let stiff = (status == *FIGHTER_STATUS_KIND_GUARD_DAMAGE).then(|| {
+        WorkModule::get_int(boma, *FIGHTER_STATUS_GUARD_DAMAGE_WORK_INT_STIFF_FRAME)
+    });
+    if shield_diag_slot(&SHIELD_PUSHBACK_DIAG) {
+        crate::slight::diag::note(format!(
+            "SHIELD_PUSHBACK kind={} costume={} status={status:#x} speed_x={x:.5} speed_y={y:.5} stiff={stiff:?}",
+            target.fighter_kind, target.costume
+        ));
+    }
+}
+
+#[skyline::hook(replace = smash::app::sv_kinetic_energy::reset_energy)]
+unsafe fn hook_guard_reset_diag(lua_state: u64) {
+    note_guard_reset(lua_state);
+    original!()(lua_state);
+}
+
 macro_rules! attack_hook {
     ($hook_name:ident, $target:path, $func:literal) => {
         #[skyline::hook(replace = $target)]
@@ -3177,9 +3264,9 @@ macro_rules! attack_hook {
                             Some(LuaArg::Int(i)) => *i as u64,
                             _ => u64::MAX,
                         };
-                        if let Some((suppress, overrides)) =
-                            action_for(boma, CAT_ATTACK, motion, id, frame)
-                        {
+                        let action = action_for(boma, CAT_ATTACK, motion, id, frame);
+                        note_shield_damage_rule(boma, motion, id, frame, &args, action.as_ref());
+                        if let Some((suppress, overrides)) = action {
                             if suppress {
                                 return; // hitbox never comes out
                             }
@@ -4804,6 +4891,8 @@ pub fn install() {
     // fixed list, and the sound family is twelve more names for a surface that has nothing to
     // do with collisions. Its own banner also makes "did the sound hooks load" answerable from
     // the log without counting names.
+    skyline::install_hooks!(hook_guard_reset_diag);
+    crate::slight::diag::note("SHIELD_PUSHBACK diagnostic installed (read-only)");
     sound_hooks::install();
     rate_hooks::install();
     self_damage::install();
