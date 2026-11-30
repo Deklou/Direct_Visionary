@@ -3477,7 +3477,7 @@ unsafe fn hook_attack_abs(lua_state: u64) {
 // and a rule's target is pushed back as the typed value it arrived as rather than coerced.
 
 /// Push a whole argument vector back onto the lua stack, replacing what the script wrote.
-unsafe fn rewrite_args(lua_state: u64, args: &[LuaArg]) {
+pub(crate) unsafe fn rewrite_args(lua_state: u64, args: &[LuaArg]) {
     let mut agent = smash::lib::L2CAgent::new(lua_state);
     agent.clear_lua_stack();
     for arg in args {
