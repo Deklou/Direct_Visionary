@@ -10858,7 +10858,6 @@ impl VisionaryApp {
         }
 
         if matches!(self.primary_tab, PrimaryEditorTab::Collisions) {
-            self.draw_attacker_hitlag(ui);
             self.draw_shield_behavior(ui);
             ui.vertical(|ui| {
                 let master_height =
@@ -11057,6 +11056,7 @@ impl VisionaryApp {
                                     &self.state.script.to_work_module_set_events(),
                                 ))
                                 .max(FIRST_GAME_FRAME);
+                            let mut hitlag = self.attacker_hitlag_controls(idx);
                             if let Some(hb) = self.state.hitboxes.get_mut(idx) {
                                 ui.separator();
                                 let (cat_label, cat_color, cat_description) = match hb.category {
@@ -11491,8 +11491,11 @@ impl VisionaryApp {
                                     editor_collapsing(
                                         ui,
                                         "Hit behavior",
-                                        "How the attack interacts after contact: SDI, rehit timing, facing checks, clanging, reflection, absorption, shields, and finish-camera behavior.",
+                                        "How the attack interacts after contact: hitlag, SDI, rehit timing, facing checks, clanging, reflection, absorption, shields, and finish-camera behavior.",
                                         |ui| {
+                                        if let Some(controls) = hitlag.as_mut() {
+                                            controls.draw(ui, hb);
+                                        }
                                         wide_slider_f32(
                                             ui,
                                             &mut hb.sdi_mult,
@@ -11631,6 +11634,9 @@ impl VisionaryApp {
                                     FIRST_GAME_FRAME..=max_frame,
                                     "End Frame",
                                 );
+                            }
+                            if let Some(controls) = hitlag {
+                                self.apply_attacker_hitlag(idx, controls);
                             }
                         }
                     });
