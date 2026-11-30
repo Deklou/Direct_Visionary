@@ -294,6 +294,7 @@ pub const CAT_SELF_DAMAGE_ACMD: u8 = 38;
 pub const CAT_SELF_DAMAGE_PARAM: u8 = 39;
 pub const CAT_SELF_DAMAGE_ADD: u8 = 40;
 pub const CAT_SHIELDSTUN: u8 = 41;
+pub const CAT_SHIELD_PUSHBACK: u8 = 42;
 
 /// Targetless rule key for `SET_AIR`. Must equal `game_link::KINETIC_KEY_SET_AIR`.
 const KINETIC_KEY_SET_AIR: u64 = u64::MAX - 2;
@@ -1593,6 +1594,7 @@ mod fighter_scope_tests {
 static RULES: LazyLock<Mutex<Vec<HitboxRule>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static HAVE_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_SHIELDSTUN_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HAVE_SHIELD_PUSHBACK_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_SHIELD_DAMAGE_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SHIELD_DAMAGE_DIAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SHIELD_PUSHBACK_DIAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1604,6 +1606,7 @@ static HAVE_NATIVE_HURT_RANGES: std::sync::atomic::AtomicBool =
 pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
     let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);
+    let have_shield_pushback = rules.iter().any(|rule| rule.category == CAT_SHIELD_PUSHBACK);
     let have_shield_damage = rules.iter().any(|rule| rule.category == CAT_ATTACK
         && rule.overrides.as_ref().is_some_and(|ov| ov.add_attack.is_some()));
     let have_native_ranges = rules.iter().any(|rule| rule.category == CAT_HURT
@@ -1618,6 +1621,7 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
         NATIVE_HURT_PLAYBACK.lock().clear();
     }
     HAVE_SHIELDSTUN_RULES.store(have_shieldstun, std::sync::atomic::Ordering::Release);
+    HAVE_SHIELD_PUSHBACK_RULES.store(have_shield_pushback, std::sync::atomic::Ordering::Release);
     HAVE_SHIELD_DAMAGE_RULES.store(have_shield_damage, std::sync::atomic::Ordering::Release);
     SHIELDSTUN_REPORTED.store(false, std::sync::atomic::Ordering::Relaxed);
     HAVE_RULES.store(n != 0, std::sync::atomic::Ordering::Release);
@@ -1679,6 +1683,7 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
                     CAT_SELF_DAMAGE_PARAM => "self_damage_param",
                     CAT_SELF_DAMAGE_ADD => "self_damage_add",
                     CAT_SHIELDSTUN => "shieldstun",
+                    CAT_SHIELD_PUSHBACK => "shield_pushback",
                     _ => "unknown",
                 };
                 format!("{name}={count}")
@@ -3206,11 +3211,67 @@ unsafe fn note_shield_damage_rule(
     }
 }
 
-unsafe fn note_guard_reset(lua_state: u64) {
-    use smash::app::lua_bind::{StatusModule, WorkModule};
+fn guard_reset_rewritten_args(args: &[LuaArg], multiplier: f32) -> Option<Vec<LuaArg>> {
+    if !multiplier.is_finite() || !(0.0..=100.0).contains(&multiplier)
+        || !(7..=8).contains(&args.len())
+        || args[..7].iter().any(|arg| numeric_arg_f32(arg).is_none())
+    {
+        return None;
+    }
+    let speed = numeric_arg_f32(&args[2])? * multiplier;
+    if !speed.is_finite() {
+        return None;
+    }
+    let mut rewritten = args.to_vec();
+    rewritten[2] = LuaArg::Num(speed);
+    Some(rewritten)
+}
+
+fn pushback_multiplier_for(target: RuntimeTarget, motion: u64) -> Option<f32> {
+    let rules = RULES.try_lock()?;
+    let mut matching = rules.iter().filter(|rule| {
+        rule.category == CAT_SHIELD_PUSHBACK && rule.motion == motion
+            && target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
+            && rule.inject.is_none() && rule.hitbox_id.is_none()
+            && rule.frame_start.is_none() && rule.frame_end.is_none()
+    });
+    let rule = matching.next()?;
+    if matching.next().is_some() || rule.suppress {
+        return None;
+    }
+    rule.overrides.as_ref()?.atk_mod_value
+        .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
+}
+
+// The guard status work slot carries the battle object involved in this guard hit.
+// Never guess from player order, distance, or the last globally observed ATTACK.
+unsafe fn guard_source(
+    defender: *mut smash::app::BattleObjectModuleAccessor,
+    source_id: u32,
+) -> Option<(*mut smash::app::BattleObjectModuleAccessor, RuntimeTarget, u64)> {
+    use smash::app::{sv_battle_object, lua_bind::MotionModule};
     use smash::lib::lua_const::*;
-    use std::sync::atomic::Ordering::Relaxed;
-    if lua_state == 0 || SHIELD_PUSHBACK_DIAG.load(Relaxed) >= SHIELD_DIAG_LIMIT {
+    if source_id == *BATTLE_OBJECT_ID_INVALID as u32
+        || source_id == (*defender).battle_object_id
+        || !sv_battle_object::is_active(source_id)
+    {
+        return None;
+    }
+    let attacker = sv_battle_object::module_accessor(source_id);
+    if attacker.is_null() || (*attacker).battle_object_id != source_id {
+        return None;
+    }
+    let target = rule_target(attacker)?;
+    let motion = MotionModule::motion_kind(attacker);
+    Some((attacker, target, motion))
+}
+
+unsafe fn guard_reset_action(lua_state: u64) {
+    use smash::app::lua_bind::{AttackModule, StatusModule, WorkModule};
+    use smash::lib::lua_const::*;
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let have_rules = HAVE_SHIELD_PUSHBACK_RULES.load(Acquire);
+    if lua_state == 0 || (!have_rules && SHIELD_PUSHBACK_DIAG.load(Relaxed) >= SHIELD_DIAG_LIMIT) {
         return;
     }
     let args = read_args_typed(lua_state, 4);
@@ -3221,25 +3282,79 @@ unsafe fn note_guard_reset(lua_state: u64) {
         return;
     }
     let (Some(x), Some(y)) = (numeric_arg_f32(x), numeric_arg_f32(y)) else { return; };
-    let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
+    let defender = smash::app::sv_system::battle_object_module_accessor(lua_state)
         as *mut smash::app::BattleObjectModuleAccessor;
-    let Some(target) = rule_target(boma) else { return; };
-    let status = StatusModule::status_kind(boma);
-    let stiff = (status == *FIGHTER_STATUS_KIND_GUARD_DAMAGE).then(|| {
-        WorkModule::get_int(boma, *FIGHTER_STATUS_GUARD_DAMAGE_WORK_INT_STIFF_FRAME)
+    let Some(target) = rule_target(defender) else { return; };
+    let status = StatusModule::status_kind(defender);
+    if status != *FIGHTER_STATUS_KIND_GUARD_DAMAGE
+        || WorkModule::is_flag(defender, *FIGHTER_STATUS_GUARD_ON_WORK_FLAG_JUST_SHIELD)
+    {
+        return;
+    }
+    let source_id = WorkModule::get_int(defender, *FIGHTER_STATUS_GUARD_DAMAGE_WORK_INT_OBJECT_ID) as u32;
+    let source = guard_source(defender, source_id);
+    // If the attacker no longer has a live attack, the current motion is not a safe
+    // attribution for an old collision. Leave vanilla recoil in that case.
+    let active_attack = source.is_some_and(|(attacker, _, _)| {
+        (0..8).any(|id| AttackModule::is_attack(attacker, id, false))
     });
+    let multiplier = if have_rules && active_attack {
+        source.and_then(|(_, target, motion)| pushback_multiplier_for(target, motion))
+    } else {
+        None
+    };
+    let mut applied = None;
+    let mut speed_out = x;
+    if let Some(multiplier) = multiplier {
+        if multiplier == 1.0 {
+            applied = Some(multiplier);
+        } else {
+            // Preserve all native arguments including the optional eighth flag.
+            let full_args = read_args_typed(lua_state, 9);
+            if let Some(rewritten) = guard_reset_rewritten_args(&full_args, multiplier) {
+                speed_out = numeric_arg_f32(&rewritten[2]).unwrap_or(x);
+                rewrite_args(lua_state, &rewritten);
+                applied = Some(multiplier);
+            }
+        }
+    }
     if shield_diag_slot(&SHIELD_PUSHBACK_DIAG) {
+        let stiff = WorkModule::get_int(defender, *FIGHTER_STATUS_GUARD_DAMAGE_WORK_INT_STIFF_FRAME);
+        let source_details = source.map(|(_, target, motion)| (target.fighter_kind, target.costume, motion));
         crate::slight::diag::note(format!(
-            "SHIELD_PUSHBACK kind={} costume={} status={status:#x} speed_x={x:.5} speed_y={y:.5} stiff={stiff:?}",
-            target.fighter_kind, target.costume
+            "SHIELD_PUSHBACK defender={:#x} kind={} costume={} source={source_id:#x} source_details={source_details:?} active={active_attack} multiplier={multiplier:?} applied={applied:?} speed_x={x:.5} speed_out={speed_out:.5} speed_y={y:.5} stiff={stiff}",
+            (*defender).battle_object_id, target.fighter_kind, target.costume
         ));
     }
 }
 
 #[skyline::hook(replace = smash::app::sv_kinetic_energy::reset_energy)]
 unsafe fn hook_guard_reset_diag(lua_state: u64) {
-    note_guard_reset(lua_state);
+    guard_reset_action(lua_state);
     original!()(lua_state);
+}
+
+#[cfg(test)]
+mod shield_pushback_tests {
+    use super::*;
+
+    #[test]
+    fn only_horizontal_recoil_changes() {
+        let args = vec![LuaArg::Int(4), LuaArg::Int(12), LuaArg::Num(-0.75),
+            LuaArg::Num(0.0), LuaArg::Num(0.0), LuaArg::Num(0.0), LuaArg::Num(0.0),
+            LuaArg::Bool(false)];
+        for multiplier in [0.0, 1.0, 2.0, 100.0] {
+            let rewritten = guard_reset_rewritten_args(&args, multiplier).unwrap();
+            assert_eq!(rewritten[2], LuaArg::Num(-0.75 * multiplier));
+            assert_eq!(&rewritten[..2], &args[..2]);
+            assert_eq!(&rewritten[3..], &args[3..]);
+        }
+        for multiplier in [-1.0, f32::NAN, f32::INFINITY, 100.1] {
+            assert!(guard_reset_rewritten_args(&args, multiplier).is_none());
+        }
+        assert!(guard_reset_rewritten_args(&args[..6], 2.0).is_none());
+        assert!(guard_reset_rewritten_args(&args[..7], 2.0).is_some());
+    }
 }
 
 macro_rules! attack_hook {
@@ -4892,7 +5007,7 @@ pub fn install() {
     // do with collisions. Its own banner also makes "did the sound hooks load" answerable from
     // the log without counting names.
     skyline::install_hooks!(hook_guard_reset_diag);
-    crate::slight::diag::note("SHIELD_PUSHBACK diagnostic installed (read-only)");
+    crate::slight::diag::note("SHIELD_PUSHBACK scoped hook installed");
     sound_hooks::install();
     rate_hooks::install();
     self_damage::install();

@@ -3207,6 +3207,7 @@ pub struct VisionaryApp {
     hurtbox_geometry_rules: Vec<(crate::cancel_rules::CancelBinding, crate::game_link::HurtboxGeometryWire)>,
     self_damage_edits: Vec<crate::self_damage::Edit>,
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
+    shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
     hurtbox_warnings: Vec<crate::data::HurtboxLoadWarning>,
     /// Persistent viewport preference; it remains true across fighters even when a fighter has
     /// no parameter data, while the checkbox itself is disabled for that fighter.
@@ -3699,6 +3700,7 @@ impl VisionaryApp {
             hurtbox_geometry_rules: Vec::new(),
             self_damage_edits: Vec::new(),
             shieldstun_edits: Vec::new(),
+            shield_pushback_edits: Vec::new(),
             hurtbox_warnings: Vec::new(),
             show_hurtboxes: load_hurtbox_visibility(),
             live_collision_flags: [false; 4],
@@ -4164,6 +4166,7 @@ impl VisionaryApp {
         });
         self.self_damage_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shieldstun_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
+        self.shield_pushback_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.send_live_hitbox_rules();
         self.send_live_hurtbox_rules();
         self.legacy_acmd_costumes.remove(&fighter);
@@ -18614,6 +18617,7 @@ If you step every basis for a                          type and NONE of them mat
     fn send_live_hitbox_rules(&self) {
         let mut extra = self.self_damage_wire_rules();
         extra.extend(self.shieldstun_wire_rules());
+        extra.extend(self.shield_pushback_wire_rules());
         self.send_scoped_acmd_union(&self.hitbox_rules_store, |bank| &bank.hitboxes, |rules| {
             let mut union: Vec<(i32, &[u8], &crate::game_link::HitboxRuleWire)> = rules.to_vec();
             union.extend(extra.iter().map(|(kind, slots, rule)| (*kind, *slots, rule)));
@@ -18870,7 +18874,8 @@ If you step every basis for a                          type and NONE of them mat
             return false;
         };
         self.self_damage_context().is_some_and(|(binding, _, motion)| self.self_damage_edits.iter().any(|e| e.binding == binding && e.motion == motion)
-            || self.shieldstun_edits.iter().any(|e| e.binding == binding && e.motion == motion))
+            || self.shieldstun_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+            || self.shield_pushback_edits.iter().any(|e| e.binding == binding && e.motion == motion))
             || self.state.hitboxes != self.state.hitboxes_pristine
             || self.state.effects != self.state.effects_pristine
             || self.state.sounds != self.state.sounds_pristine
@@ -18901,6 +18906,7 @@ If you step every basis for a                          type and NONE of them mat
         if let Some((binding, _, motion)) = self.self_damage_context() {
             self.self_damage_edits.retain(|e| !(e.binding == binding && e.motion == motion));
             self.shieldstun_edits.retain(|e| !(e.binding == binding && e.motion == motion));
+            self.shield_pushback_edits.retain(|e| !(e.binding == binding && e.motion == motion));
             self.send_live_hitbox_rules();
         }
         // Capture-only moves do not retain an original source body. The first history entry is
@@ -19300,6 +19306,9 @@ If you step every basis for a                          type and NONE of them mat
         }
         for edit in &self.shieldstun_edits {
             project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().shieldstun.push(edit.clone());
+        }
+        for edit in &self.shield_pushback_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().shield_pushback.push(edit.clone());
         }
         // Trait edits are authored in the Roster window and have no edit-log entry, so a
         // fighter whose only change is a value edit would otherwise be absent from the project
@@ -21249,6 +21258,7 @@ If you step every basis for a                          type and NONE of them mat
             self.hurtbox_geometry_rules.append(&mut fm.hurtbox_geometry);
             self.self_damage_edits.append(&mut fm.self_damage);
             self.shieldstun_edits.append(&mut fm.shieldstun);
+            self.shield_pushback_edits.append(&mut fm.shield_pushback);
             if !fm.costume_slots.is_empty() {
                 self.legacy_acmd_costumes.insert(fighter.clone(), fm.costume_slots.clone());
             }
@@ -21775,6 +21785,7 @@ If you step every basis for a                          type and NONE of them mat
         self.hurtbox_geometry_rules.clear();
         self.self_damage_edits.clear();
         self.shieldstun_edits.clear();
+        self.shield_pushback_edits.clear();
         self.hurtbox_volumes = self.hurtbox_original_volumes.clone();
         self.game_link.send_hurtbox_geometry_rules(&[]);
         self.parked_live_acmd.clear();
