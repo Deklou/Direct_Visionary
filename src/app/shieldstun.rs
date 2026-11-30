@@ -27,7 +27,36 @@ impl VisionaryApp {
         rules
     }
 
-    pub(super) fn draw_shieldstun(&mut self, ui: &mut Ui) {
+    pub(super) fn draw_shield_behavior(&mut self, ui: &mut Ui) {
+        let has_attack = self.state.hitboxes.iter().any(|hitbox| hitbox.category == 0);
+        let has_override = self.self_damage_context().is_some_and(|(binding, _, motion)| {
+            self.shieldstun_edits.iter().any(|edit| edit.binding == binding && edit.motion == motion)
+        });
+        if !has_attack && !has_override {
+            return;
+        }
+
+        ui.separator();
+        ui.heading("Shield behavior");
+        self.draw_shieldstun(ui);
+
+        if has_attack {
+            if let Some(hitbox) = self.selected_hitbox
+                .and_then(|index| self.state.hitboxes.get_mut(index))
+                .filter(|hitbox| hitbox.category == 0)
+            {
+                ui.weak(format!("Selected hitbox {} (frame {})", hitbox.id, hitbox.active_start));
+                ui.add(
+                    egui::DragValue::new(&mut hitbox.is_add_attack)
+                        .prefix("Additional shield damage: "),
+                ).on_hover_text("Additional shield HP damage for this hitbox only.");
+            } else {
+                ui.weak("Select an attack hitbox to edit its additional shield damage.");
+            }
+        }
+    }
+
+    fn draw_shieldstun(&mut self, ui: &mut Ui) {
         let Some((binding, _, motion)) = self.self_damage_context() else {
             if self.state.hitboxes.iter().any(|hitbox| hitbox.category == 0) {
                 ui.weak("Shieldstun unavailable: select a verified character and move.");
@@ -44,9 +73,7 @@ impl VisionaryApp {
             return;
         }
 
-        ui.separator();
-        ui.heading("Shield behavior");
-        ui.weak("Move-wide override for direct hitboxes. Shield HP damage is a separate hitbox property.");
+        ui.weak("All supported hitboxes of this move");
         let mut enabled = original.is_some();
         let mut multiplier = original.unwrap_or(1.0);
         let mut changed = ui.add_enabled(

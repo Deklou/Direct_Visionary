@@ -10851,7 +10851,7 @@ impl VisionaryApp {
         }
 
         if matches!(self.primary_tab, PrimaryEditorTab::Collisions) {
-            self.draw_shieldstun(ui);
+            self.draw_shield_behavior(ui);
             ui.vertical(|ui| {
                 let master_height =
                     hitbox_selector_height(self.state.hitboxes.len(), ui.available_height());
@@ -11502,10 +11502,6 @@ impl VisionaryApp {
                                             &mut hb.hitbox_attr,
                                             -10.0..=10.0,
                                             "Hitbox Attr",
-                                        );
-                                        ui.add(
-                                            egui::DragValue::new(&mut hb.is_add_attack)
-                                                .prefix("Additional shield damage: "),
                                         );
                                         ui.add(
                                             egui::DragValue::new(&mut hb.ground_or_air)
