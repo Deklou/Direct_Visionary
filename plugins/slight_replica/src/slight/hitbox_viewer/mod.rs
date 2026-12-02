@@ -1741,6 +1741,55 @@ unsafe fn action_for(
     action_for_target(rule_target(boma)?, category, motion, id, frame)
 }
 
+// Temporary diagnostic for the Ganondorf up tilt speed regression.
+static ATTACK_SPEED_TRACE_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+unsafe fn attack_action_with_speed_trace(
+    boma: *mut smash::app::BattleObjectModuleAccessor,
+    motion: u64,
+    id: u64,
+    frame: f32,
+    args: &[LuaArg],
+    func: &str,
+) -> Option<(bool, Option<HbOverrides>)> {
+    let target = rule_target(boma)?;
+    if motion != 0xacbfc42e6 || target.fighter_kind != 24 || is_injecting()
+        || ATTACK_SPEED_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 512
+    {
+        return action_for_target(target, CAT_ATTACK, motion, id, frame);
+    }
+    // Read the candidates and choose the action from the same rule snapshot.
+    let (action, candidates) = {
+        let rules = RULES.lock();
+        let action = rules.iter()
+            .find(|r| r.inject.is_none() && r.matches(target, CAT_ATTACK, motion, id, frame))
+            .map(|r| (r.suppress, r.overrides.clone()));
+        let candidates: Vec<_> = rules.iter()
+            .filter(|r| r.inject.is_none()
+                && target.matches(r.fighter_kind, r.costume_slots.as_deref())
+                && r.category == CAT_ATTACK && r.motion == motion
+                && r.hitbox_id.map(|h| h == id).unwrap_or(true))
+            .map(|r| (r.frame_start, r.frame_end, r.suppress,
+                r.overrides.as_ref().and_then(|o| o.damage)))
+            .collect();
+        (action, candidates)
+    };
+    let original_damage = args.get(3).and_then(numeric_arg_f32);
+    let suppress = action.as_ref().is_some_and(|(suppress, _)| *suppress);
+    let sent_damage = if suppress {
+        None
+    } else {
+        action.as_ref().and_then(|(_, o)| o.as_ref())
+            .and_then(|o| o.damage).or(original_damage)
+    };
+    crate::slight::diag::note(format!(
+        "ATTACK_SPEED func={func} fighter={} costume={} motion={motion:#x} id={id} frame={frame:.4} original={original_damage:?} matched={} suppress={suppress} sent={sent_damage:?} candidates(start,end,suppress,damage)={candidates:?}",
+        target.fighter_kind, target.costume, action.is_some()
+    ));
+    action
+}
+
 /// As action_for, with the exact direct-call name as a second discriminator.
 unsafe fn action_for_func(
     boma: *mut smash::app::BattleObjectModuleAccessor,
@@ -3308,7 +3357,7 @@ macro_rules! attack_hook {
                             _ => u64::MAX,
                         };
                         if let Some((suppress, overrides)) =
-                            action_for(boma, CAT_ATTACK, motion, id, frame)
+                            attack_action_with_speed_trace(boma, motion, id, frame, &args, $func)
                         {
                             if suppress {
                                 return; // hitbox never comes out
