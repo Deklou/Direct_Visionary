@@ -10211,7 +10211,9 @@ impl VisionaryApp {
             Some(m) => m.name.clone(),
             None => return,
         };
-        if self.state.script.stmts.is_empty() && self.state.hitboxes.is_empty() {
+        if self.state.script.stmts.is_empty() && self.state.hitboxes.is_empty()
+            && self.state.hitboxes_pristine.is_empty()
+        {
             return;
         }
         let already_logged = self

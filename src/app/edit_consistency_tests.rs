@@ -273,3 +273,61 @@ fn edit_consistency_deleted_hitlag_stays_inactive_after_move_switch() {
 fn edit_consistency_deleted_hitlag_stays_inactive_in_parked_bank() {
     hitlag_after_structural_change(true, true);
 }
+
+#[test]
+fn edit_consistency_last_deleted_hitbox_survives_json_round_trip() {
+    let mut app = editor();
+    let name = format!("0x{MOTION:x}");
+    app.state.selected_move.as_mut().unwrap().name = name.clone();
+    let owner = app.active_acmd_binding.clone().unwrap();
+    let edit = independent_hitlag(owner.clone(), MOTION);
+    app.attacker_hitlag_edits.push(edit.clone());
+    assert_eq!(app.attacker_hitlag_wire_rules().len(), 1);
+    app.state.hitboxes.clear();
+    let project = app.build_project();
+    let json = serde_json::to_string(&project).unwrap();
+    let mut decoded: crate::mod_project::ModProjectFile = serde_json::from_str(&json).unwrap();
+    let fighter = decoded.fighters.remove("mario").unwrap();
+    assert_eq!(fighter.attacker_hitlag, vec![edit]);
+    let bank = fighter.scoped_acmd.iter().find(|bank| bank.binding == owner).unwrap();
+    let record = &bank.edits.acmd[&name];
+    assert!(record.hitboxes.is_empty(), "deletion of the last collision must be saved");
+    assert_eq!(record.hitboxes_pristine.len(), 1);
+
+    // Rehydrate just the persisted rule inputs, without project loading side effects.
+    let mut reopened = editor();
+    reopened.active_acmd_binding = None;
+    reopened.state.selected_move = None;
+    reopened.state.selected_fighter = None;
+    reopened.attacker_hitlag_edits = fighter.attacker_hitlag;
+    reopened.scoped_acmd_banks.insert("mario".into(), fighter.scoped_acmd);
+    assert!(reopened.attacker_hitlag_wire_rules().is_empty());
+    reopened.open_acmd_workspace("mario", 0);
+    reopened.state.selected_fighter = Some(0);
+    reopened.state.selected_move = Some(MoveEntry {
+        name, hash: MOTION, frame_count: 30, anim_path: None,
+    });
+    assert!(reopened.apply_saved_hitbox_edits_to_current());
+    assert!(reopened.state.hitboxes.is_empty());
+    assert!(reopened.attacker_hitlag_wire_rules().is_empty());
+}
+
+#[test]
+fn edit_consistency_hitlag_returns_on_undo_and_stays_inactive_on_redo() {
+    let mut app = editor();
+    app.state.selected_move.as_mut().unwrap().name = format!("0x{MOTION:x}");
+    let owner = app.active_acmd_binding.clone().unwrap();
+    app.attacker_hitlag_edits.push(independent_hitlag(owner, MOTION));
+
+    app.begin_history_frame();
+    app.state.hitboxes.clear();
+    app.commit_current_edits();
+    app.finish_history_frame();
+    assert!(app.attacker_hitlag_wire_rules().is_empty());
+
+    app.apply_history_action(HistoryAction::Undo);
+    assert_eq!(app.attacker_hitlag_wire_rules().len(), 1);
+    app.apply_history_action(HistoryAction::Redo);
+    assert!(app.attacker_hitlag_wire_rules().is_empty());
+    assert_eq!(app.attacker_hitlag_edits.len(), 1, "keep authored hitlag for undo");
+}

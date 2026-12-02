@@ -14,7 +14,42 @@ fn supported_phase(hb: &Hitbox) -> bool {
         && matches!(hb.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
 }
 
+fn phase_matches(hitboxes: &[Hitbox], edit: &AttackerHitlagEdit) -> bool {
+    let mut boxes = hitboxes.iter().filter(|hb|
+        overlaps(hb, edit.hitbox_id, edit.active_start, edit.active_end));
+    let Some(hb) = boxes.next() else { return false; };
+    boxes.next().is_none() && supported_phase(hb)
+        && hb.active_start == edit.active_start && hb.active_end == edit.active_end
+}
+
+fn saved_phase_matches(
+    records: &std::collections::HashMap<String, crate::data::EditRecord>,
+    edit: &AttackerHitlagEdit,
+) -> bool {
+    let mut matching = records.iter().filter(|(name, _)|
+        VisionaryApp::motion_hash_from_name(name) == edit.motion);
+    // Standalone hitlag edits need not have an ACMD edit record. Preserve their
+    // existing behavior; an explicit record (including empty hitboxes) is authoritative.
+    let Some((_, record)) = matching.next() else { return true; };
+    matching.next().is_none() && phase_matches(&record.hitboxes, edit)
+}
+
 impl VisionaryApp {
+    fn saved_attacker_phase_matches(&self, edit: &AttackerHitlagEdit) -> bool {
+        let binding = &edit.binding;
+        let mut banks = self.scoped_acmd_banks.get(&binding.scope.fighter)
+            .into_iter().flatten().filter(|bank| &bank.binding == binding);
+        let parked = banks.next();
+        if banks.next().is_some() { return false; }
+
+        if self.active_acmd_binding.as_ref() == Some(binding) {
+            if parked.is_some() { return false; }
+            return self.state.edit_log.entries.get(&binding.scope.fighter)
+                .is_none_or(|records| saved_phase_matches(records, edit));
+        }
+        parked.is_none_or(|bank| saved_phase_matches(&bank.edits.acmd, edit))
+    }
+
     pub(super) fn attacker_hitlag_wire_rules(&self) -> Vec<(i32, &[u8], HitboxRuleWire)> {
         let mut rules = Vec::new();
         let current = self.self_damage_context();
@@ -30,17 +65,16 @@ impl VisionaryApp {
             }).count() != 1 {
                 continue;
             }
-            // If the current move was structurally edited, do not publish a stale
-            // collision window or a rule for a now-ambiguous ID.
-            if current.as_ref().is_some_and(|(owner, _, motion)| owner == binding && *motion == edit.motion) {
-                let mut boxes = self.state.hitboxes.iter().filter(|hb| {
-                    overlaps(hb, edit.hitbox_id, edit.active_start, edit.active_end)
-                });
-                let Some(hb) = boxes.next() else { continue; };
-                if boxes.next().is_some() || !supported_phase(hb)
-                    || hb.active_start != edit.active_start || hb.active_end != edit.active_end
-                { continue; }
-            }
+            // The currently edited phase takes precedence over its last committed record.
+            // Other moves use their own verified ACMD bank, never the legacy workspace.
+            let phase_valid = if current.as_ref().is_some_and(|(owner, _, motion)|
+                owner == binding && *motion == edit.motion)
+            {
+                phase_matches(&self.state.hitboxes, edit)
+            } else {
+                self.saved_attacker_phase_matches(edit)
+            };
+            if !phase_valid { continue; }
             let Some(kind) = super::fighter_kind_id(&binding.scope.fighter) else { continue; };
             if let Some(rule) = edit.wire() {
                 rules.push((kind, binding.scope.slots.as_slice(), rule));
