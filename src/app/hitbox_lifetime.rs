@@ -40,15 +40,20 @@ impl RetimedAttackPlan {
 }
 
 impl VisionaryApp {
-    fn attack_clear_id_rule(motion: u64, id: u32, end: u32) -> HitboxRuleWire {
+    fn attack_clear_id_rule(motion: u64, id: u32, end: u32, siblings: &[Hitbox]) -> HitboxRuleWire {
         let clear_frame = Self::script_to_motion_frame(end.saturating_add(1));
+        // A final phase can be cleared on the first tick after its end even if
+        // animation speed skips the half-frame bucket. Keep the existing guard
+        // when a later phase could already occupy this ID.
+        let has_later_phase = siblings.iter().any(|hit|
+            hit.category == 0 && hit.id == id && hit.active_start > end);
         HitboxRuleWire {
             motion,
             category: CAT_ATTACK_LIFETIME,
             hitbox_id: Some(id as u64),
             suppress: false,
             frame_start: None,
-            frame_end: Some(clear_frame + 0.5),
+            frame_end: has_later_phase.then_some(clear_frame + 0.5),
             overrides: None,
             inject: Some(InjectRuleWire {
                 frame: clear_frame,
@@ -59,8 +64,77 @@ impl VisionaryApp {
         }
     }
 
+    /// A rigid translation of a contiguous same-ID group is unambiguous when
+    /// it is disjoint from its source and separated from untouched phases.
+    /// Adjacent phases replace the same slot; only the last needs an ID clear.
+    fn plan_retimed_attack_group(
+        motion: u64, sources: &[&Hitbox], destinations: &[usize],
+        pristine: &[Hitbox], current: &[Hitbox],
+    ) -> Option<Vec<(usize, Vec<HitboxRuleWire>)>> {
+        if sources.len() < 2 || sources.len() != destinations.len() {
+            return None;
+        }
+        let first = sources[0];
+        let last = *sources.last()?;
+        let new_first = &current[destinations[0]];
+        let new_last = &current[*destinations.last()?];
+        let delta = i64::from(new_first.active_start) - i64::from(first.active_start);
+        if delta == 0 || first.id > 7
+            || !(new_last.active_end < first.active_start || new_first.active_start > last.active_end)
+            || !sources.windows(2).all(|pair| pair[0].active_end.checked_add(1) == Some(pair[1].active_start))
+            || !destinations.windows(2).all(|pair|
+                current[pair[0]].active_end.checked_add(1) == Some(current[pair[1]].active_start))
+        {
+            return None;
+        }
+        for (&source, &index) in sources.iter().zip(destinations) {
+            let edited = &current[index];
+            if !matches!(source.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+                || source.func != edited.func
+                || source.active_end < source.active_start || source.active_end >= 9999
+                || edited.active_end < edited.active_start || edited.active_end >= 9999
+                || i64::from(edited.active_start) - i64::from(source.active_start) != delta
+                || i64::from(edited.active_end) - i64::from(source.active_end) != delta
+            {
+                return None;
+            }
+        }
+        let touches = |hit: &Hitbox, start: u32, end: u32| {
+            hit.category == 0 && hit.id == first.id
+                && hit.active_start <= end.saturating_add(1)
+                && hit.active_end.saturating_add(1) >= start
+        };
+        if pristine.iter().any(|hit| {
+            !sources.iter().any(|source| std::ptr::eq(*source, hit))
+                && touches(hit, first.active_start, last.active_end)
+        }) || current.iter().enumerate().any(|(index, hit)| {
+            !destinations.contains(&index)
+                && touches(hit, new_first.active_start, new_last.active_end)
+        }) {
+            return None;
+        }
+        Some(destinations.iter().enumerate().map(|(position, &index)| {
+            let hit = &current[index];
+            let mut rules = vec![HitboxRuleWire {
+                motion,
+                category: CAT_ATTACK_LIFETIME,
+                hitbox_id: Some(hit.id as u64),
+                suppress: false,
+                frame_start: Some(Self::script_to_motion_frame(hit.active_start) - 0.5),
+                frame_end: Some(Self::script_to_motion_frame(hit.active_end) + 0.5),
+                overrides: None,
+                inject: None,
+                func: None,
+            }];
+            if position + 1 == destinations.len() {
+                rules.push(Self::attack_clear_id_rule(motion, hit.id, hit.active_end, current));
+            }
+            (index, rules)
+        }).collect())
+    }
+
     /// When the start frame changes, the original spawn is suppressed and the
-    /// edited hitbox injected. Reuse its lifetime only for a unique same-ID pair.
+    /// edited hitbox injected. Allow a unique pair or a disjoint rigid group.
     pub(super) fn plan_retimed_attack_lifetimes(
         motion: u64,
         pristine: &[Hitbox],
@@ -89,16 +163,28 @@ impl VisionaryApp {
                 // A newly added hitbox has no original clear to preserve.
                 continue;
             }
-            let destinations = current
+            let destinations: Vec<usize> = current
                 .iter()
                 .enumerate()
                 .filter(|(i, other)| {
                     !current_used[*i] && other.category == 0 && other.id == edited.id
                 })
-                .count();
-            if sources.len() != 1 || destinations != 1 {
-                plan.skipped_ids.insert(edited.id);
-                plan.error = Some("Cannot retime ATTACK: multiple unmatched hitboxes share this ID.");
+                .map(|(i, _)| i)
+                .collect();
+            if sources.len() != 1 || destinations.len() != 1 {
+                if destinations.first() != Some(&ci) {
+                    continue; // the group is planned atomically at its first row
+                }
+                if let Some(group) = Self::plan_retimed_attack_group(
+                    motion, &sources, &destinations, pristine, current,
+                ) {
+                    for (index, rules) in group {
+                        plan.rules_by_index[index] = rules;
+                    }
+                } else {
+                    plan.skipped_ids.insert(edited.id);
+                    plan.error = Some("Cannot retime ATTACK: multiple unmatched hitboxes share this ID.");
+                }
                 continue;
             }
             // An ID clear on end+1 must not erase a neighbouring same-ID phase.
@@ -124,7 +210,7 @@ impl VisionaryApp {
                 Ok(mut rules) => {
                     // A moved spawn needs its own clear even if its end is unchanged.
                     if rules.is_empty() {
-                        rules.push(Self::attack_clear_id_rule(motion, edited.id, edited.active_end));
+                        rules.push(Self::attack_clear_id_rule(motion, edited.id, edited.active_end, current));
                     }
                     plan.rules_by_index[ci] = rules;
                 }
@@ -178,7 +264,7 @@ impl VisionaryApp {
             });
         }
         // Even for an extension: an independent ID-scoped clear ends it at the requested frame.
-        rules.push(Self::attack_clear_id_rule(motion, edited.id, edited.active_end));
+        rules.push(Self::attack_clear_id_rule(motion, edited.id, edited.active_end, siblings));
         Ok(rules)
     }
 }
@@ -281,6 +367,49 @@ mod tests {
         assert!(plan.skipped_ids.contains(&0));
         assert!(plan.rules_by_index.iter().all(Vec::is_empty));
         assert!(plan.error.is_some());
+    }
+
+    #[test]
+    fn adjacent_same_id_group_retimes_without_an_intermediate_clear() {
+        let pristine = [box_at(3, 6, 52), box_at(3, 60, 61), box_at(3, 62, 63)];
+        let edited = [box_at(3, 6, 52), box_at(3, 65, 66), box_at(3, 67, 68)];
+        let mut plan = VisionaryApp::plan_retimed_attack_lifetimes(
+            123, &pristine, &[true, false, false], &edited, &[true, false, false],
+        );
+        assert!(plan.error.is_none());
+        assert!(plan.skipped_ids.is_empty());
+        assert!(plan.rules_by_index[0].is_empty());
+        assert_eq!(plan.rules_by_index[1].len(), 1);
+        assert!(plan.rules_by_index[1][0].inject.is_none());
+        assert_eq!(plan.rules_by_index[2].len(), 2);
+        let clear = &plan.rules_by_index[2][1];
+        assert_eq!(clear.inject.as_ref().unwrap().frame, VisionaryApp::script_to_motion_frame(69));
+        assert_eq!(clear.frame_end, None, "final clear must survive a skipped frame");
+        assert!(plan.block_missing_retimed_donors(&edited, |hit| hit.active_start != 67));
+        assert!(plan.skipped_ids.contains(&3));
+        assert!(plan.rules_by_index.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn non_rigid_adjacent_group_is_still_refused() {
+        let pristine = [box_at(3, 60, 61), box_at(3, 62, 63)];
+        let edited = [box_at(3, 65, 67), box_at(3, 68, 69)];
+        let plan = VisionaryApp::plan_retimed_attack_lifetimes(
+            123, &pristine, &[false, false], &edited, &[false, false],
+        );
+        assert!(plan.skipped_ids.contains(&3));
+        assert!(plan.rules_by_index.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn an_earlier_clear_keeps_its_expiration_when_id_is_reused() {
+        let original = box_at(0, 3, 5);
+        let edited = box_at(0, 3, 4);
+        let next = box_at(0, 9, 12);
+        let final_rules = VisionaryApp::attack_lifetime_rules(123, &original, &edited, &[edited.clone()]).unwrap();
+        assert_eq!(final_rules[0].frame_end, None);
+        let earlier_rules = VisionaryApp::attack_lifetime_rules(123, &original, &edited, &[edited.clone(), next]).unwrap();
+        assert_eq!(earlier_rules[0].frame_end, Some(VisionaryApp::script_to_motion_frame(5) + 0.5));
     }
 
     #[test]

@@ -2519,6 +2519,7 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
                     "\"hitbox_rules_scoped\":",
                     "\"spawn_rules_scoped\":",
                     "\"effect_control_rules_scoped\":",
+                    "\"hurtbox_geometry_rules_scoped\":",
                 ].iter().any(|marker| frame.contains(marker)));
             }
             if !s.scoped_aliases_supported {
@@ -2990,8 +2991,58 @@ mod plugin_rule_scope;
 pub(crate) use plugin_rule_scope::LEGACY_GLOBAL_EFFECTS_ENABLED;
 
 #[cfg(test)]
+use plugin_rule_scope::RuntimeTarget;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../plugins/slight_replica/src/slight/hitbox_viewer/rule_match.rs"]
+mod plugin_hitbox_rules;
+
+/// Exercise the plugin lifetime selector using scoped editor wire rules.
+#[cfg(test)]
+pub(crate) fn test_preserved_attack_ids(
+    rules: &[(i32, &[u8], &HitboxRuleWire)], motion: u64, frame: f32,
+    fighter_kind: i32, costume: i32,
+) -> Vec<i32> {
+    let scoped: Vec<_> = rules.iter().map(|(fighter_kind, costume_slots, rule)| ScopedHitboxRuleWire {
+        fighter_kind: *fighter_kind, costume_slots: *costume_slots, rule: *rule,
+    }).collect();
+    let payload = serde_json::json!({"hitbox_rules_scoped": scoped});
+    let received: Vec<plugin_hitbox_rules::HitboxRule> = serde_json::from_value(
+        plugin_rule_scope::acmd_snapshot(&payload, "hitbox_rules").unwrap(),
+    ).unwrap();
+    plugin_hitbox_rules::attack_ids_to_preserve(&received, RuntimeTarget { fighter_kind, costume }, motion, frame)
+}
+
+/// Exercise the real plugin decoder and matcher with the editor's scoped wire payload.
+#[cfg(test)]
+pub(crate) fn test_attack_rule(
+    rules: &[HitboxRuleWire], motion: u64, id: u64, frame: f32,
+    args: &[LuaArgWire], func: &str, injected: bool, fighter_kind: i32, costume: i32,
+) -> Option<(bool, Option<f32>)> {
+    let scoped: Vec<_> = rules.iter().map(|rule| ScopedHitboxRuleWire {
+        fighter_kind: 0, costume_slots: &[0], rule,
+    }).collect();
+    let payload = serde_json::json!({"hitbox_rules_scoped": scoped});
+    let received: Vec<plugin_hitbox_rules::HitboxRule> = serde_json::from_value(
+        plugin_rule_scope::acmd_snapshot(&payload, "hitbox_rules").unwrap(),
+    ).unwrap();
+    let native: Vec<plugin_hitbox_rules::LuaArg> = serde_json::from_value(
+        serde_json::to_value(args).unwrap(),
+    ).unwrap();
+    plugin_hitbox_rules::select_attack_rule(
+        &received, RuntimeTarget { fighter_kind, costume }, motion, id, frame, &native, func, injected,
+    ).map(|rule| (rule.suppress, rule.overrides.as_ref().and_then(|o| o.damage)))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    // Source-contract checks must not depend on the checkout's line endings.
+    fn read_source(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+        std::fs::read_to_string(path).map(|source| source.replace("\r\n", "\n"))
+    }
+
 
     /// Byte-exact replica of the plugin's `emit()`: body is a JSON-escaped *string*.
     fn plugin_frame(header: &str, body: &serde_json::Value) -> String {
@@ -3040,7 +3091,7 @@ mod tests {
 
     #[test]
     fn scoped_acmd_plugin_hurtbox_rules_match_runtime_identity() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hurtbox_geometry.rs")
         ).unwrap();
@@ -3055,8 +3106,8 @@ mod tests {
     fn scoped_acmd_hurtbox_tracking_survives_fight_start() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight");
-        let dispatch = std::fs::read_to_string(root.join("agent_extender/mod.rs")).unwrap();
-        let geometry = std::fs::read_to_string(root.join("hurtbox_geometry.rs")).unwrap();
+        let dispatch = read_source(root.join("agent_extender/mod.rs")).unwrap();
+        let geometry = read_source(root.join("hurtbox_geometry.rs")).unwrap();
         let fight_start = dispatch.split("if !after_win && !FIGHT_STARTED.swap")
             .nth(1).unwrap().split("crate::slight::main_smash::on_fighter_frame()")
             .next().unwrap();
@@ -3609,7 +3660,7 @@ mod tests {
 
     #[test]
     fn capture_debug_window_uses_only_character_kinds_present_in_the_cache() {
-        let app = std::fs::read_to_string(
+        let app = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app.rs"),
         )
         .expect("read the desktop app");
@@ -3812,11 +3863,12 @@ mod tests {
     fn scoped_acmd_plugin_live_matchers_require_fighter_and_costume() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight");
-        let hitbox = std::fs::read_to_string(root.join("hitbox_viewer/mod.rs")).unwrap();
-        let spawn = std::fs::read_to_string(root.join("effect_viewer/spawn_rules.rs")).unwrap();
-        let control = std::fs::read_to_string(root.join("effect_viewer/control_rules.rs")).unwrap();
-        let hooks = std::fs::read_to_string(root.join("effect_viewer/acmd_hooks.rs")).unwrap();
-        assert!(hitbox.contains("target.matches(self.fighter_kind, self.costume_slots.as_deref())"));
+        let hitbox = read_source(root.join("hitbox_viewer/mod.rs")).unwrap();
+        let spawn = read_source(root.join("effect_viewer/spawn_rules.rs")).unwrap();
+        let control = read_source(root.join("effect_viewer/control_rules.rs")).unwrap();
+        let hooks = read_source(root.join("effect_viewer/acmd_hooks.rs")).unwrap();
+        let matcher = read_source(root.join("hitbox_viewer/rule_match.rs")).unwrap();
+        assert!(matcher.contains("target.matches(self.fighter_kind, self.costume_slots.as_deref())"));
         assert!(hitbox.contains("target.matches(r.fighter_kind, r.costume_slots.as_deref())"));
         assert!(hitbox.contains("FIGHTER_INSTANCE_WORK_ID_INT_COLOR"));
         assert!(spawn.contains("target.matches(self.fighter_kind, self.costume_slots.as_deref())"));
@@ -4122,7 +4174,7 @@ mod tests {
     fn plugin_sound_hooks_source() -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer/sound_hooks.rs");
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        read_source(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
     }
 
     /// The plugin's copy of the sound arity table still says what the editor's says.
@@ -4191,7 +4243,7 @@ mod tests {
         let source = plugin_sound_hooks_source();
         assert!(source.contains("pub(super) fn normalize_injection_args"));
         assert!(source.contains("*arg = LuaArg::Int(hash as i64)"));
-        let inject_tick = std::fs::read_to_string(
+        let inject_tick = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4208,7 +4260,7 @@ mod tests {
     /// the common check.
     #[test]
     fn the_plugin_tags_common_agent_captures_instead_of_dropping_them() {
-        let hooks = std::fs::read_to_string(
+        let hooks = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/effect_viewer/acmd_hooks.rs"),
         )
@@ -4231,7 +4283,7 @@ mod tests {
             "record and the injection boundary must run before the common check, not inside it"
         );
 
-        let capture = std::fs::read_to_string(
+        let capture = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4290,7 +4342,7 @@ mod tests {
     /// game never made.
     #[test]
     fn the_plugin_resumes_a_capture_claim_held_by_the_same_object() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4321,7 +4373,7 @@ mod tests {
     /// The archive is durable and unbounded; only the live delivery queue remains in memory.
     #[test]
     fn the_plugin_archives_capture_history_and_skips_no_destination_serialization() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4334,7 +4386,7 @@ mod tests {
             "capture history must be archived instead of dropping complete old runs"
         );
 
-        let archive = std::fs::read_to_string(
+        let archive = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/capture_archive.rs"),
         )
@@ -4347,7 +4399,7 @@ mod tests {
         );
 
         let server =
-            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            read_source(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
                 "plugins/slight_replica/src/rust_extender/debugging/debuggable_server/mod.rs",
             ))
             .expect("read the plugin's debuggable server");
@@ -4366,7 +4418,7 @@ mod tests {
     /// one held motion frame while the per-agent completion callback touches the same state.
     #[test]
     fn the_plugin_capture_cache_never_parks_a_game_worker() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4430,18 +4482,20 @@ mod tests {
             "reporting a capture failure must remain fixed-size, atomic, and non-blocking"
         );
 
-        let facade = std::fs::read_to_string(
+        let facade = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/main_smash/facades/debuggable_server.rs"),
         )
         .expect("read the plugin's debuggable facade");
         assert!(
-            facade.contains("take_capture_debug(MAX_NOTIFY_PER_TICK)")
+            facade.contains("capture_budget(MAX_NOTIFY_PER_TICK)")
+                && facade.contains("if available == MAX_NOTIFY_PER_TICK")
+                && facade.contains("take_capture_debug(available)")
                 && facade.contains("notify_acmd_capture_debug(&snapshot)"),
             "capture outcomes must leave hook workers through the throttled facade"
         );
 
-        let archive = std::fs::read_to_string(
+        let archive = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/capture_archive.rs"),
         )
@@ -4454,7 +4508,7 @@ mod tests {
             "archive handoff from a capture hook must drop under contention instead of waiting"
         );
 
-        let server = std::fs::read_to_string(
+        let server = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/rust_extender/net/simple_server.rs"),
         )
@@ -4473,7 +4527,7 @@ mod tests {
     /// skip its native-query path entirely when no structural retime exists.
     #[test]
     fn the_plugin_acmd_scheduler_never_parks_without_live_retimes() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/effect_viewer/acmd_hooks.rs"),
         )
@@ -4519,7 +4573,7 @@ mod tests {
     /// direct capture and rule, including `AttackModule::clear_all`.
     #[test]
     fn direct_acmd_calls_do_not_depend_on_an_expired_coroutine_guard() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4563,7 +4617,7 @@ mod tests {
     fn the_plugin_does_not_patch_collision_dispatch() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/systems/skyline_hook.rs");
-        let source = std::fs::read_to_string(&path)
+        let source = read_source(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         for needle in [
             "COLLISION_HOOK mode=disabled reason=unused-and-unsafe",
@@ -4590,7 +4644,7 @@ mod tests {
 
         let diag_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/diag.rs");
-        let diag_source = std::fs::read_to_string(&diag_path)
+        let diag_source = read_source(&diag_path)
             .unwrap_or_else(|e| panic!("read {}: {e}", diag_path.display()));
         for needle in [
             "static COLLISION_HITS: AtomicU64",
@@ -4627,7 +4681,7 @@ mod tests {
     fn the_plugin_effect_kill_hook_preserves_the_native_return() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/effect_viewer/mod.rs");
-        let source = std::fs::read_to_string(&path)
+        let source = read_source(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let start = source
             .find("fn hook_kill(")
@@ -4661,7 +4715,8 @@ mod tests {
     fn the_motion_rate_category_and_override_match_the_plugin() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(
             module.contains(&format!(
                 "pub const CAT_MOTION_RATE: u8 = {CAT_MOTION_RATE};"
@@ -4683,11 +4738,11 @@ mod tests {
             );
         }
         assert!(
-            module.contains("pub motion_rate: Option<f32>,"),
+            wire.contains("pub motion_rate: Option<f32>,"),
             "the plugin's HbOverrides has no motion_rate field to deserialise into"
         );
 
-        let hooks = std::fs::read_to_string(root.join("rate_hooks.rs")).expect("read rate_hooks");
+        let hooks = read_source(root.join("rate_hooks.rs")).expect("read rate_hooks");
         assert!(
             hooks.contains("replace = smash::app::sv_animcmd::FT_MOTION_RATE"),
             "the plugin no longer hooks sv_animcmd::FT_MOTION_RATE"
@@ -4705,9 +4760,9 @@ mod tests {
     #[test]
     fn live_speed_ranges_use_native_motion_setter() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let editor = std::fs::read_to_string(root.join("src/app/recovery_rate.rs"))
+        let editor = read_source(root.join("src/app/recovery_rate.rs"))
             .expect("read recovery-rate editor");
-        let plugin = std::fs::read_to_string(
+        let plugin = read_source(
             root.join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
         .expect("read plugin hitbox viewer");
@@ -4717,7 +4772,7 @@ mod tests {
         assert!(editor.contains("LuaArgWire::Num(speed)"));
         assert!(editor.contains("const MIN_SPEED: f32 = 0.1;"));
         assert!(editor.contains("const MAX_SPEED: f32 = 10.0;"));
-        assert!(editor.contains("speed_range_rules(motion, &ranges)"));
+        assert!(editor.contains("speed_range_rules(edit.motion, &edit.ranges)"));
         assert!(editor.contains("start.frame_end = Some(range.end as f32);"));
 
         let callback = plugin
@@ -4834,7 +4889,7 @@ mod tests {
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/effect_viewer");
-        let rules = std::fs::read_to_string(root.join("spawn_rules.rs"))
+        let rules = read_source(root.join("spawn_rules.rs"))
             .expect("read the plugin's spawn rules");
         assert!(
             rules.contains("pub camera_offset: Option<f32>,")
@@ -4845,7 +4900,7 @@ mod tests {
                 && rules.contains("pub fn scale_w_for"),
             "the plugin no longer exposes the camera-flat rule field and lookup"
         );
-        let hooks = std::fs::read_to_string(root.join("acmd_hooks.rs"))
+        let hooks = read_source(root.join("acmd_hooks.rs"))
             .expect("read the plugin's ACMD hooks");
         assert!(
             hooks.contains(
@@ -4913,11 +4968,11 @@ mod tests {
         // optional field is absent.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/effect_viewer/spawn_rules.rs");
-        let plugin = std::fs::read_to_string(root).expect("read plugin spawn rules");
+        let plugin = read_source(root).expect("read plugin spawn rules");
         assert!(plugin.contains("#[serde(default)]\n    pub color_inject: Option<SpawnInject>"));
         assert!(plugin.contains("#[serde(default)]\n    pub stop_func: Option<String>"));
 
-        let hooks = std::fs::read_to_string(
+        let hooks = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/effect_viewer/acmd_hooks.rs"),
         )
@@ -5032,7 +5087,7 @@ mod tests {
             "wait-boundary injection must run after the script reaches its target"
         );
 
-        let spawn_rules = std::fs::read_to_string(
+        let spawn_rules = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/effect_viewer/spawn_rules.rs"),
         )
@@ -5041,7 +5096,7 @@ mod tests {
         assert!(spawn_rules.contains("PENDING_RULES"));
         assert!(spawn_rules.contains("pub fn service_pending"));
 
-        let control_rules = std::fs::read_to_string(
+        let control_rules = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/effect_viewer/control_rules.rs"),
         )
@@ -5049,7 +5104,7 @@ mod tests {
         assert!(control_rules.contains("PENDING_RULES"));
         assert!(control_rules.contains("pub fn service_pending"));
 
-        let server = std::fs::read_to_string(
+        let server = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/rust_extender/net/simple_server.rs"),
         )
@@ -5057,13 +5112,13 @@ mod tests {
         assert!(server.contains("apply_timing_rules_from_network"));
 
         let debugger =
-            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            read_source(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
                 "plugins/slight_replica/src/rust_extender/debugging/debuggable_server/mod.rs",
             ))
             .expect("read plugin debug server");
         assert!(debugger.contains("pub fn apply_timing_rules_from_network"));
 
-        let agent_extender = std::fs::read_to_string(
+        let agent_extender = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/agent_extender/mod.rs"),
         )
@@ -5080,12 +5135,12 @@ mod tests {
         // here for the CPU-match regression: every agent receives a Main callback, but only one
         // stable fighter is allowed to run the complete global fighter/weapon dispatch.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let extender = std::fs::read_to_string(
+        let extender = read_source(
             root.join("plugins/slight_replica/src/slight/agent_extender/mod.rs"),
         )
         .expect("read plugin agent extender");
         let agents =
-            std::fs::read_to_string(root.join("plugins/slight_replica/src/slight/agents.rs"))
+            read_source(root.join("plugins/slight_replica/src/slight/agents.rs"))
                 .expect("read plugin agent registry");
 
         assert!(agents.contains("pub fn is_frame_driver(boid: u32) -> bool"));
@@ -5195,9 +5250,9 @@ mod tests {
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/effect_viewer");
-        let rules = std::fs::read_to_string(root.join("control_rules.rs"))
+        let rules = read_source(root.join("control_rules.rs"))
             .expect("read the plugin's effect control rules");
-        let hooks = std::fs::read_to_string(root.join("acmd_hooks.rs"))
+        let hooks = read_source(root.join("acmd_hooks.rs"))
             .expect("read the plugin's ACMD hooks");
         assert!(
             rules.contains("pub struct ControlRule")
@@ -5216,7 +5271,7 @@ mod tests {
     fn the_sound_wire_category_matches_the_plugin() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs");
-        let source = std::fs::read_to_string(path).expect("read the plugin's hitbox_viewer");
+        let source = read_source(path).expect("read the plugin's hitbox_viewer");
         assert!(
             source.contains(&format!("pub const CAT_SOUND: u8 = {CAT_SOUND};")),
             "plugin's CAT_SOUND disagrees with the editor's {CAT_SOUND}"
@@ -5305,9 +5360,10 @@ mod tests {
     fn the_expression_category_and_hooks_match_the_plugin() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(module.contains(&format!("pub const CAT_EXPRESSION: u8 = {CAT_EXPRESSION};")));
-        assert!(module.contains("pub expression_args: Option<Vec<LuaArg>>,"));
+        assert!(wire.contains("pub expression_args: Option<Vec<LuaArg>>,"));
         assert!(module.contains("CAT_EXPRESSION => match inj.command.as_deref()"));
         assert!(module.contains("control_set_rumble_native_args(&args)"));
         assert!(module.contains("any_rules() && !is_injecting()"));
@@ -5339,7 +5395,7 @@ mod tests {
     fn the_reverse_lr_category_and_hook_match_the_plugin() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
         assert!(module.contains(&format!("pub const CAT_REVERSE_LR: u8 = {CAT_REVERSE_LR};")));
         assert!(module.contains("replace = smash::app::sv_animcmd::REVERSE_LR"));
         assert!(module.contains("hook_reverse_lr"));
@@ -5367,12 +5423,13 @@ mod tests {
     fn the_set_speed_ex_category_and_hook_match_the_plugin() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(module.contains(&format!("pub const CAT_SPEED_EX: u8 = {CAT_SPEED_EX};")));
         assert!(module.contains("SET_SPEED_EX"));
         assert!(module.contains("hook_set_speed_ex"));
-        assert!(module.contains("pub speed_x: Option<f32>"));
-        assert!(module.contains("pub speed_y: Option<f32>"));
+        assert!(wire.contains("pub speed_x: Option<f32>"));
+        assert!(wire.contains("pub speed_y: Option<f32>"));
         for other in [
             0,
             CAT_SEARCH,
@@ -5389,7 +5446,8 @@ mod tests {
     fn the_speed_addition_and_correction_categories_match_the_plugin() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(module.contains(&format!(
             "pub const CAT_ADD_SPEED_NO_LIMIT: u8 = {CAT_ADD_SPEED_NO_LIMIT};"
         )));
@@ -5398,7 +5456,7 @@ mod tests {
         assert!(module.contains("replace = smash::app::sv_animcmd::CORRECT"));
         assert!(module.contains("hook_add_speed_no_limit"));
         assert!(module.contains("hook_correct"));
-        assert!(module.contains("pub correct_kind: Option<i64>"));
+        assert!(wire.contains("pub correct_kind: Option<i64>"));
         assert!(module.contains(&format!("pub const CAT_SPEED: u8 = {CAT_SPEED};")));
         assert!(module.contains("replace = smash::app::sv_animcmd::SET_SPEED"));
         assert!(module.contains("hook_set_speed"));
@@ -5407,8 +5465,8 @@ mod tests {
         )));
         assert!(module.contains("replace = smash::app::sv_animcmd::FT_CATCH_STOP"));
         assert!(module.contains("hook_ft_catch_stop"));
-        assert!(module.contains("pub ft_catch_stop_arg1: Option<f32>"));
-        assert!(module.contains("pub ft_catch_stop_arg2: Option<f32>"));
+        assert!(wire.contains("pub ft_catch_stop_arg1: Option<f32>"));
+        assert!(wire.contains("pub ft_catch_stop_arg2: Option<f32>"));
         assert!(module.contains(&format!(
             "pub const CAT_FT_START_ADJUST_MOTION_FRAME: u8 = {CAT_FT_START_ADJUST_MOTION_FRAME};"
         )));
@@ -5416,7 +5474,7 @@ mod tests {
             module.contains("replace = smash::app::sv_animcmd::FT_START_ADJUST_MOTION_FRAME_arg1")
         );
         assert!(module.contains("hook_ft_start_adjust_motion_frame"));
-        assert!(module.contains("pub ft_start_adjust_motion_frame_value: Option<f32>"));
+        assert!(wire.contains("pub ft_start_adjust_motion_frame_value: Option<f32>"));
         for (category, other) in [
             (CAT_ADD_SPEED_NO_LIMIT, CAT_SPEED_EX),
             (CAT_CORRECT, CAT_SPEED_EX),
@@ -5479,9 +5537,10 @@ mod tests {
     fn kinetic_point_categories_and_overrides_match_plugin_wire_fields() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         let rate_hooks =
-            std::fs::read_to_string(root.join("rate_hooks.rs")).expect("read rate hooks");
+            read_source(root.join("rate_hooks.rs")).expect("read rate hooks");
         assert!(module.contains(&format!("pub const CAT_CLR_SPEED: u8 = {CAT_CLR_SPEED};")));
         assert!(module.contains(&format!("pub const CAT_SET_AIR: u8 = {CAT_SET_AIR};")));
         assert!(module.contains(&format!(
@@ -5530,23 +5589,23 @@ mod tests {
         assert!(module.contains(&format!(
             "pub const CAT_MOTION_MODULE_SET_FRAME_PARTIAL: u8 = {CAT_MOTION_MODULE_SET_FRAME_PARTIAL};"
         )));
-        assert!(module.contains("pub clr_speed_kinetic_kind: Option<i64>"));
-        assert!(module.contains("pub change_kinetic_type: Option<i64>"));
-        assert!(module.contains("pub kinetic_energy_id: Option<i64>"));
-        assert!(module.contains("pub kinetic_ground_friction: Option<bool>"));
-        assert!(module.contains("pub kinetic_ground_friction_energy: Option<i64>"));
-        assert!(module.contains("pub work_flag: Option<i64>"));
-        assert!(module.contains("pub work_transition_term: Option<i64>"));
-        assert!(module.contains("pub work_module_inc_int_slot: Option<i64>"));
-        assert!(module.contains("pub work_module_set_int_value: Option<i64>"));
-        assert!(module.contains("pub work_module_set_int64_value: Option<i64>"));
-        assert!(module.contains("pub work_module_set_float_value: Option<f32>"));
-        assert!(module.contains("pub work_module_set_slot: Option<i64>"));
-        assert!(module.contains("pub motion_module_rate: Option<f32>"));
-        assert!(module.contains("pub motion_module_helper_calculation: Option<bool>"));
-        assert!(module.contains("pub motion_module_rate_partial: Option<f32>"));
-        assert!(module.contains("pub motion_module_frame_partial: Option<f32>"));
-        assert!(module.contains("pub motion_module_frame_partial_sync: Option<bool>"));
+        assert!(wire.contains("pub clr_speed_kinetic_kind: Option<i64>"));
+        assert!(wire.contains("pub change_kinetic_type: Option<i64>"));
+        assert!(wire.contains("pub kinetic_energy_id: Option<i64>"));
+        assert!(wire.contains("pub kinetic_ground_friction: Option<bool>"));
+        assert!(wire.contains("pub kinetic_ground_friction_energy: Option<i64>"));
+        assert!(wire.contains("pub work_flag: Option<i64>"));
+        assert!(wire.contains("pub work_transition_term: Option<i64>"));
+        assert!(wire.contains("pub work_module_inc_int_slot: Option<i64>"));
+        assert!(wire.contains("pub work_module_set_int_value: Option<i64>"));
+        assert!(wire.contains("pub work_module_set_int64_value: Option<i64>"));
+        assert!(wire.contains("pub work_module_set_float_value: Option<f32>"));
+        assert!(wire.contains("pub work_module_set_slot: Option<i64>"));
+        assert!(wire.contains("pub motion_module_rate: Option<f32>"));
+        assert!(wire.contains("pub motion_module_helper_calculation: Option<bool>"));
+        assert!(wire.contains("pub motion_module_rate_partial: Option<f32>"));
+        assert!(wire.contains("pub motion_module_frame_partial: Option<f32>"));
+        assert!(wire.contains("pub motion_module_frame_partial_sync: Option<bool>"));
         assert!(module.contains("replace = smash::app::sv_kinetic_energy::clear_speed"));
         assert!(module.contains("replace = smash::app::sv_animcmd::SET_AIR"));
         assert!(module.contains("replace = smash::app::lua_bind::KineticModule::change_kinetic"));
@@ -7008,6 +7067,49 @@ mod tests {
             pending,
             "the failed frame and every later frame must be available for reconnect"
         );
+        drop(client);
+    }
+
+    #[test]
+    fn reconnect_drops_stale_scoped_geometry_before_handshake() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let link = scoped_acmd_link();
+        let geometry = HurtboxGeometryWire {
+            fighter_kind: 25,
+            costume_slots: vec![8, 9],
+            index: 2,
+            bone: 0x1234,
+            endpoint1: [0.0; 3],
+            endpoint2: [1.0, 0.0, 0.0],
+            radius: 3.0,
+            status: 0,
+            disabled: true,
+            apply_geometry: false,
+        };
+        assert!(link.send_hurtbox_geometry_rules(&[geometry]));
+        assert!(link.send_scoped_hitbox_rules(&[]));
+        let command = r#"<TCP_MESSAGE>{"command":"clear_acmd_captures"}</TCP_MESSAGE>"#.to_string();
+        {
+            let mut shared = link.shared.lock().unwrap();
+            assert_eq!(shared.outbox.len(), 2);
+            // New socket, before GiveClientId, as in link_thread.
+            shared.client_id = None;
+            shared.scoped_acmd_supported = false;
+            shared.scoped_cancels_supported = false;
+            shared.scoped_hurtbox_ranges_supported = false;
+            shared.scoped_aliases_supported = false;
+            shared.outbox.push(command.clone());
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        let reason = serve_connection(&link.shared, server);
+        assert!(reason.as_deref().is_some_and(|message| message.starts_with("send:")));
+        assert_eq!(link.shared.lock().unwrap().outbox, vec![command],
+            "EC09: obsolete scoped geometry must not be sent or requeued before the new handshake");
         drop(client);
     }
 

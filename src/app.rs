@@ -8,6 +8,8 @@ mod attacker_hitlag;
 mod cancels;
 mod acmd_banks;
 mod hitbox_lifetime;
+#[cfg(test)]
+mod edit_consistency_tests;
 /// Main egui application for Visionary.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
@@ -579,6 +581,17 @@ struct EditSnapshot {
     sound_script_edit: Option<Vec<u8>>,
     expression_script_edit: Option<Vec<u8>>,
     edit_record: Option<Vec<u8>>,
+    live_target: Option<(crate::cancel_rules::CancelBinding, u64)>,
+    live_edits: MoveLiveEdits,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct MoveLiveEdits {
+    self_damage_edits: Vec<crate::self_damage::Edit>,
+    shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
+    shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
+    attacker_hitlag_edits: Vec<crate::mod_project::AttackerHitlagEdit>,
+    animation_speed_edits: Vec<crate::mod_project::AnimationSpeedEdit>,
 }
 
 #[derive(Debug, Clone)]
@@ -3629,195 +3642,18 @@ impl VisionaryApp {
             }
         });
 
-        let mut app = Self {
-            #[cfg(target_os = "linux")]
-            _wayland_icon: wayland_icon,
-            state: AppState::default(),
-            move_list: Vec::new(),
-            capture_motion_names: HashMap::new(),
-            fetching_acmd: false,
-            acmd_error: None,
-            show_add_hitbox: false,
-            add_hitbox_category: 0,
-            add_wind_radial: false,
-            add_bone: "top".to_string(),
-            add_size: 4.5,
-            add_damage: 10.0,
-            add_angle: 361,
-            add_kb_base: 50,
-            add_kb_scaling: 100,
-            selected_hitbox: None,
-            selected_hurtbox: None,
-            hurtbox_editor_selection: None,
-            hurtbox_editor_seed: None,
-            hurtbox_edit_start: FIRST_GAME_FRAME,
-            hurtbox_edit_end: FIRST_GAME_FRAME,
-            hurtbox_edit_status: crate::data::HurtboxStatus::Normal,
-            hurtbox_condition_edit_start: FIRST_GAME_FRAME,
-            hurtbox_condition_edit_end: FIRST_GAME_FRAME,
-            hurtbox_condition_edit_mode: "*DAMAGE_NO_REACTION_MODE_ALWAYS".into(),
-            hurtbox_condition_edit_value: "0".into(),
-            primary_tab: PrimaryEditorTab::Collisions,
-            timeline_filters: load_timeline_filters(),
-            timeline_multi: Vec::new(),
-            timeline_multi_move: None,
-            timeline_drag: None,
-            timeline_clipboard: Vec::new(),
-            selected_command: None,
-            show_effect_advanced: false,
-            edit_history: HashMap::new(),
-            history_before_frame: None,
-            history_suppress_frame: false,
-            pending_history_action: None,
-            current_model_dir: None,
-            current_anim_path: None,
-            current_default_eyelid_path: None,
-            current_skel_path: None,
-            pending_model_load: None,
-            last_frame_time: std::time::Instant::now(),
-            playback_speed: 1.0,
-            playback_frames: 0,
-            fps_meter: FpsMeter::default(),
-            sound_enabled: load_config_flag("timeline_sound"),
-            sound_player: crate::sound_bank::SoundPlayer::default(),
-            move_list_receiver: None,
-            motion_list_doc: None,
-            show_motion_list: false,
-            show_articles: false,
-            articles: Default::default(),
-            motion_list_stash: std::collections::HashMap::new(),
-            motion_list_rect: None,
-            pending_project_move_selection: None,
-            acmd_receiver: None,
-            move_source_cache: HashMap::new(),
-            active_acmd_binding: None,
-            parked_legacy_acmd: None,
-            legacy_acmd_costumes: HashMap::new(),
-            scoped_acmd_banks: HashMap::new(),
-            parked_live_acmd: Vec::new(),
-            source_mismatch_prompt: None,
-            pending_project_script: None,
-            bone_names: Vec::new(),
-            hurtbox_volumes: Vec::new(),
-            hurtbox_original_volumes: Vec::new(),
-            hurtbox_geometry_rules: Vec::new(),
-            self_damage_edits: Vec::new(),
-            shieldstun_edits: Vec::new(),
-            shield_pushback_edits: Vec::new(),
-            attacker_hitlag_edits: Vec::new(),
-            animation_speed_edits: Vec::new(),
-            hurtbox_warnings: Vec::new(),
-            show_hurtboxes: load_hurtbox_visibility(),
-            live_collision_flags: [false; 4],
-            live_collision_sent: None,
-            live_collision_revision: 0,
-            live_collision_paths: BTreeMap::new(),
-            live_collision_catalog: BTreeMap::new(),
-            show_debug: false,
-            show_capture_debug: false,
-            capture_debug_kind: None,
-            credits: crate::credits::CreditsWindow::default(),
-            show_edit_log: false,
-            show_workspace: false,
-            workspace_asset_slot: 0,
-            workspace_copy_rx: None,
-            workspace_asset_sent_slot: None,
-            workspace_asset_cache_root: None,
-            workspace_asset_reclaimed: 0,
-            workspace_asset_generation: 0,
-            export_dir: saved_export_dir,
-            extra_roots: resolved_mod_roots,
-            roster,
-            selected_costume_slot: 0,
-            effect_resolver: crate::eff_runtime::EffectResolver::default(),
-            effect_meshes: crate::eff_mesh::MeshLibrary::default(),
-            effect_quad_planes: crate::eff_runtime::QuadPlanes::default(),
-            undecodable_textures: std::collections::HashSet::new(),
-            sync_report: None,
-            forgotten_fighters: load_forgotten_fighters(),
-            current_eff_path: None,
-            recent_effs: load_recent_effs(),
-            export_build: None,
-            pin_sync_client: None,
-            pin_sync_wait: None,
-            pin_sync_prompt: None,
-            hitbox_rules_store: HashMap::new(),
-            effect_rules_store: HashMap::new(),
-            effect_control_rules_store: HashMap::new(),
-            rebuilding_project_live: false,
-            replay_missing_capture: BTreeSet::new(),
-            replay_missing_constant: BTreeSet::new(),
-            hitbox_watch: None,
-            hitbox_dirty_at: None,
-            captures_seen_seq: 0,
-            pending_capture: None,
-            effect_pool: None,
-            show_transplant: false,
-            transplant_search: String::new(),
-            transplant_expansion_before_search: None,
-            transplant_search_opened: BTreeSet::new(),
-            transplant_search_touched: BTreeSet::new(),
-            effect_pick_search: String::new(),
-            effect_pick_open: false,
-            effect_pick_available_only: true,
+        let mut app = Self::initial_state(
+            cc.egui_ctx.clone(),
             ui_theme,
-            hide_effects: load_config_flag("viewport_hide_effects"),
-            hide_effect_markers: load_config_flag("viewport_hide_effect_markers"),
-            hide_hitboxes: load_config_flag("viewport_hide_hitboxes"),
-            hidden_effect_calls: HashSet::new(),
-            hidden_effect_names: BTreeSet::new(),
-            viewport_bar_rect: None,
-            transplant_sel: None,
-            transplant_new_name: String::new(),
-            transplant_target: None,
-            one_slot_slots: std::collections::BTreeSet::new(),
-            transplant_replace: None,
-            transplant_replace_search: String::new(),
-            redirect_prompt: None,
-            live_eff_deployed: std::collections::HashSet::new(),
-            merged_build_failed: std::collections::HashSet::new(),
-            live_eff_probe_due: None,
-            param_labels_rx: Some(crate::param_labels::spawn_fetch()),
-            downloaded_labels: HashMap::new(),
-            use_scan: None,
-            fighter_search: String::new(),
-            move_search: String::new(),
-            move_expansion_before_search: None,
-            move_search_opened: BTreeSet::new(),
-            move_search_touched: BTreeSet::new(),
-            acmd_src: None,
-            linked_acmd_root: None,
-            show_acmd_src: false,
-            acmd_src_buffer: None,
-            acmd_src_view: SourceView::Source,
-            eff_editor: crate::eff_editor::EffEditor::default(),
-            game_link: crate::game_link::GameLink::default(),
-            cancel_rules_store: HashMap::new(),
-            cancel_base_slots: BTreeMap::new(),
-            last_live_trait_rules: Vec::new(),
-            live_overrides: crate::game_link::LiveOverrides::default(),
-            parked_legacy_tweaks: HashMap::new(),
-            eff_mods: HashMap::new(),
-            carrier_push_callers: Vec::new(),
-            project_name: "unnamed_mod".into(),
-            project_path: None,
-            last_saved_snapshot: None,
-            project_autosave_pending_since: None,
-            project_autosave_last_check: std::time::Instant::now(),
-            project_autosave_error: None,
-            project_hub: crate::project_hub::HubState::cold_start(
-                &app_config_dir().unwrap_or_else(|| std::path::PathBuf::from(".")),
-            ),
-            hub_pending: None,
-            import_report: None,
-            egui_ctx: cc.egui_ctx.clone(),
-            window_geometry: load_window_geometry(),
-            geometry_dirty: false,
-            geometry_saved_at: std::time::Instant::now(),
-            main_geometry_restored: false,
-            transplant_geometry: None,
-            perf: FrameProfiler::new(),
-        };
+            saved_export_dir,
+            resolved_mod_roots,
+            roster,
+            true,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            app._wayland_icon = wayland_icon;
+        }
 
         // Keep capture memory consistent with the persisted roster filter even if the user
         // forgot a fighter in an earlier session and then starts the game before restoring it.
@@ -3879,6 +3715,211 @@ impl VisionaryApp {
         }
 
         app
+    }
+
+    // Build the editor state without starting the GUI or touching the emulator.
+    // Tests use the same initializer but omit persisted preferences and background fetching.
+    fn initial_state(
+        egui_ctx: egui::Context,
+        ui_theme: crate::theme::Theme,
+        saved_export_dir: Option<PathBuf>,
+        resolved_mod_roots: Vec<PathBuf>,
+        roster: crate::roster::window::RosterWindow,
+        load_preferences: bool,
+    ) -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            _wayland_icon: None,
+            state: AppState::default(),
+            move_list: Vec::new(),
+            capture_motion_names: HashMap::new(),
+            fetching_acmd: false,
+            acmd_error: None,
+            show_add_hitbox: false,
+            add_hitbox_category: 0,
+            add_wind_radial: false,
+            add_bone: "top".to_string(),
+            add_size: 4.5,
+            add_damage: 10.0,
+            add_angle: 361,
+            add_kb_base: 50,
+            add_kb_scaling: 100,
+            selected_hitbox: None,
+            selected_hurtbox: None,
+            hurtbox_editor_selection: None,
+            hurtbox_editor_seed: None,
+            hurtbox_edit_start: FIRST_GAME_FRAME,
+            hurtbox_edit_end: FIRST_GAME_FRAME,
+            hurtbox_edit_status: crate::data::HurtboxStatus::Normal,
+            hurtbox_condition_edit_start: FIRST_GAME_FRAME,
+            hurtbox_condition_edit_end: FIRST_GAME_FRAME,
+            hurtbox_condition_edit_mode: "*DAMAGE_NO_REACTION_MODE_ALWAYS".into(),
+            hurtbox_condition_edit_value: "0".into(),
+            primary_tab: PrimaryEditorTab::Collisions,
+            timeline_filters: if load_preferences { load_timeline_filters() } else { Default::default() },
+            timeline_multi: Vec::new(),
+            timeline_multi_move: None,
+            timeline_drag: None,
+            timeline_clipboard: Vec::new(),
+            selected_command: None,
+            show_effect_advanced: false,
+            edit_history: HashMap::new(),
+            history_before_frame: None,
+            history_suppress_frame: false,
+            pending_history_action: None,
+            current_model_dir: None,
+            current_anim_path: None,
+            current_default_eyelid_path: None,
+            current_skel_path: None,
+            pending_model_load: None,
+            last_frame_time: std::time::Instant::now(),
+            playback_speed: 1.0,
+            playback_frames: 0,
+            fps_meter: FpsMeter::default(),
+            sound_enabled: load_preferences && load_config_flag("timeline_sound"),
+            sound_player: crate::sound_bank::SoundPlayer::default(),
+            move_list_receiver: None,
+            motion_list_doc: None,
+            show_motion_list: false,
+            show_articles: false,
+            articles: Default::default(),
+            motion_list_stash: std::collections::HashMap::new(),
+            motion_list_rect: None,
+            pending_project_move_selection: None,
+            acmd_receiver: None,
+            move_source_cache: HashMap::new(),
+            active_acmd_binding: None,
+            parked_legacy_acmd: None,
+            legacy_acmd_costumes: HashMap::new(),
+            scoped_acmd_banks: HashMap::new(),
+            parked_live_acmd: Vec::new(),
+            source_mismatch_prompt: None,
+            pending_project_script: None,
+            bone_names: Vec::new(),
+            hurtbox_volumes: Vec::new(),
+            hurtbox_original_volumes: Vec::new(),
+            hurtbox_geometry_rules: Vec::new(),
+            self_damage_edits: Vec::new(),
+            shieldstun_edits: Vec::new(),
+            shield_pushback_edits: Vec::new(),
+            attacker_hitlag_edits: Vec::new(),
+            animation_speed_edits: Vec::new(),
+            hurtbox_warnings: Vec::new(),
+            show_hurtboxes: load_preferences && load_hurtbox_visibility(),
+            live_collision_flags: [false; 4],
+            live_collision_sent: None,
+            live_collision_revision: 0,
+            live_collision_paths: BTreeMap::new(),
+            live_collision_catalog: BTreeMap::new(),
+            show_debug: false,
+            show_capture_debug: false,
+            capture_debug_kind: None,
+            credits: crate::credits::CreditsWindow::default(),
+            show_edit_log: false,
+            show_workspace: false,
+            workspace_asset_slot: 0,
+            workspace_copy_rx: None,
+            workspace_asset_sent_slot: None,
+            workspace_asset_cache_root: None,
+            workspace_asset_reclaimed: 0,
+            workspace_asset_generation: 0,
+            export_dir: saved_export_dir,
+            extra_roots: resolved_mod_roots,
+            roster,
+            selected_costume_slot: 0,
+            effect_resolver: crate::eff_runtime::EffectResolver::default(),
+            effect_meshes: crate::eff_mesh::MeshLibrary::default(),
+            effect_quad_planes: crate::eff_runtime::QuadPlanes::default(),
+            undecodable_textures: std::collections::HashSet::new(),
+            sync_report: None,
+            forgotten_fighters: if load_preferences { load_forgotten_fighters() } else { Default::default() },
+            current_eff_path: None,
+            recent_effs: if load_preferences { load_recent_effs() } else { Default::default() },
+            export_build: None,
+            pin_sync_client: None,
+            pin_sync_wait: None,
+            pin_sync_prompt: None,
+            hitbox_rules_store: HashMap::new(),
+            effect_rules_store: HashMap::new(),
+            effect_control_rules_store: HashMap::new(),
+            rebuilding_project_live: false,
+            replay_missing_capture: BTreeSet::new(),
+            replay_missing_constant: BTreeSet::new(),
+            hitbox_watch: None,
+            hitbox_dirty_at: None,
+            captures_seen_seq: 0,
+            pending_capture: None,
+            effect_pool: None,
+            show_transplant: false,
+            transplant_search: String::new(),
+            transplant_expansion_before_search: None,
+            transplant_search_opened: BTreeSet::new(),
+            transplant_search_touched: BTreeSet::new(),
+            effect_pick_search: String::new(),
+            effect_pick_open: false,
+            effect_pick_available_only: true,
+            ui_theme,
+            hide_effects: load_preferences && load_config_flag("viewport_hide_effects"),
+            hide_effect_markers: load_preferences && load_config_flag("viewport_hide_effect_markers"),
+            hide_hitboxes: load_preferences && load_config_flag("viewport_hide_hitboxes"),
+            hidden_effect_calls: HashSet::new(),
+            hidden_effect_names: BTreeSet::new(),
+            viewport_bar_rect: None,
+            transplant_sel: None,
+            transplant_new_name: String::new(),
+            transplant_target: None,
+            one_slot_slots: std::collections::BTreeSet::new(),
+            transplant_replace: None,
+            transplant_replace_search: String::new(),
+            redirect_prompt: None,
+            live_eff_deployed: std::collections::HashSet::new(),
+            merged_build_failed: std::collections::HashSet::new(),
+            live_eff_probe_due: None,
+            param_labels_rx: load_preferences.then(crate::param_labels::spawn_fetch),
+            downloaded_labels: HashMap::new(),
+            use_scan: None,
+            fighter_search: String::new(),
+            move_search: String::new(),
+            move_expansion_before_search: None,
+            move_search_opened: BTreeSet::new(),
+            move_search_touched: BTreeSet::new(),
+            acmd_src: None,
+            linked_acmd_root: None,
+            show_acmd_src: false,
+            acmd_src_buffer: None,
+            acmd_src_view: SourceView::Source,
+            eff_editor: crate::eff_editor::EffEditor::default(),
+            game_link: crate::game_link::GameLink::default(),
+            cancel_rules_store: HashMap::new(),
+            cancel_base_slots: BTreeMap::new(),
+            last_live_trait_rules: Vec::new(),
+            live_overrides: crate::game_link::LiveOverrides::default(),
+            parked_legacy_tweaks: HashMap::new(),
+            eff_mods: HashMap::new(),
+            carrier_push_callers: Vec::new(),
+            project_name: "unnamed_mod".into(),
+            project_path: None,
+            last_saved_snapshot: None,
+            project_autosave_pending_since: None,
+            project_autosave_last_check: std::time::Instant::now(),
+            project_autosave_error: None,
+            project_hub: if load_preferences {
+                crate::project_hub::HubState::cold_start(
+                    &app_config_dir().unwrap_or_else(|| std::path::PathBuf::from(".")),
+                )
+            } else {
+                Default::default()
+            },
+            hub_pending: None,
+            import_report: None,
+            egui_ctx,
+            window_geometry: if load_preferences { load_window_geometry() } else { Default::default() },
+            geometry_dirty: false,
+            geometry_saved_at: std::time::Instant::now(),
+            main_geometry_restored: false,
+            transplant_geometry: None,
+            perf: FrameProfiler::new(),
+        }
     }
 
     /// Resolve a project-relative eff path ("effect/fighter/mario/ef_mario.eff") to a file on
@@ -8243,6 +8284,7 @@ impl VisionaryApp {
                 self.state.ft_catch_stop_pristine = Vec::new();
                 self.state.ft_start_adjust_motion_frame_pristine = Vec::new();
                 self.state.motion_module_set_rate_pristine = Vec::new();
+                self.state.motion_rate_pristine = Vec::new();
                 self.state.motion_module_set_rate_partial_pristine = Vec::new();
                 self.state.motion_module_set_frame_partial_pristine = Vec::new();
                 self.state.clr_speed_pristine = Vec::new();
@@ -10170,7 +10212,9 @@ impl VisionaryApp {
             Some(m) => m.name.clone(),
             None => return,
         };
-        if self.state.script.stmts.is_empty() && self.state.hitboxes.is_empty() {
+        if self.state.script.stmts.is_empty() && self.state.hitboxes.is_empty()
+            && self.state.hitboxes_pristine.is_empty()
+        {
             return;
         }
         let already_logged = self
@@ -10183,8 +10227,9 @@ impl VisionaryApp {
         let hurtbox_states_edited = self.state.script.to_hurtboxes()
             != self.state.hurtboxes_pristine
             || self.state.script.to_hurtbox_conditions() != self.state.hurtbox_conditions_pristine;
-        let script_points_edited = self.state.script.to_reverse_lr_events()
-            != self.state.reverse_lr_pristine
+        let script_points_edited = self.state.script.motion_rate_events()
+            != self.state.motion_rate_pristine
+            || self.state.script.to_reverse_lr_events() != self.state.reverse_lr_pristine
             || self.state.script.to_speed_ex_events() != self.state.speed_ex_pristine
             || self.state.script.to_speed_events() != self.state.speed_pristine
             || self.state.script.to_add_speed_no_limit_events()
@@ -18253,7 +18298,52 @@ If you step every basis for a                          type and NONE of them mat
         serde_json::to_vec(value).unwrap_or_default()
     }
 
+    fn history_live_target(&self) -> Option<(crate::cancel_rules::CancelBinding, u64)> {
+        self.self_damage_context().map(|(binding, _, motion)| (binding, motion))
+    }
+
+    fn capture_move_live_edits(
+        &self,
+        target: Option<&(crate::cancel_rules::CancelBinding, u64)>,
+    ) -> MoveLiveEdits {
+        let Some((binding, motion)) = target else {
+            return MoveLiveEdits::default();
+        };
+        MoveLiveEdits {
+            self_damage_edits: self.self_damage_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            shieldstun_edits: self.shieldstun_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            shield_pushback_edits: self.shield_pushback_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            attacker_hitlag_edits: self.attacker_hitlag_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            animation_speed_edits: self.animation_speed_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+        }
+    }
+
+    fn replace_move_live_edits(
+        &mut self,
+        binding: &crate::cancel_rules::CancelBinding,
+        motion: u64,
+        edits: &MoveLiveEdits,
+    ) {
+        self.self_damage_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.self_damage_edits.extend(edits.self_damage_edits.iter().cloned());
+        self.shieldstun_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.shieldstun_edits.extend(edits.shieldstun_edits.iter().cloned());
+        self.shield_pushback_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.shield_pushback_edits.extend(edits.shield_pushback_edits.iter().cloned());
+        self.attacker_hitlag_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.attacker_hitlag_edits.extend(edits.attacker_hitlag_edits.iter().cloned());
+        self.animation_speed_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.animation_speed_edits.extend(edits.animation_speed_edits.iter().cloned());
+    }
+
     fn capture_edit_snapshot(&self, key: &str) -> EditSnapshot {
+        let live_target = self.history_live_target();
+        let live_edits = self.capture_move_live_edits(live_target.as_ref());
         let effect_call_edits = self.state.effect_call_edits.get(key).map(Self::json_bytes);
         let effect_call_full = self.state.effect_call_full.get(key).map(Self::json_bytes);
         let effect_dropped_lines = self
@@ -18294,6 +18384,8 @@ If you step every basis for a                          type and NONE of them mat
             sound_script_edit,
             expression_script_edit,
             edit_record,
+            live_target,
+            live_edits,
         }
     }
 
@@ -18310,6 +18402,10 @@ If you step every basis for a                          type and NONE of them mat
     /// existing rule builders.  Undo must take this same path as a normal edit; directly copying
     /// a displayed event list would otherwise make the export and game disagree with the panel.
     fn restore_edit_snapshot(&mut self, key: &str, snapshot: &EditSnapshot) -> bool {
+        // A history entry must never restore into another logical character or motion.
+        if self.history_live_target() != snapshot.live_target {
+            return false;
+        }
         let Some(script) = Self::decode_json(&snapshot.script) else {
             return false;
         };
@@ -18322,6 +18418,7 @@ If you step every basis for a                          type and NONE of them mat
         let Some(expression_script) = Self::decode_json(&snapshot.expression_script) else {
             return false;
         };
+        let previous_rates = self.state.script.motion_rate_sites();
         self.state.hitboxes = snapshot.hitboxes.clone();
         self.state.script = script;
         self.state.effect_script = effect_script;
@@ -18388,10 +18485,16 @@ If you step every basis for a                          type and NONE of them mat
             key,
             snapshot.expression_script_edit.as_deref(),
         );
+        if let Some((binding, motion)) = &snapshot.live_target {
+            self.replace_move_live_edits(binding, *motion, &snapshot.live_edits);
+        }
         self.normalize_effect_call_storage();
         self.hitbox_watch = Some((key.to_string(), self.state.hitboxes.clone()));
         self.hitbox_dirty_at = None;
         self.refresh_current_live_rules();
+        if previous_rates != self.state.script.motion_rate_sites() {
+            self.push_motion_rate_rules();
+        }
         true
     }
 
@@ -18852,7 +18955,9 @@ If you step every basis for a                          type and NONE of them mat
             self.history_suppress_frame = false;
             return;
         };
-        if !self.history_suppress_frame && before_key == after_key && before != after {
+        if !self.history_suppress_frame && before_key == after_key
+            && before.live_target == after.live_target && before != after
+        {
             let history = self.edit_history.entry(before_key).or_default();
             history.undo.push(HistoryEntry {
                 label: "Move edit".into(),
@@ -18915,14 +19020,10 @@ If you step every basis for a                          type and NONE of them mat
         let Some(key) = self.current_move_key() else {
             return;
         };
-        if let Some((binding, _, motion)) = self.self_damage_context() {
-            self.self_damage_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.shieldstun_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.shield_pushback_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.attacker_hitlag_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.animation_speed_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.send_live_hitbox_rules();
+        if let Some((binding, motion)) = self.history_live_target() {
+            self.replace_move_live_edits(&binding, motion, &MoveLiveEdits::default());
         }
+        let previous_rates = self.state.script.motion_rate_sites();
         // Capture-only moves do not retain an original source body. The first history entry is
         // nevertheless an exact baseline for edits made during this session, including motion
         // statements that cannot be reconstructed from the hitbox list alone.
@@ -18985,7 +19086,10 @@ If you step every basis for a                          type and NONE of them mat
                 .expression_script
                 .to_motion_module_set_frame_partial_events();
             self.record_dropped_effect_lines();
-        } else if let Some(baseline) = session_baseline {
+        } else if let Some(mut baseline) = session_baseline {
+            // The first session snapshot may include edits loaded from a saved project.
+            // Reset clears specialized live overlays rather than restoring those saved edits.
+            baseline.live_edits = MoveLiveEdits::default();
             if !self.restore_edit_snapshot(&key, &baseline) {
                 self.state.hitboxes = self.state.hitboxes_pristine.clone();
                 self.state.effects = self.state.effects_pristine.clone();
@@ -19004,6 +19108,9 @@ If you step every basis for a                          type and NONE of them mat
         self.hitbox_watch = Some((key.clone(), self.state.hitboxes.clone()));
         self.hitbox_dirty_at = None;
         self.refresh_current_live_rules();
+        if previous_rates != self.state.script.motion_rate_sites() {
+            self.push_motion_rate_rules();
+        }
         self.state.status = "Restored this move to its loaded source or capture baseline.".into();
     }
 
@@ -19209,6 +19316,7 @@ If you step every basis for a                          type and NONE of them mat
         let source_ft_catch_stop = self.state.script.to_ft_catch_stop_events();
         let source_ft_start_adjust_motion_frame =
             self.state.script.to_ft_start_adjust_motion_frame_events();
+        let source_motion_rate = self.state.script.motion_rate_events();
         let source_motion_module_set_rate = self.state.script.to_motion_module_set_rate_events();
         let source_motion_module_set_helper_calculation = self
             .state
@@ -19253,6 +19361,7 @@ If you step every basis for a                          type and NONE of them mat
             self.state.ft_catch_stop_pristine = source_ft_catch_stop;
             self.state.ft_start_adjust_motion_frame_pristine = source_ft_start_adjust_motion_frame;
             self.state.motion_module_set_rate_pristine = source_motion_module_set_rate;
+            self.state.motion_rate_pristine = source_motion_rate;
             self.state.motion_module_set_helper_calculation_pristine =
                 source_motion_module_set_helper_calculation;
             self.state.motion_module_set_rate_partial_pristine =
@@ -21904,7 +22013,9 @@ If you step every basis for a                          type and NONE of them mat
     /// and the neighbouring frames' spawns do not.
     fn rule_frame_window(script_frame: u32) -> (Option<f32>, Option<f32>) {
         let motion = Self::script_to_motion_frame(script_frame);
-        (Some(motion - 0.5), Some(motion + 0.5))
+        // The wire matcher uses inclusive bounds. The greatest representable f32
+        // below the upper boundary preserves the half-open rounding bucket.
+        (Some(motion - 0.5), Some((motion + 0.5).next_down()))
     }
 
     /// Sparse live rules for the structural `REVERSE_LR` point family.
@@ -24715,18 +24826,7 @@ If you step every basis for a                          type and NONE of them mat
             if p.category == 0 && retimed.skipped_ids.contains(&p.id) {
                 continue;
             }
-            let (fs, fe) = win(p.active_start);
-            rules.push(crate::game_link::HitboxRuleWire {
-                motion,
-                category: crate::game_link::wire_category(p.category),
-                hitbox_id: Some(p.id as u64),
-                suppress: true,
-                frame_start: fs,
-                frame_end: fe,
-                overrides: None,
-                inject: None,
-                func: None,
-            });
+            rules.push(Self::collision_suppression_rule(motion, p, &pristine));
         }
 
         // Phase 3 — unmatched current → inject at its frame (added or retimed here).
@@ -28772,18 +28872,7 @@ If you step every basis for a                          type and NONE of them mat
                 if original.category == 0 && retimed.skipped_ids.contains(&original.id) {
                     continue;
                 }
-                let (frame_start, frame_end) = Self::rule_frame_window(original.active_start);
-                rules.push(crate::game_link::HitboxRuleWire {
-                    motion,
-                    category: crate::game_link::wire_category(original.category),
-                    hitbox_id: Some(original.id as u64),
-                    suppress: true,
-                    frame_start,
-                    frame_end,
-                    overrides: None,
-                    inject: None,
-                    func: None,
-                });
+                rules.push(Self::collision_suppression_rule(motion, original, pristine));
             }
             for (index, edited) in current.iter().enumerate() {
                 if current_used[index] {
@@ -28795,6 +28884,7 @@ If you step every basis for a                          type and NONE of them mat
                 let args = match edited.category {
                     1 => Self::build_catch_args(edited, donor_for(1, edited.id)),
                     2 => Self::build_wind_args(edited),
+                    crate::data::CAT_SEARCH => Self::build_search_args(edited),
                     crate::data::CAT_ATTACK_FP => Self::build_attack_fp_args(
                         edited,
                         donor_for(crate::data::CAT_ATTACK_FP, edited.id),
@@ -28865,6 +28955,36 @@ If you step every basis for a                          type and NONE of them mat
     /// its exact Lua value and type.
     fn attack_source_signature(hit: &crate::data::Hitbox) -> [f32; 5] {
         [hit.damage, hit.angle as f32, hit.kb_scaling as f32, hit.fkb as f32, hit.kb_base as f32]
+    }
+
+    /// Preserve the normal frame window; custom playback may identify a distinct native
+    /// ATTACK phase by its original arguments, including a reused ID with a unique signature.
+    fn collision_suppression_rule(
+        motion: u64,
+        original: &crate::data::Hitbox,
+        pristine: &[crate::data::Hitbox],
+    ) -> crate::game_link::HitboxRuleWire {
+        let signature = Self::attack_source_signature(original);
+        let unique_native = original.category == 0
+            && matches!(original.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+            && signature.iter().all(|value| value.is_finite())
+            && pristine.iter().filter(|hit| hit.category == 0 && hit.id == original.id
+                && hit.func == original.func && Self::attack_source_signature(hit) == signature).count() == 1;
+        let (frame_start, frame_end) = Self::rule_frame_window(original.active_start);
+        crate::game_link::HitboxRuleWire {
+            motion,
+            category: crate::game_link::wire_category(original.category),
+            hitbox_id: Some(original.id as u64),
+            suppress: true,
+            frame_start,
+            frame_end,
+            overrides: unique_native.then_some(crate::game_link::HbOverridesWire {
+                source_attack: Some(signature),
+                ..Default::default()
+            }),
+            inject: None,
+            func: unique_native.then(|| original.func.clone()),
+        }
     }
 
     /// Only bypass frame matching when every original phase of this ID is distinguishable
@@ -41661,7 +41781,7 @@ mod live_effect_capture_tests {
         );
         assert_eq!(
             rule.frame_end,
-            Some(VisionaryApp::script_to_motion_frame(6) + 0.5)
+            Some((VisionaryApp::script_to_motion_frame(6) + 0.5).next_down())
         );
         assert!(rule.inject.is_none());
     }
@@ -42271,7 +42391,7 @@ mod live_effect_capture_tests {
         // `MotionModule::frame` against.
         let (start, end) = VisionaryApp::sound_rule_window(&events, events[0].site);
         assert_eq!(start, Some(4.5));
-        assert_eq!(end, Some(5.5));
+        assert_eq!(end, Some(5.5_f32.next_down()));
     }
 
     /// Kirby's up tilt: the exact rule a rename of its one sound goes out with.
@@ -42312,7 +42432,7 @@ mod live_effect_capture_tests {
         // neighbour does. **This is the assertion to check against `SND miss` output**: if the
         // game reports a frame outside 2.5..3.5 at this call, the conversion is the bug.
         assert_eq!(rule.frame_start, Some(2.5));
-        assert_eq!(rule.frame_end, Some(3.5));
+        assert_eq!(rule.frame_end, Some(3.5_f32.next_down()));
         assert_eq!(
             rule.overrides.as_ref().unwrap().sound_hashes,
             Some(vec![effect_name_hash("se_common_electric_l")])
@@ -44601,7 +44721,7 @@ mod live_effect_capture_tests {
         // replacement keeps the exact requested script-to-motion conversion, including motion
         // frames zero and one. This is the desktop half of the low-frame Main/Post regression.
         let pristine_window = VisionaryApp::rule_frame_window(calls[0].active_start);
-        assert_eq!(pristine_window, (Some(4.5), Some(5.5)));
+        assert_eq!(pristine_window, (Some(4.5), Some(5.5_f32.next_down())));
         for (script_frame, motion_frame) in [(3, 2.0), (2, 1.0), (1, 0.0)] {
             let mut edited = calls[0].clone();
             edited.active_start = script_frame;
@@ -46239,7 +46359,7 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
         assert_eq!(rule.stop_func.as_deref(), Some("EFFECT_OFF_KIND"));
         assert!(rule.suppress);
         assert_eq!(rule.eff_hash, hash40::hash40("moon_explosion").0);
-        assert_eq!((rule.frame_start, rule.frame_end), (Some(10.5), Some(11.5)));
+        assert_eq!((rule.frame_start, rule.frame_end), (Some(10.5), Some(11.5_f32.next_down())));
     }
 
     #[test]
@@ -46412,6 +46532,18 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
     }
 
     #[test]
+    fn adjacent_discrete_frame_windows_partition_representable_motion_frames() {
+        for script in [1u32, 2, 6, 60, 120, 9999] {
+            let (_, upper) = VisionaryApp::rule_frame_window(script);
+            let (next_lower, _) = VisionaryApp::rule_frame_window(script + 1);
+            let (upper, next_lower) = (upper.unwrap(), next_lower.unwrap());
+            assert_eq!(upper.next_up(), next_lower);
+            assert_eq!(VisionaryApp::motion_to_script_frame(upper), script);
+            assert_eq!(VisionaryApp::motion_to_script_frame(next_lower), script + 1);
+        }
+    }
+
+    #[test]
     fn reverse_lr_live_rules_separate_suppression_from_zero_arg_injection() {
         let pristine = vec![
             crate::data::ReverseLrEvent { frame: 3, site: 0 },
@@ -46437,7 +46569,7 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
         assert_eq!(suppress.hitbox_id, Some(0));
         assert_eq!(
             (suppress.frame_start, suppress.frame_end),
-            (Some(1.5), Some(2.5))
+            (Some(1.5), Some(2.5_f32.next_down()))
         );
 
         let injections: Vec<_> = rules.iter().filter(|rule| !rule.suppress).collect();

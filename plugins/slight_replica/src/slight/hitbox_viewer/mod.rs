@@ -37,24 +37,11 @@ mod rate_hooks;
 mod sound_hooks;
 mod self_damage;
 mod attacker_hitlag;
+mod rule_match;
+pub use rule_match::{CAT_ATTACK, HbOverrides, HitboxRule, InjectRule, LuaArg};
+use rule_match::{numeric_arg_f32, select_attack_rule};
 
 // ── Typed lua args (wire + capture form) ─────────────────────────────────────
-
-/// One lua argument, typed — losslessly round-trips capture → editor → inject.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "t", content = "v")]
-pub enum LuaArg {
-    #[serde(rename = "h")]
-    Hash(u64),
-    #[serde(rename = "n")]
-    Num(f32),
-    #[serde(rename = "i")]
-    Int(i64),
-    #[serde(rename = "b")]
-    Bool(bool),
-    #[serde(rename = "x")]
-    Nil,
-}
 
 impl LuaArg {
     fn from_l2c(v: &L2CValue) -> Self {
@@ -139,7 +126,6 @@ const WIND_ARGC_MAX: i32 = 12;
 
 /// Collision family a capture / rule belongs to. Kept in sync with the editor
 /// (`Hitbox.category`): 0 = attack, 1 = grab (CATCH), 2 = wind (AREA_WIND).
-pub const CAT_ATTACK: u8 = 0;
 pub const CAT_GRAB: u8 = 1;
 pub const CAT_WIND: u8 = 2;
 /// `ATTACK_ABS` — throw/catch damage with no volume. Its own family because the argument
@@ -1376,202 +1362,7 @@ pub unsafe fn capture_tick(lua_state: u64) {
 
 // ── Rules (live modify / suppress / inject) ──────────────────────────────────
 
-/// Sparse per-slot overrides for an existing ATTACK (arg indices in the header comment).
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(default)]
-pub struct HbOverrides {
-    pub source_attack: Option<[f32; 5]>,
-    /// Complete typed AREA_WIND payload. Wind areas do not use ATTACK's slot layout.
-    pub wind_args: Option<Vec<LuaArg>>,
-    pub part: Option<i64>,
-    pub bone: Option<u64>,
-    pub damage: Option<f32>,
-    pub angle: Option<i64>,
-    pub kbg: Option<i64>,
-    pub fkb: Option<i64>,
-    pub bkb: Option<i64>,
-    pub size: Option<f32>,
-    pub x: Option<f32>,
-    pub y: Option<f32>,
-    pub z: Option<f32>,
-    pub x2: Option<f32>,
-    pub y2: Option<f32>,
-    pub z2: Option<f32>,
-    /// Explicit sphere/capsule state. `None` preserves compatibility with older editors;
-    /// `Some(false)` clears an existing capsule's second endpoint back to Lua nils.
-    pub capsule: Option<bool>,
-    pub hitlag: Option<f32>,
-    pub sdi: Option<f32>,
-    // ── Attribute slots 17..35 ───────────────────────────────────────────────
-    // Arrive as the raw lua numbers (the editor holds them as symbolic names and encodes
-    // them on the way out); `collision_attr` is a hash40. Absent = leave the script's value.
-    pub setoff: Option<i64>,
-    pub lr_check: Option<i64>,
-    pub clang: Option<bool>,
-    pub add_attack: Option<i64>,
-    pub hitbox_attr: Option<f32>,
-    pub ground_or_air: Option<i64>,
-    pub mtk: Option<bool>,
-    pub shield_disable: Option<bool>,
-    pub reflectable: Option<bool>,
-    pub absorbable: Option<bool>,
-    pub landing_attack: Option<bool>,
-    pub situation_mask: Option<i64>,
-    pub category_mask: Option<i64>,
-    pub part_mask: Option<i64>,
-    pub no_finish_camera: Option<bool>,
-    pub collision_attr: Option<u64>,
-    pub sound_level: Option<i64>,
-    pub sound_attr: Option<i64>,
-    pub attack_region: Option<i64>,
-    // ── Hurtbox state (CAT_HURT only) ────────────────────────────────────────
-    /// `HIT_STATUS_*` as a raw lua number, for `HIT_NODE` / `HIT_NO`.
-    pub hit_status: Option<i64>,
-    /// The bone hash or group number to retarget to. Rewriting this is what lets the editor
-    /// preview "make the knee intangible instead of the shin" without a rebuild.
-    pub hit_target: Option<LuaArg>,
-    /// `COL_PRI`'s priority number.
-    pub col_pri: Option<i64>,
-    /// `DAMAGE_NO_REACTION` mode/value for the fighter-wide damage-reaction hook.
-    pub hurt_condition_mode: Option<i64>,
-    pub hurt_condition_value: Option<f32>,
-    // ── Post-hoc hitbox tuning (CAT_ATK_POWER / CAT_ATK_SETOFF_MUL only) ──────
-    /// The hitbox id the modifier names — slot 0 for both members.
-    pub atk_mod_id: Option<i64>,
-    /// The modifier's value — slot 1 for both members. A float on the wire because the slot is
-    /// declared `ToF32`; the editor's exporter puts the vanilla integer spelling back.
-    pub atk_mod_value: Option<f32>,
-    // ── Sound (CAT_SOUND only) ───────────────────────────────────────────────
-    /// The sound hashes to play instead, positional into the call's leading `Hash40` slots.
-    ///
-    /// A list rather than one hash because two members take a pair — `PLAY_STEP_FLIPPABLE`
-    /// names the left and right footstep, `PLAY_FLY_VOICE` two alternative clips — and the
-    /// editor holds them as a list for the same reason. Applied only as far as the member
-    /// actually declares hash slots; see `sound_hooks::hash_slots`.
-    pub sound_hashes: Option<Vec<u64>>,
-    /// Replacement `FT_MOTION_RATE` argument.
-    ///
-    /// **Below 1.0 plays FASTER** — `game_frames = motion_frames * rate`. Rejected by the hook
-    /// if it is not finite and positive, because a zero rate freezes the animation and nothing
-    /// below the call would ever run.
-    pub motion_rate: Option<f32>,
-    /// Replacement `SET_SPEED_EX` or `ADD_SPEED_NO_LIMIT` x/y velocity components.
-    pub speed_x: Option<f32>,
-    pub speed_y: Option<f32>,
-    /// Replacement numeric `CORRECT` kind.
-    pub correct_kind: Option<i64>,
-    /// Replacement `FT_CATCH_STOP` numeric `ToF32` arguments.
-    pub ft_catch_stop_arg1: Option<f32>,
-    pub ft_catch_stop_arg2: Option<f32>,
-    /// Replacement `FT_START_ADJUST_MOTION_FRAME_arg1` numeric value.
-    pub ft_start_adjust_motion_frame_value: Option<f32>,
-    /// Replacement direct `MotionModule::set_rate` value. Kept separate from the
-    /// `FT_MOTION_RATE` field because the two hooks have different call semantics.
-    pub motion_module_rate: Option<f32>,
-    /// Replacement direct `MotionModule::set_helper_calculation` boolean.
-    pub motion_module_helper_calculation: Option<bool>,
-    /// Replacement direct `MotionModule::set_rate_partial` rate.
-    pub motion_module_rate_partial: Option<f32>,
-    /// Replacement direct `MotionModule::set_frame_partial` seek frame.
-    pub motion_module_frame_partial: Option<f32>,
-    /// Replacement direct `MotionModule::set_frame_partial` sync flag. The native binding always
-    /// carries this boolean even when the authored source omitted it.
-    pub motion_module_frame_partial_sync: Option<bool>,
-    /// Replacement numeric flag for direct `WorkModule::on_flag` / `off_flag` calls.
-    pub work_flag: Option<i64>,
-    /// Replacement numeric transition term for direct WorkModule transition-term calls.
-    pub work_transition_term: Option<i64>,
-    /// Replacement integer value for a direct `WorkModule::set_int` call.
-    pub work_module_set_int_value: Option<i64>,
-    /// Replacement exact 64-bit value for a direct `WorkModule::set_int64` call.
-    pub work_module_set_int64_value: Option<i64>,
-    /// Replacement WorkModule slot for a direct `WorkModule::inc_int` call.
-    pub work_module_inc_int_slot: Option<i64>,
-    /// Replacement float value for a direct `WorkModule::set_float` call.
-    pub work_module_set_float_value: Option<f32>,
-    /// Replacement WorkModule slot for either direct value setter.
-    pub work_module_set_slot: Option<i64>,
-    /// Replacement numeric kinetic-energy kind for `CLR_SPEED`.
-    pub clr_speed_kinetic_kind: Option<i64>,
-    /// Replacement numeric kinetic type for `KineticModule::change_kinetic`.
-    pub change_kinetic_type: Option<i64>,
-    /// Replacement numeric energy ID for direct suspend/resume kinetic calls.
-    pub kinetic_energy_id: Option<i64>,
-    /// Replacement bool for `KineticModule::set_consider_ground_friction`.
-    pub kinetic_ground_friction: Option<bool>,
-    /// Replacement resolved reserve attribute for `set_consider_ground_friction`.
-    pub kinetic_ground_friction_energy: Option<i64>,
-    /// Complete replacement argument vector for a measured expression primitive.
-    pub expression_args: Option<Vec<LuaArg>>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct InjectRule {
-    /// Motion frame at which to fire (once per motion playback).
-    pub frame: f32,
-    /// Complete typed argument vector for the selected collision family.
-    pub args: Vec<LuaArg>,
-    /// Exact AREA_WIND family function. Omitted for attack/grab injections and old editors.
-    #[serde(default)]
-    pub command: Option<String>,
-}
-
 use crate::slight::rule_scope::RuntimeTarget;
-
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct HitboxRule {
-    /// Runtime fighter kind. Missing in older TCP messages: safe no-op, never a wildcard.
-    #[serde(default)]
-    pub fighter_kind: Option<i32>,
-    #[serde(default)]
-    pub costume_slots: Option<Vec<u8>>,
-    /// hash40 of the motion name ("attack_air_n").
-    pub motion: u64,
-    /// Collision family this rule targets (0 attack / 1 grab / 2 wind). Old editors omit
-    /// it → defaults to attack, preserving prior behavior.
-    #[serde(default)]
-    pub category: u8,
-    /// ATTACK id this rule targets (None = any id in the motion). For injected sound calls this
-    /// is also an optional per-call discriminator, because two identical sounds may share a
-    /// frame and must both fire.
-    #[serde(default)]
-    pub hitbox_id: Option<u64>,
-    #[serde(default)]
-    pub suppress: bool,
-    /// Motion-frame window for suppress/override; None = any frame. Frame scoping keeps
-    /// multi-hit moves (which reuse the same id across frames) independent.
-    #[serde(default)]
-    pub frame_start: Option<f32>,
-    #[serde(default)]
-    pub frame_end: Option<f32>,
-    #[serde(default)]
-    pub overrides: Option<HbOverrides>,
-    #[serde(default)]
-    pub inject: Option<InjectRule>,
-    /// The exact ACMD macro this rule is for, when the category alone does not identify it.
-    ///
-    /// [`CAT_SOUND`] and [`CAT_EXPRESSION`] send it. Sound members share a category and all of
-    /// them carry a `Hash40` in slot 0, so without this a rule for one applies silently to
-    /// another. Expression members have different argument shapes, so their macro name is part
-    /// of the match for the same reason. Every other family either has a category per macro or
-    /// an argument layout that makes a cross-member write impossible.
-    ///
-    /// `None` matches any member, which is what an editor older than this build sends. Read
-    /// that way round on purpose: too broad is recoverable, silently dead is not.
-    #[serde(default)]
-    pub func: Option<String>,
-}
-
-impl HitboxRule {
-    fn matches(&self, target: RuntimeTarget, category: u8, motion: u64, id: u64, frame: f32) -> bool {
-        target.matches(self.fighter_kind, self.costume_slots.as_deref())
-            && self.category == category
-            && self.motion == motion
-            && self.hitbox_id.map(|h| h == id).unwrap_or(true)
-            && self.frame_start.map(|s| frame >= s).unwrap_or(true)
-            && self.frame_end.map(|e| frame <= e).unwrap_or(true)
-    }
-}
 
 #[cfg(test)]
 mod fighter_scope_tests {
@@ -1742,50 +1533,6 @@ unsafe fn action_for(
     action_for_target(rule_target(boma)?, category, motion, id, frame)
 }
 
-fn attack_rule_matches(
-    rule: &HitboxRule, target: RuntimeTarget, motion: u64, id: u64, frame: f32,
-    args: &[LuaArg], func: &str, use_signature: bool,
-) -> bool {
-    if rule.inject.is_some() {
-        return false;
-    }
-    if use_signature {
-        if let Some(signature) = rule.overrides.as_ref().and_then(|o| o.source_attack) {
-            return target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
-                && rule.category == CAT_ATTACK && rule.motion == motion
-                && rule.hitbox_id == Some(id)
-                && rule.func.as_deref() == Some(func)
-                && signature.iter().enumerate().all(|(index, expected)|
-                    args.get(index + 3).and_then(numeric_arg_f32) == Some(*expected));
-        }
-    }
-    rule.matches(target, CAT_ATTACK, motion, id, frame)
-}
-
-#[cfg(test)]
-mod attack_speed_tests {
-    use super::*;
-
-    #[test]
-    fn distinct_original_phase_matches_even_after_speed_shift() {
-        let rule: HitboxRule = serde_json::from_str(
-            r#"{"fighter_kind":24,"costume_slots":[0],"motion":123,"hitbox_id":3,"func":"ATTACK","frame_start":58.5,"frame_end":59.5,"overrides":{"source_attack":[24,45,80,0,30],"damage":5}}"#
-        ).unwrap();
-        let target = RuntimeTarget { fighter_kind: 24, costume: 0 };
-        let args = [LuaArg::Int(3), LuaArg::Int(0), LuaArg::Hash(0), LuaArg::Num(24.0),
-            LuaArg::Int(45), LuaArg::Int(80), LuaArg::Int(0), LuaArg::Int(30)];
-        assert!(attack_rule_matches(&rule, target, 123, 3, 59.6, &args, "ATTACK", true));
-        assert!(!attack_rule_matches(&rule, target, 123, 3, 59.6, &args, "ATTACK", false));
-        assert!(attack_rule_matches(&rule, target, 123, 3, 59.0, &args, "ATTACK", false));
-        assert!(!attack_rule_matches(&rule, target, 123, 3, 59.6, &args, "ATTACK_IGNORE_THROW", true));
-        let mut late = args.clone();
-        late[3] = LuaArg::Num(13.0);
-        assert!(!attack_rule_matches(&rule, target, 123, 3, 59.0, &late, "ATTACK", true));
-        assert!(!attack_rule_matches(&rule, target, 123, 2, 59.6, &args, "ATTACK", true));
-        assert!(!attack_rule_matches(&rule, RuntimeTarget { fighter_kind: 24, costume: 1 }, 123, 3, 59.6, &args, "ATTACK", true));
-    }
-}
-
 /// Match distinct native ATTACK phases independently of the motion-frame rounding
 /// when custom playback ranges are present for this character and move.
 unsafe fn attack_action(
@@ -1799,13 +1546,7 @@ unsafe fn attack_action(
     let target = rule_target(boma)?;
     let injected = is_injecting();
     let rules = RULES.lock();
-    let use_signature = !injected && rules.iter().any(|rule| {
-        rule.category == CAT_MOTION_MODULE_SET_RATE && rule.motion == motion
-            && rule.inject.as_ref().is_some_and(|inj| inj.command.as_deref() == Some("MotionModule::set_rate"))
-            && target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
-    });
-    rules.iter()
-        .find(|r| attack_rule_matches(r, target, motion, id, frame, args, func, use_signature))
+    select_attack_rule(&rules, target, motion, id, frame, args, func, injected)
         .map(|r| (r.suppress, r.overrides.clone()))
 }
 
@@ -1883,14 +1624,6 @@ fn integer_point_key(func: &str, args: &[i64]) -> u64 {
         }
     }
     hash
-}
-
-fn numeric_arg_f32(arg: &LuaArg) -> Option<f32> {
-    match arg {
-        LuaArg::Int(value) => Some(*value as f32),
-        LuaArg::Num(value) => value.is_finite().then_some(*value),
-        _ => None,
-    }
 }
 
 unsafe fn expression_action(
@@ -2917,7 +2650,9 @@ fn injections_for(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<(u64, u
                 && r.motion == motion
                 && r.inject.is_some()
                 && r.category != CAT_SELF_DAMAGE_ADD
-                && (!matches!(r.category, CAT_MOTION_MODULE_SET_RATE | CAT_ATTACK_LIFETIME)
+                && (r.category != CAT_MOTION_MODULE_SET_RATE
+                    || r.frame_end.map(|end| frame < end + 1.0).unwrap_or(true))
+                && (r.category != CAT_ATTACK_LIFETIME
                     || r.frame_end.map(|end| frame <= end).unwrap_or(true))
         })
         .map(|rule| {
@@ -3449,20 +3184,8 @@ unsafe fn hook_attack_fp(lua_state: u64) {
 /// would be mostly clears.
 /// IDs whose edited lifetime must survive a native clear_all at this motion frame.
 /// Rules are separate from ATTACK overrides so they cannot intercept attack spawns.
-fn attack_ids_to_preserve(motion: u64, frame: f32) -> Vec<i32> {
-    let rules = RULES.lock();
-    rules
-        .iter()
-        .filter(|r| {
-            r.category == CAT_ATTACK_LIFETIME
-                && r.motion == motion
-                && r.inject.is_none()
-                && r.frame_start.is_some_and(|start| frame >= start)
-                && r.frame_end.is_some_and(|end| frame <= end)
-        })
-        .filter_map(|r| r.hitbox_id.and_then(|id| i32::try_from(id).ok()))
-        .filter(|id| (0..=7).contains(id))
-        .collect()
+fn attack_ids_to_preserve(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<i32> {
+    rule_match::attack_ids_to_preserve(&RULES.lock(), target, motion, frame)
 }
 
 #[skyline::hook(replace = smash::app::lua_bind::AttackModule::clear_all)]
@@ -3477,7 +3200,9 @@ unsafe fn hook_attack_clear_all(boma: *mut smash::app::BattleObjectModuleAccesso
     {
         let motion = smash::app::lua_bind::MotionModule::motion_kind(boma);
         let frame = smash::app::lua_bind::MotionModule::frame(boma);
-        let keep = attack_ids_to_preserve(motion, frame);
+        let keep = rule_target(boma)
+            .map(|target| attack_ids_to_preserve(target, motion, frame))
+            .unwrap_or_default();
         if keep.iter().any(|id| smash::app::lua_bind::AttackModule::is_attack(boma, *id, false)) {
             // clear_all cannot spare a particular ID. Clear the other attack slots individually.
             // Never leave a non-edited box active just because one other box was extended.
