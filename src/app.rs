@@ -24667,7 +24667,7 @@ If you step every basis for a                          type and NONE of them mat
                             suppress: false,
                             frame_start: fs,
                             frame_end: fe,
-                            overrides: Some(Self::hitbox_overrides(h, p)),
+                            overrides: Some(Self::scoped_attack_overrides(h, p, &pristine, &current)),
                             inject: None,
                             func: None,
                         });
@@ -28717,7 +28717,7 @@ If you step every basis for a                          type and NONE of them mat
                                 suppress: false,
                                 frame_start,
                                 frame_end,
-                                overrides: Some(Self::hitbox_overrides(edited, original)),
+                                overrides: Some(Self::scoped_attack_overrides(edited, original, pristine, current)),
                                 inject: None,
                                 func: None,
                             });
@@ -28840,6 +28840,45 @@ If you step every basis for a                          type and NONE of them mat
     /// fields are sent every time, editing Damage also destroys those sentinels. With a sparse
     /// diff, an explicitly edited value can replace a sentinel while every untouched slot keeps
     /// its exact Lua value and type.
+    fn attack_source_signature(hit: &crate::data::Hitbox) -> [f32; 5] {
+        [hit.damage, hit.angle as f32, hit.kb_scaling as f32, hit.fkb as f32, hit.kb_base as f32]
+    }
+
+    /// Only bypass frame matching when every original phase of this ID is distinguishable
+    /// and the edit has not added, removed or moved any of its ATTACK calls.
+    fn scoped_attack_overrides(
+        edited: &crate::data::Hitbox,
+        original: &crate::data::Hitbox,
+        pristine: &[crate::data::Hitbox],
+        current: &[crate::data::Hitbox],
+    ) -> crate::game_link::HbOverridesWire {
+        let mut overrides = Self::hitbox_overrides(edited, original);
+        if original.category != 0
+            || !matches!(original.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+        {
+            return overrides;
+        }
+        let originals: Vec<_> = pristine.iter()
+            .filter(|hit| hit.category == 0 && hit.id == original.id).collect();
+        let edits: Vec<_> = current.iter()
+            .filter(|hit| hit.category == 0 && hit.id == original.id).collect();
+        if originals.len() <= 1 || originals.len() != edits.len() {
+            return overrides;
+        }
+        let all_distinct = originals.iter().all(|hit| {
+            let signature = Self::attack_source_signature(hit);
+            matches!(hit.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+                && signature.iter().all(|value| value.is_finite())
+                && originals.iter().filter(|other| Self::attack_source_signature(other) == signature).count() == 1
+                && originals.iter().filter(|other| other.active_start == hit.active_start).count() == 1
+                && edits.iter().filter(|other| other.active_start == hit.active_start && other.func == hit.func).count() == 1
+        });
+        if all_distinct {
+            overrides.source_attack = Some(Self::attack_source_signature(original));
+        }
+        overrides
+    }
+
     fn hitbox_overrides(
         h: &crate::data::Hitbox,
         p: &crate::data::Hitbox,
@@ -28856,6 +28895,7 @@ If you step every basis for a                          type and NONE of them mat
         };
         let capsule_changed = h.capsule_end != p.capsule_end;
         crate::game_link::HbOverridesWire {
+            source_attack: None,
             wind_args: (h.wind != p.wind)
                 .then(|| Self::build_wind_args(h))
                 .flatten(),
@@ -46635,6 +46675,33 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
         let boxes =
             VisionaryApp::hitboxes_from_captures(&[attack_capture(0, 9.0, bone)], &bones, &attrs);
         assert_eq!(boxes[0].active_end, 9999);
+    }
+
+    #[test]
+    fn repeated_attack_ids_use_distinct_pristine_signatures_only() {
+        let mut wind = Hitbox::default();
+        wind.func = "ATTACK".into();
+        wind.active_start = 6;
+        wind.damage = 0.0;
+        let mut explosion = wind.clone();
+        explosion.active_start = 60;
+        explosion.damage = 24.0;
+        let mut late = explosion.clone();
+        late.active_start = 62;
+        late.damage = 13.0;
+        let pristine = vec![wind, explosion.clone(), late];
+        let mut current = pristine.clone();
+        current[1].damage = 5.0;
+        let rule = VisionaryApp::scoped_attack_overrides(&current[1], &explosion, &pristine, &current);
+        assert_eq!(rule.damage, Some(5.0));
+        assert_eq!(rule.source_attack, Some(VisionaryApp::attack_source_signature(&explosion)));
+        current[2].active_start += 1;
+        assert!(VisionaryApp::scoped_attack_overrides(&current[1], &explosion, &pristine, &current).source_attack.is_none());
+        let mut ambiguous = pristine.clone();
+        ambiguous[2].damage = 24.0;
+        let mut edited = ambiguous.clone();
+        edited[1].damage = 5.0;
+        assert!(VisionaryApp::scoped_attack_overrides(&edited[1], &ambiguous[1], &ambiguous, &edited).source_attack.is_none());
     }
 
     /// Every control in the attack property editor must have a live-wire representation, and
