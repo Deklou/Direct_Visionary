@@ -7054,6 +7054,49 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_drops_stale_scoped_geometry_before_handshake() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let link = scoped_acmd_link();
+        let geometry = HurtboxGeometryWire {
+            fighter_kind: 25,
+            costume_slots: vec![8, 9],
+            index: 2,
+            bone: 0x1234,
+            endpoint1: [0.0; 3],
+            endpoint2: [1.0, 0.0, 0.0],
+            radius: 3.0,
+            status: 0,
+            disabled: true,
+            apply_geometry: false,
+        };
+        assert!(link.send_hurtbox_geometry_rules(&[geometry]));
+        assert!(link.send_scoped_hitbox_rules(&[]));
+        let command = r#"<TCP_MESSAGE>{"command":"clear_acmd_captures"}</TCP_MESSAGE>"#.to_string();
+        {
+            let mut shared = link.shared.lock().unwrap();
+            assert_eq!(shared.outbox.len(), 2);
+            // New socket, before GiveClientId, as in link_thread.
+            shared.client_id = None;
+            shared.scoped_acmd_supported = false;
+            shared.scoped_cancels_supported = false;
+            shared.scoped_hurtbox_ranges_supported = false;
+            shared.scoped_aliases_supported = false;
+            shared.outbox.push(command.clone());
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        let reason = serve_connection(&link.shared, server);
+        assert!(reason.as_deref().is_some_and(|message| message.starts_with("send:")));
+        assert_eq!(link.shared.lock().unwrap().outbox, vec![command],
+            "EC09: obsolete scoped geometry must not be sent or requeued before the new handshake");
+        drop(client);
+    }
+
+    #[test]
     fn successful_flush_writes_pending_frames_in_order() {
         use std::net::{TcpListener, TcpStream};
 

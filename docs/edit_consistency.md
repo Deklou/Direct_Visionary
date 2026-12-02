@@ -107,3 +107,11 @@ Extraction sans changement fonctionnel voulu des types wire et du prédicat ATTA
 ## EC04 reproduit, EC07 contrôle OK (bee2197, run 46880931276)
 
 1296 réussis, deux échecs attendus, 6 ignorés ; 21 intégrations réussies. Les deux suppressions ne retrouvent pas l'appel natif décalé de +0,75 frame. Correctif ciblé : même signature source_attack que les overrides, uniquement pour une suppression d'ATTACK/ATTACK_IGNORE_THROW avec ID natif unique et arguments finis. Fenêtre inchangée sans plage de vitesse ; les ID répétés gardent le comportement existant. Les suppressions signées ne s'appliquent pas aux injections. Builder commun live/replay. Tests supplémentaires : macro/arguments différents, injection dans la fenêtre source, ID répété, replay. Pas de nouvel offset ni de champ wire. CI et compilation NRO/Ryujinx à vérifier. Les tests ne valident pas l'ordre des clear natifs et des injections en jeu.
+
+## EC04 validé côté hôte (6c03762, run 46883063585)
+
+1300 réussis, 0 échec, 6 ignorés ; 21 intégrations réussies. Les cinq scénarios de matching décalé, suppression, retiming, ID répété et parité live/replay passent. EC04 limité aux ID natifs uniques ; les phases répétées et l'ordre moteur restent à tester sur Ryujinx. Compilation NRO non réalisée.
+
+## EC09 : reproduction reconnexion
+
+Omission statique : serve_connection filtre les snapshots hitbox/spawn/control scoped avant le handshake, mais pas hurtbox_geometry_rules_scoped. Un snapshot réessayé depuis l'ancien socket peut donc être envoyé ou remis en file avant vérification de la capacité du nouveau plugin. Nouveau test avec les vrais serializers, un socket TCP local dont l'écriture est fermée, puis inspection de la file réessayée. La géométrie et les hitboxes obsolètes doivent disparaître, la commande indépendante doit rester. Hypothèse à confirmer par la CI ; pas de correction fonctionnelle dans ce lot.
