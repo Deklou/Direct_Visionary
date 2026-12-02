@@ -703,3 +703,56 @@ fn edit_consistency_adjacent_attack_deletion_does_not_suppress_next_boundary() {
     assert_eq!(native_attack_match(&rules, &late, boundary), None,
         "EC05: suppressing the previous phase must not suppress the next phase at its first frame");
 }
+
+#[test]
+fn edit_consistency_ganon_style_retime_emits_all_five_attacks() {
+    let mut app = editor();
+    app.state.selected_move.as_mut().unwrap().name = format!("0x{MOTION:x}");
+    app.state.selected_move.as_mut().unwrap().frame_count = 100;
+    app.state.total_frames = 100;
+    let mut pristine: Vec<Hitbox> = (0..4).map(|id| Hitbox {
+        id, damage: 0.0, active_start: 6, active_end: 52, ..Default::default()
+    }).collect();
+    for id in 0..4 {
+        pristine.push(Hitbox {
+            id, damage: 24.0, active_start: 60,
+            active_end: if id == 3 { 61 } else { 63 }, ..Default::default()
+        });
+    }
+    pristine.push(Hitbox { id: 3, damage: 13.0, active_start: 62, active_end: 63, ..Default::default() });
+    let mut edited = pristine.clone();
+    for hit in &mut edited[4..] {
+        hit.active_start += 5;
+        hit.active_end += 5;
+        hit.damage = 5.0;
+    }
+    app.state.hitboxes_pristine = pristine.clone();
+    app.state.hitboxes = edited.clone();
+    let rules = attack_rules_with_speed(&mut app);
+    let injections: Vec<_> = rules.iter().filter(|rule| rule.category == 0)
+        .filter_map(|rule| rule.inject.as_ref())
+        .map(|inj| (inj.args[0].as_i64().unwrap(), inj.frame, inj.args[3].as_f32().unwrap()))
+        .collect();
+    assert_eq!(injections, vec![(0, 64.0, 5.0), (1, 64.0, 5.0), (2, 64.0, 5.0),
+        (3, 64.0, 5.0), (3, 66.0, 5.0)]);
+    for hit in &pristine[4..] {
+        let frame = VisionaryApp::script_to_motion_frame(hit.active_start);
+        assert_eq!(native_attack_match(&rules, hit, frame + 0.6), Some((true, None)));
+    }
+    for hit in &pristine[..4] {
+        let frame = VisionaryApp::script_to_motion_frame(hit.active_start);
+        assert_eq!(native_attack_match(&rules, hit, frame + 0.6), None);
+    }
+    let clears: Vec<_> = rules.iter().filter(|rule| rule.category == crate::game_link::CAT_ATTACK_LIFETIME)
+        .filter_map(|rule| rule.inject.as_ref().map(|inj| (rule, inj)))
+        .filter(|(_, inj)| inj.command.as_deref() == Some("ATTACK_CLEAR_ID"))
+        .collect();
+    assert_eq!(clears.len(), 4);
+    assert!(clears.iter().all(|(rule, inj)| rule.frame_end.is_none() && inj.frame == 68.0));
+    let key = app.current_move_key().unwrap();
+    let live = serde_json::to_value(&app.hitbox_rules_store[&key]).unwrap();
+    app.commit_current_edits();
+    app.hitbox_rules_store.clear();
+    assert!(app.push_all_saved_hitbox_rules().is_empty());
+    assert_eq!(serde_json::to_value(&app.hitbox_rules_store[&key]).unwrap(), live);
+}

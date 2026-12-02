@@ -28957,8 +28957,8 @@ If you step every basis for a                          type and NONE of them mat
         [hit.damage, hit.angle as f32, hit.kb_scaling as f32, hit.fkb as f32, hit.kb_base as f32]
     }
 
-    /// Preserve the normal frame window; custom playback may identify a unique native
-    /// ATTACK by its original arguments instead. Repeated IDs retain the old frame match.
+    /// Preserve the normal frame window; custom playback may identify a distinct native
+    /// ATTACK phase by its original arguments, including a reused ID with a unique signature.
     fn collision_suppression_rule(
         motion: u64,
         original: &crate::data::Hitbox,
@@ -28968,7 +28968,8 @@ If you step every basis for a                          type and NONE of them mat
         let unique_native = original.category == 0
             && matches!(original.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
             && signature.iter().all(|value| value.is_finite())
-            && pristine.iter().filter(|hit| hit.category == 0 && hit.id == original.id).count() == 1;
+            && pristine.iter().filter(|hit| hit.category == 0 && hit.id == original.id
+                && hit.func == original.func && Self::attack_source_signature(hit) == signature).count() == 1;
         let (frame_start, frame_end) = Self::rule_frame_window(original.active_start);
         crate::game_link::HitboxRuleWire {
             motion,
