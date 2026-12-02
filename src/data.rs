@@ -2938,6 +2938,11 @@ impl AcmdScript {
         sites
     }
 
+    /// Rate calls by motion frame and value, independent of statement indices.
+    pub fn motion_rate_events(&self) -> Vec<(f32, f32)> {
+        self.motion_rate_sites().into_iter().map(|(_, frame, rate)| (frame, rate)).collect()
+    }
+
     /// The rate statement at a site from [`motion_rate_sites`](Self::motion_rate_sites).
     ///
     /// Returns `None` if the index is not a rate call, so a stale site from a script that has
@@ -7054,6 +7059,8 @@ pub struct AppState {
     /// Direct `MotionModule::set_rate` point events as loaded, for sparse live rules and source
     /// syncing.
     pub motion_module_set_rate_pristine: Vec<MotionModuleSetRateEvent>,
+    /// Original FT_MOTION_RATE calls, distinct from MotionModule::set_rate.
+    pub motion_rate_pristine: Vec<(f32, f32)>,
     /// Direct `MotionModule::set_helper_calculation` point events as loaded, for sparse live
     /// rules and source syncing.
     pub motion_module_set_helper_calculation_pristine: Vec<MotionModuleSetHelperCalculationEvent>,
@@ -7202,6 +7209,7 @@ impl Default for AppState {
             ft_catch_stop_pristine: Vec::new(),
             ft_start_adjust_motion_frame_pristine: Vec::new(),
             motion_module_set_rate_pristine: Vec::new(),
+            motion_rate_pristine: Vec::new(),
             motion_module_set_helper_calculation_pristine: Vec::new(),
             motion_module_set_rate_partial_pristine: Vec::new(),
             motion_module_set_frame_partial_pristine: Vec::new(),
@@ -7250,6 +7258,7 @@ impl AppState {
         self.ft_start_adjust_motion_frame_pristine =
             script.to_ft_start_adjust_motion_frame_events();
         self.motion_module_set_rate_pristine = script.to_motion_module_set_rate_events();
+        self.motion_rate_pristine = script.motion_rate_events();
         self.motion_module_set_helper_calculation_pristine =
             script.to_motion_module_set_helper_calculation_events();
         self.motion_module_set_rate_partial_pristine =

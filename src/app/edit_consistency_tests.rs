@@ -506,4 +506,25 @@ fn edit_consistency_native_rate_only_edit_is_saved() {
         .and_then(|bank| bank.edits.acmd.get("attack_11"))
         .expect("editing FT_MOTION_RATE alone must create a saved ACMD record");
     assert_eq!(record.script.motion_rate_sites()[0].2, 0.5);
+
+    let mut reopened = editor_with_native_rate();
+    reopened.state.edit_log.entries.entry("mario".into()).or_default()
+        .insert("attack_11".into(), record.clone());
+    assert!(reopened.apply_saved_hitbox_edits_to_current());
+    assert_eq!(reopened.state.script.motion_rate_events(), vec![(4.0, 0.5)]);
+    assert_eq!(reopened.state.motion_rate_pristine, vec![(4.0, 1.0)]);
+    reopened.push_motion_rate_rules();
+    let key = format!("{}#rate", reopened.current_move_key().unwrap());
+    assert_eq!(reopened.hitbox_rules_store[&key][0].overrides.as_ref().unwrap().motion_rate, Some(0.5));
+    reopened.restore_current_move_edits();
+    reopened.commit_current_edits();
+    assert_eq!(reopened.state.script.motion_rate_events(), vec![(4.0, 1.0)]);
+    assert!(!reopened.state.edit_log.entries.get("mario").is_some_and(|moves| moves.contains_key("attack_11")));
+}
+
+#[test]
+fn edit_consistency_unedited_native_rate_does_not_create_record() {
+    let mut app = editor_with_native_rate();
+    app.commit_current_edits();
+    assert!(!app.state.edit_log.entries.get("mario").is_some_and(|moves| moves.contains_key("attack_11")));
 }

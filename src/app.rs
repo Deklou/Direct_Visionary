@@ -8284,6 +8284,7 @@ impl VisionaryApp {
                 self.state.ft_catch_stop_pristine = Vec::new();
                 self.state.ft_start_adjust_motion_frame_pristine = Vec::new();
                 self.state.motion_module_set_rate_pristine = Vec::new();
+                self.state.motion_rate_pristine = Vec::new();
                 self.state.motion_module_set_rate_partial_pristine = Vec::new();
                 self.state.motion_module_set_frame_partial_pristine = Vec::new();
                 self.state.clr_speed_pristine = Vec::new();
@@ -10226,8 +10227,9 @@ impl VisionaryApp {
         let hurtbox_states_edited = self.state.script.to_hurtboxes()
             != self.state.hurtboxes_pristine
             || self.state.script.to_hurtbox_conditions() != self.state.hurtbox_conditions_pristine;
-        let script_points_edited = self.state.script.to_reverse_lr_events()
-            != self.state.reverse_lr_pristine
+        let script_points_edited = self.state.script.motion_rate_events()
+            != self.state.motion_rate_pristine
+            || self.state.script.to_reverse_lr_events() != self.state.reverse_lr_pristine
             || self.state.script.to_speed_ex_events() != self.state.speed_ex_pristine
             || self.state.script.to_speed_events() != self.state.speed_pristine
             || self.state.script.to_add_speed_no_limit_events()
@@ -19314,6 +19316,7 @@ If you step every basis for a                          type and NONE of them mat
         let source_ft_catch_stop = self.state.script.to_ft_catch_stop_events();
         let source_ft_start_adjust_motion_frame =
             self.state.script.to_ft_start_adjust_motion_frame_events();
+        let source_motion_rate = self.state.script.motion_rate_events();
         let source_motion_module_set_rate = self.state.script.to_motion_module_set_rate_events();
         let source_motion_module_set_helper_calculation = self
             .state
@@ -19358,6 +19361,7 @@ If you step every basis for a                          type and NONE of them mat
             self.state.ft_catch_stop_pristine = source_ft_catch_stop;
             self.state.ft_start_adjust_motion_frame_pristine = source_ft_start_adjust_motion_frame;
             self.state.motion_module_set_rate_pristine = source_motion_module_set_rate;
+            self.state.motion_rate_pristine = source_motion_rate;
             self.state.motion_module_set_helper_calculation_pristine =
                 source_motion_module_set_helper_calculation;
             self.state.motion_module_set_rate_partial_pristine =
