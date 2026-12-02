@@ -131,3 +131,11 @@ Observation statique : attack_ids_to_preserve filtre motion, catégorie, ID, fen
 ## EC10 reproduit (8b0cd2c, run 46888978031)
 
 1301 réussis, 1 échec attendu, 6 ignorés ; 21 intégrations réussies. Le sélecteur conserve l'ID d'une autre identité fighter. Correction ciblée : RuntimeTarget::matches sur le propriétaire de chaque règle de durée, sans toucher à la fenêtre temporelle ni au clear natif. Contrôles supplémentaires : identités invalides, autre mouvement, hors fenêtre. Validation CI et compilation NRO/Ryujinx à faire.
+
+## EC10 validé côté hôte (99e0f16, run 46891502406)
+
+1302 réussis, 0 échec, 6 ignorés ; 21 intégrations réussies. Isolation du sélecteur de durée validée. NRO et Ryujinx restent à vérifier.
+
+## EC05/EC08 : frontière de fenêtres adjacentes
+
+motion_to_script_frame arrondit les frames positives au plus proche, avec demi-entier vers le haut. rule_frame_window annonce une fenêtre semi-ouverte mais transmet motion ±0,5 ; HitboxRule::matches compare les deux bornes inclusivement. Deux phases adjacentes peuvent donc matcher exactement le même demi-entier ; la première règle gagne. Deux tests utilisent les builders et le vrai matching plugin : phases à signature native identique, overrides distincts, permutation des règles, puis suppression de la phase précédente. Contrôles de part et d'autre de la frontière. Le décalage est synthétique. Pas de modification fonctionnelle avant reproduction CI. Si confirmé, corriger la borne de la fenêtre discrète émise par l'éditeur (et ses assertions de contrat), sans changer globalement les comparaisons du plugin ni les intervalles de durée/vitesse ; EC06 et les autres conflits moteur nécessitent encore une mesure en jeu.

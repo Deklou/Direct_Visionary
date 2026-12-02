@@ -663,3 +663,42 @@ fn edit_consistency_extended_attack_lifetime_is_fighter_and_costume_scoped() {
         assert!(crate::game_link::test_preserved_attack_ids(&scoped, MOTION, outside, 0, 8).is_empty());
     }
 }
+
+
+#[test]
+fn edit_consistency_adjacent_attack_windows_do_not_depend_on_rule_order() {
+    let mut app = editor();
+    // Identical native signatures deliberately force the frame-window fallback.
+    let early = Hitbox { active_start: 6, active_end: 6, ..Default::default() };
+    let late = Hitbox { active_start: 7, active_end: 8, ..early.clone() };
+    app.state.hitboxes_pristine = vec![early.clone(), late.clone()];
+    app.state.hitboxes = app.state.hitboxes_pristine.clone();
+    app.state.hitboxes[0].damage = 20.0;
+    app.state.hitboxes[1].damage = 30.0;
+    let rules = attack_rules_with_speed(&mut app);
+    let boundary = VisionaryApp::script_to_motion_frame(early.active_start) + 0.5;
+    assert_eq!(VisionaryApp::motion_to_script_frame(boundary), late.active_start);
+    let mut reversed = rules.clone();
+    reversed.reverse();
+    for ordered in [&rules, &reversed] {
+        assert_eq!(native_attack_match(ordered, &early, boundary - 0.01), Some((false, Some(20.0))));
+        assert_eq!(native_attack_match(ordered, &late, boundary + 0.01), Some((false, Some(30.0))));
+        assert_eq!(native_attack_match(ordered, &late, boundary), Some((false, Some(30.0))),
+            "EC05/EC08: the shared boundary belongs to the later phase, regardless of rule order");
+    }
+}
+
+#[test]
+fn edit_consistency_adjacent_attack_deletion_does_not_suppress_next_boundary() {
+    let mut app = editor();
+    let early = Hitbox { active_start: 6, active_end: 6, ..Default::default() };
+    let late = Hitbox { active_start: 7, active_end: 8, ..early.clone() };
+    app.state.hitboxes_pristine = vec![early.clone(), late.clone()];
+    app.state.hitboxes = vec![late.clone()];
+    let rules = attack_rules_with_speed(&mut app);
+    let boundary = VisionaryApp::script_to_motion_frame(early.active_start) + 0.5;
+    assert_eq!(VisionaryApp::motion_to_script_frame(boundary), late.active_start);
+    assert_eq!(native_attack_match(&rules, &early, boundary - 0.01), Some((true, None)));
+    assert_eq!(native_attack_match(&rules, &late, boundary), None,
+        "EC05: suppressing the previous phase must not suppress the next phase at its first frame");
+}
