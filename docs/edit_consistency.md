@@ -1,0 +1,58 @@
+# Cohérence des éditions et non-régression
+
+Base auditée : dev 949b2bafcfc80dd0296e46cb59ba8768d01b8fe9 (02/12/2026).
+Références : Smash_Modding_Docs, techniques/hitboxes.md, hurtboxes.md, ciblage_personnages.md, communication_tcp.md, cancels.md, fighter_traits.md. Smash 13.0.5 / Ryujinx 1.1.1403. Audit initial ciblé, non exhaustif ; aucun test exécuté pour ce chantier.
+
+## Cartographie
+
+| Famille | Stockage / construction | Application / contrôle |
+|---|---|---|
+| Collisions, durée, retiming, grab, wind, search, throw | app.rs, app/hitbox_lifetime.rs, banques ACMD | HitboxRuleWire, hitbox_viewer/mod.rs |
+| Vitesse ACMD, mouvement/kinétique, WorkModule, expression | scripts et push_*_rules (app.rs) | hitbox_viewer/mod.rs, rate_hooks.rs, acmd_hooks.rs |
+| Vitesse par plages | animation_speed_edits, app/recovery_rate.rs | injections CAT_MOTION_MODULE_SET_RATE |
+| Sons | sound_script_edits, sound_rules_for | sound_hooks.rs |
+| Effets / contrôles | effect_call_edits/full, effect_rules_store, effect_control_rules_store | spawn_rules.rs, control_rules.rs |
+| Hurtbox état / plages | script, push_hurtbox_rules | CAT_HURT et endpoints natifs |
+| Géométrie hurtbox | hurtbox_geometry_rules | famille TCP dédiée, hurtbox_geometry.rs |
+| Hitlag attaquant, self damage, shieldstun, pushback | collections spécialisées, app/*.rs | union HitboxRuleWire ; hooks dédiés |
+| Cancels | cancel_rules_store / app/cancels.rs | famille TCP dédiée, jab_cancel.rs |
+| Traits | roster.params / live_trait_rules | fighter_traits.rs (fighter kind, pas costume) |
+| Roster, ressources, EFF, export | mod_project.rs, roster, asset bundles, mod_export.rs | frontières de persistance/export ; EFF live reporté |
+
+app/acmd_banks.rs maintient les propriétaires vérifiés et les banques inactives. build_project et load_project_from assurent la persistance JSON ; rebuild_all_saved_live_rules reconstruit les règles. send_live_hitbox_rules agrège les banques et les cinq familles spécialisées. game_link.rs transmet des snapshots de remplacement ; le plugin remplace sa liste (set_rules). Les lots évitent les états intermédiaires côté éditeur, sans garantir une transaction atomique côté moteur.
+
+## Registre initial
+
+| ID | Priorité | Observation | Preuve / scénario |
+|---|---|---|---|
+| EC01 | P0 | capture_edit_snapshot / restore_edit_snapshot (app.rs:18256-18409) omettent les cinq collections spécialisées. finish_history_frame compare les snapshots. | Omission confirmée statiquement ; tester chaque édition seule puis Undo/Redo. |
+| EC02 | P0 | restore_current_move_edits (app.rs:18904 et suivantes) supprime les cinq collections ; snapshot ne les restaure pas. | Incohérence statique ; tester reset puis Undo et vérifier union TCP. |
+| EC03 | P0 | attacker_hitlag_wire_rules (app/attacker_hitlag.rs) valide la phase éditée seulement pour la sélection courante. | Risque : retimer/supprimer, naviguer puis republier/recharger. Vérifier absence de règle périmée. |
+| EC04 | P1 | Suppression/retiming : push_hitbox_rules (app.rs:24711) génère suppression par fenêtre sans signature ; attack_rule_matches conserve la fenêtre. | Risque de miss avec vitesse modifiée ; vérifier absence de spawn natif et absence de doublon injecté. |
+| EC05 | P1 | Sons, effets, hurtboxes et autres ACMD utilisent des fenêtres ; SpawnRule/ControlRule::matches et HitboxRule::matches. | Risque de miss ou attribution erronée ; tester limites de fenêtre, événements voisins, args identiques. |
+| EC06 | P1 | speed_range_rules injecte vitesse puis 1.0 ; FT_MOTION_RATE et MotionModule::set_rate natifs ont leurs propres chemins. | Priorité non spécifiée en cas de conflit ; tester plage traversant setter natif, sortie, plages adjacentes, saut de plusieurs frames. Retour à 1 documenté, ne pas changer sans décision. |
+| EC07 | P1 | attack_rule_matches peut ignorer la fenêtre pour une signature originale discriminante ; phases identiques restent à distinguer. | Vérifier multihits, ordre des règles, ID répété, absence de faux match. |
+| EC08 | P1 | action_for_target et attack_action utilisent find ; plusieurs règles concurrentes peuvent être sensibles à l'ordre. | Vérifier collisions de clés et priorité explicite ; ne pas supposer que toutes les règles doivent fusionner. |
+| EC09 | P1 | Snapshots TCP complets, batching et requeue. | Tester suppression, projet A vers B, déconnexion/reconnexion et préservation de l'union. |
+| EC10 | P2 | Isolation banques et scopes déjà protégée ; historique vidé lors de certains changements de banque. | Vérifier même motion entre fighters/costumes, slots disjoints et chevauchements refusés ; distinguer limites intentionnelles. |
+
+P0/P1/P2 = ordre de travail, pas preuve de bug. EC01/02 constatés dans le code, aucun bug nouvellement reproduit automatiquement ou validé en jeu à ce stade.
+
+## Stratégie
+
+1. Baseline hôte : cargo +stable test --locked --bin visionary ; puis suite complète cargo +stable test --locked. Consigner résultats, échecs préexistants, toolchain et commit. Ne pas lancer le binaire normal (déploiement automatique).
+2. Réutiliser les tests internes Rust : mod_project.rs (round-trip, migrations), app.rs/app/*.rs (édition, builders), app/acmd_banks.rs (union), game_link.rs (outbox, batching, handshake). Ajouter tests de séquences avec fixtures synthétiques sans assets du jeu, fichiers temporaires et GameLink de test sans connexion réelle. Tester la construction réelle, pas une réimplémentation des règles.
+3. Couverture plugin : crate NRO séparée, cdylib et dépendances Skyline ; les tests hôte ne l'exécutent pas. Les tests existants de game_link.rs inspectent parfois le source plugin. Extraire seulement les fonctions pures nécessaires dans des modules réutilisés par le NRO et un harnais hôte si compilables sans ABI moteur ; désérialiser le vrai JSON émis avec les vrais types de réception et exécuter les vrais prédicats. Ne pas ajouter de hooks, ni instrumentation permanente. Conserver les tests de source pour les contrats impossibles à compiler côté hôte, les qualifier comme tels.
+4. Matrice : pour chaque couple compatible A/B, comparer A puis B / B puis A, contrôler après chaque opération, suppression A, reset, undo/redo et round-trip JSON. Comparer les règles normalisées par propriétaire/motion/catégorie/identité, conserver l'ordre quand il est significatif. Références attendues explicites pour chaque cas, pas seulement égalité de deux résultats potentiellement faux. Distinguer opérations commutatives, conflits intentionnels et refus. Ajouter triples ciblés (vitesse + retiming + hitlag ; vitesse + suppression + multihit ; changement de banque + reload + reconnexion). Couvrir min/max, limites de frames, coûtumes, ID répétés, captures manquantes et rejet de scopes invalides. Graines fixes si génération pseudo-aléatoire, reproduction minimale.
+5. Pour chaque anomalie : test échouant avant correction, correctif minimal, test passant après, suite précédente intacte. Tester aussi reset projet / changement de projet et absence de règles obsolètes. Les refus intentionnels ne doivent pas être transformés en succès silencieux.
+6. GitHub Actions : aucun workflow dans l'arbre de référence. Commencer par runner Windows, cargo stable verrouillé, cache éventuel et tests hôte sur PR vers dev ; vérifier prérequis, dépendances git, temps et échecs baseline avant d'activer. Harnais plugin hôte ensuite, sans nécessiter Skyline/Ryujinx ni ressources propriétaires. Aucun déploiement CI. Ne pas rendre un check obligatoire avant stabilisation.
+
+## Scénarios Ryujinx ciblés (après tests hôte)
+
+- Rejouer la régression PR #22 sur Ganondorf, puis phases identiques, suppression/retiming et vitesse lente/rapide ; vérifier collisions et dégâts réels.
+- Déplacer une plage de vitesse autour d'un événement son, effet, hurtbox, puis traverser un setter natif ; mesurer frames et résultat effectif, pas seulement le rendu.
+- Combiner hitlag indépendant et natif, retiming, hitbox supprimée, shield ; distinguer durée de l'arrêt attaquant/victime et recul.
+- Deux fighters avec même motion, costumes disjoints ; changement de sélection, sauvegarde/rechargement, reconnexion, clear/reset et A/B/A.
+- Combiner cancels, traits et hurtboxes avec vitesse ; tester KO/reset entraînement et restauration native quand pertinent.
+
+Collecter uniquement commit/build, JSON de test, scénario, diag.txt et log Ryujinx. Diagnostics ciblés activables à la demande uniquement si nécessaires ; aucune installation modifiée. Les tests hôte ne prouvent ni l'ordre réel des callbacks ni une collision. Aucun hook à modifier sur la seule base de ce document. Export autonome et Switch physique restent des périmètres séparés.
