@@ -795,6 +795,9 @@ pub fn attack_mod_category(kind: crate::data::AttackModKind) -> u8 {
 /// Sparse ATTACK-arg overrides (plugin `HbOverrides`).
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct HbOverridesWire {
+    /// Original damage and knockback arguments identifying one repeated ATTACK ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_attack: Option<[f32; 5]>,
     /// Complete AREA_WIND argument vector when a wind payload changes. Wind calls do not share
     /// ATTACK's slot layout, so the plugin swaps this exact typed vector into the original hook.
     #[serde(skip_serializing_if = "Option::is_none")]
