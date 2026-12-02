@@ -1380,6 +1380,7 @@ pub unsafe fn capture_tick(lua_state: u64) {
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct HbOverrides {
+    pub source_attack: Option<[f32; 5]>,
     /// Complete typed AREA_WIND payload. Wind areas do not use ATTACK's slot layout.
     pub wind_args: Option<Vec<LuaArg>>,
     pub part: Option<i64>,
@@ -1741,6 +1742,47 @@ unsafe fn action_for(
     action_for_target(rule_target(boma)?, category, motion, id, frame)
 }
 
+fn attack_rule_matches(
+    rule: &HitboxRule, target: RuntimeTarget, motion: u64, id: u64, frame: f32,
+    args: &[LuaArg], injected: bool,
+) -> bool {
+    if rule.inject.is_some() {
+        return false;
+    }
+    if !injected {
+        if let Some(signature) = rule.overrides.as_ref().and_then(|o| o.source_attack) {
+            return target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
+                && rule.category == CAT_ATTACK && rule.motion == motion
+                && rule.hitbox_id == Some(id)
+                && signature.iter().enumerate().all(|(index, expected)|
+                    args.get(index + 3).and_then(numeric_arg_f32) == Some(*expected));
+        }
+    }
+    rule.matches(target, CAT_ATTACK, motion, id, frame)
+}
+
+#[cfg(test)]
+mod attack_speed_tests {
+    use super::*;
+
+    #[test]
+    fn distinct_original_phase_matches_even_after_speed_shift() {
+        let rule: HitboxRule = serde_json::from_str(
+            r#"{"fighter_kind":24,"costume_slots":[0],"motion":123,"hitbox_id":3,"frame_start":58.5,"frame_end":59.5,"overrides":{"source_attack":[24,45,80,0,30],"damage":5}}"#
+        ).unwrap();
+        let target = RuntimeTarget { fighter_kind: 24, costume: 0 };
+        let args = [LuaArg::Int(3), LuaArg::Int(0), LuaArg::Hash(0), LuaArg::Num(24.0),
+            LuaArg::Int(45), LuaArg::Int(80), LuaArg::Int(0), LuaArg::Int(30)];
+        assert!(attack_rule_matches(&rule, target, 123, 3, 59.6, &args, false));
+        assert!(!attack_rule_matches(&rule, target, 123, 3, 59.6, &args, true));
+        let mut late = args.clone();
+        late[3] = LuaArg::Num(13.0);
+        assert!(!attack_rule_matches(&rule, target, 123, 3, 59.0, &late, false));
+        assert!(!attack_rule_matches(&rule, target, 123, 2, 59.6, &args, false));
+        assert!(!attack_rule_matches(&rule, RuntimeTarget { fighter_kind: 24, costume: 1 }, 123, 3, 59.6, &args, false));
+    }
+}
+
 // Temporary diagnostic for the Ganondorf up tilt speed regression.
 static ATTACK_SPEED_TRACE_COUNT: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
@@ -1754,24 +1796,26 @@ unsafe fn attack_action_with_speed_trace(
     func: &str,
 ) -> Option<(bool, Option<HbOverrides>)> {
     let target = rule_target(boma)?;
-    if motion != 0xacbfc42e6 || target.fighter_kind != 24 || is_injecting()
-        || ATTACK_SPEED_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 512
-    {
-        return action_for_target(target, CAT_ATTACK, motion, id, frame);
-    }
+    let injected = is_injecting();
+    let trace = motion == 0xacbfc42e6 && target.fighter_kind == 24 && !injected
+        && ATTACK_SPEED_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 512;
     // Read the candidates and choose the action from the same rule snapshot.
     let (action, candidates) = {
         let rules = RULES.lock();
         let action = rules.iter()
-            .find(|r| r.inject.is_none() && r.matches(target, CAT_ATTACK, motion, id, frame))
+            .find(|r| attack_rule_matches(r, target, motion, id, frame, args, injected))
             .map(|r| (r.suppress, r.overrides.clone()));
+        if !trace {
+            return action;
+        }
         let candidates: Vec<_> = rules.iter()
             .filter(|r| r.inject.is_none()
                 && target.matches(r.fighter_kind, r.costume_slots.as_deref())
                 && r.category == CAT_ATTACK && r.motion == motion
                 && r.hitbox_id.map(|h| h == id).unwrap_or(true))
             .map(|r| (r.frame_start, r.frame_end, r.suppress,
-                r.overrides.as_ref().and_then(|o| o.damage)))
+                r.overrides.as_ref().and_then(|o| o.damage),
+                r.overrides.as_ref().and_then(|o| o.source_attack)))
             .collect();
         (action, candidates)
     };
@@ -1784,7 +1828,7 @@ unsafe fn attack_action_with_speed_trace(
             .and_then(|o| o.damage).or(original_damage)
     };
     crate::slight::diag::note(format!(
-        "ATTACK_SPEED func={func} fighter={} costume={} motion={motion:#x} id={id} frame={frame:.4} original={original_damage:?} matched={} suppress={suppress} sent={sent_damage:?} candidates(start,end,suppress,damage)={candidates:?}",
+        "ATTACK_SPEED func={func} fighter={} costume={} motion={motion:#x} id={id} frame={frame:.4} original={original_damage:?} matched={} suppress={suppress} sent={sent_damage:?} candidates(start,end,suppress,damage,source)={candidates:?}",
         target.fighter_kind, target.costume, action.is_some()
     ));
     action
