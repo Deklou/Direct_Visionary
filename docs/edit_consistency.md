@@ -127,3 +127,7 @@ Omission statique : serve_connection filtre les snapshots hitbox/spawn/control s
 ## EC10 : isolation de la durée ATTACK
 
 Observation statique : attack_ids_to_preserve filtre motion, catégorie, ID, fenêtre mais pas le propriétaire ; hook_attack_clear_all peut donc préserver une hitbox d'un autre fighter/costume sur le même mouvement. Extraction du sélecteur pur dans rule_match.rs avec passage du RuntimeTarget existant, sans encore l'utiliser dans le prédicat. Le test hôte utilise attack_lifetime_rules et les vrais types scoped du plugin, et contrôle les deux costumes autorisés puis un fighter et un costume étrangers. Aucun nouvel offset, pas de correction du prédicat à ce stade. Validation CI attendue ; le test ne simule pas le clear_all natif.
+
+## EC10 reproduit (8b0cd2c, run 46888978031)
+
+1301 réussis, 1 échec attendu, 6 ignorés ; 21 intégrations réussies. Le sélecteur conserve l'ID d'une autre identité fighter. Correction ciblée : RuntimeTarget::matches sur le propriétaire de chaque règle de durée, sans toucher à la fenêtre temporelle ni au clear natif. Contrôles supplémentaires : identités invalides, autre mouvement, hors fenêtre. Validation CI et compilation NRO/Ryujinx à faire.

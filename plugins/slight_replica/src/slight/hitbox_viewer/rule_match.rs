@@ -289,11 +289,12 @@ pub(super) fn select_attack_rule<'a>(
 }
 
 /// Select native ATTACK IDs to preserve across clear_all.
-pub(super) fn attack_ids_to_preserve(rules: &[HitboxRule], _target: RuntimeTarget, motion: u64, frame: f32) -> Vec<i32> {
+pub(super) fn attack_ids_to_preserve(rules: &[HitboxRule], target: RuntimeTarget, motion: u64, frame: f32) -> Vec<i32> {
     rules
         .iter()
         .filter(|r| {
-            r.category == CAT_ATTACK_LIFETIME
+            target.matches(r.fighter_kind, r.costume_slots.as_deref())
+                && r.category == CAT_ATTACK_LIFETIME
                 && r.motion == motion
                 && r.inject.is_none()
                 && r.frame_start.is_some_and(|start| frame >= start)

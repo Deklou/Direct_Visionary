@@ -655,4 +655,11 @@ fn edit_consistency_extended_attack_lifetime_is_fighter_and_costume_scoped() {
     assert_eq!(preserve(0, 9), vec![2]);
     assert!(preserve(1, 8).is_empty(), "EC10: another fighter must clear its hitboxes normally");
     assert!(preserve(0, 0).is_empty(), "EC10: another costume must clear its hitboxes normally");
+    assert!(preserve(-1, 8).is_empty());
+    assert!(preserve(0, -1).is_empty());
+    assert!(preserve(0, 256).is_empty());
+    assert!(crate::game_link::test_preserved_attack_ids(&scoped, OTHER_MOTION, frame, 0, 8).is_empty());
+    for outside in [VisionaryApp::script_to_motion_frame(5), VisionaryApp::script_to_motion_frame(14)] {
+        assert!(crate::game_link::test_preserved_attack_ids(&scoped, MOTION, outside, 0, 8).is_empty());
+    }
 }
