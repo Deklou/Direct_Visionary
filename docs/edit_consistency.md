@@ -56,3 +56,9 @@ P0/P1/P2 = ordre de travail, pas preuve de bug. EC01/02 constatés dans le code,
 - Combiner cancels, traits et hurtboxes avec vitesse ; tester KO/reset entraînement et restauration native quand pertinent.
 
 Collecter uniquement commit/build, JSON de test, scénario, diag.txt et log Ryujinx. Diagnostics ciblés activables à la demande uniquement si nécessaires ; aucune installation modifiée. Les tests hôte ne prouvent ni l'ordre réel des callbacks ni une collision. Aucun hook à modifier sur la seule base de ce document. Export autonome et Switch physique restent des périmètres séparés.
+
+## Première baseline CI (13beeb3, run 46844393652)
+
+Windows stable, compilation réussie ; 1268 réussis, 9 échoués, 4 ignorés, 3,38 s de tests. Cinq échecs de contrats textuels compatibles avec les fins de ligne CRLF (sons, rate partial, couleurs, archive, kill), deux assertions obsolètes (appel speed_range_rules et budget de capture debug), deux corpus locaux vides. Aucun bug gameplay démontré. Normaliser uniquement la lecture du source dans les tests, actualiser les deux assertions sans modifier le plugin, rendre les tests dépendants du corpus explicitement opt-in et conserver leurs seuils. Relancer la CI avant d'entreprendre EC01.
+
+Tests de corpus à lancer avec un cache alimenté : `cargo +stable test --locked --bin visionary every_cached_script_survives_its_own_export -- --ignored` et `cargo +stable test --locked --bin visionary every_corpus_move_name_lands_in_a_group -- --ignored`. Ils doivent échouer si le corpus est absent ou insuffisant.
