@@ -682,6 +682,7 @@ fn edit_consistency_adjacent_attack_windows_do_not_depend_on_rule_order() {
     reversed.reverse();
     for ordered in [&rules, &reversed] {
         assert_eq!(native_attack_match(ordered, &early, boundary - 0.01), Some((false, Some(20.0))));
+        assert_eq!(native_attack_match(ordered, &early, boundary.next_down()), Some((false, Some(20.0))));
         assert_eq!(native_attack_match(ordered, &late, boundary + 0.01), Some((false, Some(30.0))));
         assert_eq!(native_attack_match(ordered, &late, boundary), Some((false, Some(30.0))),
             "EC05/EC08: the shared boundary belongs to the later phase, regardless of rule order");

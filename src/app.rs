@@ -22013,7 +22013,9 @@ If you step every basis for a                          type and NONE of them mat
     /// and the neighbouring frames' spawns do not.
     fn rule_frame_window(script_frame: u32) -> (Option<f32>, Option<f32>) {
         let motion = Self::script_to_motion_frame(script_frame);
-        (Some(motion - 0.5), Some(motion + 0.5))
+        // The wire matcher uses inclusive bounds. The greatest representable f32
+        // below the upper boundary preserves the half-open rounding bucket.
+        (Some(motion - 0.5), Some((motion + 0.5).next_down()))
     }
 
     /// Sparse live rules for the structural `REVERSE_LR` point family.
@@ -42388,7 +42390,7 @@ mod live_effect_capture_tests {
         // `MotionModule::frame` against.
         let (start, end) = VisionaryApp::sound_rule_window(&events, events[0].site);
         assert_eq!(start, Some(4.5));
-        assert_eq!(end, Some(5.5));
+        assert_eq!(end, Some(5.5_f32.next_down()));
     }
 
     /// Kirby's up tilt: the exact rule a rename of its one sound goes out with.
@@ -42429,7 +42431,7 @@ mod live_effect_capture_tests {
         // neighbour does. **This is the assertion to check against `SND miss` output**: if the
         // game reports a frame outside 2.5..3.5 at this call, the conversion is the bug.
         assert_eq!(rule.frame_start, Some(2.5));
-        assert_eq!(rule.frame_end, Some(3.5));
+        assert_eq!(rule.frame_end, Some(3.5_f32.next_down()));
         assert_eq!(
             rule.overrides.as_ref().unwrap().sound_hashes,
             Some(vec![effect_name_hash("se_common_electric_l")])
@@ -44718,7 +44720,7 @@ mod live_effect_capture_tests {
         // replacement keeps the exact requested script-to-motion conversion, including motion
         // frames zero and one. This is the desktop half of the low-frame Main/Post regression.
         let pristine_window = VisionaryApp::rule_frame_window(calls[0].active_start);
-        assert_eq!(pristine_window, (Some(4.5), Some(5.5)));
+        assert_eq!(pristine_window, (Some(4.5), Some(5.5_f32.next_down())));
         for (script_frame, motion_frame) in [(3, 2.0), (2, 1.0), (1, 0.0)] {
             let mut edited = calls[0].clone();
             edited.active_start = script_frame;
@@ -46356,7 +46358,7 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
         assert_eq!(rule.stop_func.as_deref(), Some("EFFECT_OFF_KIND"));
         assert!(rule.suppress);
         assert_eq!(rule.eff_hash, hash40::hash40("moon_explosion").0);
-        assert_eq!((rule.frame_start, rule.frame_end), (Some(10.5), Some(11.5)));
+        assert_eq!((rule.frame_start, rule.frame_end), (Some(10.5), Some(11.5_f32.next_down())));
     }
 
     #[test]
@@ -46529,6 +46531,18 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
     }
 
     #[test]
+    fn adjacent_discrete_frame_windows_partition_representable_motion_frames() {
+        for script in [1u32, 2, 6, 60, 120, 9999] {
+            let (_, upper) = VisionaryApp::rule_frame_window(script);
+            let (next_lower, _) = VisionaryApp::rule_frame_window(script + 1);
+            let (upper, next_lower) = (upper.unwrap(), next_lower.unwrap());
+            assert_eq!(upper.next_up(), next_lower);
+            assert_eq!(VisionaryApp::motion_to_script_frame(upper), script);
+            assert_eq!(VisionaryApp::motion_to_script_frame(next_lower), script + 1);
+        }
+    }
+
+    #[test]
     fn reverse_lr_live_rules_separate_suppression_from_zero_arg_injection() {
         let pristine = vec![
             crate::data::ReverseLrEvent { frame: 3, site: 0 },
@@ -46554,7 +46568,7 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
         assert_eq!(suppress.hitbox_id, Some(0));
         assert_eq!(
             (suppress.frame_start, suppress.frame_end),
-            (Some(1.5), Some(2.5))
+            (Some(1.5), Some(2.5_f32.next_down()))
         );
 
         let injections: Vec<_> = rules.iter().filter(|rule| !rule.suppress).collect();
