@@ -578,6 +578,15 @@ fn edit_consistency_deleted_attack_matches_shifted_frame() {
     assert_eq!(native_attack_match(&rules, &original, frame), Some((true, None)));
     assert_eq!(native_attack_match(&rules, &original, frame + 0.75), Some((true, None)),
         "EC04: a shifted native attack must still be suppressed");
+    let mut different = original.clone();
+    different.damage += 1.0;
+    assert_eq!(native_attack_match(&rules, &different, frame + 0.75), None);
+    let mut wrong_macro = original.clone();
+    wrong_macro.func = "ATTACK_IGNORE_THROW".into();
+    assert_eq!(native_attack_match(&rules, &wrong_macro, frame + 0.75), None);
+    let no_speed: Vec<_> = rules.iter().filter(|r| r.category == 0).cloned().collect();
+    assert_eq!(native_attack_match(&no_speed, &original, frame), Some((true, None)));
+    assert_eq!(native_attack_match(&no_speed, &original, frame + 0.75), None);
 }
 
 #[test]
@@ -594,7 +603,41 @@ fn edit_consistency_retimed_attack_matches_shifted_original_frame() {
         r.inject.as_ref().is_some_and(|i| i.frame == injected_frame)).unwrap();
     let args = &injection.inject.as_ref().unwrap().args;
     assert_eq!(crate::game_link::test_attack_rule(&rules, MOTION, 0, injected_frame, args, "ATTACK", true, 0, 0), None);
+    assert_eq!(crate::game_link::test_attack_rule(&rules, MOTION, 0, frame, args, "ATTACK", true, 0, 0), None);
     assert_eq!(native_attack_match(&rules, &original, frame), Some((true, None)));
     assert_eq!(native_attack_match(&rules, &original, frame + 0.75), Some((true, None)),
         "EC04: retiming must suppress the shifted original as well as inject its replacement");
+}
+
+
+#[test]
+fn edit_consistency_repeated_attack_deletion_keeps_frame_scope() {
+    let mut app = editor();
+    let early = Hitbox { active_start: 6, active_end: 7, ..Default::default() };
+    let late = Hitbox { active_start: 8, active_end: 9, ..early.clone() };
+    app.state.hitboxes_pristine = vec![early.clone(), late.clone()];
+    app.state.hitboxes = vec![late.clone()];
+    let rules = attack_rules_with_speed(&mut app);
+    let frame = VisionaryApp::script_to_motion_frame(early.active_start);
+    assert_eq!(native_attack_match(&rules, &early, frame), Some((true, None)));
+    assert_eq!(native_attack_match(&rules, &late, VisionaryApp::script_to_motion_frame(late.active_start)), None);
+    assert_eq!(native_attack_match(&rules, &early, frame + 0.75), None);
+}
+
+#[test]
+fn edit_consistency_shifted_suppression_live_and_saved_rules_agree() {
+    let mut app = editor();
+    app.state.selected_move.as_mut().unwrap().name = format!("0x{MOTION:x}");
+    let original = Hitbox { active_start: 6, active_end: 7, ..Default::default() };
+    app.state.hitboxes_pristine = vec![original.clone()];
+    app.state.hitboxes.clear();
+    let rules = attack_rules_with_speed(&mut app);
+    let key = app.current_move_key().unwrap();
+    let live = serde_json::to_value(&app.hitbox_rules_store[&key]).unwrap();
+    app.commit_current_edits();
+    app.hitbox_rules_store.clear();
+    assert!(app.push_all_saved_hitbox_rules().is_empty());
+    assert_eq!(serde_json::to_value(&app.hitbox_rules_store[&key]).unwrap(), live);
+    let frame = VisionaryApp::script_to_motion_frame(original.active_start) + 0.75;
+    assert_eq!(native_attack_match(&rules, &original, frame), Some((true, None)));
 }

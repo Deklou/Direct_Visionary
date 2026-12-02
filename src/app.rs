@@ -24824,18 +24824,7 @@ If you step every basis for a                          type and NONE of them mat
             if p.category == 0 && retimed.skipped_ids.contains(&p.id) {
                 continue;
             }
-            let (fs, fe) = win(p.active_start);
-            rules.push(crate::game_link::HitboxRuleWire {
-                motion,
-                category: crate::game_link::wire_category(p.category),
-                hitbox_id: Some(p.id as u64),
-                suppress: true,
-                frame_start: fs,
-                frame_end: fe,
-                overrides: None,
-                inject: None,
-                func: None,
-            });
+            rules.push(Self::collision_suppression_rule(motion, p, &pristine));
         }
 
         // Phase 3 — unmatched current → inject at its frame (added or retimed here).
@@ -28881,18 +28870,7 @@ If you step every basis for a                          type and NONE of them mat
                 if original.category == 0 && retimed.skipped_ids.contains(&original.id) {
                     continue;
                 }
-                let (frame_start, frame_end) = Self::rule_frame_window(original.active_start);
-                rules.push(crate::game_link::HitboxRuleWire {
-                    motion,
-                    category: crate::game_link::wire_category(original.category),
-                    hitbox_id: Some(original.id as u64),
-                    suppress: true,
-                    frame_start,
-                    frame_end,
-                    overrides: None,
-                    inject: None,
-                    func: None,
-                });
+                rules.push(Self::collision_suppression_rule(motion, original, pristine));
             }
             for (index, edited) in current.iter().enumerate() {
                 if current_used[index] {
@@ -28975,6 +28953,35 @@ If you step every basis for a                          type and NONE of them mat
     /// its exact Lua value and type.
     fn attack_source_signature(hit: &crate::data::Hitbox) -> [f32; 5] {
         [hit.damage, hit.angle as f32, hit.kb_scaling as f32, hit.fkb as f32, hit.kb_base as f32]
+    }
+
+    /// Preserve the normal frame window; custom playback may identify a unique native
+    /// ATTACK by its original arguments instead. Repeated IDs retain the old frame match.
+    fn collision_suppression_rule(
+        motion: u64,
+        original: &crate::data::Hitbox,
+        pristine: &[crate::data::Hitbox],
+    ) -> crate::game_link::HitboxRuleWire {
+        let signature = Self::attack_source_signature(original);
+        let unique_native = original.category == 0
+            && matches!(original.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+            && signature.iter().all(|value| value.is_finite())
+            && pristine.iter().filter(|hit| hit.category == 0 && hit.id == original.id).count() == 1;
+        let (frame_start, frame_end) = Self::rule_frame_window(original.active_start);
+        crate::game_link::HitboxRuleWire {
+            motion,
+            category: crate::game_link::wire_category(original.category),
+            hitbox_id: Some(original.id as u64),
+            suppress: true,
+            frame_start,
+            frame_end,
+            overrides: unique_native.then_some(crate::game_link::HbOverridesWire {
+                source_attack: Some(signature),
+                ..Default::default()
+            }),
+            inject: None,
+            func: unique_native.then(|| original.func.clone()),
+        }
     }
 
     /// Only bypass frame matching when every original phase of this ID is distinguishable

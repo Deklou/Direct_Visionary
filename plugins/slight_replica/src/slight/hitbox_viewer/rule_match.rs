@@ -278,5 +278,12 @@ pub(super) fn select_attack_rule<'a>(
             && target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
     });
     rules.iter()
-        .find(|r| attack_rule_matches(r, target, motion, id, frame, args, func, use_signature))
+        .find(|r| {
+            // A native-only suppression must never swallow the replacement injection,
+            // even when a fast frame step places it inside the original frame window.
+            if injected && r.suppress && r.overrides.as_ref().is_some_and(|o| o.source_attack.is_some()) {
+                return false;
+            }
+            attack_rule_matches(r, target, motion, id, frame, args, func, use_signature)
+        })
 }
