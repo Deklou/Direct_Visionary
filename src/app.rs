@@ -41780,7 +41780,7 @@ mod live_effect_capture_tests {
         );
         assert_eq!(
             rule.frame_end,
-            Some(VisionaryApp::script_to_motion_frame(6) + 0.5)
+            Some((VisionaryApp::script_to_motion_frame(6) + 0.5).next_down())
         );
         assert!(rule.inject.is_none());
     }

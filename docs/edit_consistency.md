@@ -143,3 +143,7 @@ motion_to_script_frame arrondit les frames positives au plus proche, avec demi-e
 ## EC05/EC08 reproduits (12a9562, run 46894046033)
 
 1302 réussis, deux échecs attendus, 6 ignorés ; 21 intégrations réussies. À la frontière commune la phase précédente gagne (20 au lieu de 30 dégâts) ou supprime la phase suivante. Correction : rule_frame_window transmet le f32 immédiatement inférieur à motion+0,5 comme borne supérieure inclusive. Pas d'epsilon arbitraire, pas de changement des bornes du plugin ou des intervalles de durée/vitesse. Les cinq assertions de contrat concernées sont ajustées ; nouveau test des fenêtres contiguës et contrôle du dernier f32 avant frontière via JSON et matcher plugin. Effet partagé sur les familles utilisant ce builder ; les autres fenêtres et conflits de priorité ne sont pas déclarés validés. CI et Ryujinx restent à vérifier.
+
+## EC05/EC08 : contrôle CI (b38b4dd, run 46896258581)
+
+1304 réussis, 1 échec, 6 ignorés ; 21 intégrations réussies. Les deux reproductions et le test de partition des fenêtres passent. Une assertion historique de removing_a_sound_suppresses_only_the_removed_call attend encore la borne inclusive 5,5 au lieu du f32 immédiatement inférieur. Mise à jour de cette assertion uniquement, sans changement fonctionnel. Suite complète à revalider ; prochaine étape recommandée : compilation NRO et tests Ryujinx, notamment EC06 (priorité des setters natifs), phases répétées et interactions réelles entre clear et injections.
