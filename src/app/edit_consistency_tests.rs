@@ -538,7 +538,8 @@ fn attack_rules_with_speed(app: &mut VisionaryApp) -> Vec<crate::game_link::Hitb
     let mut rules = app.hitbox_rules_store[&key].clone();
     let speed_rules = app.animation_speed_wire_rules();
     assert_eq!(speed_rules.len(), 2);
-    rules.extend(speed_rules);
+    assert!(speed_rules.iter().all(|(kind, slots, _)| *kind == 0 && *slots == &[0u8]));
+    rules.extend(speed_rules.into_iter().map(|(_, _, rule)| rule));
     rules
 }
 
