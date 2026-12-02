@@ -15,13 +15,40 @@ jobs:
   editor:
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
       - name: Rust stable
         run: rustup toolchain install stable --profile minimal
       - name: Versions
+        id: rust
         run: |
-          rustc +stable --version
+          $version = rustc +stable --version
+          Write-Host $version
           cargo +stable --version
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Restore Rust build cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug
+          key: editor-v1-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            editor-v1-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Compile editor tests
+        run: cargo +stable test --locked --no-run
+      - name: Save Rust build cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Editor tests
-        run: cargo +stable test --locked --bin visionary
+        run: cargo +stable test --locked

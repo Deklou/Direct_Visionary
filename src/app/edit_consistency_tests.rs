@@ -331,3 +331,129 @@ fn edit_consistency_hitlag_returns_on_undo_and_stays_inactive_on_redo() {
     assert!(app.attacker_hitlag_wire_rules().is_empty());
     assert_eq!(app.attacker_hitlag_edits.len(), 1, "keep authored hitlag for undo");
 }
+
+#[test]
+fn edit_consistency_native_rate_undo_rebuilds_wire_alongside_custom_speed() {
+    use crate::data::AcmdStmt;
+    let mut app = editor();
+    app.state.script.stmts = vec![AcmdStmt::Frame(4.0), AcmdStmt::MotionRate(1.0)];
+    let owner = app.active_acmd_binding.clone().unwrap();
+    app.animation_speed_edits.push(speed(owner, MOTION));
+    app.push_motion_rate_rules();
+    let key = format!("{}#rate", app.current_move_key().unwrap());
+    let initial = serde_json::to_value(&app.hitbox_rules_store[&key]).unwrap();
+    app.begin_history_frame();
+    *app.state.script.motion_rate_mut(1).unwrap() = 0.5;
+    app.push_motion_rate_rules();
+    app.finish_history_frame();
+    let changed = serde_json::to_value(&app.hitbox_rules_store[&key]).unwrap();
+    assert_ne!(initial, changed);
+    app.apply_history_action(HistoryAction::Undo);
+    assert_eq!(app.state.script.motion_rate_sites()[0].2, 1.0);
+    assert_eq!(serde_json::to_value(&app.hitbox_rules_store[&key]).unwrap(), initial);
+    assert_eq!(app.animation_speed_wire_rules().len(), 2);
+    app.apply_history_action(HistoryAction::Redo);
+    assert_eq!(serde_json::to_value(&app.hitbox_rules_store[&key]).unwrap(), changed);
+}
+
+#[test]
+fn edit_consistency_added_search_live_and_saved_rules_agree() {
+    let mut app = editor();
+    app.state.selected_move.as_mut().unwrap().name = format!("0x{MOTION:x}");
+    app.state.hitboxes.push(Hitbox {
+        category: crate::data::CAT_SEARCH,
+        id: 2,
+        active_start: 10,
+        active_end: 13,
+        ..Default::default()
+    });
+    let owner = app.active_acmd_binding.clone().unwrap();
+    app.animation_speed_edits.push(speed(owner, MOTION));
+    app.push_hitbox_rules();
+    let key = app.current_move_key().unwrap();
+    let live = serde_json::to_value(&app.hitbox_rules_store[&key]).unwrap();
+    assert!(app.hitbox_rules_store[&key].iter().any(|rule|
+        rule.category == crate::game_link::wire_category(crate::data::CAT_SEARCH)
+            && rule.inject.as_ref().is_some_and(|inject| inject.args.len() == 17)));
+    app.commit_current_edits();
+    app.hitbox_rules_store.clear();
+    assert!(app.push_all_saved_hitbox_rules().is_empty());
+    assert_eq!(serde_json::to_value(&app.hitbox_rules_store[&key]).unwrap(), live);
+    assert_eq!(app.animation_speed_wire_rules().len(), 2);
+}
+
+fn combined_rule_snapshot(speed_first: bool) -> (VisionaryApp, serde_json::Value) {
+    let mut app = editor();
+    let owner = app.active_acmd_binding.clone().unwrap();
+    if speed_first {
+        app.animation_speed_edits.push(speed(owner.clone(), MOTION));
+    }
+    app.state.hitboxes[0].damage = 17.0;
+    app.push_hitbox_rules();
+    let sound = crate::acmd::parse_sound_script(r#"
+unsafe extern "C" fn sound_attack11(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 6.0);
+    if macros::is_excute(agent) {
+        macros::PLAY_SE(agent, Hash40::new("se_common_swing_m"));
+    }
+}
+"#);
+    app.state.sounds_pristine = sound.to_sound_events();
+    assert_eq!(app.state.sounds_pristine.len(), 1);
+    app.state.sounds = app.state.sounds_pristine.clone();
+    app.state.sounds[0].call.sounds[0] = "se_common_swing_l".into();
+    app.push_sound_rules();
+
+    let effect = crate::acmd::parse_effect_script(r#"
+unsafe extern "C" fn effect_attack11(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 6.0);
+    if macros::is_excute(agent) {
+        macros::EFFECT_FOLLOW(agent, Hash40::new("sys_smash_flash"), Hash40::new("top"), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, true);
+    }
+}
+"#);
+    app.state.effects_pristine = effect.to_effect_calls();
+    assert_eq!(app.state.effects_pristine.len(), 1);
+    app.state.effects = app.state.effects_pristine.clone();
+    app.state.effects[0].scale = 2.0;
+    app.push_effect_rules();
+    use crate::data::{AcmdStmt, ExcuteStmt, HurtTarget};
+    app.state.script.stmts = vec![
+        AcmdStmt::Frame(6.0),
+        AcmdStmt::Excute(vec![ExcuteStmt::HitStatus {
+            target: HurtTarget::Bone("head".into()), status: "*HIT_STATUS_XLU".into(),
+        }]),
+        AcmdStmt::Frame(9.0),
+        AcmdStmt::Excute(vec![ExcuteStmt::HitResetAll]),
+    ];
+    app.push_hurtbox_rules();
+    if !speed_first {
+        app.animation_speed_edits.push(speed(owner, MOTION));
+    }
+    app.send_live_hitbox_rules();
+    let key = app.current_move_key().unwrap();
+    assert!(app.hitbox_rules_store[&key].iter().any(|rule|
+        rule.overrides.as_ref().is_some_and(|overrides| overrides.damage == Some(17.0))));
+    assert!(app.hitbox_rules_store.contains_key(&format!("{key}#sound")));
+    assert!(app.hitbox_rules_store.contains_key(&format!("{key}#hurt")));
+    assert!(app.effect_rules_store.contains_key(&key));
+    assert_eq!(app.animation_speed_wire_rules().len(), 2);
+    let snapshot = serde_json::json!({
+        "hitbox": app.hitbox_rules_store,
+        "effects": app.effect_rules_store,
+        "speed": app.animation_speed_wire_rules(),
+    });
+    (app, snapshot)
+}
+
+#[test]
+fn edit_consistency_speed_order_keeps_collision_sound_effect_and_hurtbox_rules() {
+    let (mut app, first) = combined_rule_snapshot(true);
+    let (_, last) = combined_rule_snapshot(false);
+    assert_eq!(first, last);
+    app.animation_speed_edits.clear();
+    app.send_live_hitbox_rules();
+    assert_eq!(serde_json::to_value(&app.hitbox_rules_store).unwrap(), first["hitbox"]);
+    assert_eq!(serde_json::to_value(&app.effect_rules_store).unwrap(), first["effects"]);
+    assert!(app.animation_speed_wire_rules().is_empty());
+}

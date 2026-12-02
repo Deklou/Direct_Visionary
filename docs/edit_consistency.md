@@ -78,3 +78,12 @@ Windows, Rust/Cargo 1.100.1 : 1275 réussis, 0 échec, 6 ignorés (dont deux cor
 ## EC03 reproduit (f42966f, run 46858892034)
 
 1283 réussis, trois nouveaux échecs au contrôle de republication (retiming, suppression, banque inactive), 6 ignorés. Correction : réutiliser le prédicat de phase sur le record ACMD de la banque exacte quand le mouvement n'est pas sélectionné ; ambiguïtés de records/banques refusées, aucun fallback sur les maps legacy. Conserver les réglages de hitlag incompatibles dans le projet pour Undo ; aucun changement de format. Pas de record ACMD = comportement existant conservé pour le hitlag autonome. Correction complémentaire de commit_current_edits : la suppression du dernier hitbox d'une capture doit être enregistrée même si le script est vide, lorsque le pristine contient des hitboxes. Deux tests additionnels pour JSON (build_project, sérialisation/désérialisation, réhydratation des données pertinentes sans chargement complet) et Undo/Redo. Pas de validation en jeu ; contrôle des phases natives sans record toujours limité à la capture courante.
+
+## EC03 validé côté hôte (f594429, run 46862435559)
+
+1288 réussis, 0 échec, 6 ignorés. Cinq tests EC03 passent, y compris suppression du dernier hitbox et round-trip JSON ciblé. Pas de validation en jeu.
+
+## Lot suivant
+
+CI : cache des dépendances et des artefacts debug (clé OS, version Rust, Cargo.lock, commit ; restauration du préfixe compatible), sauvegardé après compilation même si les assertions suivantes échouent. Désactivation de l'incrémental pour limiter la taille. Extension à cargo test --locked (tests d'intégration existants : déploiement sur fixtures temporaires et chemins d'assets). Vérifier taille, succès cache et temps sur le prochain commit ; aucun déploiement réel.
+Trois tests : Undo/Redo d'un FT_MOTION_RATE natif avec vitesse personnalisée, parité SEARCH ajouté live/replay sauvegardé, ordre des éditions vitesse/collisions/sons/effets/hurtboxes et suppression de la vitesse. Les deux premiers ciblent des divergences statiques, le troisième vérifie les builders, pas le moteur. EC04–EC08 côté hooks restent à valider sur Ryujinx, notamment les fenêtres temporelles, phases identiques et priorités natives ; pas de changement arbitraire de matching ou de hook.
