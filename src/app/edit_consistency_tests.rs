@@ -528,3 +528,72 @@ fn edit_consistency_unedited_native_rate_does_not_create_record() {
     app.commit_current_edits();
     assert!(!app.state.edit_log.entries.get("mario").is_some_and(|moves| moves.contains_key("attack_11")));
 }
+
+
+fn attack_rules_with_speed(app: &mut VisionaryApp) -> Vec<crate::game_link::HitboxRuleWire> {
+    let owner = app.active_acmd_binding.clone().unwrap();
+    app.animation_speed_edits.push(speed(owner, MOTION));
+    app.push_hitbox_rules();
+    let key = app.current_move_key().unwrap();
+    let mut rules = app.hitbox_rules_store[&key].clone();
+    let speed_rules = app.animation_speed_wire_rules();
+    assert_eq!(speed_rules.len(), 2);
+    rules.extend(speed_rules);
+    rules
+}
+
+fn native_attack_match(
+    rules: &[crate::game_link::HitboxRuleWire], hit: &Hitbox, frame: f32,
+) -> Option<(bool, Option<f32>)> {
+    let args = VisionaryApp::attack_args_from_hitbox(hit).unwrap();
+    crate::game_link::test_attack_rule(rules, MOTION, hit.id as u64, frame, &args, &hit.func, false, 0, 0)
+}
+
+#[test]
+fn edit_consistency_distinct_phase_override_matches_shifted_frame() {
+    let mut app = editor();
+    let early = Hitbox { active_start: 6, active_end: 7, damage: 12.0, ..Default::default() };
+    let late = Hitbox { active_start: 8, active_end: 9, damage: 4.0, ..early.clone() };
+    app.state.hitboxes_pristine = vec![early.clone(), late.clone()];
+    app.state.hitboxes = app.state.hitboxes_pristine.clone();
+    app.state.hitboxes[0].damage = 20.0;
+    let rules = attack_rules_with_speed(&mut app);
+    let frame = VisionaryApp::script_to_motion_frame(early.active_start) + 0.75;
+    assert_eq!(native_attack_match(&rules, &early, frame), Some((false, Some(20.0))));
+    assert_eq!(native_attack_match(&rules, &late, frame), None);
+    let args = VisionaryApp::attack_args_from_hitbox(&early).unwrap();
+    assert_eq!(crate::game_link::test_attack_rule(&rules, MOTION, 0, frame, &args, "ATTACK", false, 1, 0), None);
+    assert_eq!(crate::game_link::test_attack_rule(&rules, MOTION, 0, frame, &args, "ATTACK", false, 0, 1), None);
+}
+
+#[test]
+fn edit_consistency_deleted_attack_matches_shifted_frame() {
+    let mut app = editor();
+    let original = Hitbox { active_start: 6, active_end: 7, ..Default::default() };
+    app.state.hitboxes_pristine = vec![original.clone()];
+    app.state.hitboxes.clear();
+    let rules = attack_rules_with_speed(&mut app);
+    let frame = VisionaryApp::script_to_motion_frame(original.active_start);
+    assert_eq!(native_attack_match(&rules, &original, frame), Some((true, None)));
+    assert_eq!(native_attack_match(&rules, &original, frame + 0.75), Some((true, None)),
+        "EC04: a shifted native attack must still be suppressed");
+}
+
+#[test]
+fn edit_consistency_retimed_attack_matches_shifted_original_frame() {
+    let mut app = editor();
+    let original = Hitbox { active_start: 6, active_end: 7, ..Default::default() };
+    let moved = Hitbox { active_start: 10, active_end: 12, ..original.clone() };
+    app.state.hitboxes_pristine = vec![original.clone()];
+    app.state.hitboxes = vec![moved.clone()];
+    let rules = attack_rules_with_speed(&mut app);
+    let frame = VisionaryApp::script_to_motion_frame(original.active_start);
+    let injected_frame = VisionaryApp::script_to_motion_frame(moved.active_start);
+    let injection = rules.iter().find(|r| r.category == 0 &&
+        r.inject.as_ref().is_some_and(|i| i.frame == injected_frame)).unwrap();
+    let args = &injection.inject.as_ref().unwrap().args;
+    assert_eq!(crate::game_link::test_attack_rule(&rules, MOTION, 0, injected_frame, args, "ATTACK", true, 0, 0), None);
+    assert_eq!(native_attack_match(&rules, &original, frame), Some((true, None)));
+    assert_eq!(native_attack_match(&rules, &original, frame + 0.75), Some((true, None)),
+        "EC04: retiming must suppress the shifted original as well as inject its replacement");
+}

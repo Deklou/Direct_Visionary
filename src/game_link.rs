@@ -2990,6 +2990,34 @@ mod plugin_rule_scope;
 pub(crate) use plugin_rule_scope::LEGACY_GLOBAL_EFFECTS_ENABLED;
 
 #[cfg(test)]
+use plugin_rule_scope::RuntimeTarget;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../plugins/slight_replica/src/slight/hitbox_viewer/rule_match.rs"]
+mod plugin_hitbox_rules;
+
+/// Exercise the real plugin decoder and matcher with the editor's scoped wire payload.
+#[cfg(test)]
+pub(crate) fn test_attack_rule(
+    rules: &[HitboxRuleWire], motion: u64, id: u64, frame: f32,
+    args: &[LuaArgWire], func: &str, injected: bool, fighter_kind: i32, costume: i32,
+) -> Option<(bool, Option<f32>)> {
+    let scoped: Vec<_> = rules.iter().map(|rule| ScopedHitboxRuleWire {
+        fighter_kind: 0, costume_slots: &[0], rule,
+    }).collect();
+    let payload = serde_json::json!({"hitbox_rules_scoped": scoped});
+    let received: Vec<plugin_hitbox_rules::HitboxRule> = serde_json::from_value(
+        plugin_rule_scope::acmd_snapshot(&payload, "hitbox_rules").unwrap(),
+    ).unwrap();
+    let native: Vec<plugin_hitbox_rules::LuaArg> = serde_json::from_value(
+        serde_json::to_value(args).unwrap(),
+    ).unwrap();
+    plugin_hitbox_rules::select_attack_rule(
+        &received, RuntimeTarget { fighter_kind, costume }, motion, id, frame, &native, func, injected,
+    ).map(|rule| (rule.suppress, rule.overrides.as_ref().and_then(|o| o.damage)))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3822,7 +3850,8 @@ mod tests {
         let spawn = read_source(root.join("effect_viewer/spawn_rules.rs")).unwrap();
         let control = read_source(root.join("effect_viewer/control_rules.rs")).unwrap();
         let hooks = read_source(root.join("effect_viewer/acmd_hooks.rs")).unwrap();
-        assert!(hitbox.contains("target.matches(self.fighter_kind, self.costume_slots.as_deref())"));
+        let matcher = read_source(root.join("hitbox_viewer/rule_match.rs")).unwrap();
+        assert!(matcher.contains("target.matches(self.fighter_kind, self.costume_slots.as_deref())"));
         assert!(hitbox.contains("target.matches(r.fighter_kind, r.costume_slots.as_deref())"));
         assert!(hitbox.contains("FIGHTER_INSTANCE_WORK_ID_INT_COLOR"));
         assert!(spawn.contains("target.matches(self.fighter_kind, self.costume_slots.as_deref())"));
@@ -4670,6 +4699,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
         let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(
             module.contains(&format!(
                 "pub const CAT_MOTION_RATE: u8 = {CAT_MOTION_RATE};"
@@ -4691,7 +4721,7 @@ mod tests {
             );
         }
         assert!(
-            module.contains("pub motion_rate: Option<f32>,"),
+            wire.contains("pub motion_rate: Option<f32>,"),
             "the plugin's HbOverrides has no motion_rate field to deserialise into"
         );
 
@@ -5314,8 +5344,9 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
         let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(module.contains(&format!("pub const CAT_EXPRESSION: u8 = {CAT_EXPRESSION};")));
-        assert!(module.contains("pub expression_args: Option<Vec<LuaArg>>,"));
+        assert!(wire.contains("pub expression_args: Option<Vec<LuaArg>>,"));
         assert!(module.contains("CAT_EXPRESSION => match inj.command.as_deref()"));
         assert!(module.contains("control_set_rumble_native_args(&args)"));
         assert!(module.contains("any_rules() && !is_injecting()"));
@@ -5376,11 +5407,12 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
         let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(module.contains(&format!("pub const CAT_SPEED_EX: u8 = {CAT_SPEED_EX};")));
         assert!(module.contains("SET_SPEED_EX"));
         assert!(module.contains("hook_set_speed_ex"));
-        assert!(module.contains("pub speed_x: Option<f32>"));
-        assert!(module.contains("pub speed_y: Option<f32>"));
+        assert!(wire.contains("pub speed_x: Option<f32>"));
+        assert!(wire.contains("pub speed_y: Option<f32>"));
         for other in [
             0,
             CAT_SEARCH,
@@ -5398,6 +5430,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
         let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(module.contains(&format!(
             "pub const CAT_ADD_SPEED_NO_LIMIT: u8 = {CAT_ADD_SPEED_NO_LIMIT};"
         )));
@@ -5406,7 +5439,7 @@ mod tests {
         assert!(module.contains("replace = smash::app::sv_animcmd::CORRECT"));
         assert!(module.contains("hook_add_speed_no_limit"));
         assert!(module.contains("hook_correct"));
-        assert!(module.contains("pub correct_kind: Option<i64>"));
+        assert!(wire.contains("pub correct_kind: Option<i64>"));
         assert!(module.contains(&format!("pub const CAT_SPEED: u8 = {CAT_SPEED};")));
         assert!(module.contains("replace = smash::app::sv_animcmd::SET_SPEED"));
         assert!(module.contains("hook_set_speed"));
@@ -5415,8 +5448,8 @@ mod tests {
         )));
         assert!(module.contains("replace = smash::app::sv_animcmd::FT_CATCH_STOP"));
         assert!(module.contains("hook_ft_catch_stop"));
-        assert!(module.contains("pub ft_catch_stop_arg1: Option<f32>"));
-        assert!(module.contains("pub ft_catch_stop_arg2: Option<f32>"));
+        assert!(wire.contains("pub ft_catch_stop_arg1: Option<f32>"));
+        assert!(wire.contains("pub ft_catch_stop_arg2: Option<f32>"));
         assert!(module.contains(&format!(
             "pub const CAT_FT_START_ADJUST_MOTION_FRAME: u8 = {CAT_FT_START_ADJUST_MOTION_FRAME};"
         )));
@@ -5424,7 +5457,7 @@ mod tests {
             module.contains("replace = smash::app::sv_animcmd::FT_START_ADJUST_MOTION_FRAME_arg1")
         );
         assert!(module.contains("hook_ft_start_adjust_motion_frame"));
-        assert!(module.contains("pub ft_start_adjust_motion_frame_value: Option<f32>"));
+        assert!(wire.contains("pub ft_start_adjust_motion_frame_value: Option<f32>"));
         for (category, other) in [
             (CAT_ADD_SPEED_NO_LIMIT, CAT_SPEED_EX),
             (CAT_CORRECT, CAT_SPEED_EX),
@@ -5488,6 +5521,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
         let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         let rate_hooks =
             read_source(root.join("rate_hooks.rs")).expect("read rate hooks");
         assert!(module.contains(&format!("pub const CAT_CLR_SPEED: u8 = {CAT_CLR_SPEED};")));
@@ -5538,23 +5572,23 @@ mod tests {
         assert!(module.contains(&format!(
             "pub const CAT_MOTION_MODULE_SET_FRAME_PARTIAL: u8 = {CAT_MOTION_MODULE_SET_FRAME_PARTIAL};"
         )));
-        assert!(module.contains("pub clr_speed_kinetic_kind: Option<i64>"));
-        assert!(module.contains("pub change_kinetic_type: Option<i64>"));
-        assert!(module.contains("pub kinetic_energy_id: Option<i64>"));
-        assert!(module.contains("pub kinetic_ground_friction: Option<bool>"));
-        assert!(module.contains("pub kinetic_ground_friction_energy: Option<i64>"));
-        assert!(module.contains("pub work_flag: Option<i64>"));
-        assert!(module.contains("pub work_transition_term: Option<i64>"));
-        assert!(module.contains("pub work_module_inc_int_slot: Option<i64>"));
-        assert!(module.contains("pub work_module_set_int_value: Option<i64>"));
-        assert!(module.contains("pub work_module_set_int64_value: Option<i64>"));
-        assert!(module.contains("pub work_module_set_float_value: Option<f32>"));
-        assert!(module.contains("pub work_module_set_slot: Option<i64>"));
-        assert!(module.contains("pub motion_module_rate: Option<f32>"));
-        assert!(module.contains("pub motion_module_helper_calculation: Option<bool>"));
-        assert!(module.contains("pub motion_module_rate_partial: Option<f32>"));
-        assert!(module.contains("pub motion_module_frame_partial: Option<f32>"));
-        assert!(module.contains("pub motion_module_frame_partial_sync: Option<bool>"));
+        assert!(wire.contains("pub clr_speed_kinetic_kind: Option<i64>"));
+        assert!(wire.contains("pub change_kinetic_type: Option<i64>"));
+        assert!(wire.contains("pub kinetic_energy_id: Option<i64>"));
+        assert!(wire.contains("pub kinetic_ground_friction: Option<bool>"));
+        assert!(wire.contains("pub kinetic_ground_friction_energy: Option<i64>"));
+        assert!(wire.contains("pub work_flag: Option<i64>"));
+        assert!(wire.contains("pub work_transition_term: Option<i64>"));
+        assert!(wire.contains("pub work_module_inc_int_slot: Option<i64>"));
+        assert!(wire.contains("pub work_module_set_int_value: Option<i64>"));
+        assert!(wire.contains("pub work_module_set_int64_value: Option<i64>"));
+        assert!(wire.contains("pub work_module_set_float_value: Option<f32>"));
+        assert!(wire.contains("pub work_module_set_slot: Option<i64>"));
+        assert!(wire.contains("pub motion_module_rate: Option<f32>"));
+        assert!(wire.contains("pub motion_module_helper_calculation: Option<bool>"));
+        assert!(wire.contains("pub motion_module_rate_partial: Option<f32>"));
+        assert!(wire.contains("pub motion_module_frame_partial: Option<f32>"));
+        assert!(wire.contains("pub motion_module_frame_partial_sync: Option<bool>"));
         assert!(module.contains("replace = smash::app::sv_kinetic_energy::clear_speed"));
         assert!(module.contains("replace = smash::app::sv_animcmd::SET_AIR"));
         assert!(module.contains("replace = smash::app::lua_bind::KineticModule::change_kinetic"));

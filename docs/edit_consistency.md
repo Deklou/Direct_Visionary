@@ -95,3 +95,11 @@ Trois tests : Undo/Redo d'un FT_MOTION_RATE natif avec vitesse personnalisée, p
 ## EC11/EC12 validés côté hôte, EC13 reproduit (7f9d827, run 46872624786)
 
 1292 réussis, 1 échec (EC13 : FT_MOTION_RATE seul absent du JSON), 6 ignorés ; 21 tests d'intégration réussis. Cache restauré (environ 1062 Mo), compilation 8m35s contre 27m35s à froid. Correction EC13 : baseline des appels FT_MOTION_RATE par frame et valeur, indépendante des indices de statements, initialisée avec set_script et préservée lors de la réapplication d'un record. Comparaison dans commit_current_edits. Tests : réapplication du record JSON, reconstruction wire, reset puis commit, et absence de record pour une vitesse intacte. Pas de changement de hook, de format JSON ou de source write-back. Validation CI et Ryujinx en attente.
+
+## EC13 validé côté hôte (e591796, run 46876733900)
+
+1294 tests unitaires et 21 d'intégration réussis, 0 échec, 6 ignorés ; compilation 6m22s. Validation Ryujinx à faire.
+
+## EC04/EC07 : harnais de matching
+
+Extraction sans changement fonctionnel voulu des types wire et du prédicat ATTACK dans rule_match.rs, compilé à la fois par le plugin et les tests hôte. Le chemin de sélection (premier match, activation des signatures par plage de vitesse, distinction injection/native) est partagé, sans reproduire la logique. Trois tests à partir des vrais builders de l'éditeur et du JSON scoped désérialisé par les vrais types du plugin : phase distincte décalée (contrôle EC07), suppression et retiming d'un ATTACK unique décalé de +0,75 frame (EC04). Le décalage est synthétique ; le test ne prouve pas sa survenue dans le moteur ni l'ordre réel des injections. Aucun changement de matching avant reproduction CI. Vérifier compilation NRO et Ryujinx ultérieurement.
