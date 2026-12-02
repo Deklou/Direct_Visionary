@@ -1,0 +1,144 @@
+use super::*;
+use crate::cancel_rules::CancelBinding;
+use crate::data::{FighterEntry, FighterSource};
+use crate::mod_project::{AnimationSpeedEdit, AnimationSpeedRange, AttackerHitlagEdit, ShieldPushbackEdit, ShieldstunEdit};
+use crate::self_damage::{Edit as SelfDamageEdit, Source};
+
+const MOTION: u64 = 0x1234;
+const OTHER_MOTION: u64 = 0x5678;
+
+fn editor() -> VisionaryApp {
+    let mut app = VisionaryApp::initial_state(
+        egui::Context::default(),
+        Default::default(),
+        None,
+        Vec::new(),
+        Default::default(),
+        false,
+    );
+    for fighter in ["mario", "luigi"] {
+        app.state.fighters.push(FighterEntry {
+            name: fighter.into(),
+            display_name: fighter.into(),
+            param_path: PathBuf::new(),
+            slots: vec![0],
+            fighter_dir: PathBuf::new(),
+            source: FighterSource::DataRoot,
+        });
+        app.cancel_base_slots.insert(fighter.into(), vec![0]);
+    }
+    app.state.selected_fighter = Some(0);
+    app.state.selected_move = Some(MoveEntry {
+        name: "attack_11".into(),
+        hash: MOTION,
+        frame_count: 30,
+        anim_path: None,
+    });
+    app.state.total_frames = 30;
+    app.active_acmd_binding = Some(app.acmd_binding_for_slot("mario", 0).expect("verified Mario owner"));
+    assert!(app.self_damage_context().is_some());
+    let hitbox = Hitbox {
+        id: 0,
+        part: 0,
+        category: 0,
+        func: "ATTACK".into(),
+        active_start: 4,
+        active_end: 7,
+        ..Default::default()
+    };
+    app.state.hitboxes = vec![hitbox.clone()];
+    app.state.hitboxes_pristine = vec![hitbox];
+    app
+}
+
+fn speed(binding: CancelBinding, motion: u64) -> AnimationSpeedEdit {
+    AnimationSpeedEdit {
+        binding,
+        motion,
+        ranges: vec![AnimationSpeedRange { start: 5, end: 9, speed: 2.0 }],
+    }
+}
+
+// Exercise the real frame-history transaction and restore path. The other move
+// and fighter must survive both undo and redo, even when they share the same family.
+fn history_round_trip<E: Clone + std::fmt::Debug + PartialEq>(
+    store: fn(&mut VisionaryApp) -> &mut Vec<E>,
+    make_edit: fn(CancelBinding, u64) -> E,
+) {
+    let mut app = editor();
+    let owner = app.active_acmd_binding.clone().unwrap();
+    let other_owner = app.acmd_binding_for_slot("luigi", 0).unwrap();
+    let unrelated = vec![
+        make_edit(owner.clone(), OTHER_MOTION),
+        make_edit(other_owner, MOTION),
+    ];
+    *store(&mut app) = unrelated.clone();
+
+    app.begin_history_frame();
+    let mut edited = unrelated.clone();
+    edited.push(make_edit(owner, MOTION));
+    *store(&mut app) = edited.clone();
+    app.finish_history_frame();
+
+    assert!(app.has_undo(), "specialized edit must create an undo entry");
+    app.apply_history_action(HistoryAction::Undo);
+    assert_eq!(*store(&mut app), unrelated);
+    assert!(app.has_redo());
+    app.apply_history_action(HistoryAction::Redo);
+    assert_eq!(*store(&mut app), edited);
+    assert!(app.has_undo());
+}
+
+#[test]
+fn edit_consistency_animation_speed_history() {
+    history_round_trip(|app| &mut app.animation_speed_edits, speed);
+}
+
+#[test]
+fn edit_consistency_attacker_hitlag_history() {
+    history_round_trip(|app| &mut app.attacker_hitlag_edits, |binding, motion| AttackerHitlagEdit {
+        binding, motion, hitbox_id: 0, active_start: 4, active_end: 7, multiplier: 0.5,
+    });
+}
+
+#[test]
+fn edit_consistency_self_damage_history() {
+    history_round_trip(|app| &mut app.self_damage_edits, |binding, motion| SelfDamageEdit {
+        binding, motion, source: Source::Added { id: 1, frame: 5, interval: 1, count: 1 }, amount: 4.0,
+    });
+}
+
+#[test]
+fn edit_consistency_shieldstun_history() {
+    history_round_trip(|app| &mut app.shieldstun_edits, |binding, motion| ShieldstunEdit {
+        binding, motion, multiplier: 2.0,
+    });
+}
+
+#[test]
+fn edit_consistency_shield_pushback_history() {
+    history_round_trip(|app| &mut app.shield_pushback_edits, |binding, motion| ShieldPushbackEdit {
+        binding, motion, multiplier: 2.0,
+    });
+}
+
+#[test]
+fn edit_consistency_reset_of_saved_speed_can_be_undone() {
+    let mut app = editor();
+    let owner = app.active_acmd_binding.clone().unwrap();
+    let other = speed(owner.clone(), OTHER_MOTION);
+    let current = speed(owner, MOTION);
+    app.animation_speed_edits = vec![other.clone(), current.clone()];
+    assert!(app.current_move_has_edits());
+
+    app.begin_history_frame();
+    app.restore_current_move_edits();
+    app.finish_history_frame();
+
+    assert_eq!(app.animation_speed_edits, vec![other.clone()]);
+    assert!(app.has_undo(), "reset must create an undo entry");
+    app.apply_history_action(HistoryAction::Undo);
+    assert_eq!(app.animation_speed_edits, vec![other.clone(), current]);
+    app.apply_history_action(HistoryAction::Redo);
+    assert_eq!(app.animation_speed_edits, vec![other]);
+}
