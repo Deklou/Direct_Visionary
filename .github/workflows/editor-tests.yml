@@ -51,4 +51,4 @@ jobs:
             target/debug
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Editor tests
-        run: cargo +stable test --locked
+        run: cargo +stable test --locked --no-fail-fast

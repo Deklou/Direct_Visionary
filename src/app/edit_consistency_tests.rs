@@ -457,3 +457,53 @@ fn edit_consistency_speed_order_keeps_collision_sound_effect_and_hurtbox_rules()
     assert_eq!(serde_json::to_value(&app.effect_rules_store).unwrap(), first["effects"]);
     assert!(app.animation_speed_wire_rules().is_empty());
 }
+
+fn editor_with_native_rate() -> VisionaryApp {
+    let mut app = editor();
+    app.state.loaded_body = r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 4.0);
+    macros::FT_MOTION_RATE(agent, 1.0);
+}
+"#.into();
+    let script = crate::acmd::parse_acmd_script(&app.state.loaded_body);
+    assert_eq!(script.motion_rate_sites().len(), 1);
+    app.state.hitboxes = script.to_hitboxes();
+    app.state.hitboxes_pristine = app.state.hitboxes.clone();
+    app.state.set_script(script);
+    app
+}
+
+#[test]
+fn edit_consistency_native_rate_reset_rebuilds_wire() {
+    let mut app = editor_with_native_rate();
+    let owner = app.active_acmd_binding.clone().unwrap();
+    app.animation_speed_edits.push(speed(owner, MOTION));
+    let site = app.state.script.motion_rate_sites()[0].0;
+    *app.state.script.motion_rate_mut(site).unwrap() = 0.5;
+    app.push_motion_rate_rules();
+    let key = format!("{}#rate", app.current_move_key().unwrap());
+    app.restore_current_move_edits();
+    assert_eq!(app.state.script.motion_rate_sites()[0].2, 1.0);
+    assert_eq!(
+        app.hitbox_rules_store[&key][0].overrides.as_ref().unwrap().motion_rate,
+        Some(1.0),
+    );
+    assert!(app.animation_speed_wire_rules().is_empty());
+}
+
+#[test]
+fn edit_consistency_native_rate_only_edit_is_saved() {
+    let mut app = editor_with_native_rate();
+    let site = app.state.script.motion_rate_sites()[0].0;
+    *app.state.script.motion_rate_mut(site).unwrap() = 0.5;
+    app.push_motion_rate_rules();
+    let project = app.build_project();
+    let encoded = serde_json::to_string(&project).unwrap();
+    let decoded: crate::mod_project::ModProjectFile = serde_json::from_str(&encoded).unwrap();
+    let record = decoded.fighters.get("mario")
+        .and_then(|fm| fm.scoped_acmd.iter().find(|bank|
+            Some(&bank.binding) == app.active_acmd_binding.as_ref()))
+        .and_then(|bank| bank.edits.acmd.get("attack_11"))
+        .expect("editing FT_MOTION_RATE alone must create a saved ACMD record");
+    assert_eq!(record.script.motion_rate_sites()[0].2, 0.5);
+}

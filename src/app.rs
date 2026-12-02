@@ -18416,6 +18416,7 @@ If you step every basis for a                          type and NONE of them mat
         let Some(expression_script) = Self::decode_json(&snapshot.expression_script) else {
             return false;
         };
+        let previous_rates = self.state.script.motion_rate_sites();
         self.state.hitboxes = snapshot.hitboxes.clone();
         self.state.script = script;
         self.state.effect_script = effect_script;
@@ -18489,6 +18490,9 @@ If you step every basis for a                          type and NONE of them mat
         self.hitbox_watch = Some((key.to_string(), self.state.hitboxes.clone()));
         self.hitbox_dirty_at = None;
         self.refresh_current_live_rules();
+        if previous_rates != self.state.script.motion_rate_sites() {
+            self.push_motion_rate_rules();
+        }
         true
     }
 
@@ -19017,6 +19021,7 @@ If you step every basis for a                          type and NONE of them mat
         if let Some((binding, motion)) = self.history_live_target() {
             self.replace_move_live_edits(&binding, motion, &MoveLiveEdits::default());
         }
+        let previous_rates = self.state.script.motion_rate_sites();
         // Capture-only moves do not retain an original source body. The first history entry is
         // nevertheless an exact baseline for edits made during this session, including motion
         // statements that cannot be reconstructed from the hitbox list alone.
@@ -19101,6 +19106,9 @@ If you step every basis for a                          type and NONE of them mat
         self.hitbox_watch = Some((key.clone(), self.state.hitboxes.clone()));
         self.hitbox_dirty_at = None;
         self.refresh_current_live_rules();
+        if previous_rates != self.state.script.motion_rate_sites() {
+            self.push_motion_rate_rules();
+        }
         self.state.status = "Restored this move to its loaded source or capture baseline.".into();
     }
 
@@ -28892,6 +28900,7 @@ If you step every basis for a                          type and NONE of them mat
                 let args = match edited.category {
                     1 => Self::build_catch_args(edited, donor_for(1, edited.id)),
                     2 => Self::build_wind_args(edited),
+                    crate::data::CAT_SEARCH => Self::build_search_args(edited),
                     crate::data::CAT_ATTACK_FP => Self::build_attack_fp_args(
                         edited,
                         donor_for(crate::data::CAT_ATTACK_FP, edited.id),
