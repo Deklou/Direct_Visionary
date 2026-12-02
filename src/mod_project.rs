@@ -2093,6 +2093,30 @@ mod acmd_bank_tests {
     }
 
     #[test]
+    fn animation_speed_round_trips_with_exact_owner_and_counts_as_edit() {
+        let edit = AnimationSpeedEdit {
+            binding: binding(8),
+            motion: hash40::hash40("attack_hi3").0,
+            ranges: vec![
+                AnimationSpeedRange { start: 3, end: 50, speed: 1.8 },
+                AnimationSpeedRange { start: 53, end: 55, speed: 0.8 },
+            ],
+        };
+        assert!(edit.valid());
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().animation_speed.push(edit.clone());
+        assert!(!project.is_empty());
+        let loaded: ModProjectFile = serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
+        assert_eq!(loaded.fighters["mario"].animation_speed, vec![edit.clone()]);
+        let mut overlap = edit;
+        overlap.ranges[1].start = 50;
+        assert!(!overlap.valid());
+        overlap.ranges[1].start = 53;
+        overlap.ranges[1].speed = f32::NAN;
+        assert!(!overlap.valid());
+    }
+
+    #[test]
     fn hurtbox_geometry_round_trips_with_exact_owner_and_counts_as_edit() {
         let owner = binding(8);
         let rule = crate::game_link::HurtboxGeometryWire {
