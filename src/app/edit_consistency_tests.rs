@@ -199,3 +199,77 @@ fn edit_consistency_speed_and_shieldstun_undo_independently() {
     app.apply_history_action(HistoryAction::Redo);
     assert_eq!(app.shieldstun_wire_rules().len(), 1);
 }
+
+fn independent_hitlag(binding: CancelBinding, motion: u64) -> AttackerHitlagEdit {
+    AttackerHitlagEdit {
+        binding, motion, hitbox_id: 0, active_start: 4, active_end: 7, multiplier: 0.5,
+    }
+}
+
+// Save a structural collision change through the editor, then leave the move.
+// Keep a second collision so deletion cannot be mistaken for an unloaded move.
+fn hitlag_after_structural_change(delete: bool, park_owner: bool) {
+    let mut app = editor();
+    app.state.selected_move.as_mut().unwrap().name = format!("0x{MOTION:x}");
+    let owner = app.active_acmd_binding.clone().unwrap();
+    let other_owner = app.acmd_binding_for_slot("luigi", 0).unwrap();
+    let original = app.state.hitboxes[0].clone();
+    let mut surviving = original.clone();
+    surviving.id = 1;
+    app.state.hitboxes.push(surviving.clone());
+    app.state.hitboxes_pristine.push(surviving);
+    app.attacker_hitlag_edits = vec![
+        independent_hitlag(owner.clone(), MOTION),
+        independent_hitlag(other_owner, OTHER_MOTION),
+    ];
+    assert_eq!(app.attacker_hitlag_wire_rules().len(), 2);
+
+    if delete {
+        app.state.hitboxes.remove(0);
+    } else {
+        app.state.hitboxes[0].active_start = 10;
+        app.state.hitboxes[0].active_end = 13;
+    }
+    app.commit_current_edits();
+    let record = &app.state.edit_log.entries["mario"][&format!("0x{MOTION:x}")];
+    assert_eq!(record.hitboxes, app.state.hitboxes);
+    assert_eq!(app.attacker_hitlag_wire_rules().len(), 1,
+        "an incompatible phase must already be inactive while selected");
+
+    // Simulate the selection boundary without asset loading or asynchronous fetching.
+    // The edit record and bank operations above/below are the real editor paths.
+    if park_owner {
+        app.park_acmd_workspace();
+        app.open_acmd_workspace("luigi", 0);
+        app.state.selected_fighter = Some(1);
+        assert!(app.scoped_acmd_banks["mario"].iter().any(|bank| bank.binding == owner));
+    }
+    app.state.selected_move = Some(MoveEntry {
+        name: format!("0x{OTHER_MOTION:x}"),
+        hash: OTHER_MOTION,
+        frame_count: 30,
+        anim_path: None,
+    });
+    app.state.hitboxes = vec![original.clone()];
+    app.state.hitboxes_pristine = vec![original];
+    let rules = app.attacker_hitlag_wire_rules();
+    assert!(rules.iter().any(|(kind, _, rule)| Some(*kind) == fighter_kind_id("luigi")
+        && rule.motion == OTHER_MOTION), "the valid independent rule must survive");
+    assert!(!rules.iter().any(|(kind, _, rule)| Some(*kind) == fighter_kind_id("mario")
+        && rule.motion == MOTION), "leaving the move must not reactivate the stale phase");
+}
+
+#[test]
+fn edit_consistency_retimed_hitlag_stays_inactive_after_move_switch() {
+    hitlag_after_structural_change(false, false);
+}
+
+#[test]
+fn edit_consistency_deleted_hitlag_stays_inactive_after_move_switch() {
+    hitlag_after_structural_change(true, false);
+}
+
+#[test]
+fn edit_consistency_deleted_hitlag_stays_inactive_in_parked_bank() {
+    hitlag_after_structural_change(true, true);
+}

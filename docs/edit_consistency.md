@@ -70,3 +70,7 @@ Windows, Rust/Cargo 1.100.1 : 1275 réussis, 0 échec, 6 ignorés (dont deux cor
 ## Reproduction EC01/EC02 (d9ee247, run 46852315829)
 
 1275 réussis, 6 nouveaux échecs (les cinq familles n'enregistrent aucune entrée Undo, et le Reset d'une vitesse enregistrée non plus), 6 ignorés. Reproduction confirmée dans l'éditeur réel sans GUI, pas en jeu. Correction : snapshot typé des cinq familles limité au binding vérifié et au hash de mouvement, restauration de ce seul périmètre avant les builders live existants. Refus de restaurer un snapshot dont la cible ne correspond plus. Reset capture-only : ne pas réintroduire les éditions spécialisées déjà chargées au début de la session. Deux tests additionnels pour ce cas et l'indépendance vitesse/shieldstun via les builders wire. Validation CI et Ryujinx encore nécessaires.
+
+## EC01/EC02 validés côté hôte (711a1ec, run 46855980400)
+
+1283 réussis, 0 échec, 6 ignorés ; les huit tests d'historique passent. Validation Ryujinx toujours à faire. EC03 : trois tests de reproduction de la republication du hitlag attaquant après retiming/suppression, changement de mouvement et mise en banque inactive. Utilisent les vrais commit_current_edits, park/open_acmd_workspace et attacker_hitlag_wire_rules ; changement de sélection simulé sans chargement de ressources. La règle indépendante d'un autre personnage doit survivre. Aucune correction EC03 à ce stade. Le retour à une phase compatible et la persistance JSON devront être couverts lors de la correction.
