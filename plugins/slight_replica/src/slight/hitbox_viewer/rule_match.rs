@@ -288,6 +288,83 @@ pub(super) fn select_attack_rule<'a>(
         })
 }
 
+/// A saved speed range takes precedence over native full-motion rate commands.
+pub(super) fn custom_speed_range_active(
+    rules: &[HitboxRule], target: RuntimeTarget, motion: u64, frame: f32, injected: bool,
+) -> bool {
+    !injected && rules.iter().any(|rule| {
+        if rule.category != CAT_MOTION_MODULE_SET_RATE || rule.motion != motion
+            || !target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
+        {
+            return false;
+        }
+        let (Some(inj), Some(end)) = (&rule.inject, rule.frame_end) else {
+            return false; // a restore event or a point edit is not a range
+        };
+        inj.command.as_deref() == Some("MotionModule::set_rate")
+            && matches!(inj.args.as_slice(), [LuaArg::Num(rate)]
+                if rate.is_finite() && *rate >= 0.1 && *rate <= 10.0)
+            && inj.frame.is_finite() && end.is_finite() && end >= inj.frame
+            && frame >= inj.frame && frame < end + 1.0
+    })
+}
+
+#[cfg(test)]
+mod speed_range_priority_tests {
+    use super::*;
+
+    fn range() -> HitboxRule {
+        serde_json::from_str(
+            r#"{"fighter_kind":24,"costume_slots":[0],"motion":123,"category":37,"frame_end":15,"inject":{"frame":1,"args":[{"t":"n","v":0.5}],"command":"MotionModule::set_rate"}}"#
+        ).map(|mut rule: HitboxRule| {
+            rule.category = CAT_MOTION_MODULE_SET_RATE;
+            rule
+        }).unwrap()
+    }
+
+    #[test]
+    fn native_full_rate_is_blocked_only_inside_the_inclusive_range() {
+        let rule = range();
+        let target = RuntimeTarget { fighter_kind: 24, costume: 0 };
+        for frame in [1.0, 2.0, 7.0, 9.0, 15.75] {
+            assert!(custom_speed_range_active(&[rule.clone()], target, 123, frame, false));
+        }
+        for frame in [0.99, 16.0, 18.0, f32::NAN] {
+            assert!(!custom_speed_range_active(&[rule.clone()], target, 123, frame, false));
+        }
+        assert!(!custom_speed_range_active(&[rule.clone()], target, 124, 7.0, false));
+        assert!(!custom_speed_range_active(&[rule.clone()],
+            RuntimeTarget { fighter_kind: 24, costume: 1 }, 123, 7.0, false));
+        assert!(!custom_speed_range_active(&[rule.clone()],
+            RuntimeTarget { fighter_kind: 25, costume: 0 }, 123, 7.0, false));
+        assert!(!custom_speed_range_active(&[rule], target, 123, 7.0, true));
+    }
+
+    #[test]
+    fn restore_point_and_invalid_speed_are_not_ranges() {
+        let target = RuntimeTarget { fighter_kind: 24, costume: 0 };
+        let mut rule = range();
+        rule.frame_end = None;
+        assert!(!custom_speed_range_active(&[rule.clone()], target, 123, 7.0, false));
+        rule.frame_end = Some(15.0);
+        rule.inject.as_mut().unwrap().args = vec![LuaArg::Num(0.0)];
+        assert!(!custom_speed_range_active(&[rule], target, 123, 7.0, false));
+    }
+
+    #[test]
+    fn adjacent_ranges_have_no_native_rate_gap() {
+        let first = range();
+        let mut second = range();
+        second.inject.as_mut().unwrap().frame = 16.0;
+        second.frame_end = Some(20.0);
+        let target = RuntimeTarget { fighter_kind: 24, costume: 0 };
+        let rules = [first, second];
+        assert!(custom_speed_range_active(&rules, target, 123, 15.9, false));
+        assert!(custom_speed_range_active(&rules, target, 123, 16.0, false));
+        assert!(!custom_speed_range_active(&rules, target, 123, 21.0, false));
+    }
+}
+
 /// Select native ATTACK IDs to preserve across clear_all.
 pub(super) fn attack_ids_to_preserve(rules: &[HitboxRule], target: RuntimeTarget, motion: u64, frame: f32) -> Vec<i32> {
     rules

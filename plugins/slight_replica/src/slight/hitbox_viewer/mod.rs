@@ -2650,7 +2650,9 @@ fn injections_for(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<(u64, u
                 && r.motion == motion
                 && r.inject.is_some()
                 && r.category != CAT_SELF_DAMAGE_ADD
-                && (!matches!(r.category, CAT_MOTION_MODULE_SET_RATE | CAT_ATTACK_LIFETIME)
+                && (r.category != CAT_MOTION_MODULE_SET_RATE
+                    || r.frame_end.map(|end| frame < end + 1.0).unwrap_or(true))
+                && (r.category != CAT_ATTACK_LIFETIME
                     || r.frame_end.map(|end| frame <= end).unwrap_or(true))
         })
         .map(|rule| {
