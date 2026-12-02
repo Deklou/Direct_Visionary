@@ -119,3 +119,11 @@ Omission statique : serve_connection filtre les snapshots hitbox/spawn/control s
 ## EC09 reproduit (fdcedab, run 46885191764)
 
 1300 réussis, 1 échec attendu, 6 ignorés ; 21 intégrations réussies. Le snapshot hurtbox_geometry_rules_scoped reste dans la file après tentative d'écriture sur le nouveau socket sans handshake, contrairement au snapshot hitbox. Correction ciblée : ajout du marqueur au filtre ACMD existant de serve_connection. Aucun changement de protocole ou de hook ; le test de reproduction reste inchangé. Validation CI puis Ryujinx à faire.
+
+## EC09 validé côté hôte (3305a27, run 46886970278)
+
+1301 réussis, 0 échec, 6 ignorés ; 21 intégrations réussies. Reconnexion TCP locale validée, pas de test Ryujinx.
+
+## EC10 : isolation de la durée ATTACK
+
+Observation statique : attack_ids_to_preserve filtre motion, catégorie, ID, fenêtre mais pas le propriétaire ; hook_attack_clear_all peut donc préserver une hitbox d'un autre fighter/costume sur le même mouvement. Extraction du sélecteur pur dans rule_match.rs avec passage du RuntimeTarget existant, sans encore l'utiliser dans le prédicat. Le test hôte utilise attack_lifetime_rules et les vrais types scoped du plugin, et contrôle les deux costumes autorisés puis un fighter et un costume étrangers. Aucun nouvel offset, pas de correction du prédicat à ce stade. Validation CI attendue ; le test ne simule pas le clear_all natif.

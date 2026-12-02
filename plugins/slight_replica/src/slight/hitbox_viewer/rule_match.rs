@@ -1,6 +1,6 @@
 //! Wire types and pure rule matching, also compiled by the editor's host tests.
 
-use super::{CAT_MOTION_MODULE_SET_RATE, RuntimeTarget};
+use super::{CAT_ATTACK_LIFETIME, CAT_MOTION_MODULE_SET_RATE, RuntimeTarget};
 
 pub const CAT_ATTACK: u8 = 0;
 
@@ -286,4 +286,20 @@ pub(super) fn select_attack_rule<'a>(
             }
             attack_rule_matches(r, target, motion, id, frame, args, func, use_signature)
         })
+}
+
+/// Select native ATTACK IDs to preserve across clear_all.
+pub(super) fn attack_ids_to_preserve(rules: &[HitboxRule], _target: RuntimeTarget, motion: u64, frame: f32) -> Vec<i32> {
+    rules
+        .iter()
+        .filter(|r| {
+            r.category == CAT_ATTACK_LIFETIME
+                && r.motion == motion
+                && r.inject.is_none()
+                && r.frame_start.is_some_and(|start| frame >= start)
+                && r.frame_end.is_some_and(|end| frame <= end)
+        })
+        .filter_map(|r| r.hitbox_id.and_then(|id| i32::try_from(id).ok()))
+        .filter(|id| (0..=7).contains(id))
+        .collect()
 }

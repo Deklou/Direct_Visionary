@@ -2997,6 +2997,22 @@ use plugin_rule_scope::RuntimeTarget;
 #[path = "../plugins/slight_replica/src/slight/hitbox_viewer/rule_match.rs"]
 mod plugin_hitbox_rules;
 
+/// Exercise the plugin lifetime selector using scoped editor wire rules.
+#[cfg(test)]
+pub(crate) fn test_preserved_attack_ids(
+    rules: &[(i32, &[u8], &HitboxRuleWire)], motion: u64, frame: f32,
+    fighter_kind: i32, costume: i32,
+) -> Vec<i32> {
+    let scoped: Vec<_> = rules.iter().map(|(fighter_kind, costume_slots, rule)| ScopedHitboxRuleWire {
+        fighter_kind: *fighter_kind, costume_slots: *costume_slots, rule: *rule,
+    }).collect();
+    let payload = serde_json::json!({"hitbox_rules_scoped": scoped});
+    let received: Vec<plugin_hitbox_rules::HitboxRule> = serde_json::from_value(
+        plugin_rule_scope::acmd_snapshot(&payload, "hitbox_rules").unwrap(),
+    ).unwrap();
+    plugin_hitbox_rules::attack_ids_to_preserve(&received, RuntimeTarget { fighter_kind, costume }, motion, frame)
+}
+
 /// Exercise the real plugin decoder and matcher with the editor's scoped wire payload.
 #[cfg(test)]
 pub(crate) fn test_attack_rule(

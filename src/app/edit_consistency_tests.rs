@@ -641,3 +641,18 @@ fn edit_consistency_shifted_suppression_live_and_saved_rules_agree() {
     let frame = VisionaryApp::script_to_motion_frame(original.active_start) + 0.75;
     assert_eq!(native_attack_match(&rules, &original, frame), Some((true, None)));
 }
+
+
+#[test]
+fn edit_consistency_extended_attack_lifetime_is_fighter_and_costume_scoped() {
+    let original = Hitbox { id: 2, active_start: 4, active_end: 6, ..Default::default() };
+    let extended = Hitbox { active_end: 12, ..original.clone() };
+    let rules = VisionaryApp::attack_lifetime_rules(MOTION, &original, &extended, &[extended.clone()]).unwrap();
+    let scoped: Vec<_> = rules.iter().map(|rule| (0, &[8u8, 9][..], rule)).collect();
+    let frame = VisionaryApp::script_to_motion_frame(7);
+    let preserve = |fighter, costume| crate::game_link::test_preserved_attack_ids(&scoped, MOTION, frame, fighter, costume);
+    assert_eq!(preserve(0, 8), vec![2]);
+    assert_eq!(preserve(0, 9), vec![2]);
+    assert!(preserve(1, 8).is_empty(), "EC10: another fighter must clear its hitboxes normally");
+    assert!(preserve(0, 0).is_empty(), "EC10: another costume must clear its hitboxes normally");
+}

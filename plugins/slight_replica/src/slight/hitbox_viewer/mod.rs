@@ -3182,20 +3182,8 @@ unsafe fn hook_attack_fp(lua_state: u64) {
 /// would be mostly clears.
 /// IDs whose edited lifetime must survive a native clear_all at this motion frame.
 /// Rules are separate from ATTACK overrides so they cannot intercept attack spawns.
-fn attack_ids_to_preserve(motion: u64, frame: f32) -> Vec<i32> {
-    let rules = RULES.lock();
-    rules
-        .iter()
-        .filter(|r| {
-            r.category == CAT_ATTACK_LIFETIME
-                && r.motion == motion
-                && r.inject.is_none()
-                && r.frame_start.is_some_and(|start| frame >= start)
-                && r.frame_end.is_some_and(|end| frame <= end)
-        })
-        .filter_map(|r| r.hitbox_id.and_then(|id| i32::try_from(id).ok()))
-        .filter(|id| (0..=7).contains(id))
-        .collect()
+fn attack_ids_to_preserve(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<i32> {
+    rule_match::attack_ids_to_preserve(&RULES.lock(), target, motion, frame)
 }
 
 #[skyline::hook(replace = smash::app::lua_bind::AttackModule::clear_all)]
@@ -3210,7 +3198,9 @@ unsafe fn hook_attack_clear_all(boma: *mut smash::app::BattleObjectModuleAccesso
     {
         let motion = smash::app::lua_bind::MotionModule::motion_kind(boma);
         let frame = smash::app::lua_bind::MotionModule::frame(boma);
-        let keep = attack_ids_to_preserve(motion, frame);
+        let keep = rule_target(boma)
+            .map(|target| attack_ids_to_preserve(target, motion, frame))
+            .unwrap_or_default();
         if keep.iter().any(|id| smash::app::lua_bind::AttackModule::is_attack(boma, *id, false)) {
             // clear_all cannot spare a particular ID. Clear the other attack slots individually.
             // Never leave a non-edited box active just because one other box was extended.
