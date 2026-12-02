@@ -24671,6 +24671,8 @@ If you step every basis for a                          type and NONE of them mat
                         } else {
                             win(p.active_start)
                         };
+                        let overrides = Self::scoped_attack_overrides(h, p, &pristine, &current);
+                        let func = overrides.source_attack.is_some().then(|| p.func.clone());
                         rules.push(crate::game_link::HitboxRuleWire {
                             motion,
                             category: crate::game_link::wire_category(p.category),
@@ -24678,9 +24680,9 @@ If you step every basis for a                          type and NONE of them mat
                             suppress: false,
                             frame_start: fs,
                             frame_end: fe,
-                            overrides: Some(Self::scoped_attack_overrides(h, p, &pristine, &current)),
+                            overrides: Some(overrides),
                             inject: None,
-                            func: None,
+                            func,
                         });
                         if p.category == 0 {
                             match Self::attack_lifetime_rules(motion, p, h, &current) {
@@ -28719,8 +28721,18 @@ If you step every basis for a                          type and NONE of them mat
                                 incomplete.insert(key.clone());
                             }
                         } else {
-                            let (frame_start, frame_end) =
-                                Self::rule_frame_window(original.active_start);
+                            let unique_attack = original.category == 0
+                                && matches!(original.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+                                && original.func == edited.func
+                                && pristine.iter().filter(|hit| hit.category == 0 && hit.id == original.id).count() == 1
+                                && current.iter().filter(|hit| hit.category == 0 && hit.id == original.id).count() == 1;
+                            let (frame_start, frame_end) = if unique_attack {
+                                (None, None)
+                            } else {
+                                Self::rule_frame_window(original.active_start)
+                            };
+                            let overrides = Self::scoped_attack_overrides(edited, original, pristine, current);
+                            let func = overrides.source_attack.is_some().then(|| original.func.clone());
                             rules.push(crate::game_link::HitboxRuleWire {
                                 motion,
                                 category: crate::game_link::wire_category(original.category),
@@ -28728,9 +28740,9 @@ If you step every basis for a                          type and NONE of them mat
                                 suppress: false,
                                 frame_start,
                                 frame_end,
-                                overrides: Some(Self::scoped_attack_overrides(edited, original, pristine, current)),
+                                overrides: Some(overrides),
                                 inject: None,
-                                func: None,
+                                func,
                             });
                             if original.category == 0 {
                                 match Self::attack_lifetime_rules(motion, original, edited, current) {
