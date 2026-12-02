@@ -115,3 +115,7 @@ Extraction sans changement fonctionnel voulu des types wire et du prédicat ATTA
 ## EC09 : reproduction reconnexion
 
 Omission statique : serve_connection filtre les snapshots hitbox/spawn/control scoped avant le handshake, mais pas hurtbox_geometry_rules_scoped. Un snapshot réessayé depuis l'ancien socket peut donc être envoyé ou remis en file avant vérification de la capacité du nouveau plugin. Nouveau test avec les vrais serializers, un socket TCP local dont l'écriture est fermée, puis inspection de la file réessayée. La géométrie et les hitboxes obsolètes doivent disparaître, la commande indépendante doit rester. Hypothèse à confirmer par la CI ; pas de correction fonctionnelle dans ce lot.
+
+## EC09 reproduit (fdcedab, run 46885191764)
+
+1300 réussis, 1 échec attendu, 6 ignorés ; 21 intégrations réussies. Le snapshot hurtbox_geometry_rules_scoped reste dans la file après tentative d'écriture sur le nouveau socket sans handshake, contrairement au snapshot hitbox. Correction ciblée : ajout du marqueur au filtre ACMD existant de serve_connection. Aucun changement de protocole ou de hook ; le test de reproduction reste inchangé. Validation CI puis Ryujinx à faire.

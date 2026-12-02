@@ -2519,6 +2519,7 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
                     "\"hitbox_rules_scoped\":",
                     "\"spawn_rules_scoped\":",
                     "\"effect_control_rules_scoped\":",
+                    "\"hurtbox_geometry_rules_scoped\":",
                 ].iter().any(|marker| frame.contains(marker)));
             }
             if !s.scoped_aliases_supported {
