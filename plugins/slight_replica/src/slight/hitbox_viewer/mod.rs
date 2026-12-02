@@ -1828,6 +1828,7 @@ unsafe fn attack_action_with_speed_trace(
         (action, candidates)
     };
     let original_damage = args.get(3).and_then(numeric_arg_f32);
+    let source_args: [Option<f32>; 5] = std::array::from_fn(|index| args.get(index + 3).and_then(numeric_arg_f32));
     let suppress = action.as_ref().is_some_and(|(suppress, _)| *suppress);
     let sent_damage = if suppress {
         None
@@ -1836,7 +1837,7 @@ unsafe fn attack_action_with_speed_trace(
             .and_then(|o| o.damage).or(original_damage)
     };
     crate::slight::diag::note(format!(
-        "ATTACK_SPEED func={func} fighter={} costume={} motion={motion:#x} id={id} frame={frame:.4} original={original_damage:?} matched={} suppress={suppress} sent={sent_damage:?} candidates(start,end,suppress,damage,source)={candidates:?}",
+        "ATTACK_SPEED func={func} fighter={} costume={} motion={motion:#x} id={id} frame={frame:.4} original={original_damage:?} source_args={source_args:?} matched={} suppress={suppress} sent={sent_damage:?} candidates(start,end,suppress,damage,source)={candidates:?}",
         target.fighter_kind, target.costume, action.is_some()
     ));
     action
