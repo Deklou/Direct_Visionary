@@ -3210,6 +3210,7 @@ pub struct VisionaryApp {
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
     shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
     attacker_hitlag_edits: Vec<crate::mod_project::AttackerHitlagEdit>,
+    animation_speed_edits: Vec<crate::mod_project::AnimationSpeedEdit>,
     hurtbox_warnings: Vec<crate::data::HurtboxLoadWarning>,
     /// Persistent viewport preference; it remains true across fighters even when a fighter has
     /// no parameter data, while the checkbox itself is disabled for that fighter.
@@ -3704,6 +3705,7 @@ impl VisionaryApp {
             shieldstun_edits: Vec::new(),
             shield_pushback_edits: Vec::new(),
             attacker_hitlag_edits: Vec::new(),
+            animation_speed_edits: Vec::new(),
             hurtbox_warnings: Vec::new(),
             show_hurtboxes: load_hurtbox_visibility(),
             live_collision_flags: [false; 4],
@@ -4171,6 +4173,7 @@ impl VisionaryApp {
         self.shieldstun_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shield_pushback_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.attacker_hitlag_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
+        self.animation_speed_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.send_live_hitbox_rules();
         self.send_live_hurtbox_rules();
         self.legacy_acmd_costumes.remove(&fighter);
@@ -18624,6 +18627,7 @@ If you step every basis for a                          type and NONE of them mat
         extra.extend(self.shieldstun_wire_rules());
         extra.extend(self.shield_pushback_wire_rules());
         extra.extend(self.attacker_hitlag_wire_rules());
+        extra.extend(self.animation_speed_wire_rules());
         self.send_scoped_acmd_union(&self.hitbox_rules_store, |bank| &bank.hitboxes, |rules| {
             let mut union: Vec<(i32, &[u8], &crate::game_link::HitboxRuleWire)> = rules.to_vec();
             union.extend(extra.iter().map(|(kind, slots, rule)| (*kind, *slots, rule)));
@@ -18882,7 +18886,8 @@ If you step every basis for a                          type and NONE of them mat
         self.self_damage_context().is_some_and(|(binding, _, motion)| self.self_damage_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.shieldstun_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.shield_pushback_edits.iter().any(|e| e.binding == binding && e.motion == motion)
-            || self.attacker_hitlag_edits.iter().any(|e| e.binding == binding && e.motion == motion))
+            || self.attacker_hitlag_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+            || self.animation_speed_edits.iter().any(|e| e.binding == binding && e.motion == motion))
             || self.state.hitboxes != self.state.hitboxes_pristine
             || self.state.effects != self.state.effects_pristine
             || self.state.sounds != self.state.sounds_pristine
@@ -18915,6 +18920,7 @@ If you step every basis for a                          type and NONE of them mat
             self.shieldstun_edits.retain(|e| !(e.binding == binding && e.motion == motion));
             self.shield_pushback_edits.retain(|e| !(e.binding == binding && e.motion == motion));
             self.attacker_hitlag_edits.retain(|e| !(e.binding == binding && e.motion == motion));
+            self.animation_speed_edits.retain(|e| !(e.binding == binding && e.motion == motion));
             self.send_live_hitbox_rules();
         }
         // Capture-only moves do not retain an original source body. The first history entry is
@@ -19320,6 +19326,9 @@ If you step every basis for a                          type and NONE of them mat
         }
         for edit in &self.attacker_hitlag_edits {
             project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().attacker_hitlag.push(edit.clone());
+        }
+        for edit in &self.animation_speed_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().animation_speed.push(edit.clone());
         }
         // Trait edits are authored in the Roster window and have no edit-log entry, so a
         // fighter whose only change is a value edit would otherwise be absent from the project
@@ -21271,6 +21280,7 @@ If you step every basis for a                          type and NONE of them mat
             self.shieldstun_edits.append(&mut fm.shieldstun);
             self.shield_pushback_edits.append(&mut fm.shield_pushback);
             self.attacker_hitlag_edits.append(&mut fm.attacker_hitlag);
+            self.animation_speed_edits.append(&mut fm.animation_speed);
             if !fm.costume_slots.is_empty() {
                 self.legacy_acmd_costumes.insert(fighter.clone(), fm.costume_slots.clone());
             }
@@ -21799,6 +21809,7 @@ If you step every basis for a                          type and NONE of them mat
         self.shieldstun_edits.clear();
         self.shield_pushback_edits.clear();
         self.attacker_hitlag_edits.clear();
+        self.animation_speed_edits.clear();
         self.hurtbox_volumes = self.hurtbox_original_volumes.clone();
         self.game_link.send_hurtbox_geometry_rules(&[]);
         self.parked_live_acmd.clear();
@@ -24660,6 +24671,8 @@ If you step every basis for a                          type and NONE of them mat
                         } else {
                             win(p.active_start)
                         };
+                        let overrides = Self::scoped_attack_overrides(h, p, &pristine, &current);
+                        let func = overrides.source_attack.is_some().then(|| p.func.clone());
                         rules.push(crate::game_link::HitboxRuleWire {
                             motion,
                             category: crate::game_link::wire_category(p.category),
@@ -24667,9 +24680,9 @@ If you step every basis for a                          type and NONE of them mat
                             suppress: false,
                             frame_start: fs,
                             frame_end: fe,
-                            overrides: Some(Self::hitbox_overrides(h, p)),
+                            overrides: Some(overrides),
                             inject: None,
-                            func: None,
+                            func,
                         });
                         if p.category == 0 {
                             match Self::attack_lifetime_rules(motion, p, h, &current) {
@@ -28708,8 +28721,18 @@ If you step every basis for a                          type and NONE of them mat
                                 incomplete.insert(key.clone());
                             }
                         } else {
-                            let (frame_start, frame_end) =
-                                Self::rule_frame_window(original.active_start);
+                            let unique_attack = original.category == 0
+                                && matches!(original.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+                                && original.func == edited.func
+                                && pristine.iter().filter(|hit| hit.category == 0 && hit.id == original.id).count() == 1
+                                && current.iter().filter(|hit| hit.category == 0 && hit.id == original.id).count() == 1;
+                            let (frame_start, frame_end) = if unique_attack {
+                                (None, None)
+                            } else {
+                                Self::rule_frame_window(original.active_start)
+                            };
+                            let overrides = Self::scoped_attack_overrides(edited, original, pristine, current);
+                            let func = overrides.source_attack.is_some().then(|| original.func.clone());
                             rules.push(crate::game_link::HitboxRuleWire {
                                 motion,
                                 category: crate::game_link::wire_category(original.category),
@@ -28717,9 +28740,9 @@ If you step every basis for a                          type and NONE of them mat
                                 suppress: false,
                                 frame_start,
                                 frame_end,
-                                overrides: Some(Self::hitbox_overrides(edited, original)),
+                                overrides: Some(overrides),
                                 inject: None,
-                                func: None,
+                                func,
                             });
                             if original.category == 0 {
                                 match Self::attack_lifetime_rules(motion, original, edited, current) {
@@ -28840,6 +28863,45 @@ If you step every basis for a                          type and NONE of them mat
     /// fields are sent every time, editing Damage also destroys those sentinels. With a sparse
     /// diff, an explicitly edited value can replace a sentinel while every untouched slot keeps
     /// its exact Lua value and type.
+    fn attack_source_signature(hit: &crate::data::Hitbox) -> [f32; 5] {
+        [hit.damage, hit.angle as f32, hit.kb_scaling as f32, hit.fkb as f32, hit.kb_base as f32]
+    }
+
+    /// Only bypass frame matching when every original phase of this ID is distinguishable
+    /// and the edit has not added, removed or moved any of its ATTACK calls.
+    fn scoped_attack_overrides(
+        edited: &crate::data::Hitbox,
+        original: &crate::data::Hitbox,
+        pristine: &[crate::data::Hitbox],
+        current: &[crate::data::Hitbox],
+    ) -> crate::game_link::HbOverridesWire {
+        let mut overrides = Self::hitbox_overrides(edited, original);
+        if original.category != 0
+            || !matches!(original.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+        {
+            return overrides;
+        }
+        let originals: Vec<_> = pristine.iter()
+            .filter(|hit| hit.category == 0 && hit.id == original.id).collect();
+        let edits: Vec<_> = current.iter()
+            .filter(|hit| hit.category == 0 && hit.id == original.id).collect();
+        if originals.len() <= 1 || originals.len() != edits.len() {
+            return overrides;
+        }
+        let all_distinct = originals.iter().all(|hit| {
+            let signature = Self::attack_source_signature(hit);
+            matches!(hit.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+                && signature.iter().all(|value| value.is_finite())
+                && originals.iter().filter(|other| Self::attack_source_signature(other) == signature).count() == 1
+                && originals.iter().filter(|other| other.active_start == hit.active_start).count() == 1
+                && edits.iter().filter(|other| other.active_start == hit.active_start && other.func == hit.func).count() == 1
+        });
+        if all_distinct {
+            overrides.source_attack = Some(Self::attack_source_signature(original));
+        }
+        overrides
+    }
+
     fn hitbox_overrides(
         h: &crate::data::Hitbox,
         p: &crate::data::Hitbox,
@@ -28856,6 +28918,7 @@ If you step every basis for a                          type and NONE of them mat
         };
         let capsule_changed = h.capsule_end != p.capsule_end;
         crate::game_link::HbOverridesWire {
+            source_attack: None,
             wind_args: (h.wind != p.wind)
                 .then(|| Self::build_wind_args(h))
                 .flatten(),
@@ -46635,6 +46698,33 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
         let boxes =
             VisionaryApp::hitboxes_from_captures(&[attack_capture(0, 9.0, bone)], &bones, &attrs);
         assert_eq!(boxes[0].active_end, 9999);
+    }
+
+    #[test]
+    fn repeated_attack_ids_use_distinct_pristine_signatures_only() {
+        let mut wind = Hitbox::default();
+        wind.func = "ATTACK".into();
+        wind.active_start = 6;
+        wind.damage = 0.0;
+        let mut explosion = wind.clone();
+        explosion.active_start = 60;
+        explosion.damage = 24.0;
+        let mut late = explosion.clone();
+        late.active_start = 62;
+        late.damage = 13.0;
+        let pristine = vec![wind, explosion.clone(), late];
+        let mut current = pristine.clone();
+        current[1].damage = 5.0;
+        let rule = VisionaryApp::scoped_attack_overrides(&current[1], &explosion, &pristine, &current);
+        assert_eq!(rule.damage, Some(5.0));
+        assert_eq!(rule.source_attack, Some(VisionaryApp::attack_source_signature(&explosion)));
+        current[2].active_start += 1;
+        assert!(VisionaryApp::scoped_attack_overrides(&current[1], &explosion, &pristine, &current).source_attack.is_none());
+        let mut ambiguous = pristine.clone();
+        ambiguous[2].damage = 24.0;
+        let mut edited = ambiguous.clone();
+        edited[1].damage = 5.0;
+        assert!(VisionaryApp::scoped_attack_overrides(&edited[1], &ambiguous[1], &ambiguous, &edited).source_attack.is_none());
     }
 
     /// Every control in the attack property editor must have a live-wire representation, and

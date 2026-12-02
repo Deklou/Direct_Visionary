@@ -26,7 +26,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 9: scoped shieldstun overrides.
 /// 10: scoped shield pushback overrides.
 /// 11: scoped per-hitbox attacker hitlag overrides.
-pub const PROJECT_VERSION: u32 = 11;
+/// 12: saved, scoped animation playback ranges.
+pub const PROJECT_VERSION: u32 = 12;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -204,6 +205,7 @@ fn scoped_fighter(
         scoped.shieldstun.retain(|edit| edit.motion == motion);
         scoped.shield_pushback.retain(|edit| edit.motion == motion);
         scoped.attacker_hitlag.retain(|edit| edit.motion == motion);
+        scoped.animation_speed.retain(|edit| edit.motion == motion);
     }
     scoped.live_tweaks = fighter
         .live_tweaks
@@ -262,6 +264,7 @@ impl ModProjectFile {
                 && f.shieldstun.is_empty()
                 && f.shield_pushback.is_empty()
                 && f.attacker_hitlag.is_empty()
+                && f.animation_speed.is_empty()
                 && f.params.is_empty()
         }) && self.roster.is_empty()
     }
@@ -664,6 +667,34 @@ impl ShieldPushbackEdit {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnimationSpeedRange {
+    pub start: u32,
+    pub end: u32,
+    pub speed: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnimationSpeedEdit {
+    pub binding: crate::cancel_rules::CancelBinding,
+    pub motion: u64,
+    pub ranges: Vec<AnimationSpeedRange>,
+}
+
+impl AnimationSpeedEdit {
+    pub fn valid(&self) -> bool {
+        let slots = &self.binding.scope.slots;
+        self.motion != 0 && self.motion <= 0xffffffffff
+            && !slots.is_empty() && slots.windows(2).all(|pair| pair[0] < pair[1])
+            && !self.ranges.is_empty() && self.ranges.len() <= 2048
+            && self.ranges.iter().all(|range| {
+                range.start >= 1 && range.start <= range.end && range.end <= 100_000
+                    && range.speed.is_finite() && (0.1..=10.0).contains(&range.speed)
+            })
+            && self.ranges.windows(2).all(|pair| pair[0].end < pair[1].start)
+    }
+}
+
 /// Independent absolute attacker multiplier; the native ACMD hitlag remains the victim/shared value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AttackerHitlagEdit {
@@ -851,6 +882,8 @@ pub struct FighterMod {
     pub shield_pushback: Vec<ShieldPushbackEdit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attacker_hitlag: Vec<AttackerHitlagEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animation_speed: Vec<AnimationSpeedEdit>,
     /// Independent ACMD banks; the historical maps below remain unassigned until
     /// the user explicitly moves them to a verified character.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2057,6 +2090,30 @@ mod acmd_bank_tests {
             },
             authored_name_id: (slot != 0).then(|| format!("mario_{slot}")),
         }
+    }
+
+    #[test]
+    fn animation_speed_round_trips_with_exact_owner_and_counts_as_edit() {
+        let edit = AnimationSpeedEdit {
+            binding: binding(8),
+            motion: hash40::hash40("attack_hi3").0,
+            ranges: vec![
+                AnimationSpeedRange { start: 3, end: 50, speed: 1.8 },
+                AnimationSpeedRange { start: 53, end: 55, speed: 0.8 },
+            ],
+        };
+        assert!(edit.valid());
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().animation_speed.push(edit.clone());
+        assert!(!project.is_empty());
+        let loaded: ModProjectFile = serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
+        assert_eq!(loaded.fighters["mario"].animation_speed, vec![edit.clone()]);
+        let mut overlap = edit;
+        overlap.ranges[1].start = 50;
+        assert!(!overlap.valid());
+        overlap.ranges[1].start = 53;
+        overlap.ranges[1].speed = f32::NAN;
+        assert!(!overlap.valid());
     }
 
     #[test]
