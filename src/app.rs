@@ -581,6 +581,17 @@ struct EditSnapshot {
     sound_script_edit: Option<Vec<u8>>,
     expression_script_edit: Option<Vec<u8>>,
     edit_record: Option<Vec<u8>>,
+    live_target: Option<(crate::cancel_rules::CancelBinding, u64)>,
+    live_edits: MoveLiveEdits,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct MoveLiveEdits {
+    self_damage_edits: Vec<crate::self_damage::Edit>,
+    shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
+    shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
+    attacker_hitlag_edits: Vec<crate::mod_project::AttackerHitlagEdit>,
+    animation_speed_edits: Vec<crate::mod_project::AnimationSpeedEdit>,
 }
 
 #[derive(Debug, Clone)]
@@ -18283,7 +18294,52 @@ If you step every basis for a                          type and NONE of them mat
         serde_json::to_vec(value).unwrap_or_default()
     }
 
+    fn history_live_target(&self) -> Option<(crate::cancel_rules::CancelBinding, u64)> {
+        self.self_damage_context().map(|(binding, _, motion)| (binding, motion))
+    }
+
+    fn capture_move_live_edits(
+        &self,
+        target: Option<&(crate::cancel_rules::CancelBinding, u64)>,
+    ) -> MoveLiveEdits {
+        let Some((binding, motion)) = target else {
+            return MoveLiveEdits::default();
+        };
+        MoveLiveEdits {
+            self_damage_edits: self.self_damage_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            shieldstun_edits: self.shieldstun_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            shield_pushback_edits: self.shield_pushback_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            attacker_hitlag_edits: self.attacker_hitlag_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            animation_speed_edits: self.animation_speed_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+        }
+    }
+
+    fn replace_move_live_edits(
+        &mut self,
+        binding: &crate::cancel_rules::CancelBinding,
+        motion: u64,
+        edits: &MoveLiveEdits,
+    ) {
+        self.self_damage_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.self_damage_edits.extend(edits.self_damage_edits.iter().cloned());
+        self.shieldstun_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.shieldstun_edits.extend(edits.shieldstun_edits.iter().cloned());
+        self.shield_pushback_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.shield_pushback_edits.extend(edits.shield_pushback_edits.iter().cloned());
+        self.attacker_hitlag_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.attacker_hitlag_edits.extend(edits.attacker_hitlag_edits.iter().cloned());
+        self.animation_speed_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.animation_speed_edits.extend(edits.animation_speed_edits.iter().cloned());
+    }
+
     fn capture_edit_snapshot(&self, key: &str) -> EditSnapshot {
+        let live_target = self.history_live_target();
+        let live_edits = self.capture_move_live_edits(live_target.as_ref());
         let effect_call_edits = self.state.effect_call_edits.get(key).map(Self::json_bytes);
         let effect_call_full = self.state.effect_call_full.get(key).map(Self::json_bytes);
         let effect_dropped_lines = self
@@ -18324,6 +18380,8 @@ If you step every basis for a                          type and NONE of them mat
             sound_script_edit,
             expression_script_edit,
             edit_record,
+            live_target,
+            live_edits,
         }
     }
 
@@ -18340,6 +18398,10 @@ If you step every basis for a                          type and NONE of them mat
     /// existing rule builders.  Undo must take this same path as a normal edit; directly copying
     /// a displayed event list would otherwise make the export and game disagree with the panel.
     fn restore_edit_snapshot(&mut self, key: &str, snapshot: &EditSnapshot) -> bool {
+        // A history entry must never restore into another logical character or motion.
+        if self.history_live_target() != snapshot.live_target {
+            return false;
+        }
         let Some(script) = Self::decode_json(&snapshot.script) else {
             return false;
         };
@@ -18418,6 +18480,9 @@ If you step every basis for a                          type and NONE of them mat
             key,
             snapshot.expression_script_edit.as_deref(),
         );
+        if let Some((binding, motion)) = &snapshot.live_target {
+            self.replace_move_live_edits(binding, *motion, &snapshot.live_edits);
+        }
         self.normalize_effect_call_storage();
         self.hitbox_watch = Some((key.to_string(), self.state.hitboxes.clone()));
         self.hitbox_dirty_at = None;
@@ -18882,7 +18947,9 @@ If you step every basis for a                          type and NONE of them mat
             self.history_suppress_frame = false;
             return;
         };
-        if !self.history_suppress_frame && before_key == after_key && before != after {
+        if !self.history_suppress_frame && before_key == after_key
+            && before.live_target == after.live_target && before != after
+        {
             let history = self.edit_history.entry(before_key).or_default();
             history.undo.push(HistoryEntry {
                 label: "Move edit".into(),
@@ -18945,13 +19012,8 @@ If you step every basis for a                          type and NONE of them mat
         let Some(key) = self.current_move_key() else {
             return;
         };
-        if let Some((binding, _, motion)) = self.self_damage_context() {
-            self.self_damage_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.shieldstun_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.shield_pushback_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.attacker_hitlag_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.animation_speed_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.send_live_hitbox_rules();
+        if let Some((binding, motion)) = self.history_live_target() {
+            self.replace_move_live_edits(&binding, motion, &MoveLiveEdits::default());
         }
         // Capture-only moves do not retain an original source body. The first history entry is
         // nevertheless an exact baseline for edits made during this session, including motion
@@ -19015,7 +19077,10 @@ If you step every basis for a                          type and NONE of them mat
                 .expression_script
                 .to_motion_module_set_frame_partial_events();
             self.record_dropped_effect_lines();
-        } else if let Some(baseline) = session_baseline {
+        } else if let Some(mut baseline) = session_baseline {
+            // The first session snapshot may include edits loaded from a saved project.
+            // Reset clears specialized live overlays rather than restoring those saved edits.
+            baseline.live_edits = MoveLiveEdits::default();
             if !self.restore_edit_snapshot(&key, &baseline) {
                 self.state.hitboxes = self.state.hitboxes_pristine.clone();
                 self.state.effects = self.state.effects_pristine.clone();

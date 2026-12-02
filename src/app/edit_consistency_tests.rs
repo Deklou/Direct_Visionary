@@ -142,3 +142,60 @@ fn edit_consistency_reset_of_saved_speed_can_be_undone() {
     app.apply_history_action(HistoryAction::Redo);
     assert_eq!(app.animation_speed_edits, vec![other]);
 }
+
+#[test]
+fn edit_consistency_reset_does_not_restore_saved_speed_from_session_baseline() {
+    let mut app = editor();
+    let owner = app.active_acmd_binding.clone().unwrap();
+    let saved = speed(owner, MOTION);
+    app.animation_speed_edits = vec![saved.clone()];
+
+    app.begin_history_frame();
+    app.animation_speed_edits[0].ranges[0].speed = 3.0;
+    app.finish_history_frame();
+    assert!(app.has_undo());
+    let modified = app.animation_speed_edits.clone();
+
+    app.begin_history_frame();
+    app.restore_current_move_edits();
+    app.finish_history_frame();
+    assert!(app.animation_speed_edits.is_empty());
+    assert!(app.animation_speed_wire_rules().is_empty());
+
+    app.apply_history_action(HistoryAction::Undo);
+    assert_eq!(app.animation_speed_edits, modified);
+    assert_eq!(app.animation_speed_wire_rules().len(), 2);
+    app.apply_history_action(HistoryAction::Undo);
+    assert_eq!(app.animation_speed_edits, vec![saved]);
+    app.apply_history_action(HistoryAction::Redo);
+    app.apply_history_action(HistoryAction::Redo);
+    assert!(app.animation_speed_edits.is_empty());
+}
+
+#[test]
+fn edit_consistency_speed_and_shieldstun_undo_independently() {
+    let mut app = editor();
+    let owner = app.active_acmd_binding.clone().unwrap();
+    app.begin_history_frame();
+    app.animation_speed_edits.push(speed(owner.clone(), MOTION));
+    app.finish_history_frame();
+
+    app.begin_history_frame();
+    app.shieldstun_edits.push(ShieldstunEdit {
+        binding: owner, motion: MOTION, multiplier: 2.0,
+    });
+    app.finish_history_frame();
+    assert_eq!(app.animation_speed_wire_rules().len(), 2);
+    assert_eq!(app.shieldstun_wire_rules().len(), 1);
+
+    app.apply_history_action(HistoryAction::Undo);
+    assert_eq!(app.animation_speed_wire_rules().len(), 2);
+    assert!(app.shieldstun_wire_rules().is_empty());
+    app.apply_history_action(HistoryAction::Undo);
+    assert!(app.animation_speed_wire_rules().is_empty());
+    app.apply_history_action(HistoryAction::Redo);
+    assert_eq!(app.animation_speed_wire_rules().len(), 2);
+    assert!(app.shieldstun_wire_rules().is_empty());
+    app.apply_history_action(HistoryAction::Redo);
+    assert_eq!(app.shieldstun_wire_rules().len(), 1);
+}

@@ -66,3 +66,7 @@ Tests de corpus à lancer avec un cache alimenté : `cargo +stable test --locked
 ## Baseline validée (4f7f30f, run 46848705842)
 
 Windows, Rust/Cargo 1.100.1 : 1275 réussis, 0 échec, 6 ignorés (dont deux corpus locaux), 2,26 s de tests. Étape suivante : tests EC01/EC02 sur l'éditeur réel initialisé sans GUI, configuration utilisateur ni connexion au jeu. Extraction de l'initialiseur existant sans changement voulu du chemin normal ; six tests de reproduction, pas de correction de l'historique à ce stade. Attendre les résultats CI pour qualifier les échecs.
+
+## Reproduction EC01/EC02 (d9ee247, run 46852315829)
+
+1275 réussis, 6 nouveaux échecs (les cinq familles n'enregistrent aucune entrée Undo, et le Reset d'une vitesse enregistrée non plus), 6 ignorés. Reproduction confirmée dans l'éditeur réel sans GUI, pas en jeu. Correction : snapshot typé des cinq familles limité au binding vérifié et au hash de mouvement, restauration de ce seul périmètre avant les builders live existants. Refus de restaurer un snapshot dont la cible ne correspond plus. Reset capture-only : ne pas réintroduire les éditions spécialisées déjà chargées au début de la session. Deux tests additionnels pour ce cas et l'indépendance vitesse/shieldstun via les builders wire. Validation CI et Ryujinx encore nécessaires.
