@@ -1786,11 +1786,9 @@ mod attack_speed_tests {
     }
 }
 
-// Temporary diagnostic for the Ganondorf up tilt speed regression.
-static ATTACK_SPEED_TRACE_COUNT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
-
-unsafe fn attack_action_with_speed_trace(
+/// Match distinct native ATTACK phases independently of the motion-frame rounding
+/// when custom playback ranges are present for this character and move.
+unsafe fn attack_action(
     boma: *mut smash::app::BattleObjectModuleAccessor,
     motion: u64,
     id: u64,
@@ -1800,47 +1798,15 @@ unsafe fn attack_action_with_speed_trace(
 ) -> Option<(bool, Option<HbOverrides>)> {
     let target = rule_target(boma)?;
     let injected = is_injecting();
-    let trace = motion == 0xacbfc42e6 && target.fighter_kind == 24 && !injected
-        && ATTACK_SPEED_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 512;
-    // Read the candidates and choose the action from the same rule snapshot.
-    let (action, candidates) = {
-        let rules = RULES.lock();
-        let use_signature = !injected && rules.iter().any(|rule| {
-            rule.category == CAT_MOTION_MODULE_SET_RATE && rule.motion == motion
-                && rule.inject.as_ref().is_some_and(|inj| inj.command.as_deref() == Some("MotionModule::set_rate"))
-                && target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
-        });
-        let action = rules.iter()
-            .find(|r| attack_rule_matches(r, target, motion, id, frame, args, func, use_signature))
-            .map(|r| (r.suppress, r.overrides.clone()));
-        if !trace {
-            return action;
-        }
-        let candidates: Vec<_> = rules.iter()
-            .filter(|r| r.inject.is_none()
-                && target.matches(r.fighter_kind, r.costume_slots.as_deref())
-                && r.category == CAT_ATTACK && r.motion == motion
-                && r.hitbox_id.map(|h| h == id).unwrap_or(true))
-            .map(|r| (r.frame_start, r.frame_end, r.suppress,
-                r.overrides.as_ref().and_then(|o| o.damage),
-                r.overrides.as_ref().and_then(|o| o.source_attack)))
-            .collect();
-        (action, candidates)
-    };
-    let original_damage = args.get(3).and_then(numeric_arg_f32);
-    let source_args: [Option<f32>; 5] = std::array::from_fn(|index| args.get(index + 3).and_then(numeric_arg_f32));
-    let suppress = action.as_ref().is_some_and(|(suppress, _)| *suppress);
-    let sent_damage = if suppress {
-        None
-    } else {
-        action.as_ref().and_then(|(_, o)| o.as_ref())
-            .and_then(|o| o.damage).or(original_damage)
-    };
-    crate::slight::diag::note(format!(
-        "ATTACK_SPEED func={func} fighter={} costume={} motion={motion:#x} id={id} frame={frame:.4} original={original_damage:?} source_args={source_args:?} matched={} suppress={suppress} sent={sent_damage:?} candidates(start,end,suppress,damage,source)={candidates:?}",
-        target.fighter_kind, target.costume, action.is_some()
-    ));
-    action
+    let rules = RULES.lock();
+    let use_signature = !injected && rules.iter().any(|rule| {
+        rule.category == CAT_MOTION_MODULE_SET_RATE && rule.motion == motion
+            && rule.inject.as_ref().is_some_and(|inj| inj.command.as_deref() == Some("MotionModule::set_rate"))
+            && target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
+    });
+    rules.iter()
+        .find(|r| attack_rule_matches(r, target, motion, id, frame, args, func, use_signature))
+        .map(|r| (r.suppress, r.overrides.clone()))
 }
 
 /// As action_for, with the exact direct-call name as a second discriminator.
@@ -3410,7 +3376,7 @@ macro_rules! attack_hook {
                             _ => u64::MAX,
                         };
                         if let Some((suppress, overrides)) =
-                            attack_action_with_speed_trace(boma, motion, id, frame, &args, $func)
+                            attack_action(boma, motion, id, frame, &args, $func)
                         {
                             if suppress {
                                 return; // hitbox never comes out
