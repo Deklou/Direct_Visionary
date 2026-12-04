@@ -42,6 +42,9 @@ const CAPTURE_HIGH_WATER: usize = 512;
 const OUTBOX_CAP: usize = 8192;
 const SEND_BATCH_CAP: usize = 512;
 const SEND_BATCH_BYTES: usize = 128 * 1024;
+// Ryujinx 1.1.1403 reads IPC receive-list sizes as signed i16.
+const RECV_CHUNK_BYTES: usize = 24 * 1024;
+const _: () = assert!(RECV_CHUNK_BYTES <= i16::MAX as usize);
 const FRAME_OPEN: &str = "<TCP_MESSAGE>";
 const FRAME_CLOSE: &str = "</TCP_MESSAGE>";
 const PONG_INNER: &str = r#"{"header":"Pong","body":"{}"}"#;
@@ -522,9 +525,11 @@ unsafe fn serve_client(client: i32, flags: i32) {
     let mut batch: Option<TxBatch> = None;
     let mut buf = String::new();
     let mut utf8_tail = Vec::new();
+    // Reuse a heap buffer: do not grow the Skyline worker stack.
+    let mut chunk = vec![0u8; RECV_CHUNK_BYTES];
     loop {
         // Alternate one receive and one send. No lock is held during SDK calls.
-        let received = match recv_once(client, &mut buf, &mut utf8_tail, flags) {
+        let received = match recv_once(client, &mut buf, &mut utf8_tail, &mut chunk, flags) {
             Ok(received) => received,
             Err(()) => break,
         };
@@ -555,8 +560,7 @@ unsafe fn serve_client(client: i32, flags: i32) {
     }
 }
 
-unsafe fn recv_once(client: i32, buf: &mut String, tail: &mut Vec<u8>, flags: i32) -> Result<bool, ()> {
-    let mut chunk = [0u8; 4096];
+unsafe fn recv_once(client: i32, buf: &mut String, tail: &mut Vec<u8>, chunk: &mut [u8], flags: i32) -> Result<bool, ()> {
     let n = Recv(client, chunk.as_mut_ptr(), chunk.len() as u64, flags);
     let errno = if n < 0 { nnsdk::nn::socket::GetLastError() } else { 0 };
     if n < 0 && retryable_socket_error(errno) {

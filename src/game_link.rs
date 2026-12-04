@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+mod skyline_logger;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct HurtboxGeometryWire {
     pub fighter_kind: i32,
@@ -1619,6 +1621,7 @@ impl GameLink {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
+        skyline_logger::start();
         let shared = Arc::clone(&self.shared);
         std::thread::Builder::new()
             .name("game-link".into())
@@ -7248,3 +7251,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "game_link/live_performance.rs"]
+mod live_performance;
