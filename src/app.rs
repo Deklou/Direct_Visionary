@@ -6169,12 +6169,14 @@ impl VisionaryApp {
         let expression_edited = self
             .current_move_key()
             .is_some_and(|key| self.state.expression_script_edits.contains_key(&key));
-        if show_category("expression") && expression_edited {
+        let automatic_expression = self.automatic_hit_rumble_script().map(|(script, _)| script);
+        if show_category("expression") && (expression_edited || automatic_expression.is_some()) {
+            let expression = automatic_expression.as_ref().unwrap_or(&self.state.expression_script);
             let emitted =
-                crate::acmd::preview_expression_fn(&self.state.expression_script, &script_move);
+                crate::acmd::preview_expression_fn(expression, &script_move);
             crate::acmd_verify::verify_expression_move(
                 &move_name,
-                &self.state.expression_script,
+                expression,
                 &emitted,
                 &mut report,
             );
@@ -12679,6 +12681,102 @@ impl VisionaryApp {
         (rules, unrepresentable)
     }
 
+    /// Authored expression scripts (including an explicit choice of the native frame) take
+    /// priority. Automatic timing is derived, never written into the user's edit history.
+    fn automatic_hit_rumble_script(&self) -> Option<(crate::data::AcmdScript, Vec<(usize, u32, u32)>)> {
+        let key = self.current_move_key()?;
+        if self.state.expression_script_edits.contains_key(&key)
+            || self.state.script.branch_count() != 0
+        {
+            return None;
+        }
+        let advances = self.state.expression_script.hit_rumble_advances(
+            &self.state.hitboxes_pristine, &self.state.hitboxes,
+        );
+        let script = self.state.expression_script.with_hit_rumble_advances(&advances)?;
+        Some((script, advances))
+    }
+
+    fn automatic_rumble_has_live_donors(
+        &self,
+        key: &str,
+        captures: &[crate::game_link::CaptureLine],
+        advances: &[(usize, u32, u32)],
+    ) -> bool {
+        let Some(hitbox_rules) = self.hitbox_rules_store.get(key) else { return false; };
+        advances.iter().all(|&(site, from, to)| {
+            let Some((index, event)) = self.state.expressions_pristine.iter().enumerate()
+                .find(|(_, event)| event.site == site && event.frame == from)
+            else { return false; };
+            let Some(donor) = Self::expression_capture_for(
+                captures, &self.state.expressions_pristine, index, event,
+            ) else { return false; };
+            // Match the complete typed, measured expression call before suppressing it.
+            if !Self::expression_capture_is_unique(captures, event, donor)
+                || Self::expression_injection_args(&event.call).as_ref() != Some(&donor.args)
+                || !captures.iter().any(|line| matches!(line.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+                    && Self::motion_to_script_frame(line.frame) == from)
+            {
+                return false;
+            }
+            // Only retime for an early attack that was actually accepted by the live builder.
+            self.state.hitboxes.iter().filter(|hit| hit.category == 0 && hit.active_start == to)
+                .all(|hit| hitbox_rules.iter().any(|rule| rule.category == crate::game_link::wire_category(0)
+                    && rule.inject.as_ref().is_some_and(|inj| {
+                        inj.command.as_deref() == Some(hit.func.as_str())
+                            && inj.frame == Self::script_to_motion_frame(to)
+                            && inj.args.first().and_then(|arg| arg.as_i64()) == Some(hit.id as i64)
+                            && inj.args.get(1).and_then(|arg| arg.as_i64()) == Some(hit.part as i64)
+                    })))
+        })
+    }
+
+    fn update_expression_call_rules(
+        &mut self,
+        mv_key: &str,
+        motion: u64,
+        captures: &[crate::game_link::CaptureLine],
+    ) -> (bool, usize) {
+        let automatic = self.automatic_hit_rumble_script();
+        let effective = automatic.as_ref().map(|(script, _)| script.to_expression_events());
+        let shown = effective.as_deref().unwrap_or(&self.state.expressions);
+        let structural = Self::expression_structure_changed(&self.state.expressions_pristine, shown);
+        let (rules, unrepresentable) = if automatic.as_ref().is_some_and(|(_, advances)| {
+            !self.automatic_rumble_has_live_donors(mv_key, captures, advances)
+        }) {
+            (Vec::new(), 1)
+        } else {
+            Self::expression_rules_for(motion, captures, &self.state.expressions_pristine, shown)
+        };
+        let key = format!("{mv_key}#expression");
+        if rules.is_empty() {
+            self.hitbox_rules_store.remove(&key);
+        } else {
+            self.hitbox_rules_store.insert(key, rules);
+        }
+        (structural, unrepresentable)
+    }
+
+    fn reset_expression_to_automatic(&mut self, key: &str) {
+        // Prefer the actual loaded source, not a reconstruction that would lose raw statements.
+        let source = crate::acmd::parse_expression_script(&self.state.loaded_body);
+        let valid = |script: &crate::data::AcmdScript| {
+            script.to_expression_events() == self.state.expressions_pristine
+                && script.to_motion_module_set_rate_partial_events()
+                    == self.state.expression_motion_module_set_rate_partial_pristine
+                && script.to_motion_module_set_frame_partial_events()
+                    == self.state.expression_motion_module_set_frame_partial_pristine
+        };
+        if !valid(&source) {
+            self.state.status = "Original expression script unavailable: expression edits were kept.".into();
+            return;
+        }
+        self.state.expression_script = source;
+        self.state.expressions = self.state.expression_script.to_expression_events();
+        self.state.expression_script_edits.remove(key);
+        self.push_expression_rules();
+    }
+
     /// Send changed camera/rumble arguments or safe structural replacements to the plugin,
     /// keyed on the pristine Lua call when one exists.
     fn push_expression_rules(&mut self) {
@@ -12689,22 +12787,7 @@ impl VisionaryApp {
             return;
         };
         let captures = self.captures_for_selected_fighter(motion);
-        let structural = Self::expression_structure_changed(
-            &self.state.expressions_pristine,
-            &self.state.expressions,
-        );
-        let (rules, unrepresentable) = Self::expression_rules_for(
-            motion,
-            &captures,
-            &self.state.expressions_pristine,
-            &self.state.expressions,
-        );
-        let key = format!("{mv_key}#expression");
-        if rules.is_empty() {
-            self.hitbox_rules_store.remove(&key);
-        } else {
-            self.hitbox_rules_store.insert(key, rules);
-        }
+        let (structural, unrepresentable) = self.update_expression_call_rules(&mv_key, motion, &captures);
         let expression_partial_pristine = &self
             .state
             .expression_motion_module_set_rate_partial_pristine;
@@ -12779,9 +12862,10 @@ impl VisionaryApp {
     fn draw_expression_section(&mut self, ui: &mut Ui) {
         use crate::data::ExpressionCall;
 
-        if self.current_move_key().is_none() {
-            return;
-        }
+        let Some(move_key) = self.current_move_key() else { return; };
+        let manual_expression = self.state.expression_script_edits.contains_key(&move_key);
+        let auto_advances = self.automatic_hit_rumble_script()
+            .map(|(_, moves)| moves).unwrap_or_default();
         let raw_partial_frames = self.state.expression_script.to_raw_partial_frame_events();
         let partial_rate_events = self
             .state
@@ -12799,6 +12883,22 @@ impl VisionaryApp {
             egui::Color32::from_rgb(210, 180, 245),
             "expression_ script",
         );
+        if manual_expression {
+            ui.label("Manual expression edits take priority over automatic hit-rumble timing.");
+            if ui.button("Reset expression edits (automatic timing)")
+                .on_hover_text("Restore the complete original expression script, including camera and timed rumble edits. Hitbox edits are kept.")
+                .clicked()
+            {
+                self.reset_expression_to_automatic(&move_key);
+                return;
+            }
+        } else if !auto_advances.is_empty() {
+            let active = self.hitbox_rules_store.get(&format!("{move_key}#expression"))
+                .is_some_and(|rules| rules.iter().any(|rule| rule.inject.is_some()));
+            for &(_, from, to) in &auto_advances {
+                ui.label(format!("Automatic hit rumble: f{from} → f{to}{}", if active { "" } else { " (live capture required)" }));
+            }
+        }
 
         let mut partial_rate_edit: Option<(usize, f32)> = None;
         if !partial_rate_events.is_empty() {
@@ -13028,7 +13128,12 @@ impl VisionaryApp {
                             },
                             if active { "◆" } else { "◇" },
                         );
-                        ui.label(format!("{frame_label} · {call_title}"))
+                        let automatic_frame = auto_advances.iter()
+                            .find(|&&(site, _, _)| site == event.site)
+                            .map(|&(_, _, to)| to);
+                        let visible_frame = automatic_frame.map(|frame| format!("f{frame} (auto, {frame_label} native)"))
+                            .unwrap_or_else(|| frame_label.clone());
+                        ui.label(format!("{visible_frame} · {call_title}"))
                             .on_hover_text(format!(
                                 "Native call: {} · source call #{}",
                                 call.func(),
@@ -13040,7 +13145,7 @@ impl VisionaryApp {
                             .expression_site_is_flat(event.site);
                         if ui
                             .add_enabled(
-                                flat && event.frame != self.state.current_frame,
+                                flat && (automatic_frame.is_some() || event.frame != self.state.current_frame),
                                 egui::Button::new("Move"),
                             )
                             .on_hover_text(if flat {
@@ -24901,8 +25006,9 @@ If you step every basis for a                          type and NONE of them mat
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&mv_key);
         } else {
-            self.hitbox_rules_store.insert(mv_key, rules);
+            self.hitbox_rules_store.insert(mv_key.clone(), rules);
         }
+        self.update_expression_call_rules(&mv_key, motion, &captures);
         self.send_live_hitbox_rules();
         if missing_donor {
             self.state.status =

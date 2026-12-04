@@ -30,3 +30,11 @@ Build 2026-12-04-rumble-probe. Quatre hooks natifs en entrée, signatures d'inst
 Ajout, suppression, remplacement, déplacement avant/après, prolongation/raccourcissement et clear individuel ; phases répétées, multihits, plusieurs commandes expression ; whiff/hit/shield, projectiles ; vitesses natives et personnalisées ; édition expression explicite (suppression volontaire à préserver) ; mêmes règles live/replay/Undo/Redo/Reset/changement de projet/reconnexion. Tests automatisés des règles pures et scénarios en jeu distincts. Aucune couverture annoncée avant exécution.
 
 Sources publiques : https://www.ssbwiki.com/Rumble ; https://github.com/WuBoytH/SSBU-Dumped-Scripts (dump non certifié 13.0.5).
+
+## 4 décembre 2026 — premier correctif automatique
+
+Ryujinx BSD : Ganondorf Up Air, A/C/D/E vibrent ; B (ID 2/3 frame 7) ne vibre pas. Le diagnostic montre une collision ID 2 à la motion frame 6, avec table vide lors de REQUEST. Vanilla, l'enregistrement de RUMBLE_HIT précède REQUEST à la motion frame 7. Le déplacement manuel de Hit rumble de f8 vers f7 a rétabli la vibration selon le test utilisateur.
+
+Le correctif dérive le déplacement du RUMBLE_HIT d'une phase native continue, uniquement si un ajout ou retiming étend cette phase vers l'avant et si une seule association est identifiable. Il préserve les appels Timed rumble, les phases séparées, et ne touche ni au moteur ni au NRO de diagnostic. Les règles live utilisent les captures et l'injection effectivement acceptée ; les projets sauvegardent uniquement les données d'édition et recalculent à la reprise. Un script Expression modifié manuellement désactive le recalage pour ce move ; le bouton Reset expression edits restaure explicitement le script Expression complet, sans toucher aux hitboxes. Le code généré et l'export source utilisent le script effectif dérivé. Les retimings structurels restent soumis aux limites existantes de la synchronisation directe de source.
+
+Limites : pas de recalage des phases ambiguës, rehit, branches, ATTACK_FP, ATTACK_ABS, ni des retards vanilla non confirmés (Cloud/Toon Link restent à mesurer). Test automatique du plan et validation Ryujinx du correctif à faire ; le NRO de diagnostic reste en place pour les mesures.
