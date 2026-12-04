@@ -12697,38 +12697,129 @@ impl VisionaryApp {
         Some((script, advances))
     }
 
-    fn automatic_rumble_has_live_donors(
-        &self,
-        key: &str,
-        captures: &[crate::game_link::CaptureLine],
+    /// Verify the actual captured call, accepting Lua's integer representation of Hash40.
+    /// The suppression must use the original wire types; only the injected call is normalized.
+    fn automatic_rumble_rules_for(
+        motion: u64,
+        hitboxes: &[crate::data::Hitbox],
+        hitbox_rules: &[crate::game_link::HitboxRuleWire],
+        pristine: &[crate::data::ExpressionEvent],
         advances: &[(usize, u32, u32)],
-    ) -> bool {
-        let Some(hitbox_rules) = self.hitbox_rules_store.get(key) else { return false; };
-        advances.iter().all(|&(site, from, to)| {
-            let Some((index, event)) = self.state.expressions_pristine.iter().enumerate()
-                .find(|(_, event)| event.site == site && event.frame == from)
-            else { return false; };
-            let Some(donor) = Self::expression_capture_for(
-                captures, &self.state.expressions_pristine, index, event,
-            ) else { return false; };
-            // Match the complete typed, measured expression call before suppressing it.
-            if !Self::expression_capture_is_unique(captures, event, donor)
-                || Self::expression_injection_args(&event.call).as_ref() != Some(&donor.args)
-                || !captures.iter().any(|line| matches!(line.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
-                    && Self::motion_to_script_frame(line.frame) == from)
-            {
-                return false;
+        captures: &[crate::game_link::CaptureLine],
+    ) -> Result<Vec<crate::game_link::HitboxRuleWire>, &'static str> {
+        use crate::game_link::{HitboxRuleWire, InjectRuleWire, LuaArgWire as A, CAT_EXPRESSION};
+        let mut rules = Vec::new();
+        for &(site, from, to) in advances {
+            let event = pristine.iter().find(|event| event.site == site && event.frame == from)
+                .ok_or("native expression event missing")?;
+            let args = Self::expression_injection_args(&event.call)
+                .ok_or("unsupported rumble arguments")?;
+            let [A::Hash(hash), A::Int(value)] = args.as_slice() else {
+                return Err("unsupported rumble arguments");
+            };
+            let mut candidates = captures.iter().filter(|line| line.func == "RUMBLE_HIT"
+                && Self::motion_to_script_frame(line.frame) == from);
+            let donor = candidates.next().ok_or("native rumble capture missing")?;
+            if donor.common || candidates.next().is_some() {
+                return Err("ambiguous native rumble capture");
             }
-            // Only retime for an early attack that was actually accepted by the live builder.
-            self.state.hitboxes.iter().filter(|hit| hit.category == 0 && hit.active_start == to)
-                .all(|hit| hitbox_rules.iter().any(|rule| rule.category == crate::game_link::wire_category(0)
+            // Hash40 is represented as either Hash or Int in actual Lua captures.
+            // Do not compare the normalized injection vector to the raw donor vector.
+            let matches = match donor.args.as_slice() {
+                [kind, A::Int(argument)] => kind.as_hash() == Some(*hash) && argument == value,
+                [kind, A::Num(argument)] => kind.as_hash() == Some(*hash)
+                    && argument.is_finite() && f64::from(*argument) == *value as f64,
+                _ => false,
+            };
+            if !matches {
+                return Err("native rumble capture does not match the source");
+            }
+            if !captures.iter().any(|line| !line.common
+                && matches!(line.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+                && Self::motion_to_script_frame(line.frame) == from)
+            {
+                return Err("native attack capture missing");
+            }
+            let mut early = hitboxes.iter().filter(|hit| hit.category == 0 && hit.active_start == to)
+                .peekable();
+            if early.peek().is_none() || !early.all(|hit| hitbox_rules.iter().any(|rule| {
+                rule.category == crate::game_link::wire_category(0)
                     && rule.inject.as_ref().is_some_and(|inj| {
                         inj.command.as_deref() == Some(hit.func.as_str())
                             && inj.frame == Self::script_to_motion_frame(to)
                             && inj.args.first().and_then(|arg| arg.as_i64()) == Some(hit.id as i64)
                             && inj.args.get(1).and_then(|arg| arg.as_i64()) == Some(hit.part as i64)
-                    })))
-        })
+                    })
+            })) {
+                return Err("early attack injection missing");
+            }
+            let (frame_start, frame_end) = Self::rule_frame_window(from);
+            rules.push(HitboxRuleWire {
+                motion, category: CAT_EXPRESSION,
+                hitbox_id: Some(crate::game_link::expression_key("RUMBLE_HIT", &donor.args)),
+                suppress: true, frame_start, frame_end, overrides: None, inject: None,
+                func: Some("RUMBLE_HIT".into()),
+            });
+            rules.push(HitboxRuleWire {
+                motion, category: CAT_EXPRESSION,
+                hitbox_id: Some(Self::expression_injection_key(site)),
+                suppress: false, frame_start: None, frame_end: None, overrides: None,
+                inject: Some(InjectRuleWire {
+                    frame: Self::script_to_motion_frame(to), args,
+                    command: Some("RUMBLE_HIT".into()),
+                }),
+                func: Some("RUMBLE_HIT".into()),
+            });
+        }
+        Ok(rules)
+    }
+
+    fn automatic_rumble_live_rules(
+        &mut self,
+        key: &str,
+        motion: u64,
+        advances: &[(usize, u32, u32)],
+        captures: &[crate::game_link::CaptureLine],
+    ) -> Result<Vec<crate::game_link::HitboxRuleWire>, &'static str> {
+        let build = |donors: &[crate::game_link::CaptureLine]| {
+            Self::automatic_rumble_rules_for(
+                motion, &self.state.hitboxes,
+                self.hitbox_rules_store.get(key).map(Vec::as_slice).unwrap_or_default(),
+                &self.state.expressions_pristine, advances, donors,
+            )
+        };
+        let result = build(captures);
+        if result.is_ok() {
+            // Save a complete, verified run without replacing the source script or adopting
+            // captured hitboxes. The project replay path must not depend on a live connection.
+            if let Some(first) = captures.first() {
+                let fighter = key.split_once('/').map(|(fighter, _)| fighter).unwrap_or("");
+                if self.game_link.capture_run_complete(Some(first.kind), motion, first.run)
+                    && !self.verified_acmd_donors(fighter, motion, captures).is_empty()
+                    && self.move_source_cache.get(key).is_some_and(|snapshot| snapshot.captures != captures)
+                {
+                    if let Some(snapshot) = self.move_source_cache.get_mut(key) {
+                        snapshot.captures = captures.to_vec();
+                    }
+                }
+            }
+            return result;
+        }
+        // A newly streaming run may not yet have reached the native expression. Keep a
+        // verified saved donor in that case, but never mask a conflicting observed rumble.
+        if advances.iter().all(|&(_, from, _)| !captures.iter().any(|line| {
+            line.func == "RUMBLE_HIT" && Self::motion_to_script_frame(line.frame) == from
+        })) {
+            if let Some((fighter, _)) = key.split_once('/') {
+                if let Some(snapshot) = self.move_source_cache.get(key) {
+                    let stored = self.verified_acmd_donors(fighter, motion, &snapshot.captures);
+                    if !stored.is_empty() {
+                        return build(&stored);
+                    }
+                }
+            }
+        }
+        result
     }
 
     fn update_expression_call_rules(
@@ -12738,15 +12829,22 @@ impl VisionaryApp {
         captures: &[crate::game_link::CaptureLine],
     ) -> (bool, usize) {
         let automatic = self.automatic_hit_rumble_script();
-        let effective = automatic.as_ref().map(|(script, _)| script.to_expression_events());
-        let shown = effective.as_deref().unwrap_or(&self.state.expressions);
-        let structural = Self::expression_structure_changed(&self.state.expressions_pristine, shown);
-        let (rules, unrepresentable) = if automatic.as_ref().is_some_and(|(_, advances)| {
-            !self.automatic_rumble_has_live_donors(mv_key, captures, advances)
-        }) {
-            (Vec::new(), 1)
+        let (structural, rules, unrepresentable) = if let Some((_, advances)) = automatic {
+            match self.automatic_rumble_live_rules(mv_key, motion, &advances, captures) {
+                Ok(rules) => (true, rules, 0),
+                Err(reason) => {
+                    self.state.status = format!("Automatic hit rumble pending: {reason}.");
+                    (true, Vec::new(), 1)
+                }
+            }
         } else {
-            Self::expression_rules_for(motion, captures, &self.state.expressions_pristine, shown)
+            let structural = Self::expression_structure_changed(
+                &self.state.expressions_pristine, &self.state.expressions,
+            );
+            let (rules, missing) = Self::expression_rules_for(
+                motion, captures, &self.state.expressions_pristine, &self.state.expressions,
+            );
+            (structural, rules, missing)
         };
         let key = format!("{mv_key}#expression");
         if rules.is_empty() {
@@ -22407,6 +22505,25 @@ If you step every basis for a                          type and NONE of them mat
         let lines = self.game_link.captures_count_for_costume(motion, kind, costume);
         if lines == 0 {
             return;
+        }
+        // Source-backed moves do not auto-adopt live scripts. They still need a chance to
+        // finish a pending automatic rumble and persist the measured donor once the run ends.
+        if let (Some(key), Some((_, advances))) =
+            (self.current_move_key(), self.automatic_hit_rumble_script())
+        {
+            let expression_key = format!("{key}#expression");
+            let already_active = self.hitbox_rules_store.contains_key(&expression_key);
+            let needs_snapshot = self.move_source_cache.get(&key)
+                .is_some_and(|snapshot| snapshot.captures.is_empty());
+            if !already_active || (needs_snapshot && self.game_link.capture_run_complete(Some(kind), motion, run)) {
+                let captures = self.captures_for_selected_fighter(motion);
+                if let Ok(rules) = self.automatic_rumble_live_rules(&key, motion, &advances, &captures) {
+                    self.hitbox_rules_store.insert(expression_key, rules);
+                    if !already_active {
+                        self.send_live_hitbox_rules();
+                    }
+                }
+            }
         }
         let now = std::time::Instant::now();
         match &mut self.pending_capture {
@@ -41238,6 +41355,69 @@ mod live_effect_capture_tests {
             args,
             run: 1,
             common: false,
+        }
+    }
+
+    #[test]
+    fn early_ganon_hit_rumble_uses_measured_native_identity_not_injection_tag() {
+        use crate::data::Hitbox;
+        use crate::game_link::{HitboxRuleWire, InjectRuleWire, CAT_EXPRESSION};
+        let expression = crate::acmd::parse_expression_script(r#"
+unsafe extern "C" fn expression_attackairhi(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 6.0);
+    if macros::is_excute(agent) {
+        ControlModule::set_rumble(agent.module_accessor, Hash40::new("rbkind_nohitm"), 0, false, 0x50000000);
+    }
+    frame(agent.lua_state_agent, 8.0);
+    if macros::is_excute(agent) {
+        macros::RUMBLE_HIT(agent, Hash40::new("rbkind_attackm"), 0);
+    }
+}
+"#);
+        let hit = |id, start, end| Hitbox {
+            id, active_start: start, active_end: end, ..Default::default()
+        };
+        let pristine = vec![hit(0, 8, 10), hit(1, 8, 10), hit(0, 11, 13),
+                            hit(1, 11, 13), hit(0, 14, 16), hit(1, 14, 16)];
+        let mut edited = pristine.clone();
+        edited.extend([hit(2, 7, 7), hit(3, 7, 7)]);
+        let advances = expression.hit_rumble_advances(&pristine, &edited);
+        assert_eq!(advances, vec![(1, 8, 7)]);
+        assert!(expression.with_hit_rumble_advances(&advances).is_some());
+        let motion = hash40::hash40("attack_air_hi").0;
+        let attack_rules: Vec<_> = [2, 3].into_iter().map(|id| HitboxRuleWire {
+            motion, category: 0, hitbox_id: None, suppress: false,
+            frame_start: None, frame_end: None, overrides: None, func: None,
+            inject: Some(InjectRuleWire {
+                frame: 6.0, args: vec![A::Int(id), A::Int(0)], command: Some("ATTACK".into()),
+            }),
+        }).collect();
+        let events = expression.to_expression_events();
+        let build = |captures: &[CaptureLine], attacks: &[HitboxRuleWire]| {
+            VisionaryApp::automatic_rumble_rules_for(
+                motion, &edited, attacks, &events, &advances, captures,
+            )
+        };
+        assert_eq!(build(&[], &attack_rules).unwrap_err(), "native rumble capture missing");
+        let hash = hash40::hash40("rbkind_attackm").0;
+        for raw in [A::Hash(hash), A::Int(hash as i64)] {
+            let mut captures = vec![
+                expression_capture("ATTACK", 7.0, vec![A::Int(0), A::Int(0)]),
+                expression_capture("RUMBLE_HIT", 7.0, vec![raw.clone(), A::Int(0)]),
+            ];
+            let rules = build(&captures, &attack_rules).unwrap();
+            assert_eq!(rules.len(), 2);
+            assert!(rules.iter().all(|rule| rule.category == CAT_EXPRESSION));
+            assert!(rules[0].suppress);
+            assert_eq!(rules[0].hitbox_id,
+                Some(crate::game_link::expression_key("RUMBLE_HIT", &[raw, A::Int(0)])));
+            let injection = rules[1].inject.as_ref().unwrap();
+            assert_eq!(injection.frame, 6.0);
+            assert_eq!(injection.args, vec![A::Hash(hash), A::Int(0)]);
+            assert_eq!(build(&captures, &attack_rules[..1]).unwrap_err(), "early attack injection missing");
+            captures[1].args[1] = A::Int(1);
+            assert_eq!(build(&captures, &attack_rules).unwrap_err(),
+                "native rumble capture does not match the source");
         }
     }
 
