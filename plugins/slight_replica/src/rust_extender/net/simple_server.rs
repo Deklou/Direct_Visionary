@@ -5,6 +5,10 @@ use std::thread;
 
 use parking_lot::Mutex;
 
+#[path = "listener_setup.rs"]
+mod listener_setup;
+use listener_setup::{finish_listener_setup, ListenerSetupError};
+
 static LISTEN_FD: AtomicI32 = AtomicI32::new(-1);
 static CLIENT_FD: AtomicI32 = AtomicI32::new(-1);
 // Atomic (not Mutex): read by the game thread every frame, written on the server thread —
@@ -179,12 +183,22 @@ fn server_loop(port: u16) {
             16,
         );
         crate::slight::diag::note(format!("SRV bind :{port} rc={bind_rc}"));
-        if bind_rc != 0 {
-            report_bind_failure(port, bind_rc);
-            return;
+        match finish_listener_setup(
+            listen,
+            bind_rc,
+            |fd| nnsdk::nn::socket::Listen(fd, 2),
+            |fd| { let _ = Close(fd); },
+        ) {
+            Ok(()) => {}
+            Err(ListenerSetupError::Bind(rc)) => {
+                report_bind_failure(port, rc);
+                return;
+            }
+            Err(ListenerSetupError::Listen(rc)) => {
+                crate::slight::diag::note(format!("SRV listen :{port} rc={rc}"));
+                return;
+            }
         }
-
-        nnsdk::nn::socket::Listen(listen, 2);
         crate::slight::diag::note(format!("SRV listening on :{port}"));
         skyline::println!("[SLight] Accepting clients from debbugable server on :{port}");
 
