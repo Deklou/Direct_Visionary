@@ -4,17 +4,21 @@ pub(super) enum ListenerSetupError {
     Listen(u32),
 }
 
-// Keep the existing setup behavior for the initial regression tests.
 pub(super) fn finish_listener_setup(
     fd: i32,
     bind_rc: u32,
     listen: impl FnOnce(i32) -> u32,
-    _close: impl FnOnce(i32),
+    close: impl FnOnce(i32),
 ) -> Result<(), ListenerSetupError> {
     if bind_rc != 0 {
+        close(fd);
         return Err(ListenerSetupError::Bind(bind_rc));
     }
-    let _ = listen(fd);
+    let listen_rc = listen(fd);
+    if listen_rc != 0 {
+        close(fd);
+        return Err(ListenerSetupError::Listen(listen_rc));
+    }
     Ok(())
 }
 

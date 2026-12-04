@@ -160,7 +160,6 @@ fn server_loop(port: u16) {
             skyline::println!("[SLight] socket create failed ({listen}) — no debuggable server");
             return;
         }
-        LISTEN_FD.store(listen, Ordering::Release);
 
         let reuse: i32 = 1;
         nnsdk::nn::socket::SetSockOpt(
@@ -182,12 +181,26 @@ fn server_loop(port: u16) {
             &addr as *const _ as *const nnsdk::root::sockaddr,
             16,
         );
-        crate::slight::diag::note(format!("SRV bind :{port} rc={bind_rc}"));
+        let bind_errno = if bind_rc != 0 { nnsdk::nn::socket::GetLastError() } else { 0 };
+        crate::slight::diag::note(format!("SRV bind :{port} rc={bind_rc} errno={bind_errno}"));
+        let mut listen_errno = 0;
         match finish_listener_setup(
             listen,
             bind_rc,
-            |fd| nnsdk::nn::socket::Listen(fd, 2),
-            |fd| { let _ = Close(fd); },
+            |fd| {
+                let rc = nnsdk::nn::socket::Listen(fd, 2);
+                if rc != 0 {
+                    listen_errno = nnsdk::nn::socket::GetLastError();
+                }
+                rc
+            },
+            |fd| {
+                let rc = Close(fd);
+                if rc != 0 {
+                    let errno = nnsdk::nn::socket::GetLastError();
+                    crate::slight::diag::note(format!("SRV listener close fd={fd} rc={rc} errno={errno}"));
+                }
+            },
         ) {
             Ok(()) => {}
             Err(ListenerSetupError::Bind(rc)) => {
@@ -195,10 +208,11 @@ fn server_loop(port: u16) {
                 return;
             }
             Err(ListenerSetupError::Listen(rc)) => {
-                crate::slight::diag::note(format!("SRV listen :{port} rc={rc}"));
+                crate::slight::diag::note(format!("SRV listen :{port} rc={rc} errno={listen_errno}"));
                 return;
             }
         }
+        LISTEN_FD.store(listen, Ordering::Release);
         crate::slight::diag::note(format!("SRV listening on :{port}"));
         skyline::println!("[SLight] Accepting clients from debbugable server on :{port}");
 
