@@ -24873,7 +24873,12 @@ If you step every basis for a                          type and NONE of them mat
                         func: None,
                     });
                     if h.category == 0 {
-                        rules.extend(std::mem::take(&mut retimed.rules_by_index[ci]));
+                        let lifetime = std::mem::take(&mut retimed.rules_by_index[ci]);
+                        if lifetime.is_empty() {
+                            rules.extend(Self::added_attack_lifetime_rules(motion, h, &pristine, &current));
+                        } else {
+                            rules.extend(lifetime);
+                        }
                     }
                     if let Some(end) = Self::collision_end_injection(h) {
                         rules.push(crate::game_link::HitboxRuleWire {
@@ -28917,7 +28922,12 @@ If you step every basis for a                          type and NONE of them mat
                         func: None,
                     });
                     if edited.category == 0 {
-                        rules.extend(std::mem::take(&mut retimed.rules_by_index[index]));
+                        let lifetime = std::mem::take(&mut retimed.rules_by_index[index]);
+                        if lifetime.is_empty() {
+                            rules.extend(Self::added_attack_lifetime_rules(motion, edited, pristine, current));
+                        } else {
+                            rules.extend(lifetime);
+                        }
                     }
                     if let Some(end) = Self::collision_end_injection(edited) {
                         rules.push(crate::game_link::HitboxRuleWire {
