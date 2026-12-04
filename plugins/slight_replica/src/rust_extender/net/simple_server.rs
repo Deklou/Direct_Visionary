@@ -44,6 +44,20 @@ const CAPTURE_HIGH_WATER: usize = 512;
 const OUTBOX_CAP: usize = 8192;
 const SEND_BATCH_CAP: usize = 512;
 const SEND_BATCH_BYTES: usize = 128 * 1024;
+// Avoid repeated SDK round trips for ordinary rule snapshots.
+const RECV_CHUNK_BYTES: usize = 32 * 1024;
+static PERF_RECV_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static PERF_SEND_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+fn note_slow_io(op: &str, samples: &AtomicU64, start: u64, requested: usize, n: i64, errno: u32) {
+    let end = tick_now();
+    let ms = elapsed_ms(end.saturating_sub(start));
+    if ms >= 100.0 && samples.fetch_add(1, Ordering::Relaxed) < 128 {
+        crate::slight::diag::note(format!(
+            "LIVE_PERF plugin {op} tick={end} duration_ms={ms:.3} requested={requested} rc={n} errno={errno}"
+        ));
+    }
+}
 const FRAME_OPEN: &str = "<TCP_MESSAGE>";
 const FRAME_CLOSE: &str = "</TCP_MESSAGE>";
 const PONG_INNER: &str = r#"{"header":"Pong","body":"{}"}"#;
@@ -488,10 +502,12 @@ impl TxBatch {
         if remaining == 0 {
             return Ok(true);
         }
+        let start = tick_now();
         let n = nnsdk::nn::socket::Send(
             client, self.bytes.as_ptr().add(self.sent), remaining as u64, flags
         ) as i64;
         let errno = if n < 0 { nnsdk::nn::socket::GetLastError() } else { 0 };
+        note_slow_io("send", &PERF_SEND_SAMPLES, start, remaining, n, errno);
         if n < 0 && retryable_socket_error(errno) {
             if elapsed_ms(tick_now().saturating_sub(self.last_progress)) < SEND_STALL_MS {
                 return Ok(false);
@@ -524,9 +540,11 @@ unsafe fn serve_client(client: i32, flags: i32) {
     let mut batch: Option<TxBatch> = None;
     let mut buf = String::new();
     let mut utf8_tail = Vec::new();
+    // Reuse a heap buffer: do not grow the Skyline worker stack.
+    let mut chunk = vec![0u8; RECV_CHUNK_BYTES];
     loop {
         // Alternate one receive and one send. No lock is held during SDK calls.
-        let received = match recv_once(client, &mut buf, &mut utf8_tail, flags) {
+        let received = match recv_once(client, &mut buf, &mut utf8_tail, &mut chunk, flags) {
             Ok(received) => received,
             Err(()) => break,
         };
@@ -557,10 +575,11 @@ unsafe fn serve_client(client: i32, flags: i32) {
     }
 }
 
-unsafe fn recv_once(client: i32, buf: &mut String, tail: &mut Vec<u8>, flags: i32) -> Result<bool, ()> {
-    let mut chunk = [0u8; 4096];
+unsafe fn recv_once(client: i32, buf: &mut String, tail: &mut Vec<u8>, chunk: &mut [u8], flags: i32) -> Result<bool, ()> {
+    let start = tick_now();
     let n = Recv(client, chunk.as_mut_ptr(), chunk.len() as u64, flags);
     let errno = if n < 0 { nnsdk::nn::socket::GetLastError() } else { 0 };
+    note_slow_io("recv", &PERF_RECV_SAMPLES, start, chunk.len(), n, errno);
     if n < 0 && retryable_socket_error(errno) {
         return Ok(false);
     }
