@@ -1,6 +1,6 @@
 # Vibrations — diagnostic 13.0.5
 
-Base dev 41c38e1. PR de travail : aucun correctif de comportement à ce stade.
+Base dev 41c38e1. Historique du diagnostic et du correctif automatique côté éditeur.
 
 ## Analyse statique
 
@@ -37,8 +37,16 @@ Ryujinx BSD : Ganondorf Up Air, A/C/D/E vibrent ; B (ID 2/3 frame 7) ne vibre pa
 
 Le correctif dérive le déplacement du RUMBLE_HIT d'une phase native continue, uniquement si un ajout ou retiming étend cette phase vers l'avant et si une seule association est identifiable. Il préserve les appels Timed rumble, les phases séparées, et ne touche ni au moteur ni au NRO de diagnostic. Les règles live utilisent les captures et l'injection effectivement acceptée ; les projets sauvegardent uniquement les données d'édition et recalculent à la reprise. Un script Expression modifié manuellement désactive le recalage pour ce move ; le bouton Reset expression edits restaure explicitement le script Expression complet, sans toucher aux hitboxes. Le code généré et l'export source utilisent le script effectif dérivé. Les retimings structurels restent soumis aux limites existantes de la synchronisation directe de source.
 
-Limites : pas de recalage des phases ambiguës, rehit, branches, ATTACK_FP, ATTACK_ABS, ni des retards vanilla non confirmés (Cloud/Toon Link restent à mesurer). Test automatique du plan et validation Ryujinx du correctif à faire ; le NRO de diagnostic reste en place pour les mesures.
+Limites : pas de recalage des phases ambiguës, rehit, branches, ATTACK_FP, ATTACK_ABS, ni des retards vanilla non confirmés (Cloud/Toon Link restent à mesurer). Le NRO de diagnostic est conservé jusqu'à la validation ciblée ci-dessous.
 
 ## Test du premier correctif
 
 Le projet fourni contient les ID 2/3 en f7, les six hitboxes natives inchangées, aucune édition Expression et un snapshot source sans captures sauvegardées. Le diag montre six règles (2 attack + 4 attack_lifetime), aucune règle expression, puis des REQUEST en motion f6 avec table vide. Le problème est en amont du moteur : le plan automatique n'a pas été publié. Deux défauts du premier correctif sont corrigés : la comparaison Hash/Int trop stricte (type Lua brut conservé pour la suppression, injection normalisée) et l'absence de réévaluation/persistance lorsque le donneur live arrive après le calcul initial. Le type exact de l'argument RUMBLE_HIT n'est pas enregistré dans ce diag ; la responsabilité du premier défaut dans cette exécution reste une hypothèse. Nouveau test de régression dérivé du script réel et des phases, couvrant les deux tags et l'absence de donneur. NRO inchangé.
+
+## Validation du deuxième correctif (77d45c7)
+
+CI 47373450522 : 1 345 tests réussis, 0 échec, 6 ignorés. Ryujinx 1.1.1403 BSD : vibration ressentie en jeu (scénario B). Le JSON v12 confirme les six hitboxes natives inchangées, les ID 2/3 actifs uniquement en f7 et l'absence d'édition Expression. Le donneur natif RUMBLE_HIT est capturé à motion f7 (ACMD f8), avec deux Int (61367517343 = 0xe49ca009f, 0). Le tag Int est donc bien observé ; le rôle respectif des deux corrections dans l'échec antérieur n'est pas isolé.
+
+Après réception du donneur, le diagnostic passe de 6 à 8 règles (2 attack, 4 attack_lifetime, 2 expression). Pour le up air de Ganondorf, 19 RUMBLE_HIT injectés à motion f6 (ACMD f7), sans exécution native à motion f7 après publication. Cinq collisions ID 2 à motion f6 sont suivies d'un REQUEST puis d'un DISPATCH de 0xe49ca009f avec table remplie. Cela valide le recalage automatique et non une modification du moteur.
+
+Nettoyage : suppression du probe et restauration des chemins plugin antérieurs (hooks ATTACK/Expression/clear et hitlag), seul le tag de build change. Correctif éditeur et tests conservés. Dernière validation nécessaire sur le NRO sans instrumentation : vanilla, scénario B, réouverture du projet et retrait des ajouts. Les autres cas de la matrice, l'export en jeu et les bugs vanilla Cloud/Toon Link restent non validés.
