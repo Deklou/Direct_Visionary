@@ -45,7 +45,10 @@ const OUTBOX_CAP: usize = 8192;
 const SEND_BATCH_CAP: usize = 512;
 const SEND_BATCH_BYTES: usize = 128 * 1024;
 // Avoid repeated SDK round trips for ordinary rule snapshots.
-const RECV_CHUNK_BYTES: usize = 32 * 1024;
+// Ryujinx 1.1.1403 reads IPC receive-list sizes as signed i16
+// (ServerBase.Process). A 0x8000 buffer becomes -32768 and crashes Recv.
+const RECV_CHUNK_BYTES: usize = 24 * 1024;
+const _: () = assert!(RECV_CHUNK_BYTES <= i16::MAX as usize);
 static PERF_RECV_SAMPLES: AtomicU64 = AtomicU64::new(0);
 static PERF_SEND_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
