@@ -7248,3 +7248,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "game_link/live_performance.rs"]
+mod live_performance;

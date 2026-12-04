@@ -50,5 +50,7 @@ jobs:
             ~/.cargo/git
             target/debug
           key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Live rule performance baseline
+        run: cargo +stable test --locked --bin visionary live_rule_performance_baseline -- --ignored --nocapture --test-threads=1
       - name: Editor tests
         run: cargo +stable test --locked --no-fail-fast
