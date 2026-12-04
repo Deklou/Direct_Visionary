@@ -24848,7 +24848,7 @@ If you step every basis for a                          type and NONE of them mat
                 0 if !retimed.rules_by_index[ci].is_empty() => {
                     Self::retimed_attack_args(h, &captures)
                 }
-                0 => Self::build_attack_args(
+                0 => Self::added_attack_args(
                     h,
                     Self::exact_attack_donor(&captures, h.id).or_else(|| donor_for(0, h.id)),
                 ),
@@ -24873,7 +24873,12 @@ If you step every basis for a                          type and NONE of them mat
                         func: None,
                     });
                     if h.category == 0 {
-                        rules.extend(std::mem::take(&mut retimed.rules_by_index[ci]));
+                        let lifetime = std::mem::take(&mut retimed.rules_by_index[ci]);
+                        if lifetime.is_empty() {
+                            rules.extend(Self::added_attack_lifetime_rules(motion, h, &pristine, &current));
+                        } else {
+                            rules.extend(lifetime);
+                        }
                     }
                     if let Some(end) = Self::collision_end_injection(h) {
                         rules.push(crate::game_link::HitboxRuleWire {
@@ -28892,7 +28897,7 @@ If you step every basis for a                          type and NONE of them mat
                     0 if !retimed.rules_by_index[index].is_empty() => {
                         Self::retimed_attack_args(edited, &captures)
                     }
-                    0 => Self::build_attack_args(
+                    0 => Self::added_attack_args(
                         edited,
                         Self::exact_attack_donor(&captures, edited.id)
                             .or_else(|| donor_for(0, edited.id)),
@@ -28917,7 +28922,12 @@ If you step every basis for a                          type and NONE of them mat
                         func: None,
                     });
                     if edited.category == 0 {
-                        rules.extend(std::mem::take(&mut retimed.rules_by_index[index]));
+                        let lifetime = std::mem::take(&mut retimed.rules_by_index[index]);
+                        if lifetime.is_empty() {
+                            rules.extend(Self::added_attack_lifetime_rules(motion, edited, pristine, current));
+                        } else {
+                            rules.extend(lifetime);
+                        }
                     }
                     if let Some(end) = Self::collision_end_injection(edited) {
                         rules.push(crate::game_link::HitboxRuleWire {
@@ -29259,6 +29269,13 @@ If you step every basis for a                          type and NONE of them mat
     ) -> Option<Vec<crate::game_link::LuaArgWire>> {
         Self::build_attack_args(h, Self::exact_attack_donor(captures, h.id))
             .or_else(|| Self::attack_args_from_hitbox(h))
+    }
+
+    fn added_attack_args(
+        h: &crate::data::Hitbox,
+        donor: Option<&crate::game_link::CaptureLine>,
+    ) -> Option<Vec<crate::game_link::LuaArgWire>> {
+        Self::build_attack_args(h, donor).or_else(|| Self::attack_args_from_hitbox(h))
     }
 
     fn build_attack_args(

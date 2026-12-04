@@ -756,3 +756,158 @@ fn edit_consistency_ganon_style_retime_emits_all_five_attacks() {
     assert!(app.push_all_saved_hitbox_rules().is_empty());
     assert_eq!(serde_json::to_value(&app.hitbox_rules_store[&key]).unwrap(), live);
 }
+
+#[test]
+fn edit_consistency_added_attack_survives_json_without_capture() {
+    let mut app = editor();
+    let name = format!("0x{MOTION:x}");
+    app.state.selected_move.as_mut().unwrap().name = name.clone();
+    let added = Hitbox {
+        id: 2,
+        category: 0,
+        func: "ATTACK".into(),
+        bone_name: "top".into(),
+        active_start: 14,
+        active_end: 19,
+        damage: 12.0,
+        angle: 90,
+        kb_scaling: 70,
+        kb_base: 55,
+        size: 7.0,
+        offset_y: 17.0,
+        offset_z: 0.5,
+        setoff_kind: "ATTACK_SETOFF_KIND_OFF".into(),
+        lr_check: "ATTACK_LR_CHECK_POS".into(),
+        situation_mask: "COLLISION_SITUATION_MASK_GA".into(),
+        category_mask: "COLLISION_CATEGORY_MASK_ALL".into(),
+        part_mask: "COLLISION_PART_MASK_ALL".into(),
+        collision_attr: "collision_attr_fire".into(),
+        sound_level: "ATTACK_SOUND_LEVEL_L".into(),
+        sound_attr: "COLLISION_SOUND_ATTR_BOMB".into(),
+        attack_region: "ATTACK_REGION_MAGIC".into(),
+        ..Default::default()
+    };
+    let early = Hitbox {
+        id: 0, active_end: 16, damage: 17.0, size: 9.0,
+        offset_y: 26.5, ..added.clone()
+    };
+    let late = Hitbox {
+        active_start: 17, active_end: 19, damage: 12.0, ..early.clone()
+    };
+    app.state.hitboxes_pristine = vec![early, late];
+    app.state.hitboxes = app.state.hitboxes_pristine.clone();
+    app.state.hitboxes.push(added.clone());
+    let owner = app.active_acmd_binding.clone().unwrap();
+    let key = app.current_move_key().unwrap();
+
+    assert!(app.captures_for_selected_fighter(MOTION).is_empty());
+    app.push_hitbox_rules();
+    let rules = &app.hitbox_rules_store[&key];
+    assert_eq!(rules.len(), 3);
+    assert!(!rules[0].suppress);
+    assert_eq!(rules[1].category, crate::game_link::CAT_ATTACK_LIFETIME);
+    assert_eq!(rules[1].hitbox_id, Some(2));
+    assert_eq!(rules[1].frame_start, Some(12.5));
+    assert_eq!(rules[1].frame_end, Some(18.5));
+    let clear = rules[2].inject.as_ref().unwrap();
+    assert_eq!(clear.command.as_deref(), Some("ATTACK_CLEAR_ID"));
+    assert_eq!(clear.frame, 19.0);
+    assert_eq!(clear.args[0].as_i64(), Some(2));
+    let inject = rules[0].inject.as_ref().unwrap();
+    assert_eq!(inject.command.as_deref(), Some("ATTACK"));
+    assert_eq!(inject.frame, 13.0);
+    assert_eq!(inject.args.len(), 36);
+    assert_eq!(inject.args[0].as_i64(), Some(2));
+    assert_eq!(inject.args[3].as_f32(), Some(12.0));
+    assert_eq!(inject.args[8].as_f32(), Some(7.0));
+    assert_eq!(inject.args[10].as_f32(), Some(17.0));
+    let live = serde_json::to_value(rules).unwrap();
+
+    let project = app.build_project();
+    let json = serde_json::to_string(&project).unwrap();
+    let mut decoded: crate::mod_project::ModProjectFile = serde_json::from_str(&json).unwrap();
+    let fighter = decoded.fighters.remove("mario").unwrap();
+    let bank = fighter.scoped_acmd.iter().find(|bank| bank.binding == owner).unwrap();
+    let record = &bank.edits.acmd[&name];
+    assert_eq!(record.hitboxes_pristine.len(), 2);
+    assert_eq!(record.hitboxes.len(), 3);
+    assert_eq!(record.hitboxes[2], added);
+
+    let mut reopened = editor();
+    reopened.active_acmd_binding = None;
+    reopened.state.selected_move = None;
+    reopened.state.selected_fighter = None;
+    reopened.scoped_acmd_banks.insert("mario".into(), fighter.scoped_acmd);
+    reopened.open_acmd_workspace("mario", 0);
+    reopened.rebuilding_project_live = true;
+    assert!(reopened.push_all_saved_hitbox_rules().is_empty());
+    assert_eq!(serde_json::to_value(&reopened.hitbox_rules_store[&key]).unwrap(), live);
+
+    let mut unknown = added;
+    unknown.situation_mask = "UNKNOWN_SITUATION_MASK".into();
+    assert!(VisionaryApp::added_attack_args(&unknown, None).is_none());
+}
+
+#[test]
+fn edit_consistency_added_attacks_end_after_native_clear() {
+    let mut app = editor();
+    app.state.selected_move.as_mut().unwrap().name = format!("0x{MOTION:x}");
+    let hit = Hitbox {
+        category: 0, func: "ATTACK".into(), bone_name: "top".into(),
+        id: 0, active_start: 5, active_end: 6, damage: 7.0,
+        setoff_kind: "ATTACK_SETOFF_KIND_ON".into(),
+        lr_check: "ATTACK_LR_CHECK_POS".into(),
+        situation_mask: "COLLISION_SITUATION_MASK_GA".into(),
+        category_mask: "COLLISION_CATEGORY_MASK_ALL".into(),
+        part_mask: "COLLISION_PART_MASK_ALL".into(),
+        collision_attr: "collision_attr_normal".into(),
+        sound_level: "ATTACK_SOUND_LEVEL_M".into(),
+        sound_attr: "COLLISION_SOUND_ATTR_KICK".into(),
+        attack_region: "ATTACK_REGION_KICK".into(),
+        ..Default::default()
+    };
+    let other = Hitbox { id: 1, ..hit.clone() };
+    let late = Hitbox { active_start: 7, active_end: 17, damage: 4.5, ..hit.clone() };
+    let late_other = Hitbox { id: 1, ..late.clone() };
+    app.state.hitboxes_pristine = vec![hit, other, late.clone(), late_other];
+    app.state.hitboxes = app.state.hitboxes_pristine.clone();
+    for id in [2, 3] {
+        app.state.hitboxes.push(Hitbox {
+            id, active_start: 18, active_end: 23, ..late.clone()
+        });
+    }
+    app.push_hitbox_rules();
+    let key = app.current_move_key().unwrap();
+    let rules = &app.hitbox_rules_store[&key];
+    assert_eq!(rules.len(), 6);
+    for id in [2, 3] {
+        let spawn = rules.iter().find_map(|r| r.inject.as_ref().filter(|inj|
+            inj.command.as_deref() == Some("ATTACK") && inj.args[0].as_i64() == Some(id)
+        )).unwrap();
+        assert_eq!(spawn.frame, 17.0);
+        let protect = rules.iter().find(|r| r.category == crate::game_link::CAT_ATTACK_LIFETIME
+            && r.hitbox_id == Some(id as u64) && r.inject.is_none()).unwrap();
+        assert_eq!(protect.frame_start, Some(16.5));
+        assert_eq!(protect.frame_end, Some(22.5));
+        let end = rules.iter().find_map(|r| r.inject.as_ref().filter(|inj|
+            inj.command.as_deref() == Some("ATTACK_CLEAR_ID") && inj.args[0].as_i64() == Some(id)
+        )).unwrap();
+        assert_eq!(end.frame, 23.0);
+    }
+    let live = serde_json::to_value(rules).unwrap();
+    let name = format!("0x{MOTION:x}");
+    let project = app.build_project();
+    let json = serde_json::to_string(&project).unwrap();
+    let mut decoded: crate::mod_project::ModProjectFile = serde_json::from_str(&json).unwrap();
+    let fighter = decoded.fighters.remove("mario").unwrap();
+    assert_eq!(fighter.scoped_acmd[0].edits.acmd[&name].hitboxes.len(), 6);
+    let mut reopened = editor();
+    reopened.active_acmd_binding = None;
+    reopened.state.selected_move = None;
+    reopened.state.selected_fighter = None;
+    reopened.scoped_acmd_banks.insert("mario".into(), fighter.scoped_acmd);
+    reopened.open_acmd_workspace("mario", 0);
+    reopened.rebuilding_project_live = true;
+    assert!(reopened.push_all_saved_hitbox_rules().is_empty());
+    assert_eq!(serde_json::to_value(&reopened.hitbox_rules_store[&key]).unwrap(), live);
+}

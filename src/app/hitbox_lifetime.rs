@@ -64,6 +64,38 @@ impl VisionaryApp {
         }
     }
 
+    // A genuinely new ID has no native lifetime to inherit. Keep it through
+    // native clear_all calls inside its window and clear only its own slot at end+1.
+    pub(super) fn added_attack_lifetime_rules(
+        motion: u64,
+        hit: &Hitbox,
+        pristine: &[Hitbox],
+        current: &[Hitbox],
+    ) -> Vec<HitboxRuleWire> {
+        if hit.category != 0
+            || !matches!(hit.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+            || hit.id > 7 || hit.active_end < hit.active_start || hit.active_end >= 9999
+            || pristine.iter().any(|other| other.category == 0 && other.id == hit.id)
+            || current.iter().filter(|other| other.category == 0 && other.id == hit.id).count() != 1
+        {
+            return Vec::new();
+        }
+        vec![
+            HitboxRuleWire {
+                motion,
+                category: CAT_ATTACK_LIFETIME,
+                hitbox_id: Some(hit.id as u64),
+                suppress: false,
+                frame_start: Some(Self::script_to_motion_frame(hit.active_start) - 0.5),
+                frame_end: Some(Self::script_to_motion_frame(hit.active_end) + 0.5),
+                overrides: None,
+                inject: None,
+                func: None,
+            },
+            Self::attack_clear_id_rule(motion, hit.id, hit.active_end, current),
+        ]
+    }
+
     /// A rigid translation of a contiguous same-ID group is unambiguous when
     /// it is disjoint from its source and separated from untouched phases.
     /// Adjacent phases replace the same slot; only the last needs an ID clear.
