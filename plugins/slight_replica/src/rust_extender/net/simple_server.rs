@@ -5,6 +5,10 @@ use std::thread;
 
 use parking_lot::Mutex;
 
+#[path = "listener_setup.rs"]
+mod listener_setup;
+use listener_setup::{finish_listener_setup, AcceptFailures, ListenerSetupError};
+
 static LISTEN_FD: AtomicI32 = AtomicI32::new(-1);
 static CLIENT_FD: AtomicI32 = AtomicI32::new(-1);
 // Atomic (not Mutex): read by the game thread every frame, written on the server thread —
@@ -32,6 +36,8 @@ const O_NONBLOCK_SERVICE: i32 = 0x800;
 const EINTR: u32 = 4;
 const EAGAIN: u32 = 11;
 const SEND_STALL_MS: f64 = 10_000.0;
+const ACCEPT_IDLE_MS: u64 = 100;
+const LISTENER_RETRY_MS: u64 = 2_000;
 const CAPTURE_HIGH_WATER: usize = 512;
 const OUTBOX_CAP: usize = 8192;
 const SEND_BATCH_CAP: usize = 512;
@@ -46,6 +52,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COALESCED: AtomicU64 = AtomicU64::new(0);
 static REQUEUED: AtomicU64 = AtomicU64::new(0);
 static SEND_ERRORS: AtomicU64 = AtomicU64::new(0);
+static ACCEPT_RETURNS: AtomicU64 = AtomicU64::new(0);
 
 fn retryable_socket_error(errno: u32) -> bool {
     matches!(errno, EINTR | EAGAIN)
@@ -64,9 +71,9 @@ pub fn note_network_stats(frame: u64) {
     let outbox = OUTBOX.try_lock().map(|q| q.len());
     let inbound = INBOUND.try_lock().map(|q| q.len());
     crate::slight::diag::note(format!(
-        "TCP frame={frame} client={} outbox={outbox:?} inbound={inbound:?} in_flight={} dropped={} coalesced={} requeued={} send_errors={}",
+        "TCP frame={frame} client={} outbox={outbox:?} inbound={inbound:?} in_flight={} dropped={} coalesced={} requeued={} send_errors={} listen_fd={} accept_returns={}",
         client_id(), load(&IN_FLIGHT), load(&DROPPED), load(&COALESCED),
-        load(&REQUEUED), load(&SEND_ERRORS),
+        load(&REQUEUED), load(&SEND_ERRORS), LISTEN_FD.load(Ordering::Acquire), load(&ACCEPT_RETURNS),
     ));
 }
 
@@ -156,64 +163,164 @@ fn server_loop(port: u16) {
             skyline::println!("[SLight] socket create failed ({listen}) — no debuggable server");
             return;
         }
-        LISTEN_FD.store(listen, Ordering::Release);
 
-        let reuse: i32 = 1;
-        nnsdk::nn::socket::SetSockOpt(
-            listen,
-            SOL_SOCKET,
-            SO_REUSEADDR,
-            &reuse as *const i32 as *const u8,
-            4,
-        );
-
-        let mut addr: nnsdk::nn::socket::SockAddrIn = std::mem::zeroed();
-        addr.sin_len = 16;
-        addr.sin_family = AF_INET as u8;
-        addr.sin_port = nnsdk::nn::socket::InetHtons(port);
-        addr.sin_addr = [0, 0, 0, 0];
-
-        let bind_rc = nnsdk::nn::socket::Bind(
-            listen,
-            &addr as *const _ as *const nnsdk::root::sockaddr,
-            16,
-        );
-        crate::slight::diag::note(format!("SRV bind :{port} rc={bind_rc}"));
-        if bind_rc != 0 {
-            report_bind_failure(port, bind_rc);
-            return;
-        }
-
-        nnsdk::nn::socket::Listen(listen, 2);
-        crate::slight::diag::note(format!("SRV listening on :{port}"));
-        skyline::println!("[SLight] Accepting clients from debbugable server on :{port}");
-
+        let mut first_listener = Some(listen);
+        let mut recovering = false;
         loop {
-            let mut len: u32 = 16;
-            let mut peer: nnsdk::nn::socket::SockAddrIn = std::mem::zeroed();
-            let client = nnsdk::nn::socket::Accept(
-                listen,
-                &mut peer as *mut _ as *mut nnsdk::root::sockaddr,
-                &mut len,
-            ) as i32;
-            if client < 0 {
-                sleep_ms(20);
+            let listen = first_listener.take().unwrap_or_else(|| {
+                nnsdk::nn::socket::Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            });
+            if listen < 0 {
+                let errno = nnsdk::nn::socket::GetLastError();
+                crate::slight::diag::note(format!("SRV socket recovery rc={listen} errno={errno}"));
+                sleep_ms(LISTENER_RETRY_MS);
                 continue;
             }
-            // The same worker owns accept, handshake, receive, send and close.
-            let flags = configure_client(client);
-            let Some(cid) = handshake(client, flags) else {
-                crate::slight::diag::note(format!(
-                    "SRV handshake failed fd={client} — waiting for the next client"
-                ));
+
+            match prepare_listener(listen, port, recovering) {
+                ListenerStart::Ready => {}
+                ListenerStart::Retry => {
+                    sleep_ms(LISTENER_RETRY_MS);
+                    continue;
+                }
+                ListenerStart::Stop => return,
+            }
+
+            match try_nonblocking(listen) {
+                Ok(flags) => crate::slight::diag::note(format!(
+                    "SRV listener mode=persistent_nonblocking fd={listen} flags={flags:#x}"
+                )),
+                Err(errno) => crate::slight::diag::note(format!(
+                    "SRV listener mode=blocking fallback fd={listen} errno={errno}"
+                )),
+            }
+            LISTEN_FD.store(listen, Ordering::Release);
+            crate::slight::diag::note(format!("SRV listening on :{port} fd={listen} recovering={recovering}"));
+            skyline::println!("[SLight] Accepting clients from debbugable server on :{port}");
+
+            let mut failures = AcceptFailures::default();
+            loop {
+                let mut len: u32 = 16;
+                let mut peer: nnsdk::nn::socket::SockAddrIn = std::mem::zeroed();
+                let client = nnsdk::nn::socket::Accept(
+                    listen,
+                    &mut peer as *mut _ as *mut nnsdk::root::sockaddr,
+                    &mut len,
+                ) as i32;
+                let errno = if client < 0 { nnsdk::nn::socket::GetLastError() } else { 0 };
+                ACCEPT_RETURNS.fetch_add(1, Ordering::Relaxed);
+                if client < 0 {
+                    let streak = failures.record(errno);
+                    if streak != 0 {
+                        crate::slight::diag::note(format!(
+                            "SRV accept fd={listen} rc={client} errno={errno} streak={streak}"
+                        ));
+                    }
+                    if failures.should_recreate() {
+                        break;
+                    }
+                    sleep_ms(ACCEPT_IDLE_MS);
+                    continue;
+                }
+                failures.reset();
+                crate::slight::diag::note(format!("SRV accepted fd={client} listener={listen}"));
+                // The same worker owns accept, handshake, receive, send and close.
+                let flags = configure_client(client);
+                let Some(cid) = handshake(client, flags) else {
+                    crate::slight::diag::note(format!(
+                        "SRV handshake failed fd={client} — waiting for the next client"
+                    ));
+                    close_client(client);
+                    continue;
+                };
+                CLIENT_FD.store(client, Ordering::Release);
+                crate::rust_extender::debuggable_server::on_rpm_client_connected(cid);
+                serve_client(client, flags);
                 close_client(client);
-                continue;
-            };
-            CLIENT_FD.store(client, Ordering::Release);
-            crate::rust_extender::debuggable_server::on_rpm_client_connected(cid);
-            serve_client(client, flags);
-            close_client(client);
+            }
+
+            LISTEN_FD.store(-1, Ordering::Release);
+            // Do not create another listener while ownership of the old one is uncertain.
+            // Never retry Close on a potentially reused descriptor.
+            if !close_listener(listen) {
+                crate::slight::diag::note("SRV listener recovery stopped: close failed");
+                return;
+            }
+            crate::slight::diag::note(format!("SRV recreating listener :{port}"));
+            recovering = true;
+            sleep_ms(LISTENER_RETRY_MS);
         }
+    }
+}
+
+enum ListenerStart {
+    Ready,
+    Retry,
+    Stop,
+}
+
+unsafe fn prepare_listener(listen: i32, port: u16, recovering: bool) -> ListenerStart {
+    let reuse: i32 = 1;
+    let reuse_rc = nnsdk::nn::socket::SetSockOpt(
+        listen,
+        SOL_SOCKET,
+        SO_REUSEADDR,
+        &reuse as *const i32 as *const u8,
+        4,
+    );
+    if reuse_rc != 0 {
+        let errno = nnsdk::nn::socket::GetLastError();
+        crate::slight::diag::note(format!("SRV reuseaddr fd={listen} rc={reuse_rc} errno={errno}"));
+    }
+
+    let mut addr: nnsdk::nn::socket::SockAddrIn = std::mem::zeroed();
+    addr.sin_len = 16;
+    addr.sin_family = AF_INET as u8;
+    addr.sin_port = nnsdk::nn::socket::InetHtons(port);
+    addr.sin_addr = [0, 0, 0, 0];
+
+    let bind_rc = nnsdk::nn::socket::Bind(
+        listen,
+        &addr as *const _ as *const nnsdk::root::sockaddr,
+        16,
+    );
+    let bind_errno = if bind_rc != 0 { nnsdk::nn::socket::GetLastError() } else { 0 };
+    crate::slight::diag::note(format!("SRV bind :{port} rc={bind_rc} errno={bind_errno}"));
+    let mut listen_errno = 0;
+    let mut closed = false;
+    match finish_listener_setup(
+        listen,
+        bind_rc,
+        |fd| {
+            let rc = nnsdk::nn::socket::Listen(fd, 2);
+            if rc != 0 {
+                listen_errno = nnsdk::nn::socket::GetLastError();
+            }
+            rc
+        },
+        |fd| closed = close_listener(fd),
+    ) {
+        Ok(()) => {}
+        Err(ListenerSetupError::Bind(rc)) => {
+            if !recovering {
+                report_bind_failure(port, rc);
+            }
+            return if recovering && closed { ListenerStart::Retry } else { ListenerStart::Stop };
+        }
+        Err(ListenerSetupError::Listen(rc)) => {
+            crate::slight::diag::note(format!("SRV listen :{port} rc={rc} errno={listen_errno}"));
+            return if recovering && closed { ListenerStart::Retry } else { ListenerStart::Stop };
+        }
+    }
+    ListenerStart::Ready
+}
+
+fn close_listener(fd: i32) -> bool {
+    unsafe {
+        let rc = Close(fd);
+        let errno = if rc != 0 { nnsdk::nn::socket::GetLastError() } else { 0 };
+        crate::slight::diag::note(format!("SRV listener close fd={fd} rc={rc} errno={errno}"));
+        rc == 0
     }
 }
 
@@ -267,26 +374,43 @@ fn report_bind_failure(port: u16, rc: u32) {
     skyline::println!("[SLight] bind :{port} failed rc={rc} — second plugin copy? build={build}");
 }
 
-// Only touch the accepted Visionary socket. If the SDK/service does not
-// support persistent nonblocking, fall back to per-call flags.
-unsafe fn configure_client(client: i32) -> i32 {
-    let before = Fcntl(client, F_GETFL);
+// Verify the persistent mode by reading the flags back. Accept has no per-call
+// flags, so only the client can fall back to MSG_DONTWAIT.
+unsafe fn try_nonblocking(fd: i32) -> Result<i32, u32> {
+    let before = Fcntl(fd, F_GETFL);
     if before < 0 {
-        let errno = nnsdk::nn::socket::GetLastError();
-        crate::slight::diag::note(format!("TCP mode=per_call_nonblocking fallback fd={client} errno={errno}"));
-        return MSG_DONTWAIT;
+        return Err(nnsdk::nn::socket::GetLastError());
     }
-    // Try the native flag first, then the value accepted by Ryujinx's BSD service.
+    let mut errno = 0;
     for bit in [O_NONBLOCK_BSD, O_NONBLOCK_SERVICE] {
-        let rc = Fcntl(client, F_SETFL, before | bit);
-        let after = if rc == 0 { Fcntl(client, F_GETFL) } else { -1 };
-        if rc == 0 && after >= 0 && after & bit != 0 {
-            crate::slight::diag::note(format!("TCP mode=persistent_nonblocking fd={client} flags={after:#x}"));
-            return 0;
+        let rc = Fcntl(fd, F_SETFL, before | bit);
+        if rc != 0 {
+            errno = nnsdk::nn::socket::GetLastError();
+            continue;
+        }
+        let after = Fcntl(fd, F_GETFL);
+        if after < 0 {
+            errno = nnsdk::nn::socket::GetLastError();
+        } else if after & bit != 0 {
+            return Ok(after);
+        } else {
+            errno = 0;
         }
     }
-    crate::slight::diag::note("TCP mode=per_call_nonblocking fallback");
-    MSG_DONTWAIT
+    Err(errno)
+}
+
+unsafe fn configure_client(client: i32) -> i32 {
+    match try_nonblocking(client) {
+        Ok(flags) => {
+            crate::slight::diag::note(format!("TCP mode=persistent_nonblocking fd={client} flags={flags:#x}"));
+            0
+        }
+        Err(errno) => {
+            crate::slight::diag::note(format!("TCP mode=per_call_nonblocking fallback fd={client} errno={errno}"));
+            MSG_DONTWAIT
+        }
+    }
 }
 
 unsafe fn handshake(client: i32, flags: i32) -> Option<u64> {
