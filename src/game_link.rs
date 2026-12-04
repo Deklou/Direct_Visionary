@@ -2803,6 +2803,8 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             }
             if s.capture_completed_runs.insert((kind as i32, motion, run)) {
                 *s.capture_ends.entry((kind as i32, motion)).or_insert(0) += 1;
+                // Donor consumers also need to observe the transition from partial to complete.
+                s.captures_seq += 1;
             }
         }
         "AcmdCaptureDebug" => {

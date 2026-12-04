@@ -66,6 +66,34 @@ pub struct GeneratedSource {
 /// Convert every ACMD/effect-call record in a saved project into one buildable Skyline source
 /// project. Effect-call deltas are not sufficient by themselves because the generated script
 /// replaces the entire original effect script.
+/// Materialize derived expression timing only for generated source, never in the saved
+/// authored project. A saved expression replacement is explicit and always wins.
+fn automatic_rumble_exports(project: &mut ModProjectFile) {
+    fn apply(
+        acmd: &HashMap<String, crate::data::EditRecord>,
+        sources: &HashMap<String, crate::mod_project::MoveSourceSnapshot>,
+        expressions: &mut HashMap<String, crate::data::AcmdScript>,
+    ) {
+        for (name, record) in acmd {
+            if expressions.contains_key(name) || record.script.branch_count() != 0 {
+                continue;
+            }
+            let Some(snapshot) = sources.get(name) else { continue; };
+            let source = crate::acmd::parse_expression_script(&snapshot.body);
+            let advances = source.hit_rumble_advances(&record.hitboxes_pristine, &record.hitboxes);
+            if let Some(script) = source.with_hit_rumble_advances(&advances) {
+                expressions.insert(name.clone(), script);
+            }
+        }
+    }
+    for fighter in project.fighters.values_mut() {
+        apply(&fighter.acmd, &fighter.move_sources, &mut fighter.expression_scripts);
+        for bank in &mut fighter.scoped_acmd {
+            apply(&bank.edits.acmd, &bank.edits.move_sources, &mut bank.edits.expression_scripts);
+        }
+    }
+}
+
 pub fn source_project(project: &ModProjectFile) -> Result<Option<GeneratedSource>> {
     if project.fighters.values().any(|fighter| !fighter.animation_speed.is_empty()) {
         anyhow::bail!("Animation speed ranges are live-only in this build; standalone source export is not implemented.");
@@ -82,10 +110,12 @@ pub fn source_project(project: &ModProjectFile) -> Result<Option<GeneratedSource
     if project.fighters.values().any(|fighter| !fighter.self_damage.is_empty()) {
         anyhow::bail!("Self Damage edits are live-only in this build; standalone source export is not implemented.");
     }
-    if project.fighters.values().any(|fighter| fighter.scoped_acmd.iter().any(|bank| bank.edits.has_edits())) {
-        return source_project_scoped(project);
+    let mut effective = project.clone();
+    automatic_rumble_exports(&mut effective);
+    if effective.fighters.values().any(|fighter| fighter.scoped_acmd.iter().any(|bank| bank.edits.has_edits())) {
+        return source_project_scoped(&effective);
     }
-    source_project_legacy(project)
+    source_project_legacy(&effective)
 }
 
 fn source_project_legacy(project: &ModProjectFile) -> Result<Option<GeneratedSource>> {

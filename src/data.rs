@@ -3759,6 +3759,126 @@ impl AcmdScript {
         walk(&self.stmts, site, &mut 0, false).unwrap_or(false)
     }
 
+    /// An automatic advance is only justified when one unambiguous native hit-rumble
+    /// starts a continuous offensive phase, and an edit extends that phase to the left.
+    /// Keep disjoint hits, rehit loops and already-late native expressions out of this policy.
+    pub(crate) fn hit_rumble_advances(
+        &self,
+        pristine: &[Hitbox],
+        edited: &[Hitbox],
+    ) -> Vec<(usize, u32, u32)> {
+        fn phases(boxes: &[Hitbox]) -> Option<Vec<(u32, u32)>> {
+            let mut intervals = Vec::new();
+            for hit in boxes {
+                if hit.category == CAT_ATTACK_FP || hit.category == 3 {
+                    return None;
+                }
+                if hit.category != 0 {
+                    continue;
+                }
+                if !matches!(hit.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+                    || hit.ground_or_air != 0
+                    || hit.active_start == 0
+                    || hit.active_end < hit.active_start
+                    || hit.active_end >= 9999
+                {
+                    return None;
+                }
+                intervals.push((hit.active_start, hit.active_end));
+            }
+            intervals.sort_unstable();
+            let mut phases: Vec<(u32, u32)> = Vec::new();
+            for (start, end) in intervals {
+                if let Some(last) = phases.last_mut() {
+                    if start <= last.1.saturating_add(1) {
+                        last.1 = last.1.max(end);
+                        continue;
+                    }
+                }
+                phases.push((start, end));
+            }
+            Some(phases)
+        }
+
+        // Moving an event by absolute frame must not change waits, loop iterations or branches.
+        if self.stmts.iter().any(|stmt| matches!(stmt,
+            AcmdStmt::Wait(_) | AcmdStmt::WaitLoopClear | AcmdStmt::Loop { .. }
+            | AcmdStmt::RawBlock { .. } | AcmdStmt::Bare(_)
+        )) {
+            return Vec::new();
+        }
+        let (Some(native), Some(current)) = (phases(pristine), phases(edited)) else {
+            return Vec::new();
+        };
+        let events = self.to_expression_events();
+        let rumble: Vec<_> = events.iter()
+            .filter(|event| matches!(&event.call, ExpressionCall::RumbleHit { .. }))
+            .collect();
+        let mut moves = Vec::new();
+        for &(start, end) in &native {
+            let phase_rumble: Vec<_> = rumble.iter()
+                .filter(|event| start <= event.frame && event.frame <= end)
+                .collect();
+            let [event] = phase_rumble.as_slice() else { continue; };
+            if event.frame != start || !self.expression_site_is_flat(event.site) {
+                continue;
+            }
+            let Some(&(earlier, current_end)) = current.iter()
+                .find(|&&(from, to)| from < start && start <= to)
+            else { continue; };
+            // A bridge between two native phases has no unambiguous rumble association.
+            if native.iter().any(|&(from, to)| {
+                from != start && earlier <= to && from <= current_end
+            }) || rumble.iter().any(|other| earlier <= other.frame && other.frame < start) {
+                continue;
+            }
+            moves.push((event.site, start, earlier));
+        }
+        moves
+    }
+
+    /// Build an effective script without turning automatic timing into an authored edit.
+    /// This also keeps source export and live replay on the same retiming policy.
+    pub(crate) fn with_hit_rumble_advances(&self, advances: &[(usize, u32, u32)]) -> Option<Self> {
+        if advances.is_empty() {
+            return None;
+        }
+        let original = self.to_expression_events();
+        let mut expected = original.clone();
+        let mut script = self.clone();
+        let mut ordered = advances.to_vec();
+        ordered.sort_by_key(|&(site, _, _)| std::cmp::Reverse(site));
+        // Remove all sites first: insertion can renumber the remaining source ordinals.
+        let mut additions = Vec::new();
+        for (site, from, to) in ordered {
+            let event = original.iter().find(|event| event.site == site && event.frame == from)?;
+            if !matches!(&event.call, ExpressionCall::RumbleHit { .. })
+                || !script.remove_expression(site)
+            {
+                return None;
+            }
+            expected.iter_mut().find(|item| item.site == site)?.frame = to;
+            additions.push((to, event.call.clone()));
+        }
+        additions.reverse();
+        for (frame, call) in additions {
+            if !script.insert_expression_at_frame(frame, call) {
+                return None;
+            }
+        }
+        expected.sort_by_key(|event| event.frame);
+        let mut actual = script.to_expression_events();
+        actual.sort_by_key(|event| event.frame);
+        if actual.len() != expected.len()
+            || !actual.iter().zip(&expected).all(|(a, b)| a.frame == b.frame && a.call == b.call)
+            || script.to_motion_module_set_rate_partial_events() != self.to_motion_module_set_rate_partial_events()
+            || script.to_motion_module_set_frame_partial_events() != self.to_motion_module_set_frame_partial_events()
+        {
+            return None;
+        }
+        Some(script)
+    }
+
     /// Remove one measured expression source statement by source ordinal.
     pub fn remove_expression(&mut self, site: usize) -> bool {
         fn walk(stmts: &mut Vec<AcmdStmt>, site: usize, seen: &mut usize) -> bool {
@@ -10699,5 +10819,74 @@ mod moveset_workspace_tests {
         assert_eq!(discover_moveset_projects(&a), vec![a.clone()]);
         assert!(!is_source_workspace(&a));
         assert_eq!(mod_source_project(&a.join("(Moveset) Alpha")), Some(a));
+    }
+}
+
+#[cfg(test)]
+mod automatic_hit_rumble_tests {
+    use super::*;
+
+    fn attack(id: u32, start: u32, end: u32) -> Hitbox {
+        Hitbox { id, active_start: start, active_end: end, ..Default::default() }
+    }
+
+    fn expression(frames: &[u32]) -> AcmdScript {
+        let mut script = AcmdScript::default();
+        for &frame in frames {
+            assert!(script.insert_expression_at_frame(frame, ExpressionCall::RumbleHit {
+                kind: "Hash40::new(\"rbkind_attackm\")".into(), unk: "0".into(),
+            }));
+        }
+        script
+    }
+
+    #[test]
+    fn early_duplicate_advances_only_the_associated_hit_rumble() {
+        let pristine = vec![attack(0, 8, 10), attack(1, 8, 10),
+                            attack(0, 11, 13), attack(1, 14, 16)];
+        let mut edited = pristine.clone();
+        edited.extend([attack(2, 7, 7), attack(3, 7, 7)]);
+        let mut script = expression(&[8]);
+        assert!(script.insert_expression_at_frame(6, ExpressionCall::ControlModuleSetRumble {
+            receiver: "agent.module_accessor".into(),
+            kind: "Hash40::new(\"rbkind_nohitm\")".into(),
+            duration: "0".into(), looped: "false".into(), target: "0x50000000".into(),
+        }));
+        let advances = script.hit_rumble_advances(&pristine, &edited);
+        assert_eq!(advances, vec![(1, 8, 7)]);
+        let effective = script.with_hit_rumble_advances(&advances).unwrap();
+        let frames: Vec<_> = effective.to_expression_events().iter()
+            .map(|event| (event.call.func(), event.frame)).collect();
+        assert_eq!(frames, vec![("ControlModule::set_rumble", 6), ("RUMBLE_HIT", 7)]);
+        assert!(script.hit_rumble_advances(&pristine, &pristine).is_empty());
+        for frame in [8, 9] {
+            let mut later = pristine.clone();
+            later.push(attack(2, frame, frame));
+            assert!(script.hit_rumble_advances(&pristine, &later).is_empty());
+        }
+    }
+
+    #[test]
+    fn separate_phases_and_reused_ids_stay_independent() {
+        let pristine = vec![attack(0, 8, 10), attack(0, 20, 22)];
+        let mut edited = pristine.clone();
+        edited.push(attack(2, 19, 19));
+        let script = expression(&[8, 20]);
+        assert_eq!(script.hit_rumble_advances(&pristine, &edited), vec![(1, 20, 19)]);
+        edited.push(attack(3, 11, 18));
+        assert!(script.hit_rumble_advances(&pristine, &edited).is_empty());
+    }
+
+    #[test]
+    fn ambiguous_and_native_late_rumbles_are_not_moved() {
+        let pristine = vec![attack(0, 8, 16)];
+        let mut edited = pristine.clone();
+        edited.push(attack(2, 7, 7));
+        assert!(expression(&[8, 12]).hit_rumble_advances(&pristine, &edited).is_empty());
+        assert!(expression(&[9]).hit_rumble_advances(&pristine, &edited).is_empty());
+        assert!(expression(&[8]).hit_rumble_advances(&pristine, &[attack(2, 4, 4), attack(0, 8, 16)]).is_empty());
+        let mut rehit = pristine.clone();
+        rehit[0].ground_or_air = 3;
+        assert!(expression(&[8]).hit_rumble_advances(&rehit, &edited).is_empty());
     }
 }
