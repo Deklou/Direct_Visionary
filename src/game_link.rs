@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 #[path = "../plugins/slight_replica/src/rust_extender/net/live_perf_probe.rs"]
 mod live_perf_probe;
+mod skyline_logger;
 
 static LIVE_PERF_ENABLED: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("VISIONARY_LIVE_PERF").is_some());
@@ -1647,6 +1648,7 @@ impl GameLink {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
+        skyline_logger::start();
         let shared = Arc::clone(&self.shared);
         std::thread::Builder::new()
             .name("game-link".into())
