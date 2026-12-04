@@ -21,6 +21,34 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+#[path = "../plugins/slight_replica/src/rust_extender/net/live_perf_probe.rs"]
+mod live_perf_probe;
+
+static LIVE_PERF_ENABLED: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("VISIONARY_LIVE_PERF").is_some());
+static LIVE_PERF_ORIGIN: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+static LIVE_PERF_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn live_perf_start() -> Option<Instant> {
+    if *LIVE_PERF_ENABLED {
+        let _ = &*LIVE_PERF_ORIGIN;
+        Some(Instant::now())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn live_perf_stamp() -> f64 {
+    LIVE_PERF_ORIGIN.elapsed().as_secs_f64() * 1000.0
+}
+
+fn live_perf_frame_id(frame: &str) -> Option<u64> {
+    if !*LIVE_PERF_ENABLED {
+        return None;
+    }
+    live_perf_probe::id(frame.strip_prefix("<TCP_MESSAGE>")?.strip_suffix("</TCP_MESSAGE>")?)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct HurtboxGeometryWire {
     pub fighter_kind: i32,
@@ -1818,10 +1846,12 @@ impl GameLink {
         if self.sends_suppressed() {
             return false;
         }
+        let perf = if family == "hitbox_rules" { live_perf_start() } else { None };
         let scoped_key = format!("{family}_scoped");
         let scoped = serde_json::to_string(&serde_json::json!({ (scoped_key.clone()): rules })).ok();
         let fallback_payload = fallback.and_then(|rules|
             serde_json::to_string(&serde_json::json!({ (scoped_key): rules })).ok());
+        let encode_ms = perf.map(|start| start.elapsed().as_secs_f64() * 1000.0);
         let clear = format!("<TCP_MESSAGE>{{\"{family}\":[]}}</TCP_MESSAGE>");
         let Ok(mut shared) = self.shared.lock() else { return false; };
         let supported = valid && shared.status == LinkStatus::Connected
@@ -1832,12 +1862,29 @@ impl GameLink {
             };
         let withheld = fallback.is_some() && !shared.scoped_hurtbox_ranges_supported;
         let payload = if withheld { fallback_payload } else { scoped };
+        let mut trace_id = None;
         let (frame, sent) = match (supported, payload) {
-            (true, Some(payload)) => (format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"), !withheld),
+            (true, Some(mut payload)) => {
+                if perf.is_some() && payload.ends_with('}') {
+                    let id = LIVE_PERF_ID.fetch_add(1, Ordering::Relaxed);
+                    payload.pop();
+                    payload.push_str(&format!(",\"live_perf_id\":{id}}}"));
+                    trace_id = Some(id);
+                }
+                (format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"), !withheld)
+            }
             _ => (clear, false),
         };
+        let bytes = frame.len();
         queue_latest_full_replace(&mut shared.outbox, frame);
         shared.edits_tx += 1;
+        if let (Some(id), Some(start), Some(encode_ms)) = (trace_id, perf, encode_ms) {
+            let depth = shared.outbox.len();
+            let stamp = live_perf_stamp();
+            let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+            drop(shared);
+            eprintln!("LIVE_PERF desktop queued id={id} ms={stamp:.3} rules={} bytes={bytes} depth={depth} encode_ms={encode_ms:.3} publish_ms={total_ms:.3}", rules.len());
+        }
         sent
     }
 
@@ -2532,7 +2579,13 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
         prioritize_collision_messages(&mut pending);
         let mut failed_at: Option<(usize, String)> = None;
         for (index, msg) in pending.iter().enumerate() {
-            if let Err(e) = stream.write_all(msg.as_bytes()) {
+            let trace = live_perf_frame_id(msg).map(|id| (id, live_perf_stamp()));
+            let result = stream.write_all(msg.as_bytes());
+            if let Some((id, start)) = trace {
+                let end = live_perf_stamp();
+                eprintln!("LIVE_PERF desktop write id={id} start_ms={start:.3} end_ms={end:.3} ok={}", result.is_ok());
+            }
+            if let Err(e) = result {
                 failed_at = Some((index, format!("send: {e}")));
                 break;
             }
@@ -2688,6 +2741,11 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
         None => serde_json::Value::Null,
     };
 
+    if header == "LivePerfInstalled" && *LIVE_PERF_ENABLED {
+        if let Some(id) = body.get("id").and_then(|v| v.as_u64()) {
+            eprintln!("LIVE_PERF desktop ack id={id} ms={:.3}", live_perf_stamp());
+        }
+    }
     let mut s = shared.lock().unwrap();
     s.frames_rx += 1;
     s.last_rx = Some(Instant::now());

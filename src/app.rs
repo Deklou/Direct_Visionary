@@ -18929,6 +18929,7 @@ If you step every basis for a                          type and NONE of them mat
     }
 
     fn send_live_hitbox_rules(&self) {
+        let perf = crate::game_link::live_perf_start();
         let mut extra = self.self_damage_wire_rules();
         extra.extend(self.shieldstun_wire_rules());
         extra.extend(self.shield_pushback_wire_rules());
@@ -18937,6 +18938,10 @@ If you step every basis for a                          type and NONE of them mat
         self.send_scoped_acmd_union(&self.hitbox_rules_store, |bank| &bank.hitboxes, |rules| {
             let mut union: Vec<(i32, &[u8], &crate::game_link::HitboxRuleWire)> = rules.to_vec();
             union.extend(extra.iter().map(|(kind, slots, rule)| (*kind, *slots, rule)));
+            if let Some(start) = perf {
+                eprintln!("LIVE_PERF desktop union ms={:.3} duration_ms={:.3} rules={}",
+                    crate::game_link::live_perf_stamp(), start.elapsed().as_secs_f64() * 1000.0, union.len());
+            }
             self.game_link.send_scoped_hitbox_rules(&union);
         });
     }
@@ -24925,6 +24930,7 @@ If you step every basis for a                          type and NONE of them mat
     ///   * current occurrence with no pristine match → inject (added/retimed),
     ///     each suppress/override windowed to its own frame so the other hits are untouched.
     fn push_hitbox_rules(&mut self) {
+        let perf = crate::game_link::live_perf_start();
         let Some(mv_key) = self.current_move_key() else {
             return;
         };
@@ -25126,6 +25132,10 @@ If you step every basis for a                          type and NONE of them mat
             self.hitbox_rules_store.insert(mv_key.clone(), rules);
         }
         self.update_expression_call_rules(&mv_key, motion, &captures);
+        if let Some(start) = perf {
+            eprintln!("LIVE_PERF desktop build ms={:.3} duration_ms={:.3}",
+                crate::game_link::live_perf_stamp(), start.elapsed().as_secs_f64() * 1000.0);
+        }
         self.send_live_hitbox_rules();
         if missing_donor {
             self.state.status =
@@ -36891,6 +36901,10 @@ impl eframe::App for VisionaryApp {
         if let Some(t) = self.hitbox_dirty_at {
             if t.elapsed().as_millis() > 300 {
                 self.hitbox_dirty_at = None;
+                if crate::game_link::live_perf_start().is_some() {
+                    eprintln!("LIVE_PERF desktop debounce ms={:.3} elapsed_ms={:.3}",
+                        crate::game_link::live_perf_stamp(), t.elapsed().as_secs_f64() * 1000.0);
+                }
                 self.push_hitbox_rules();
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));

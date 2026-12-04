@@ -7,6 +7,8 @@ use parking_lot::Mutex;
 
 #[path = "listener_setup.rs"]
 mod listener_setup;
+#[path = "live_perf_probe.rs"]
+pub(crate) mod live_perf_probe;
 use listener_setup::{finish_listener_setup, AcceptFailures, ListenerSetupError};
 
 static LISTEN_FD: AtomicI32 = AtomicI32::new(-1);
@@ -58,7 +60,7 @@ fn retryable_socket_error(errno: u32) -> bool {
     matches!(errno, EINTR | EAGAIN)
 }
 
-fn tick_now() -> u64 {
+pub(crate) fn tick_now() -> u64 {
     unsafe { skyline::nn::os::GetSystemTick() as u64 }
 }
 
@@ -661,6 +663,10 @@ fn extract_payloads(buf: &mut String) -> Vec<String> {
 /// Server thread → INBOUND. try_lock + SleepThread retry — never parks (parked waiters
 /// never wake in this environment).
 fn inbound_push(payload: String) {
+    let trace_id = live_perf_probe::id(&payload);
+    if let Some(id) = trace_id {
+        crate::slight::diag::note(format!("LIVE_PERF plugin received id={id} tick={} bytes={}", tick_now(), payload.len()));
+    }
     // Heartbeats belong to the transport rather than the game-frame pump. Answer here so a
     // paused or heavily loaded game still proves that its socket thread is alive.
     if is_ping(&payload) {
@@ -676,6 +682,12 @@ fn inbound_push(payload: String) {
     loop {
         if let Some(mut q) = INBOUND.try_lock() {
             q.push(payload);
+            if let Some(id) = trace_id {
+                let depth = q.len();
+                let tick = tick_now();
+                drop(q);
+                crate::slight::diag::note(format!("LIVE_PERF plugin queued id={id} tick={tick} depth={depth}"));
+            }
             return;
         }
         sleep_ms(1);

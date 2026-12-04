@@ -282,6 +282,8 @@ pub fn apply_timing_rules_from_network(raw: &str) -> bool {
 }
 
 fn parse_tcp_payload(raw: &str) -> Option<ParsedEdit> {
+    use crate::rust_extender::net::simple_server::{live_perf_probe, tick_now};
+    let trace = live_perf_probe::id(raw).map(|id| (id, tick_now()));
     let v: serde_json::Value = serde_json::from_str(raw).ok()?;
     if !crate::slight::rule_scope::LEGACY_GLOBAL_EFFECTS_ENABLED
         && (v.get("donor_effs").is_some() || v.get("donor_bytes").is_some())
@@ -417,7 +419,15 @@ fn parse_tcp_payload(raw: &str) -> Option<ParsedEdit> {
         match serde_json::from_value::<Vec<crate::slight::hitbox_viewer::HitboxRule>>(
             rules_v.clone(),
         ) {
-            Ok(rules) => crate::slight::hitbox_viewer::set_rules(rules),
+            Ok(rules) => {
+                let count = rules.len();
+                crate::slight::hitbox_viewer::set_rules(rules);
+                if let Some((id, start)) = trace {
+                    let tick = tick_now();
+                    crate::slight::diag::note(format!("LIVE_PERF plugin installed id={id} start_tick={start} tick={tick} rules={count}"));
+                    emit("LivePerfInstalled", &serde_json::json!({"id": id}));
+                }
+            }
             Err(e) => crate::slight::diag::note(format!("hitbox_rules parse error: {e}")),
         }
         return None;
