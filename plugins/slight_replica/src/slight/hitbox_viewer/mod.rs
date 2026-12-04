@@ -37,6 +37,7 @@ mod rate_hooks;
 mod sound_hooks;
 mod self_damage;
 mod attacker_hitlag;
+mod rumble_probe;
 mod rule_match;
 pub use rule_match::{CAT_ATTACK, HbOverrides, HitboxRule, InjectRule, LuaArg};
 use rule_match::{numeric_arg_f32, select_attack_rule};
@@ -1693,7 +1694,10 @@ macro_rules! expression_hook {
                     }
                 }
             }
-            original!()(lua_state)
+            original!()(lua_state);
+            if $func == "RUMBLE_HIT" {
+                rumble_probe::expression_after(lua_state);
+            }
         }
     };
 }
@@ -3126,7 +3130,9 @@ macro_rules! attack_hook {
                     }
                 }
             }
+            rumble_probe::attack_before(lua_state, $func);
             original!()(lua_state);
+            rumble_probe::attack_after(lua_state, $func, &args);
             if let Some((id, multiplier)) = shieldstun {
                 apply_shieldstun(lua_state, id, multiplier);
             }
@@ -3190,6 +3196,7 @@ fn attack_ids_to_preserve(target: RuntimeTarget, motion: u64, frame: f32) -> Vec
 
 #[skyline::hook(replace = smash::app::lua_bind::AttackModule::clear_all)]
 unsafe fn hook_attack_clear_all(boma: *mut smash::app::BattleObjectModuleAccessor) {
+    rumble_probe::clear(boma, "CLEAR_ALL before", -1);
     if !boma.is_null() && close_collision_if_open((*boma).battle_object_id) {
         record_for_boma(boma, "ATTACK_CLEAR_ALL", &[]);
     }
@@ -3213,10 +3220,12 @@ unsafe fn hook_attack_clear_all(boma: *mut smash::app::BattleObjectModuleAccesso
                     smash::app::lua_bind::AttackModule::clear(boma, id, false);
                 }
             }
+            rumble_probe::clear(boma, "CLEAR_ALL selective after", -1);
             return;
         }
     }
-    original!()(boma)
+    original!()(boma);
+    rumble_probe::clear(boma, "CLEAR_ALL after", -1);
 }
 
 // ── CATCH (grabbox) hook ─────────────────────────────────────────────────────
@@ -4262,7 +4271,9 @@ pub unsafe fn inject_tick(lua_state: u64) {
                         continue;
                     }
                     let _g = InjectGuard::new();
+                    rumble_probe::clear(boma, "injected CLEAR_ID before", *id as i32);
                     smash::app::lua_bind::AttackModule::clear(boma, *id as i32, false);
+                    rumble_probe::clear(boma, "injected CLEAR_ID after", *id as i32);
                     true
                 }
                 (CAT_GRAB, Some("GRAB_CLEAR_ALL")) => {
@@ -4733,6 +4744,7 @@ pub fn install() {
     rate_hooks::install();
     self_damage::install();
     attacker_hitlag::install();
+    rumble_probe::install();
     // **After the hooks, not before.** This used to be the first statement in the function, which
     // was harmless while it only reported a stage — and became a lie the moment it started
     // reporting `sound_hooks`, because that flag is set by the call two lines up. It read `false`
