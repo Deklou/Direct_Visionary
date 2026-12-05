@@ -2990,6 +2990,10 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 && body.get("GiveClientId")
                     .and_then(|data| data.get("general_cancels"))
                     .and_then(|value| value.as_bool()) == Some(true);
+            // A queued snapshot must not be sent to a different engine after reconnect.
+            if !s.general_cancels_supported {
+                s.outbox.retain(|frame| !frame.contains("\"cancel_rules_scoped\":"));
+            }
             s.scoped_acmd_supported = client_id.is_some()
                 && body
                     .get("GiveClientId")
@@ -3198,6 +3202,8 @@ mod tests {
         }))]);
         assert!(!link.supports_general_cancels());
         assert!(!link.send_scoped_cancel_rules(&wires));
+        assert!(link.shared.lock().unwrap().outbox.iter()
+            .all(|frame| !frame.contains("\"cancel_rules_scoped\":")));
     }
 
     #[test]

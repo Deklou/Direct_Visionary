@@ -1,6 +1,6 @@
 //! Opt-in per-motion cancels through the native transition helpers.
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use serde::Deserialize;
 use smash::app::lua_bind::{AttackModule, ControlModule, ItemModule, LinkModule, MotionModule, StatusModule, StopModule, WorkModule};
 use smash::app::BattleObjectModuleAccessor;
@@ -195,12 +195,19 @@ impl CancelRule {
 const MAX_RULES: usize = 512;
 static RULES: parking_lot::RwLock<Vec<CancelRule>> = parking_lot::RwLock::new(Vec::new());
 static HAS_RULES: AtomicBool = AtomicBool::new(false);
+// Bounded prototype diagnostics: one result of each kind per action and rules snapshot.
+static PROBE_SUCCESS: AtomicU32 = AtomicU32::new(0);
+static PROBE_FAILURE: AtomicU32 = AtomicU32::new(0);
+static PROBE_BLOCK: AtomicU32 = AtomicU32::new(0);
 
 /// Called by the existing TCP handler on the game thread, never in the hook.
 pub fn set_rules(rules: Vec<CancelRule>) {
     let accepted: Vec<_> = rules.into_iter().filter(CancelRule::valid).take(MAX_RULES).collect();
     let count = accepted.len();
     *RULES.write() = accepted;
+    PROBE_SUCCESS.store(0, Ordering::Relaxed);
+    PROBE_FAILURE.store(0, Ordering::Relaxed);
+    PROBE_BLOCK.store(0, Ordering::Relaxed);
     HAS_RULES.store(count != 0, Ordering::Release);
     crate::slight::diag::note(format!("cancel rules applied: {count}"));
 }
@@ -243,13 +250,6 @@ impl Context {
             return None;
         }
         let status = StatusModule::status_kind(boma);
-        if !source_allowed(status) || StopModule::is_stop(boma) || StatusModule::is_changing(boma)
-            || StatusModule::status_kind_que_from_script(boma) as i32 != *FIGHTER_STATUS_KIND_NONE
-            || LinkModule::is_link(boma, *LINK_NO_CAPTURE)
-            || LinkModule::is_linked(boma, *LINK_NO_CAPTURE)
-        {
-            return None;
-        }
         let situation = StatusModule::situation_kind(boma);
         if situation != *SITUATION_KIND_GROUND && situation != *SITUATION_KIND_AIR {
             return None;
@@ -301,6 +301,25 @@ impl Context {
         result
     }
 
+    unsafe fn blocked(self) -> Option<(&'static str, u32)> {
+        if !source_allowed(self.status) {
+            Some(("source_status", 1))
+        } else if StopModule::is_stop(self.boma) {
+            Some(("stop", 2))
+        } else if StatusModule::is_changing(self.boma) {
+            Some(("changing", 4))
+        } else if StatusModule::status_kind_que_from_script(self.boma) as i32 != *FIGHTER_STATUS_KIND_NONE {
+            Some(("queued", 8))
+        } else if LinkModule::is_link(self.boma, *LINK_NO_CAPTURE)
+            || LinkModule::is_linked(self.boma, *LINK_NO_CAPTURE) {
+            Some(("capture", 16))
+        } else if ItemModule::is_have_item(self.boma, 0) {
+            Some(("item", 32))
+        } else {
+            None
+        }
+    }
+
     unsafe fn still_current(self) -> bool {
         StatusModule::status_kind(self.boma) == self.status
             && MotionModule::motion_kind(self.boma) == self.motion
@@ -313,6 +332,8 @@ impl Context {
 struct TransitionScope {
     context: Context,
     target: CancelTarget,
+    saw_term: bool,
+    granted_term: bool,
 }
 
 thread_local! {
@@ -338,7 +359,13 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
 
     // A held item can change the meaning of an attack/guard command. Leave such
     // cases to vanilla until exact item transitions have been verified.
-    if ItemModule::is_have_item(boma, 0) {
+    if let Some((reason, bit)) = ctx.blocked() {
+        if PROBE_BLOCK.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            crate::slight::diag::note(format!(
+                "CANCEL blocked={reason} status={} motion={:#x} frame={:.2} queue={}",
+                ctx.status, ctx.motion, MotionModule::frame(boma),
+                StatusModule::status_kind_que_from_script(boma) as i32));
+        }
         return;
     }
     // L2CFighterCommon embeds L2CFighterBase as its first member. The installed
@@ -360,11 +387,25 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
             return;
         }
 
-        ACTIVE.with(|active| active.set(Some(TransitionScope { context: ctx, target })));
-        let _scope = ScopeGuard;
+        let frame = MotionModule::frame(boma);
+        ACTIVE.with(|active| active.set(Some(TransitionScope {
+            context: ctx, target, saw_term: false, granted_term: false,
+        })));
+        let scope_guard = ScopeGuard;
         // Do not try another action after a helper: it can run fighter-specific
         // callbacks and may have queued a transition even if its return is false.
-        let _ = target.run_native(fighter, ctx.air);
+        let result = target.run_native(fighter, ctx.air);
+        let scope = ACTIVE.with(|active| active.get());
+        drop(scope_guard);
+        let probe = if result { &PROBE_SUCCESS } else { &PROBE_FAILURE };
+        if probe.fetch_or(target.bit(), Ordering::Relaxed) & target.bit() == 0 {
+            crate::slight::diag::note(format!(
+                "CANCEL target={target:?} status={} motion={:#x} frame={frame:.2} air={} native={result} term={} granted={} after={} queue={}",
+                ctx.status, ctx.motion, ctx.air,
+                scope.is_some_and(|s| s.saw_term), scope.is_some_and(|s| s.granted_term),
+                StatusModule::status_kind(boma),
+                StatusModule::status_kind_que_from_script(boma) as i32));
+        }
         return;
     }
 }
@@ -372,12 +413,21 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
 #[skyline::hook(replace = smash::app::lua_bind::WorkModule::is_enable_transition_term)]
 unsafe fn custom_transition(boma: *mut BattleObjectModuleAccessor, term: i32) -> bool {
     let vanilla = original!()(boma, term);
-    if let Some(scope) = ACTIVE.with(|active| active.get()) {
+    if !HAS_RULES.load(Ordering::Acquire) {
+        return vanilla;
+    }
+    if let Some(mut scope) = ACTIVE.with(|active| active.get()) {
         if scope.context.boma == boma && scope.context.still_current() {
             // Only the chosen action receives a temporary permission. Explicit
             // native forbids remain authoritative. No WorkModule flags are mutated.
-            return scope.target.matches_term(term, scope.context.air, scope.context.commands)
-                && (vanilla || !WorkModule::is_enable_transition_term_forbid(boma, term));
+            if !scope.target.matches_term(term, scope.context.air, scope.context.commands) {
+                return false;
+            }
+            let granted = vanilla || !WorkModule::is_enable_transition_term_forbid(boma, term);
+            scope.saw_term = true;
+            scope.granted_term |= granted;
+            ACTIVE.with(|active| active.set(Some(scope)));
+            return granted;
         }
         // Never leak the scoped override into another fighter or status init.
         return vanilla;
@@ -389,7 +439,7 @@ unsafe fn custom_transition(boma: *mut BattleObjectModuleAccessor, term: i32) ->
     {
         if let Some(ctx) = Context::read(boma) {
             let allowed = ctx.eligible();
-            if !ItemModule::is_have_item(boma, 0) && CancelTarget::PRIORITY.into_iter().any(|target| {
+            if allowed != 0 && ctx.blocked().is_none() && CancelTarget::PRIORITY.into_iter().any(|target| {
                 target != CancelTarget::Jab && allowed & target.bit() != 0
                     && target.command_active(boma, ctx.commands)
             }) {
