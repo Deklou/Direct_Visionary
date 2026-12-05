@@ -429,7 +429,7 @@ fn aerial_mask() -> u64 {
 // fabricate command flags or force the destination motion.
 unsafe fn resolve_aerial(ctx: Context, fighter: &L2CFighterCommon, allowed: u64) -> Option<CancelTarget> {
     if !ctx.air || allowed & aerial_mask() == 0 { return None; }
-    let native_commands = fighter.fighter_base.globals()[32].get_i32() as u32;
+    let native_commands = fighter.fighter_base.globals()[32].get_int() as u32;
     let commands = ctx.commands | native_commands;
     let attack_flags = (*FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_N
         | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_S3 | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_HI3
