@@ -140,7 +140,7 @@ impl VisionaryApp {
                     ui.add_enabled_ui(rule.enabled, |ui| {
                         for (family, choices) in [
                             ("Grabs", &CancelTarget::GRABS[..]),
-                            ("Jab", &CancelTarget::JABS[..]),
+                            ("Basic Attacks", &CancelTarget::JABS[..]),
                             ("Tilts", &CancelTarget::TILTS[..]),
                             ("Smashes", &CancelTarget::SMASHES[..]),
                             ("Aerials", &CancelTarget::AERIALS[..]),
@@ -230,7 +230,8 @@ impl VisionaryApp {
         }
         ui.separator();
         ui.weak("Actions are checked against the current ground/air situation. Jump and specials work in either.");
-        ui.weak("Experimental: ordinary movement, attacks, specials and identified fighter-specific phases. Protected or unknown statuses and On Whiff remain unavailable.");
+        ui.weak("Dash Attack / Dash Grab: forward dash + attack / grab, or the input during dash/run. Pivot Grab: turn dash + grab. Platform Drop: down flick on a passable platform.");
+        ui.weak("Experimental: protected or unknown source statuses and On Whiff remain unavailable.");
         ui.weak("Live plugin only; standalone Smashline export is not implemented.");
 
         if rules != original || reassigned {

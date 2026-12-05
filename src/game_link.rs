@@ -2988,7 +2988,7 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                     == Some(true);
             s.general_cancels_supported = s.scoped_cancels_supported
                 && body.get("GiveClientId")
-                    .and_then(|data| data.get("general_cancels"))
+                    .and_then(|data| data.get("general_cancels_v2"))
                     .and_then(|value| value.as_bool()) == Some(true);
             // A queued snapshot must not be sent to a different engine after reconnect.
             if !s.general_cancels_supported {
@@ -3188,12 +3188,12 @@ mod tests {
             ..Default::default() };
         let wires = crate::cancel_rules::scoped_wires("mario", "attack_s3_s", &[rule], &scope).unwrap();
         feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
-            "GiveClientId": {"client_id": 4, "scoped_cancels": true}
+            "GiveClientId": {"client_id": 4, "scoped_cancels": true, "general_cancels": true}
         }))]);
         assert!(!link.supports_general_cancels());
         assert!(!link.send_scoped_cancel_rules(&wires));
         feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
-            "GiveClientId": {"client_id": 5, "scoped_cancels": true, "general_cancels": true}
+            "GiveClientId": {"client_id": 5, "scoped_cancels": true, "general_cancels_v2": true}
         }))]);
         assert!(link.supports_general_cancels());
         assert!(link.send_scoped_cancel_rules(&wires));

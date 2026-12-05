@@ -33,20 +33,25 @@ pub enum CancelTarget {
     RollF,
     RollB,
     AirDodge,
+    DashAttack,
+    DashGrab,
+    PivotGrab,
+    AirLasso,
+    PlatformDrop,
 }
 
 impl CancelTarget {
-    pub const GRABS: [Self; 1] = [Self::Grab];
-    pub const JABS: [Self; 1] = [Self::Jab];
+    pub const GRABS: [Self; 4] = [Self::Grab, Self::DashGrab, Self::PivotGrab, Self::AirLasso];
+    pub const JABS: [Self; 2] = [Self::Jab, Self::DashAttack];
     pub const TILTS: [Self; 3] = [Self::TiltF, Self::TiltU, Self::TiltD];
     pub const SMASHES: [Self; 3] = [Self::SmashF, Self::SmashU, Self::SmashD];
     pub const AERIALS: [Self; 5] = [Self::AirN, Self::AirF, Self::AirB, Self::AirU, Self::AirD];
     pub const SPECIALS: [Self; 4] = [Self::SpecialN, Self::SpecialS, Self::SpecialHi, Self::SpecialLw];
-    pub const MOVEMENT: [Self; 5] = [Self::Jump, Self::Walk, Self::Dash, Self::Crouch, Self::Turn];
+    pub const MOVEMENT: [Self; 6] = [Self::Jump, Self::Walk, Self::Dash, Self::Crouch, Self::Turn, Self::PlatformDrop];
     pub const DEFENSE: [Self; 5] = [Self::Shield, Self::SpotDodge, Self::RollF, Self::RollB, Self::AirDodge];
 
     // Resolve only one requested action; direction-specific actions precede movement.
-    pub const PRIORITY: [Self; 27] = [Self::Grab, Self::AirDodge, Self::SpotDodge, Self::RollF, Self::RollB, Self::Shield, Self::SpecialHi, Self::SpecialLw, Self::SpecialS, Self::SpecialN, Self::SmashU, Self::SmashD, Self::SmashF, Self::TiltU, Self::TiltD, Self::TiltF, Self::Jab, Self::AirN, Self::AirF, Self::AirB, Self::AirU, Self::AirD, Self::Jump, Self::Crouch, Self::Dash, Self::Turn, Self::Walk];
+    pub const PRIORITY: [Self; 32] = [Self::PivotGrab, Self::DashGrab, Self::Grab, Self::AirLasso, Self::AirDodge, Self::SpotDodge, Self::RollF, Self::RollB, Self::Shield, Self::SpecialHi, Self::SpecialLw, Self::SpecialS, Self::SpecialN, Self::DashAttack, Self::SmashU, Self::SmashD, Self::SmashF, Self::TiltU, Self::TiltD, Self::TiltF, Self::Jab, Self::AirN, Self::AirF, Self::AirB, Self::AirU, Self::AirD, Self::Jump, Self::PlatformDrop, Self::Crouch, Self::Dash, Self::Turn, Self::Walk];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -77,24 +82,30 @@ impl CancelTarget {
             Self::RollF => "Forward Roll",
             Self::RollB => "Backward Roll",
             Self::AirDodge => "Air Dodge",
+            Self::DashAttack => "Dash Attack",
+            Self::DashGrab => "Dash Grab",
+            Self::PivotGrab => "Pivot Grab",
+            Self::AirLasso => "Air Lasso",
+            Self::PlatformDrop => "Platform Drop",
         }
     }
 
-    pub fn bit(self) -> u32 {
-        1 << (self as u8)
+    pub fn bit(self) -> u64 {
+        1u64 << (self as u8)
     }
 
     pub fn supports_situation(self, air: bool) -> bool {
         match self {
             Self::Jump | Self::SpecialN | Self::SpecialS | Self::SpecialHi | Self::SpecialLw => true,
-            Self::AirN | Self::AirF | Self::AirB | Self::AirU | Self::AirD | Self::AirDodge => air,
+            Self::AirN | Self::AirF | Self::AirB | Self::AirU | Self::AirD | Self::AirDodge | Self::AirLasso => air,
             _ => !air,
         }
     }
 
     pub fn legacy_compatible(self) -> bool {
         !matches!(self, Self::Jab | Self::AirN | Self::AirF | Self::AirB | Self::AirU
-            | Self::AirD | Self::Turn | Self::SpotDodge | Self::RollF | Self::RollB | Self::AirDodge)
+            | Self::AirD | Self::Turn | Self::SpotDodge | Self::RollF | Self::RollB | Self::AirDodge
+            | Self::DashAttack | Self::DashGrab | Self::PivotGrab | Self::AirLasso | Self::PlatformDrop)
     }
 }
 
@@ -107,7 +118,7 @@ mod tests {
         let groups: &[&[CancelTarget]] = &[&CancelTarget::GRABS, &CancelTarget::JABS,
             &CancelTarget::TILTS, &CancelTarget::SMASHES, &CancelTarget::AERIALS,
             &CancelTarget::SPECIALS, &CancelTarget::MOVEMENT, &CancelTarget::DEFENSE];
-        let mut mask = 0u32;
+        let mut mask = 0u64;
         for target in groups.iter().flat_map(|group| group.iter()) {
             assert_eq!(mask & target.bit(), 0);
             mask |= target.bit();
@@ -115,7 +126,7 @@ mod tests {
             let json = serde_json::to_string(target).unwrap();
             assert_eq!(serde_json::from_str::<CancelTarget>(&json).unwrap(), *target);
         }
-        let mut priority = 0u32;
+        let mut priority = 0u64;
         for target in CancelTarget::PRIORITY {
             assert_eq!(priority & target.bit(), 0);
             priority |= target.bit();
@@ -125,12 +136,13 @@ mod tests {
 
     #[test]
     fn ground_and_air_actions_do_not_cross_situations() {
-        for target in CancelTarget::JABS.into_iter().chain(CancelTarget::GRABS)
+        for target in CancelTarget::JABS.into_iter().chain([CancelTarget::Grab,
+            CancelTarget::DashGrab, CancelTarget::PivotGrab, CancelTarget::PlatformDrop])
             .chain(CancelTarget::TILTS).chain(CancelTarget::SMASHES) {
             assert!(target.supports_situation(false));
             assert!(!target.supports_situation(true));
         }
-        for target in CancelTarget::AERIALS.into_iter().chain([CancelTarget::AirDodge]) {
+        for target in CancelTarget::AERIALS.into_iter().chain([CancelTarget::AirDodge, CancelTarget::AirLasso]) {
             assert!(!target.supports_situation(false));
             assert!(target.supports_situation(true));
         }
