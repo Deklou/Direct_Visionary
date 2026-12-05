@@ -585,6 +585,15 @@ mod tests {
     }
 
     #[test]
+    fn fast_fall_serializes_and_remains_air_only() {
+        let target = CancelTarget::FastFall;
+        assert_eq!(serde_json::to_string(&target).unwrap(), "\"fast_fall\"");
+        assert_eq!(target.action_mask(false), 0);
+        assert_eq!(target.action_mask(true), target.bit());
+        assert!(!target.contextual());
+    }
+
+    #[test]
     fn whiff_requires_explicit_frame_window() {
         let mut rule = CancelRule { enabled: true, condition: CancelCondition::OnWhiff,
             ..Default::default() };

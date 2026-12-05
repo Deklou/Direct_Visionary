@@ -40,6 +40,7 @@ pub enum CancelTarget {
     PlatformDrop,
     // Contextual mode, expanded into concrete actions by the runtime.
     Input,
+    FastFall,
 }
 
 impl CancelTarget {
@@ -49,11 +50,11 @@ impl CancelTarget {
     pub const SMASHES: [Self; 3] = [Self::SmashF, Self::SmashU, Self::SmashD];
     pub const AERIALS: [Self; 5] = [Self::AirN, Self::AirF, Self::AirB, Self::AirU, Self::AirD];
     pub const SPECIALS: [Self; 4] = [Self::SpecialN, Self::SpecialS, Self::SpecialHi, Self::SpecialLw];
-    pub const MOVEMENT: [Self; 6] = [Self::Jump, Self::Walk, Self::Dash, Self::Crouch, Self::Turn, Self::PlatformDrop];
+    pub const MOVEMENT: [Self; 7] = [Self::Jump, Self::Walk, Self::Dash, Self::Crouch, Self::Turn, Self::PlatformDrop, Self::FastFall];
     pub const DEFENSE: [Self; 5] = [Self::Shield, Self::SpotDodge, Self::RollF, Self::RollB, Self::AirDodge];
 
     // Resolve only one requested action; direction-specific actions precede movement.
-    pub const PRIORITY: [Self; 32] = [Self::PivotGrab, Self::DashGrab, Self::Grab, Self::AirLasso, Self::AirDodge, Self::SpotDodge, Self::RollF, Self::RollB, Self::Shield, Self::SpecialHi, Self::SpecialLw, Self::SpecialS, Self::SpecialN, Self::DashAttack, Self::SmashU, Self::SmashD, Self::SmashF, Self::TiltU, Self::TiltD, Self::TiltF, Self::Jab, Self::AirN, Self::AirF, Self::AirB, Self::AirU, Self::AirD, Self::Jump, Self::PlatformDrop, Self::Crouch, Self::Dash, Self::Turn, Self::Walk];
+    pub const PRIORITY: [Self; 33] = [Self::PivotGrab, Self::DashGrab, Self::Grab, Self::AirLasso, Self::AirDodge, Self::SpotDodge, Self::RollF, Self::RollB, Self::Shield, Self::SpecialHi, Self::SpecialLw, Self::SpecialS, Self::SpecialN, Self::DashAttack, Self::SmashU, Self::SmashD, Self::SmashF, Self::TiltU, Self::TiltD, Self::TiltF, Self::Jab, Self::AirN, Self::AirF, Self::AirB, Self::AirU, Self::AirD, Self::Jump, Self::PlatformDrop, Self::Crouch, Self::Dash, Self::Turn, Self::Walk, Self::FastFall];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -90,6 +91,7 @@ impl CancelTarget {
             Self::AirLasso => "Air Lasso",
             Self::PlatformDrop => "Platform Drop",
             Self::Input => "Contextual Input",
+            Self::FastFall => "Fast Fall (native)",
         }
     }
 
@@ -98,7 +100,7 @@ impl CancelTarget {
     }
 
     pub fn contextual(self) -> bool {
-        !matches!(self, Self::Input | Self::AirLasso | Self::PlatformDrop)
+        !matches!(self, Self::Input | Self::AirLasso | Self::PlatformDrop | Self::FastFall)
     }
 
     pub fn action_mask(self, air: bool) -> u64 {
@@ -117,7 +119,7 @@ impl CancelTarget {
         match self {
             Self::Input => true,
             Self::Jump | Self::SpecialN | Self::SpecialS | Self::SpecialHi | Self::SpecialLw => true,
-            Self::AirN | Self::AirF | Self::AirB | Self::AirU | Self::AirD | Self::AirDodge | Self::AirLasso => air,
+            Self::AirN | Self::AirF | Self::AirB | Self::AirU | Self::AirD | Self::AirDodge | Self::AirLasso | Self::FastFall => air,
             _ => !air,
         }
     }
@@ -125,7 +127,7 @@ impl CancelTarget {
     pub fn legacy_compatible(self) -> bool {
         !matches!(self, Self::Jab | Self::AirN | Self::AirF | Self::AirB | Self::AirU
             | Self::AirD | Self::Turn | Self::SpotDodge | Self::RollF | Self::RollB | Self::AirDodge
-            | Self::DashAttack | Self::DashGrab | Self::PivotGrab | Self::AirLasso | Self::PlatformDrop | Self::Input)
+            | Self::DashAttack | Self::DashGrab | Self::PivotGrab | Self::AirLasso | Self::PlatformDrop | Self::Input | Self::FastFall)
     }
 }
 
@@ -174,7 +176,7 @@ mod tests {
             assert!(target.supports_situation(false));
             assert!(!target.supports_situation(true));
         }
-        for target in CancelTarget::AERIALS.into_iter().chain([CancelTarget::AirDodge, CancelTarget::AirLasso]) {
+        for target in CancelTarget::AERIALS.into_iter().chain([CancelTarget::AirDodge, CancelTarget::AirLasso, CancelTarget::FastFall]) {
             assert!(!target.supports_situation(false));
             assert!(target.supports_situation(true));
         }

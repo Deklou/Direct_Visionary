@@ -46,7 +46,7 @@ impl CancelTarget {
             Self::Jump => *FIGHTER_PAD_CMD_CAT1_FLAG_JUMP | *FIGHTER_PAD_CMD_CAT1_FLAG_JUMP_BUTTON,
             Self::Dash => *FIGHTER_PAD_CMD_CAT1_FLAG_DASH | *FIGHTER_PAD_CMD_CAT1_FLAG_TURN_DASH,
             Self::Shield | Self::AirDodge | Self::DashAttack | Self::DashGrab
-            | Self::PivotGrab | Self::AirLasso | Self::PlatformDrop | Self::Input => 0,
+            | Self::PivotGrab | Self::AirLasso | Self::PlatformDrop | Self::Input | Self::FastFall => 0,
         }) as u32
     }
 
@@ -93,7 +93,7 @@ impl CancelTarget {
             Self::RollF => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ESCAPE_F,
             Self::RollB => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ESCAPE_B,
             Self::AirDodge => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ESCAPE_AIR,
-            Self::Input => false,
+            Self::Input | Self::FastFall => false,
         }
     }
 
@@ -166,6 +166,16 @@ impl CancelTarget {
             Self::SpotDodge | Self::RollF | Self::RollB => fighter.sub_transition_group_check_ground_escape(),
             Self::AirDodge => fighter.sub_transition_group_check_air_escape(),
             Self::Input => return false,
+            Self::FastFall => {
+                if !ctx.air || !ctx.still_current()
+                    || WorkModule::is_flag(ctx.boma, *FIGHTER_STATUS_WORK_ID_FLAG_RESERVE_DIVE) {
+                    return false;
+                }
+                // Native checks own the input and kinetic restrictions. This is
+                // only a dive reservation; the current kinetic may not use it.
+                fighter.sub_air_check_dive();
+                return WorkModule::is_flag(ctx.boma, *FIGHTER_STATUS_WORK_ID_FLAG_RESERVE_DIVE);
+            },
         }.get_bool()
     }
 }
@@ -600,6 +610,7 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
                 aerial == Some(target)
             }
             CancelTarget::AirLasso => ctx.commands2 & *FIGHTER_PAD_CMD_CAT2_FLAG_AIR_LASSO as u32 != 0,
+            CancelTarget::FastFall => fighter.sub_is_dive().get_bool(),
             CancelTarget::DashAttack | CancelTarget::DashGrab | CancelTarget::PivotGrab =>
                 target.movement_attack_requested(ctx),
             CancelTarget::PlatformDrop => ctx.commands2 & *FIGHTER_PAD_CMD_CAT2_FLAG_FALL_JUMP as u32 != 0

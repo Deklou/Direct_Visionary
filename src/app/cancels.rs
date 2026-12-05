@@ -149,7 +149,7 @@ impl VisionaryApp {
                             }
                         }
                         if contextual {
-                            ui.weak("Any supported input in the current situation. Air Lasso and Platform Drop are excluded until validated.");
+                            ui.weak("Any supported input in the current situation. Air Lasso, Platform Drop and Fast Fall are excluded until validated.");
                         }
                         ui.add_enabled_ui(!contextual, |ui| {
                             for (family, choices) in [
@@ -179,6 +179,9 @@ impl VisionaryApp {
                         });
                         if rule.targets.contains(&CancelTarget::AirLasso) && !contextual {
                             ui.weak("Air Lasso is experimental; a crash after a successful cancel remains under investigation.");
+                        }
+                        if rule.targets.contains(&CancelTarget::FastFall) && !contextual {
+                            ui.weak("Fast Fall requests the native dive flag; acceleration depends on the current move's kinetic. Experimental.");
                         }
                         ui.horizontal(|ui| {
                             ui.label("Condition");
