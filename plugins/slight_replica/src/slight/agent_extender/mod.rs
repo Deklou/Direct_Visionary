@@ -94,6 +94,9 @@ unsafe extern "C" fn fighter_line_main(agent: &mut L2CFighterBase) {
     // its auto "live fetch" adopts the WHOLE script instead of the first few frames.
     crate::slight::hitbox_viewer::capture_tick(lua_state);
     handle_frame(lua_state);
+    if let Some(boma) = boma_from_lua(lua_state) {
+        crate::slight::jab_cancel::tick(agent, boma);
+    }
 }
 
 /// Per-weapon/agent `StatusLine::Main` callback. Global work is deliberately driven only by a

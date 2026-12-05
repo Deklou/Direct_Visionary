@@ -1,0 +1,142 @@
+//! Shared editor/plugin cancel action catalogue.
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum CancelTarget {
+    #[default]
+    Grab,
+    Jab,
+    TiltF,
+    TiltU,
+    TiltD,
+    SmashF,
+    SmashU,
+    SmashD,
+    AirN,
+    AirF,
+    AirB,
+    AirU,
+    AirD,
+    SpecialN,
+    SpecialS,
+    SpecialHi,
+    SpecialLw,
+    Jump,
+    Walk,
+    Dash,
+    Crouch,
+    Turn,
+    Shield,
+    SpotDodge,
+    RollF,
+    RollB,
+    AirDodge,
+}
+
+impl CancelTarget {
+    pub const GRABS: [Self; 1] = [Self::Grab];
+    pub const JABS: [Self; 1] = [Self::Jab];
+    pub const TILTS: [Self; 3] = [Self::TiltF, Self::TiltU, Self::TiltD];
+    pub const SMASHES: [Self; 3] = [Self::SmashF, Self::SmashU, Self::SmashD];
+    pub const AERIALS: [Self; 5] = [Self::AirN, Self::AirF, Self::AirB, Self::AirU, Self::AirD];
+    pub const SPECIALS: [Self; 4] = [Self::SpecialN, Self::SpecialS, Self::SpecialHi, Self::SpecialLw];
+    pub const MOVEMENT: [Self; 5] = [Self::Jump, Self::Walk, Self::Dash, Self::Crouch, Self::Turn];
+    pub const DEFENSE: [Self; 5] = [Self::Shield, Self::SpotDodge, Self::RollF, Self::RollB, Self::AirDodge];
+
+    // Resolve only one requested action; direction-specific actions precede movement.
+    pub const PRIORITY: [Self; 27] = [Self::Grab, Self::AirDodge, Self::SpotDodge, Self::RollF, Self::RollB, Self::Shield, Self::SpecialHi, Self::SpecialLw, Self::SpecialS, Self::SpecialN, Self::SmashU, Self::SmashD, Self::SmashF, Self::TiltU, Self::TiltD, Self::TiltF, Self::Jab, Self::AirN, Self::AirF, Self::AirB, Self::AirU, Self::AirD, Self::Jump, Self::Crouch, Self::Dash, Self::Turn, Self::Walk];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Grab => "Standing Grab",
+            Self::Jab => "Jab",
+            Self::TiltF => "Forward Tilt",
+            Self::TiltU => "Up Tilt",
+            Self::TiltD => "Down Tilt",
+            Self::SmashF => "Forward Smash",
+            Self::SmashU => "Up Smash",
+            Self::SmashD => "Down Smash",
+            Self::AirN => "Neutral Air",
+            Self::AirF => "Forward Air",
+            Self::AirB => "Back Air",
+            Self::AirU => "Up Air",
+            Self::AirD => "Down Air",
+            Self::SpecialN => "Neutral Special",
+            Self::SpecialS => "Side Special",
+            Self::SpecialHi => "Up Special",
+            Self::SpecialLw => "Down Special",
+            Self::Jump => "Jump",
+            Self::Walk => "Walk",
+            Self::Dash => "Dash",
+            Self::Crouch => "Crouch",
+            Self::Turn => "Turn",
+            Self::Shield => "Shield",
+            Self::SpotDodge => "Spot Dodge",
+            Self::RollF => "Forward Roll",
+            Self::RollB => "Backward Roll",
+            Self::AirDodge => "Air Dodge",
+        }
+    }
+
+    pub fn bit(self) -> u32 {
+        1 << (self as u8)
+    }
+
+    pub fn supports_situation(self, air: bool) -> bool {
+        match self {
+            Self::Jump | Self::SpecialN | Self::SpecialS | Self::SpecialHi | Self::SpecialLw => true,
+            Self::AirN | Self::AirF | Self::AirB | Self::AirU | Self::AirD | Self::AirDodge => air,
+            _ => !air,
+        }
+    }
+
+    pub fn legacy_compatible(self) -> bool {
+        !matches!(self, Self::Jab | Self::AirN | Self::AirF | Self::AirB | Self::AirU
+            | Self::AirD | Self::Turn | Self::SpotDodge | Self::RollF | Self::RollB | Self::AirDodge)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalogue_contains_each_action_once() {
+        let groups: &[&[CancelTarget]] = &[&CancelTarget::GRABS, &CancelTarget::JABS,
+            &CancelTarget::TILTS, &CancelTarget::SMASHES, &CancelTarget::AERIALS,
+            &CancelTarget::SPECIALS, &CancelTarget::MOVEMENT, &CancelTarget::DEFENSE];
+        let mut mask = 0u32;
+        for target in groups.iter().flat_map(|group| group.iter()) {
+            assert_eq!(mask & target.bit(), 0);
+            mask |= target.bit();
+            assert!(CancelTarget::PRIORITY.contains(target));
+            let json = serde_json::to_string(target).unwrap();
+            assert_eq!(serde_json::from_str::<CancelTarget>(&json).unwrap(), *target);
+        }
+        let mut priority = 0u32;
+        for target in CancelTarget::PRIORITY {
+            assert_eq!(priority & target.bit(), 0);
+            priority |= target.bit();
+        }
+        assert_eq!(priority, mask);
+    }
+
+    #[test]
+    fn ground_and_air_actions_do_not_cross_situations() {
+        for target in CancelTarget::JABS.into_iter().chain(CancelTarget::GRABS)
+            .chain(CancelTarget::TILTS).chain(CancelTarget::SMASHES) {
+            assert!(target.supports_situation(false));
+            assert!(!target.supports_situation(true));
+        }
+        for target in CancelTarget::AERIALS.into_iter().chain([CancelTarget::AirDodge]) {
+            assert!(!target.supports_situation(false));
+            assert!(target.supports_situation(true));
+        }
+        for target in CancelTarget::SPECIALS.into_iter().chain([CancelTarget::Jump]) {
+            assert!(target.supports_situation(false));
+            assert!(target.supports_situation(true));
+        }
+    }
+}

@@ -34,7 +34,7 @@ impl VisionaryApp {
     }
 
     pub(super) fn publish_cancel_rules(&self) {
-        if self.game_link.supports_scoped_cancels() {
+        if self.game_link.supports_general_cancels() {
             let wires = cancel_rules::resolved_wires(&self.cancel_rules_store, |fighter, key| {
                 self.current_cancel_binding(fighter, key)
             });
@@ -67,8 +67,8 @@ impl VisionaryApp {
         }
         ui.label(format!("Target: {} — {}", key, binding.scope.slots.iter()
             .map(|slot| format!("c{slot:02}")).collect::<Vec<_>>().join(", ")));
-        if !self.game_link.supports_scoped_cancels() {
-            ui.weak("Live cancels require a compatible Skyline plugin. Edits can be saved but are not sent.");
+        if !self.game_link.supports_general_cancels() {
+            ui.weak("Live cancels require the general cancel engine plugin. Edits can be saved but are not sent.");
         }
         let has_native_combo = matches!(motion.as_str(), "attack_11" | "attack_12" | "attack_13");
         let mut all_rules = self.cancel_rules_store
@@ -140,8 +140,10 @@ impl VisionaryApp {
                     ui.add_enabled_ui(rule.enabled, |ui| {
                         for (family, choices) in [
                             ("Grabs", &CancelTarget::GRABS[..]),
+                            ("Jab", &CancelTarget::JABS[..]),
                             ("Tilts", &CancelTarget::TILTS[..]),
                             ("Smashes", &CancelTarget::SMASHES[..]),
+                            ("Aerials", &CancelTarget::AERIALS[..]),
                             ("Specials", &CancelTarget::SPECIALS[..]),
                             ("Movement", &CancelTarget::MOVEMENT[..]),
                             ("Defense", &CancelTarget::DEFENSE[..]),
@@ -204,9 +206,9 @@ impl VisionaryApp {
                         if !rule.sync_combo {
                             ui.horizontal(|ui| {
                                 ui.label("Frames");
-                                ui.add(egui::DragValue::new(&mut rule.start_frame).range(1..=60));
+                                ui.add(egui::DragValue::new(&mut rule.start_frame).range(1..=u16::MAX));
                                 ui.label("to");
-                                ui.add(egui::DragValue::new(&mut rule.end_frame).range(1..=60));
+                                ui.add(egui::DragValue::new(&mut rule.end_frame).range(1..=u16::MAX));
                             });
                             if rule.end_frame < rule.start_frame {
                                 rule.end_frame = rule.start_frame;
@@ -227,11 +229,8 @@ impl VisionaryApp {
             rules.push(CancelRule { binding: Some(binding.clone()), ..Default::default() });
         }
         ui.separator();
-        ui.weak("Ground-only; the game's native transition checks choose priority when inputs overlap.");
-        ui.weak(concat!(
-            "Movement and Shield are experimental ground cancels. ",
-            "Dodges, character-specific moves and On Whiff remain unavailable."
-        ));
+        ui.weak("Actions are checked against the current ground/air situation. Jump and specials work in either.");
+        ui.weak("Experimental: common attack and special statuses only. Character-specific phases and On Whiff remain unavailable.");
         ui.weak("Live plugin only; standalone Smashline export is not implemented.");
 
         if rules != original || reassigned {

@@ -1350,6 +1350,7 @@ struct Shared {
     client_id: Option<u64>,
     /// Only a matching plugin can consume the scoped-cancel wire format.
     scoped_cancels_supported: bool,
+    general_cancels_supported: bool,
     scoped_acmd_supported: bool,
     scoped_hurtbox_ranges_supported: bool,
     scoped_aliases_supported: bool,
@@ -1523,6 +1524,7 @@ impl Default for Shared {
             status: LinkStatus::Disconnected,
             client_id: None,
             scoped_cancels_supported: false,
+            general_cancels_supported: false,
             scoped_acmd_supported: false,
             scoped_hurtbox_ranges_supported: false,
             scoped_aliases_supported: false,
@@ -1795,6 +1797,9 @@ impl GameLink {
         if shared.status != LinkStatus::Connected
             || shared.client_id.is_none()
             || !shared.scoped_cancels_supported
+            || (!shared.general_cancels_supported && rules.iter().any(|rule| {
+                !rule.target.legacy_compatible() || rule.end_frame > 60
+            }))
         {
             return false;
         }
@@ -1808,6 +1813,13 @@ impl GameLink {
             s.status == LinkStatus::Connected
                 && s.client_id.is_some()
                 && s.scoped_cancels_supported
+        })
+    }
+
+    pub fn supports_general_cancels(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| {
+            s.status == LinkStatus::Connected && s.client_id.is_some()
+                && s.scoped_cancels_supported && s.general_cancels_supported
         })
     }
 
@@ -2437,6 +2449,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             s.status = LinkStatus::Connecting;
             s.client_id = None;
             s.scoped_cancels_supported = false;
+            s.general_cancels_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2459,6 +2472,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.last_error = reason;
                 s.client_id = None;
                 s.scoped_cancels_supported = false;
+                s.general_cancels_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2471,6 +2485,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.last_error = Some(format!("connect to {addr}: {e}{hint}"));
                 s.client_id = None;
                 s.scoped_cancels_supported = false;
+                s.general_cancels_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2971,6 +2986,10 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                     .and_then(|data| data.get("scoped_cancels"))
                     .and_then(|value| value.as_bool())
                     == Some(true);
+            s.general_cancels_supported = s.scoped_cancels_supported
+                && body.get("GiveClientId")
+                    .and_then(|data| data.get("general_cancels"))
+                    .and_then(|value| value.as_bool()) == Some(true);
             s.scoped_acmd_supported = client_id.is_some()
                 && body
                     .get("GiveClientId")
@@ -3150,6 +3169,35 @@ mod tests {
         }))]);
         assert!(!link.supports_scoped_cancels());
         assert!(!link.send_scoped_cancel_rules(&[]));
+    }
+
+    #[test]
+    fn general_cancel_wires_require_the_new_handshake() {
+        use crate::cancel_rules::{CancelRule, CancelTarget};
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let scope = crate::roster::edit_scope::EditScope {
+            key: crate::roster::RosterKey::fighter("mario"),
+            fighter: "mario".into(), slots: vec![0],
+        };
+        let rule = CancelRule { enabled: true, targets: vec![CancelTarget::Jab],
+            ..Default::default() };
+        let wires = crate::cancel_rules::scoped_wires("mario", "attack_s3_s", &[rule], &scope).unwrap();
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4, "scoped_cancels": true}
+        }))]);
+        assert!(!link.supports_general_cancels());
+        assert!(!link.send_scoped_cancel_rules(&wires));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 5, "scoped_cancels": true, "general_cancels": true}
+        }))]);
+        assert!(link.supports_general_cancels());
+        assert!(link.send_scoped_cancel_rules(&wires));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 6, "scoped_cancels": true}
+        }))]);
+        assert!(!link.supports_general_cancels());
+        assert!(!link.send_scoped_cancel_rules(&wires));
     }
 
     #[test]
@@ -7102,6 +7150,7 @@ mod tests {
             shared.client_id = None;
             shared.scoped_acmd_supported = false;
             shared.scoped_cancels_supported = false;
+            shared.general_cancels_supported = false;
             shared.scoped_hurtbox_ranges_supported = false;
             shared.scoped_aliases_supported = false;
             shared.outbox.push(command.clone());
