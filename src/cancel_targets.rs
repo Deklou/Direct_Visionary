@@ -88,7 +88,7 @@ impl CancelTarget {
             Self::DashAttack => "Dash Attack",
             Self::DashGrab => "Dash Grab",
             Self::PivotGrab => "Pivot Grab",
-            Self::AirLasso => "Air Lasso",
+            Self::AirLasso => "ZR",
             Self::PlatformDrop => "Platform Drop",
             Self::Input => "Contextual Input",
             Self::FastFall => "Fast Fall (native)",
