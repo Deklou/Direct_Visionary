@@ -91,17 +91,46 @@ impl CancelTarget {
         }
     }
 
-    // The native aerial status resolves the buffered direction, not a forced motion.
-    unsafe fn aerial_kind_matches(self, boma: *mut BattleObjectModuleAccessor) -> bool {
-        let kind = match self {
+    // The native ATTACK_AIR init resolves direction from attack_air_kind; it
+    // defaults to attack_air_n when no direction was stored. Do not require
+    // the same directional CAT1 bit as well as that native direction.
+    unsafe fn aerial_requested(self, ctx: Context) -> bool {
+        let expected = match self {
             Self::AirN => *FIGHTER_COMMAND_ATTACK_AIR_KIND_N,
             Self::AirF => *FIGHTER_COMMAND_ATTACK_AIR_KIND_F,
             Self::AirB => *FIGHTER_COMMAND_ATTACK_AIR_KIND_B,
             Self::AirU => *FIGHTER_COMMAND_ATTACK_AIR_KIND_HI,
             Self::AirD => *FIGHTER_COMMAND_ATTACK_AIR_KIND_LW,
-            _ => return true,
+            _ => return false,
         };
-        ControlModule::get_attack_air_kind(boma) == kind
+        let directional = (*FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_F
+            | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_B
+            | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_HI
+            | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_LW
+            | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_S3
+            | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_HI3
+            | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_LW3
+            | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_S4
+            | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_HI4
+            | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_LW4) as u32;
+        let neutral = (*FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_N
+            | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_N) as u32;
+        let attack_trigger = ControlModule::check_button_trigger(ctx.boma, *CONTROL_PAD_BUTTON_ATTACK);
+        if ctx.commands & (neutral | directional) == 0 && !attack_trigger {
+            return false;
+        }
+        let kind = ControlModule::get_attack_air_kind(ctx.boma);
+        let grab = ctx.commands & (*FIGHTER_PAD_CMD_CAT1_FLAG_CATCH as u32) != 0
+            || ControlModule::check_button_on(ctx.boma, *CONTROL_PAD_BUTTON_CATCH);
+        let matched = !grab && (kind == expected || (self == Self::AirN
+            && kind == *FIGHTER_COMMAND_ATTACK_AIR_KIND_NONE
+            && ctx.commands & directional == 0));
+        if PROBE_AIR_INPUT.fetch_or(self.bit(), Ordering::Relaxed) & self.bit() == 0 {
+            crate::slight::diag::note(format!(
+                "CANCEL aerial_input target={self:?} kind={} motion={:#x} frame={:.2} cat1={:#x} air_kind={kind} trigger={attack_trigger} grab={grab} matched={matched}",
+                ctx.kind, ctx.motion, MotionModule::frame(ctx.boma), ctx.commands));
+        }
+        matched
     }
 
     unsafe fn run_native(self, fighter: &mut L2CFighterCommon, air: bool) -> bool {
@@ -199,6 +228,8 @@ static HAS_RULES: AtomicBool = AtomicBool::new(false);
 static PROBE_SUCCESS: AtomicU32 = AtomicU32::new(0);
 static PROBE_FAILURE: AtomicU32 = AtomicU32::new(0);
 static PROBE_BLOCK: AtomicU32 = AtomicU32::new(0);
+static PROBE_AIR_INPUT: AtomicU32 = AtomicU32::new(0);
+static PROBE_RAPID_JAB: AtomicU32 = AtomicU32::new(0);
 
 /// Called by the existing TCP handler on the game thread, never in the hook.
 pub fn set_rules(rules: Vec<CancelRule>) {
@@ -208,6 +239,8 @@ pub fn set_rules(rules: Vec<CancelRule>) {
     PROBE_SUCCESS.store(0, Ordering::Relaxed);
     PROBE_FAILURE.store(0, Ordering::Relaxed);
     PROBE_BLOCK.store(0, Ordering::Relaxed);
+    PROBE_AIR_INPUT.store(0, Ordering::Relaxed);
+    PROBE_RAPID_JAB.store(0, Ordering::Relaxed);
     HAS_RULES.store(count != 0, Ordering::Release);
     crate::slight::diag::note(format!("cancel rules applied: {count}"));
 }
@@ -215,9 +248,12 @@ pub fn set_rules(rules: Vec<CancelRule>) {
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-// Limit the first engine to common attack/special statuses. Unknown fighter-specific
-// phases (including command grabs and throws) are not assumed safe to interrupt.
-unsafe fn source_allowed(status: i32) -> bool {
+// Common attack/special statuses plus individually identified safe candidate
+// phases. Fighter-specific status numbers are not globally interchangeable.
+unsafe fn source_allowed(kind: i32, status: i32) -> bool {
+    if kind == *FIGHTER_KIND_GANON && status == *FIGHTER_GANON_STATUS_KIND_SPECIAL_LW_END {
+        return true;
+    }
     [
         *FIGHTER_STATUS_KIND_ATTACK, *FIGHTER_STATUS_KIND_ATTACK_100,
         *FIGHTER_STATUS_KIND_ATTACK_DASH, *FIGHTER_STATUS_KIND_ATTACK_S3,
@@ -235,6 +271,7 @@ unsafe fn source_allowed(status: i32) -> bool {
 #[derive(Clone, Copy)]
 struct Context {
     boma: *mut BattleObjectModuleAccessor,
+    kind: i32,
     status: i32,
     motion: u64,
     air: bool,
@@ -255,7 +292,8 @@ impl Context {
             return None;
         }
         Some(Self {
-            boma, status, motion: MotionModule::motion_kind(boma),
+            boma, kind: smash::app::utility::get_kind(&mut *boma),
+            status, motion: MotionModule::motion_kind(boma),
             air: situation == *SITUATION_KIND_AIR,
             commands: ControlModule::get_command_flag_cat(boma, 0) as u32,
         })
@@ -263,8 +301,7 @@ impl Context {
 
     // No native calls while the rules lock is held.
     unsafe fn eligible(self) -> u32 {
-        let kind = smash::app::utility::get_kind(&mut *self.boma);
-        let Some(fighter) = crate::slight::slight_consts::fighters::game_kind_name(kind) else {
+        let Some(fighter) = crate::slight::slight_consts::fighters::game_kind_name(self.kind) else {
             return 0;
         };
         let costume = WorkModule::get_int(self.boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR);
@@ -302,7 +339,7 @@ impl Context {
     }
 
     unsafe fn blocked(self) -> Option<(&'static str, u32)> {
-        if !source_allowed(self.status) {
+        if !source_allowed(self.kind, self.status) {
             Some(("source_status", 1))
         } else if StopModule::is_stop(self.boma) {
             Some(("stop", 2))
@@ -318,6 +355,16 @@ impl Context {
         } else {
             None
         }
+    }
+
+    unsafe fn has_motion_rule(self) -> bool {
+        let Some(fighter) = crate::slight::slight_consts::fighters::game_kind_name(self.kind) else {
+            return false;
+        };
+        let costume = WorkModule::get_int(self.boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR);
+        RULES.try_read().is_some_and(|rules| rules.iter().any(|r| {
+            r.motion == self.motion && r.fighter == fighter && r.matches_costume(costume)
+        }))
     }
 
     unsafe fn still_current(self) -> bool {
@@ -362,9 +409,9 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
     if let Some((reason, bit)) = ctx.blocked() {
         if PROBE_BLOCK.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
             crate::slight::diag::note(format!(
-                "CANCEL blocked={reason} status={} motion={:#x} frame={:.2} queue={}",
-                ctx.status, ctx.motion, MotionModule::frame(boma),
-                StatusModule::status_kind_que_from_script(boma) as i32));
+                "CANCEL blocked={reason} kind={} status={} motion={:#x} frame={:.2} queue={} cat1={:#x} allowed={allowed:#x}",
+                ctx.kind, ctx.status, ctx.motion, MotionModule::frame(boma),
+                StatusModule::status_kind_que_from_script(boma) as i32, ctx.commands));
         }
         return;
     }
@@ -376,7 +423,9 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
         let requested = match target {
             CancelTarget::Crouch => fighter.sub_check_command_squat().get_bool(),
             CancelTarget::Walk => fighter.sub_check_command_walk().get_bool(),
-            _ => target.command_active(boma, ctx.commands) && target.aerial_kind_matches(boma),
+            CancelTarget::AirN | CancelTarget::AirF | CancelTarget::AirB
+            | CancelTarget::AirU | CancelTarget::AirD => target.aerial_requested(ctx),
+            _ => target.command_active(boma, ctx.commands),
         };
         if !requested { continue; }
         if !ctx.still_current() { return; }
@@ -400,8 +449,8 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
         let probe = if result { &PROBE_SUCCESS } else { &PROBE_FAILURE };
         if probe.fetch_or(target.bit(), Ordering::Relaxed) & target.bit() == 0 {
             crate::slight::diag::note(format!(
-                "CANCEL target={target:?} status={} motion={:#x} frame={frame:.2} air={} native={result} term={} granted={} after={} queue={}",
-                ctx.status, ctx.motion, ctx.air,
+                "CANCEL target={target:?} kind={} status={} motion={:#x} frame={frame:.2} air={} native={result} term={} granted={} after={} queue={}",
+                ctx.kind, ctx.status, ctx.motion, ctx.air,
                 scope.is_some_and(|s| s.saw_term), scope.is_some_and(|s| s.granted_term),
                 StatusModule::status_kind(boma),
                 StatusModule::status_kind_que_from_script(boma) as i32));
@@ -439,10 +488,19 @@ unsafe fn custom_transition(boma: *mut BattleObjectModuleAccessor, term: i32) ->
     {
         if let Some(ctx) = Context::read(boma) {
             let allowed = ctx.eligible();
-            if allowed != 0 && ctx.blocked().is_none() && CancelTarget::PRIORITY.into_iter().any(|target| {
+            let blocked = if allowed != 0 { ctx.blocked() } else { None };
+            let suppress = allowed != 0 && blocked.is_none() && CancelTarget::PRIORITY.into_iter().any(|target| {
                 target != CancelTarget::Jab && allowed & target.bit() != 0
                     && target.command_active(boma, ctx.commands)
-            }) {
+            });
+            let probe = if suppress { 1 } else { 2 };
+            if PROBE_RAPID_JAB.load(Ordering::Relaxed) & probe == 0 && ctx.has_motion_rule()
+                && PROBE_RAPID_JAB.fetch_or(probe, Ordering::Relaxed) & probe == 0 {
+                crate::slight::diag::note(format!(
+                    "CANCEL rapid_jab kind={} motion={:#x} frame={:.2} cat1={:#x} allowed={allowed:#x} blocked={:?} suppressed={suppress}",
+                    ctx.kind, ctx.motion, MotionModule::frame(boma), ctx.commands, blocked.map(|b| b.0)));
+            }
+            if suppress {
                 return false;
             }
         }
