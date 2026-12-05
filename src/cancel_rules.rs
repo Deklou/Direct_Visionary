@@ -10,6 +10,10 @@ use crate::roster::index::RosterIndex;
 mod targets;
 pub use targets::CancelTarget;
 
+#[cfg(test)]
+#[path = "cancel_sources.rs"]
+mod sources;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelCondition {

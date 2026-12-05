@@ -230,7 +230,7 @@ impl VisionaryApp {
         }
         ui.separator();
         ui.weak("Actions are checked against the current ground/air situation. Jump and specials work in either.");
-        ui.weak("Experimental: common attack/special statuses and supported character-specific phases. On Whiff remains unavailable.");
+        ui.weak("Experimental: ordinary movement, attacks, specials and identified fighter-specific phases. Protected or unknown statuses and On Whiff remain unavailable.");
         ui.weak("Live plugin only; standalone Smashline export is not implemented.");
 
         if rules != original || reassigned {

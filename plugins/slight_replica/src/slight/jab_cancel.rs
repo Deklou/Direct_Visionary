@@ -11,6 +11,9 @@ use smash::lua2cpp::{L2CFighterBase, L2CFighterCommon};
 mod targets;
 pub use targets::CancelTarget;
 
+#[path = "../../../../src/cancel_sources.rs"]
+mod sources;
+
 impl CancelTarget {
     unsafe fn command_flag(self) -> u32 {
         (match self {
@@ -242,31 +245,12 @@ pub fn set_rules(rules: Vec<CancelRule>) {
     PROBE_AIR_INPUT.store(0, Ordering::Relaxed);
     PROBE_RAPID_JAB.store(0, Ordering::Relaxed);
     HAS_RULES.store(count != 0, Ordering::Release);
+    RAPID_REQUEST.with(|request| request.set(None));
     crate::slight::diag::note(format!("cancel rules applied: {count}"));
 }
 
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-
-// Common attack/special statuses plus individually identified safe candidate
-// phases. Fighter-specific status numbers are not globally interchangeable.
-unsafe fn source_allowed(kind: i32, status: i32) -> bool {
-    if kind == *FIGHTER_KIND_GANON && status == *FIGHTER_GANON_STATUS_KIND_SPECIAL_LW_END {
-        return true;
-    }
-    [
-        *FIGHTER_STATUS_KIND_ATTACK, *FIGHTER_STATUS_KIND_ATTACK_100,
-        *FIGHTER_STATUS_KIND_ATTACK_DASH, *FIGHTER_STATUS_KIND_ATTACK_S3,
-        *FIGHTER_STATUS_KIND_ATTACK_HI3, *FIGHTER_STATUS_KIND_ATTACK_LW3,
-        *FIGHTER_STATUS_KIND_ATTACK_S4_START, *FIGHTER_STATUS_KIND_ATTACK_S4_HOLD,
-        *FIGHTER_STATUS_KIND_ATTACK_S4, *FIGHTER_STATUS_KIND_ATTACK_HI4_START,
-        *FIGHTER_STATUS_KIND_ATTACK_HI4_HOLD, *FIGHTER_STATUS_KIND_ATTACK_HI4,
-        *FIGHTER_STATUS_KIND_ATTACK_LW4_START, *FIGHTER_STATUS_KIND_ATTACK_LW4_HOLD,
-        *FIGHTER_STATUS_KIND_ATTACK_LW4, *FIGHTER_STATUS_KIND_ATTACK_AIR,
-        *FIGHTER_STATUS_KIND_SPECIAL_N, *FIGHTER_STATUS_KIND_SPECIAL_S,
-        *FIGHTER_STATUS_KIND_SPECIAL_HI, *FIGHTER_STATUS_KIND_SPECIAL_LW,
-    ].contains(&status)
-}
 
 #[derive(Clone, Copy)]
 struct Context {
@@ -338,14 +322,15 @@ impl Context {
         result
     }
 
-    unsafe fn blocked(self) -> Option<(&'static str, u32)> {
-        if !source_allowed(self.kind, self.status) {
+    unsafe fn blocked(self, permitted_queue: bool) -> Option<(&'static str, u32)> {
+        if !sources::source_allowed(self.kind, self.status) {
             Some(("source_status", 1))
         } else if StopModule::is_stop(self.boma) {
             Some(("stop", 2))
         } else if StatusModule::is_changing(self.boma) {
             Some(("changing", 4))
-        } else if StatusModule::status_kind_que_from_script(self.boma) as i32 != *FIGHTER_STATUS_KIND_NONE {
+        } else if !permitted_queue
+            && StatusModule::status_kind_que_from_script(self.boma) as i32 != *FIGHTER_STATUS_KIND_NONE {
             Some(("queued", 8))
         } else if LinkModule::is_link(self.boma, *LINK_NO_CAPTURE)
             || LinkModule::is_linked(self.boma, *LINK_NO_CAPTURE) {
@@ -357,21 +342,18 @@ impl Context {
         }
     }
 
-    unsafe fn has_motion_rule(self) -> bool {
-        let Some(fighter) = crate::slight::slight_consts::fighters::game_kind_name(self.kind) else {
-            return false;
-        };
-        let costume = WorkModule::get_int(self.boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR);
-        RULES.try_read().is_some_and(|rules| rules.iter().any(|r| {
-            r.motion == self.motion && r.fighter == fighter && r.matches_costume(costume)
-        }))
-    }
-
-    unsafe fn still_current(self) -> bool {
+    unsafe fn same_source(self) -> bool {
         StatusModule::status_kind(self.boma) == self.status
             && MotionModule::motion_kind(self.boma) == self.motion
             && !StatusModule::is_changing(self.boma)
-            && StatusModule::status_kind_que_from_script(self.boma) as i32 == *FIGHTER_STATUS_KIND_NONE
+    }
+
+    unsafe fn queued(self) -> i32 {
+        StatusModule::status_kind_que_from_script(self.boma) as i32
+    }
+
+    unsafe fn still_current(self) -> bool {
+        self.same_source() && self.queued() == *FIGHTER_STATUS_KIND_NONE
     }
 }
 
@@ -383,8 +365,28 @@ struct TransitionScope {
     granted_term: bool,
 }
 
+// Observe the exact native ATTACK -> ATTACK_100 request. Do not suppress it
+// before we know that the chosen action can actually be attempted.
+#[derive(Clone, Copy)]
+struct RapidRequest {
+    context: Context,
+    frame_bits: u32,
+    clear_buffer: bool,
+}
+
+impl RapidRequest {
+    unsafe fn matches(self, ctx: Context) -> bool {
+        self.context.boma == ctx.boma && self.context.kind == ctx.kind
+            && self.context.status == ctx.status && self.context.motion == ctx.motion
+            && self.context.air == ctx.air && ctx.same_source()
+            && self.frame_bits == MotionModule::frame(ctx.boma).to_bits()
+            && ctx.queued() == *FIGHTER_STATUS_KIND_ATTACK_100
+    }
+}
+
 thread_local! {
     static ACTIVE: Cell<Option<TransitionScope>> = const { Cell::new(None) };
+    static RAPID_REQUEST: Cell<Option<RapidRequest>> = const { Cell::new(None) };
 }
 
 struct ScopeGuard;
@@ -400,13 +402,15 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
     if ACTIVE.with(|active| active.get().is_some()) {
         return;
     }
+    let rapid = RAPID_REQUEST.with(|request| request.take());
     let Some(ctx) = Context::read(boma) else { return; };
+    let rapid = rapid.filter(|request| request.matches(ctx));
     let allowed = ctx.eligible();
     if allowed == 0 { return; }
 
     // A held item can change the meaning of an attack/guard command. Leave such
     // cases to vanilla until exact item transitions have been verified.
-    if let Some((reason, bit)) = ctx.blocked() {
+    if let Some((reason, bit)) = ctx.blocked(rapid.is_some()) {
         if PROBE_BLOCK.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
             crate::slight::diag::note(format!(
                 "CANCEL blocked={reason} kind={} status={} motion={:#x} frame={:.2} queue={} cat1={:#x} allowed={allowed:#x}",
@@ -428,7 +432,7 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
             _ => target.command_active(boma, ctx.commands),
         };
         if !requested { continue; }
-        if !ctx.still_current() { return; }
+        if !ctx.same_source() { return; }
         if ctx.air && target == CancelTarget::Jump
             && WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_JUMP_COUNT)
                 >= WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_JUMP_COUNT_MAX)
@@ -437,6 +441,26 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
         }
 
         let frame = MotionModule::frame(boma);
+        // Only a recorded rapid-jab request for this fighter and motion frame
+        // is replaceable. A competing landing, hitstun or other queue is untouched.
+        let rapid = if let Some(request) = rapid {
+            if target == CancelTarget::Jab || !request.matches(ctx) {
+                return;
+            }
+            StatusModule::delete_status_request_from_script(boma);
+            if !ctx.still_current() {
+                if PROBE_RAPID_JAB.fetch_or(4, Ordering::Relaxed) & 4 == 0 {
+                    crate::slight::diag::note(format!(
+                        "CANCEL rapid_arbitration delete_failed kind={} frame={frame:.2} queue={}",
+                        ctx.kind, ctx.queued()));
+                }
+                return;
+            }
+            Some(request)
+        } else {
+            if !ctx.still_current() { return; }
+            None
+        };
         ACTIVE.with(|active| active.set(Some(TransitionScope {
             context: ctx, target, saw_term: false, granted_term: false,
         })));
@@ -446,6 +470,22 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
         let result = target.run_native(fighter, ctx.air);
         let scope = ACTIVE.with(|active| active.get());
         drop(scope_guard);
+        if let Some(request) = rapid {
+            // If the native helper did not queue/change a status, restore the
+            // original request with its original buffer argument.
+            let restored = ctx.still_current();
+            if restored {
+                StatusModule::change_status_request_from_script(
+                    boma, *FIGHTER_STATUS_KIND_ATTACK_100, request.clear_buffer);
+                RAPID_REQUEST.with(|pending| pending.set(None));
+            }
+            let bit = if restored { 2 } else { 1 };
+            if PROBE_RAPID_JAB.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                crate::slight::diag::note(format!(
+                    "CANCEL rapid_arbitration kind={} target={target:?} frame={frame:.2} native={result} restored={restored} clear_buffer={} queue={}",
+                    ctx.kind, request.clear_buffer, ctx.queued()));
+            }
+        }
         let probe = if result { &PROBE_SUCCESS } else { &PROBE_FAILURE };
         if probe.fetch_or(target.bit(), Ordering::Relaxed) & target.bit() == 0 {
             crate::slight::diag::note(format!(
@@ -481,36 +521,32 @@ unsafe fn custom_transition(boma: *mut BattleObjectModuleAccessor, term: i32) ->
         // Never leak the scoped override into another fighter or status init.
         return vanilla;
     }
-    // Retain the existing rapid-jab priority fix. Ordinary native transition
-    // checks are otherwise untouched; there is no global CancelModule override.
-    if vanilla && term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_100
-        && !boma.is_null() && StatusModule::status_kind(boma) == *FIGHTER_STATUS_KIND_ATTACK
-    {
-        if let Some(ctx) = Context::read(boma) {
-            let allowed = ctx.eligible();
-            let blocked = if allowed != 0 { ctx.blocked() } else { None };
-            let suppress = allowed != 0 && blocked.is_none() && CancelTarget::PRIORITY.into_iter().any(|target| {
-                target != CancelTarget::Jab && allowed & target.bit() != 0
-                    && target.command_active(boma, ctx.commands)
-            });
-            let probe = if suppress { 1 } else { 2 };
-            if PROBE_RAPID_JAB.load(Ordering::Relaxed) & probe == 0 && ctx.has_motion_rule()
-                && PROBE_RAPID_JAB.fetch_or(probe, Ordering::Relaxed) & probe == 0 {
-                crate::slight::diag::note(format!(
-                    "CANCEL rapid_jab kind={} motion={:#x} frame={:.2} cat1={:#x} allowed={allowed:#x} blocked={:?} suppressed={suppress}",
-                    ctx.kind, ctx.motion, MotionModule::frame(boma), ctx.commands, blocked.map(|b| b.0)));
-            }
-            if suppress {
-                return false;
-            }
+    vanilla
+}
+
+#[skyline::hook(replace = smash::app::lua_bind::StatusModule::change_status_request_from_script)]
+unsafe fn observe_status_request(boma: *mut BattleObjectModuleAccessor, status: i32, clear_buffer: bool) -> u64 {
+    let candidate = if status == *FIGHTER_STATUS_KIND_ATTACK_100
+        && ACTIVE.with(|active| active.get().is_none()) {
+        Context::read(boma).filter(|ctx| !ctx.air && ctx.status == *FIGHTER_STATUS_KIND_ATTACK
+            && ctx.still_current()).map(|context| RapidRequest {
+                context, frame_bits: MotionModule::frame(boma).to_bits(), clear_buffer,
+            })
+    } else {
+        None
+    };
+    let result = original!()(boma, status, clear_buffer);
+    if let Some(request) = candidate {
+        if request.matches(request.context) {
+            RAPID_REQUEST.with(|pending| pending.set(Some(request)));
         }
     }
-    vanilla
+    result
 }
 
 pub fn install() {
     if crate::slight::ver::is_13_0_5() {
-        skyline::install_hooks!(custom_transition);
+        skyline::install_hooks!(custom_transition, observe_status_request);
         INSTALLED.store(true, Ordering::Release);
     }
 }
