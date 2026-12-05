@@ -732,7 +732,8 @@ unsafe fn observe_status_request(boma: *mut BattleObjectModuleAccessor, status: 
 
 pub fn install() {
     if crate::slight::ver::is_13_0_5() {
-        skyline::install_hooks!(custom_transition, observe_status_request);
+        // Isolate the status-request hook in the training reset crash test.
+        skyline::install_hooks!(custom_transition);
         INSTALLED.store(true, Ordering::Release);
     }
 }
