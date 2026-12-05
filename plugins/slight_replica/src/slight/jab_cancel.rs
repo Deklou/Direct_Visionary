@@ -1,139 +1,182 @@
-//! Opt-in, per-fighter/motion cancels using native ground transition checks.
-
-use std::sync::atomic::{AtomicBool, Ordering};
-
+//! Opt-in per-motion cancels through the native transition helpers.
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use serde::Deserialize;
-use smash::app::lua_bind::{AttackModule, ControlModule, MotionModule, StatusModule, WorkModule};
+use smash::app::lua_bind::{AttackModule, ControlModule, FighterControlModuleImpl, GroundModule, ItemModule, LinkModule, MotionModule, StatusModule, StopModule, WorkModule};
 use smash::app::BattleObjectModuleAccessor;
-use smash::lib::lua_const::{
-    BATTLE_OBJECT_CATEGORY_FIGHTER, COLLISION_KIND_MASK_HIT, COLLISION_KIND_MASK_SHIELD,
-    CONTROL_PAD_BUTTON_GUARD,
-    FIGHTER_PAD_CMD_CAT1_FLAG_CATCH,
-    FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_S3, FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_HI3,
-    FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_LW3, FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_S4,
-    FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_HI4, FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_LW4,
-    FIGHTER_PAD_CMD_CAT1_FLAG_SPECIAL_N, FIGHTER_PAD_CMD_CAT1_FLAG_SPECIAL_S,
-    FIGHTER_PAD_CMD_CAT1_FLAG_SPECIAL_HI, FIGHTER_PAD_CMD_CAT1_FLAG_SPECIAL_LW,
-    FIGHTER_PAD_CMD_CAT1_FLAG_JUMP, FIGHTER_PAD_CMD_CAT1_FLAG_JUMP_BUTTON,
-    FIGHTER_PAD_CMD_CAT1_FLAG_WALK, FIGHTER_PAD_CMD_CAT1_FLAG_DASH,
-    FIGHTER_PAD_CMD_CAT1_FLAG_TURN_DASH, FIGHTER_PAD_CMD_CAT1_FLAG_SQUAT,
-    FIGHTER_STATUS_ATTACK_FLAG_ENABLE_COMBO, FIGHTER_STATUS_KIND_ATTACK,
-    FIGHTER_INSTANCE_WORK_ID_INT_COLOR,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_CATCH,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_100,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_S3,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_HI3,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_LW3,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_S4_START,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_HI4_START,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_LW4_START,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_N,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_S,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_HI,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_LW,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_JUMP_SQUAT,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_JUMP_SQUAT_BUTTON,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_GUARD_ON,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_WALK,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_DASH,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_TURN_DASH,
-    FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SQUAT,
-    SITUATION_KIND_GROUND,
-};
+use smash::lib::lua_const::*;
+use smash::lua2cpp::{L2CFighterBase, L2CFighterCommon};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CancelTarget {
-    #[default]
-    Grab,
-    TiltF,
-    TiltU,
-    TiltD,
-    SmashF,
-    SmashU,
-    SmashD,
-    SpecialN,
-    SpecialS,
-    SpecialHi,
-    SpecialLw,
-    Jump,
-    Walk,
-    Dash,
-    Crouch,
-    Shield,
-}
+#[path = "../../../../src/cancel_targets.rs"]
+mod targets;
+pub use targets::CancelTarget;
+
+#[path = "../../../../src/cancel_sources.rs"]
+mod sources;
+
+#[path = "../../../../src/cancel_whiff.rs"]
+mod whiff;
 
 impl CancelTarget {
-    /// Native CAT1 commands, not motion hashes or forced statuses.
     unsafe fn command_flag(self) -> u32 {
         (match self {
             Self::Grab => *FIGHTER_PAD_CMD_CAT1_FLAG_CATCH,
+            Self::Jab => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_N,
             Self::TiltF => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_S3,
             Self::TiltU => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_HI3,
             Self::TiltD => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_LW3,
             Self::SmashF => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_S4,
             Self::SmashU => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_HI4,
             Self::SmashD => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_LW4,
+            Self::AirN => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_N,
+            Self::AirF => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_F,
+            Self::AirB => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_B,
+            Self::AirU => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_HI,
+            Self::AirD => *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_LW,
             Self::SpecialN => *FIGHTER_PAD_CMD_CAT1_FLAG_SPECIAL_N,
             Self::SpecialS => *FIGHTER_PAD_CMD_CAT1_FLAG_SPECIAL_S,
             Self::SpecialHi => *FIGHTER_PAD_CMD_CAT1_FLAG_SPECIAL_HI,
             Self::SpecialLw => *FIGHTER_PAD_CMD_CAT1_FLAG_SPECIAL_LW,
-            Self::Jump => *FIGHTER_PAD_CMD_CAT1_FLAG_JUMP | *FIGHTER_PAD_CMD_CAT1_FLAG_JUMP_BUTTON,
             Self::Walk => *FIGHTER_PAD_CMD_CAT1_FLAG_WALK,
-            Self::Dash => *FIGHTER_PAD_CMD_CAT1_FLAG_DASH | *FIGHTER_PAD_CMD_CAT1_FLAG_TURN_DASH,
             Self::Crouch => *FIGHTER_PAD_CMD_CAT1_FLAG_SQUAT,
-            Self::Shield => 0, // Shield uses CONTROL_PAD_BUTTON_GUARD, not CAT1.
+            Self::Turn => *FIGHTER_PAD_CMD_CAT1_FLAG_TURN,
+            Self::SpotDodge => *FIGHTER_PAD_CMD_CAT1_FLAG_ESCAPE,
+            Self::RollF => *FIGHTER_PAD_CMD_CAT1_FLAG_ESCAPE_F,
+            Self::RollB => *FIGHTER_PAD_CMD_CAT1_FLAG_ESCAPE_B,
+            Self::Jump => *FIGHTER_PAD_CMD_CAT1_FLAG_JUMP | *FIGHTER_PAD_CMD_CAT1_FLAG_JUMP_BUTTON,
+            Self::Dash => *FIGHTER_PAD_CMD_CAT1_FLAG_DASH | *FIGHTER_PAD_CMD_CAT1_FLAG_TURN_DASH,
+            Self::Shield | Self::AirDodge | Self::DashAttack | Self::DashGrab
+            | Self::PivotGrab | Self::AirLasso | Self::PlatformDrop | Self::Input | Self::FastFall => 0,
         }) as u32
     }
 
-    /// Only unblock this target's native transition terms.
-    unsafe fn matches_transition_term(self, term: i32) -> bool {
-        if self == Self::Jump {
-            return term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_JUMP_SQUAT
-                || term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_JUMP_SQUAT_BUTTON;
-        }
-        if self == Self::Dash {
-            return term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_DASH
-                || term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_TURN_DASH;
-        }
-        term == match self {
-            Self::Grab => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_CATCH,
-            Self::TiltF => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_S3,
-            Self::TiltU => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_HI3,
-            Self::TiltD => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_LW3,
-            Self::SmashF => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_S4_START,
-            Self::SmashU => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_HI4_START,
-            Self::SmashD => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_LW4_START,
-            Self::SpecialN => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_N,
-            Self::SpecialS => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_S,
-            Self::SpecialHi => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_HI,
-            Self::SpecialLw => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_LW,
-            Self::Jump | Self::Dash => return false, // Handled above.
-            Self::Walk => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_WALK,
-            Self::Crouch => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SQUAT,
-            Self::Shield => *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_GUARD_ON,
+    unsafe fn matches_term(self, term: i32, air: bool, commands: u32) -> bool {
+        let cat = |flag: i32| commands & flag as u32 != 0;
+        match self {
+            Self::Jump if air => [
+                *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_JUMP_AERIAL,
+                *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_JUMP_AERIAL_BUTTON,
+                *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_FLY,
+                *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_FLY_BUTTON,
+                *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_FLY_NEXT,
+            ].contains(&term),
+            Self::Jump => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_JUMP_SQUAT
+                || term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_JUMP_SQUAT_BUTTON,
+            Self::Dash => (term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_DASH
+                && cat(*FIGHTER_PAD_CMD_CAT1_FLAG_DASH))
+                || (term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_TURN_DASH
+                && cat(*FIGHTER_PAD_CMD_CAT1_FLAG_TURN_DASH)),
+            Self::AirN | Self::AirF | Self::AirB | Self::AirU | Self::AirD =>
+                term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_AIR,
+            Self::Grab => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_CATCH,
+            Self::DashAttack => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_DASH,
+            Self::DashGrab => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_CATCH_DASH,
+            Self::PivotGrab => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_CATCH_TURN,
+            Self::AirLasso => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_AIR_LASSO,
+            Self::PlatformDrop => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_PASS,
+            Self::Jab => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK,
+            Self::TiltF => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_S3,
+            Self::TiltU => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_HI3,
+            Self::TiltD => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_LW3,
+            Self::SmashF => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_S4_START,
+            Self::SmashU => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_HI4_START,
+            Self::SmashD => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_LW4_START,
+            Self::SpecialN => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_N,
+            Self::SpecialS => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_S,
+            Self::SpecialHi => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_HI,
+            Self::SpecialLw => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_LW,
+            Self::Walk => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_WALK,
+            Self::Crouch => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SQUAT,
+            Self::Turn => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_TURN,
+            Self::Shield => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_GUARD_ON,
+            Self::SpotDodge => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ESCAPE,
+            Self::RollF => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ESCAPE_F,
+            Self::RollB => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ESCAPE_B,
+            Self::AirDodge => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ESCAPE_AIR,
+            Self::Input | Self::FastFall => false,
         }
     }
 
-    unsafe fn command_active(
-        self,
-        commands: u32,
-        guard_pressed: bool,
-        transition_term: Option<i32>,
-    ) -> bool {
-        if self == Self::Dash {
-            // Do not unlock the reverse dash when only the forward dash command is present.
-            if transition_term == Some(*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_DASH) {
-                return commands & (*FIGHTER_PAD_CMD_CAT1_FLAG_DASH as u32) != 0;
-            }
-            if transition_term == Some(*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_TURN_DASH) {
-                return commands & (*FIGHTER_PAD_CMD_CAT1_FLAG_TURN_DASH as u32) != 0;
-            }
-        }
+    unsafe fn command_active(self, boma: *mut BattleObjectModuleAccessor, commands: u32) -> bool {
         match self {
-            Self::Shield => guard_pressed,
-            _ => (commands & self.command_flag()) != 0,
+            Self::Shield | Self::AirDodge => ControlModule::check_button_on(boma, *CONTROL_PAD_BUTTON_GUARD),
+            _ => commands & self.command_flag() != 0,
         }
+    }
+
+    unsafe fn movement_attack_requested(self, ctx: Context) -> bool {
+        let grab = ctx.commands & *FIGHTER_PAD_CMD_CAT1_FLAG_CATCH as u32 != 0;
+        let turn = ctx.commands & *FIGHTER_PAD_CMD_CAT1_FLAG_TURN_DASH as u32 != 0
+            || [*FIGHTER_STATUS_KIND_TURN_DASH, *FIGHTER_STATUS_KIND_TURN_RUN,
+                *FIGHTER_STATUS_KIND_TURN_RUN_BRAKE].contains(&ctx.status);
+        let dash = ctx.commands & *FIGHTER_PAD_CMD_CAT1_FLAG_DASH as u32 != 0
+            || [*FIGHTER_STATUS_KIND_DASH, *FIGHTER_STATUS_KIND_RUN].contains(&ctx.status);
+        match self {
+            Self::DashAttack => !grab && dash && !turn
+                && (ctx.commands & *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_N as u32 != 0
+                    || ControlModule::check_button_trigger(ctx.boma, *CONTROL_PAD_BUTTON_ATTACK)),
+            Self::DashGrab => grab && dash && !turn,
+            Self::PivotGrab => grab && turn,
+            _ => false,
+        }
+    }
+
+    // These actions have status-specific native checks (Dash/Run or Squat).
+    // Do not execute those entire status loops on an unrelated source motion.
+    // Instead request exactly the selected status, with an explicit input,
+    // a grounded fighter and the native transition forbid still respected.
+    unsafe fn request_ground_status(self, ctx: Context) -> bool {
+        let (term, status) = match self {
+            Self::DashAttack => (*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_DASH, *FIGHTER_STATUS_KIND_ATTACK_DASH),
+            Self::DashGrab => (*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_CATCH_DASH, *FIGHTER_STATUS_KIND_CATCH_DASH),
+            Self::PivotGrab => (*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_CATCH_TURN, *FIGHTER_STATUS_KIND_CATCH_TURN),
+            Self::PlatformDrop => (*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_PASS, *FIGHTER_STATUS_KIND_PASS),
+            _ => return false,
+        };
+        if ctx.air || !ctx.still_current() || status == ctx.status
+            || !WorkModule::is_enable_transition_term(ctx.boma, term) {
+            return false;
+        }
+        if self == Self::PlatformDrop && !GroundModule::is_passable_ground(ctx.boma) {
+            return false;
+        }
+        StatusModule::change_status_request_from_script(ctx.boma, status, true);
+        ctx.queued() == status || StatusModule::status_kind(ctx.boma) == status
+    }
+
+    unsafe fn run_native(self, fighter: &mut L2CFighterCommon, ctx: Context) -> bool {
+        let air = ctx.air;
+        match self {
+            Self::Grab => fighter.sub_transition_group_check_ground_catch(),
+            Self::AirLasso => fighter.sub_transition_group_check_air_lasso(),
+            Self::DashAttack | Self::DashGrab | Self::PivotGrab | Self::PlatformDrop =>
+                return self.request_ground_status(ctx),
+            Self::Jab | Self::TiltF | Self::TiltU | Self::TiltD |
+            Self::SmashF | Self::SmashU | Self::SmashD => fighter.sub_transition_group_check_ground_attack(),
+            Self::AirN | Self::AirF | Self::AirB | Self::AirU | Self::AirD => fighter.sub_transition_group_check_air_attack(),
+            Self::SpecialN | Self::SpecialS | Self::SpecialHi | Self::SpecialLw if air =>
+                fighter.sub_transition_group_check_air_special(),
+            Self::SpecialN | Self::SpecialS | Self::SpecialHi | Self::SpecialLw =>
+                fighter.sub_transition_group_check_ground_special(),
+            Self::Jump if air => fighter.sub_transition_group_check_air_jump_aerial(),
+            Self::Jump => fighter.sub_transition_group_check_ground_jump(),
+            Self::Walk | Self::Dash | Self::Crouch | Self::Turn =>
+                fighter.sub_transition_group_check_ground(false.into()),
+            Self::Shield => fighter.sub_transition_group_check_ground_guard(),
+            Self::SpotDodge | Self::RollF | Self::RollB => fighter.sub_transition_group_check_ground_escape(),
+            Self::AirDodge => fighter.sub_transition_group_check_air_escape(),
+            Self::Input => return false,
+            Self::FastFall => {
+                if !ctx.air || !ctx.still_current()
+                    || WorkModule::is_flag(ctx.boma, *FIGHTER_STATUS_WORK_ID_FLAG_RESERVE_DIVE) {
+                    return false;
+                }
+                // Native checks own the input and kinetic restrictions. This is
+                // only a dive reservation; the current kinetic may not use it.
+                fighter.sub_air_check_dive();
+                return WorkModule::is_flag(ctx.boma, *FIGHTER_STATUS_WORK_ID_FLAG_RESERVE_DIVE);
+            },
+        }.get_bool()
     }
 }
 
@@ -157,8 +200,8 @@ pub struct CancelRule {
     pub enabled: bool,
     pub target: CancelTarget,
     pub condition: CancelCondition,
-    pub start_frame: u8,
-    pub end_frame: u8,
+    pub start_frame: u16,
+    pub end_frame: u16,
     pub sync_combo: bool,
     /// None keeps legacy fighter-wide rules; Some restricts a rule to these costumes.
     /// An empty or unreadable costume scope never matches.
@@ -198,144 +241,498 @@ impl CancelRule {
                 byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
             })
             && self.motion != 0
-            && self.condition != CancelCondition::OnWhiff
-            && (1..=60).contains(&self.start_frame)
+            && !(self.condition == CancelCondition::OnWhiff && self.sync_combo)
+            && self.start_frame >= 1
             && self.start_frame <= self.end_frame
-            && self.end_frame <= 60
     }
 }
 
 const MAX_RULES: usize = 512;
 static RULES: parking_lot::RwLock<Vec<CancelRule>> = parking_lot::RwLock::new(Vec::new());
 static HAS_RULES: AtomicBool = AtomicBool::new(false);
+static RULES_EPOCH: AtomicU64 = AtomicU64::new(0);
+static HAS_WHIFF_RULES: AtomicBool = AtomicBool::new(false);
+// Bounded prototype diagnostics: one result of each kind per action and rules snapshot.
+static PROBE_SUCCESS: AtomicU64 = AtomicU64::new(0);
+static PROBE_FAILURE: AtomicU64 = AtomicU64::new(0);
+static PROBE_BLOCK: AtomicU32 = AtomicU32::new(0);
+static PROBE_AIR_INPUT: AtomicU32 = AtomicU32::new(0);
+static PROBE_AIR_WINDOW: AtomicU32 = AtomicU32::new(0);
+static PROBE_RAPID_JAB: AtomicU32 = AtomicU32::new(0);
 
 /// Called by the existing TCP handler on the game thread, never in the hook.
 pub fn set_rules(rules: Vec<CancelRule>) {
     let accepted: Vec<_> = rules.into_iter().filter(CancelRule::valid).take(MAX_RULES).collect();
     let count = accepted.len();
-    *RULES.write() = accepted;
+    {
+        let mut current = RULES.write();
+        HAS_WHIFF_RULES.store(accepted.iter().any(|rule| rule.condition == CancelCondition::OnWhiff), Ordering::Release);
+        *current = accepted;
+        RULES_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    PROBE_SUCCESS.store(0, Ordering::Relaxed);
+    PROBE_FAILURE.store(0, Ordering::Relaxed);
+    PROBE_BLOCK.store(0, Ordering::Relaxed);
+    PROBE_AIR_INPUT.store(0, Ordering::Relaxed);
+    PROBE_AIR_WINDOW.store(0, Ordering::Relaxed);
+    PROBE_RAPID_JAB.store(0, Ordering::Relaxed);
     HAS_RULES.store(count != 0, Ordering::Release);
+    RAPID_REQUEST.with(|request| request.set(None));
     crate::slight::diag::note(format!("cancel rules applied: {count}"));
 }
 
-/// Match every authoring rule for this fighter/motion. Game calls never run under RULES.
-unsafe fn matching_rule(
+
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+struct Context {
     boma: *mut BattleObjectModuleAccessor,
-    transition_term: Option<i32>,
-) -> bool {
-    if !HAS_RULES.load(Ordering::Acquire)
-        || boma.is_null()
-        || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER
-        || StatusModule::situation_kind(boma) != *SITUATION_KIND_GROUND
-    {
-        return false;
-    }
-    let kind = smash::app::utility::get_kind(&mut *boma);
-    let Some(fighter) = crate::slight::slight_consts::fighters::game_kind_name(kind) else {
-        return false;
-    };
-    let motion = MotionModule::motion_kind(boma);
-    let costume = WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR);
+    kind: i32,
+    status: i32,
+    motion: u64,
+    air: bool,
+    commands: u32,
+    commands2: u32,
+}
 
-    // Avoid native contact / combo queries unless the selected move actually uses them.
-    let (needs_combo, needs_contact, needs_guard) = {
-        let Some(rules) = RULES.try_read() else {
-            return false;
-        };
-        let mut relevant = false;
-        let mut combo = false;
-        let mut contact = false;
-        let mut guard = false;
-        for rule in rules.iter().filter(|r| {
-            r.motion == motion && r.fighter == fighter && r.matches_costume(costume)
-        }) {
-            if transition_term.map_or(false, |term| !rule.target.matches_transition_term(term)) {
-                continue;
-            }
-            relevant = true;
-            combo |= rule.sync_combo;
-            contact |= rule.condition != CancelCondition::Anytime;
-            guard |= rule.target == CancelTarget::Shield;
-        }
-        if !relevant {
-            return false;
-        }
-        (combo, contact, guard)
-    };
-
-    let guard_pressed = needs_guard
-        && ControlModule::check_button_on(boma, *CONTROL_PAD_BUTTON_GUARD);
-    let commands = ControlModule::get_command_flag_cat(boma, 0) as u32;
-    let frame = MotionModule::frame(boma);
-    let combo_allowed = needs_combo
-        && StatusModule::status_kind(boma) == *FIGHTER_STATUS_KIND_ATTACK
-        && WorkModule::is_flag(boma, *FIGHTER_STATUS_ATTACK_FLAG_ENABLE_COMBO);
-    let (hit, shield) = if needs_contact {
-        (
-            AttackModule::is_infliction_status(boma, *COLLISION_KIND_MASK_HIT),
-            AttackModule::is_infliction_status(boma, *COLLISION_KIND_MASK_SHIELD),
-        )
-    } else {
-        (false, false)
-    };
-
-    let Some(rules) = RULES.try_read() else {
-        return false;
-    };
-    rules.iter().any(|rule| {
-        if rule.motion != motion
-            || rule.fighter != fighter
-            || !rule.matches_costume(costume)
-            || transition_term.map_or(false, |term| !rule.target.matches_transition_term(term))
-            || !rule.target.command_active(commands, guard_pressed, transition_term)
+impl Context {
+    unsafe fn read(boma: *mut BattleObjectModuleAccessor) -> Option<Self> {
+        if !INSTALLED.load(Ordering::Acquire) || !HAS_RULES.load(Ordering::Acquire)
+            || boma.is_null()
+            || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER
         {
-            return false;
+            return None;
         }
-        let in_window = if rule.sync_combo {
-            combo_allowed
-        } else {
-            frame >= f32::from(rule.start_frame) && frame <= f32::from(rule.end_frame)
+        let status = StatusModule::status_kind(boma);
+        let situation = StatusModule::situation_kind(boma);
+        if situation != *SITUATION_KIND_GROUND && situation != *SITUATION_KIND_AIR {
+            return None;
+        }
+        Some(Self {
+            boma, kind: smash::app::utility::get_kind(&mut *boma),
+            status, motion: MotionModule::motion_kind(boma),
+            air: situation == *SITUATION_KIND_AIR,
+            commands: ControlModule::get_command_flag_cat(boma, 0) as u32,
+            commands2: ControlModule::get_command_flag_cat(boma, 1) as u32,
+        })
+    }
+
+    // No native calls while the rules lock is held.
+    unsafe fn eligible(self) -> u64 {
+        let Some(fighter) = crate::slight::slight_consts::fighters::game_kind_name(self.kind) else {
+            return 0;
         };
-        if !in_window {
+        let costume = WorkModule::get_int(self.boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR);
+        let frame = MotionModule::frame(self.boma);
+        let combo = self.status == *FIGHTER_STATUS_KIND_ATTACK
+            && WorkModule::is_flag(self.boma, *FIGHTER_STATUS_ATTACK_FLAG_ENABLE_COMBO);
+        let mut masks = [0u64; 5];
+        let mut observe_whiff = false;
+        let epoch;
+        {
+            let Some(rules) = RULES.try_read() else {
+                forget_whiff(self);
+                return 0;
+            };
+            epoch = RULES_EPOCH.load(Ordering::Acquire);
+            for rule in rules.iter().filter(|r| r.motion == self.motion && r.fighter == fighter
+                && r.matches_costume(costume)) {
+                observe_whiff |= rule.condition == CancelCondition::OnWhiff;
+                if !rule.target.supports_situation(self.air) { continue; }
+                if !(if rule.sync_combo { combo } else {
+                    frame >= f32::from(rule.start_frame) && frame <= f32::from(rule.end_frame)
+                }) {
+                    continue;
+                }
+                let index = match rule.condition {
+                    CancelCondition::Anytime => 0, CancelCondition::OnHit => 1,
+                    CancelCondition::OnShield => 2, CancelCondition::OnHitOrShield => 3,
+                    CancelCondition::OnWhiff => 4,
+                };
+                masks[index] |= rule.target.action_mask(self.air);
+            }
+        }
+        let mut result = masks[0];
+        if observe_whiff {
+            if observe_whiff_history(self, costume, frame, epoch) {
+                result |= masks[4];
+            }
+        } else {
+            forget_whiff(self);
+        }
+        if (masks[1] | masks[3]) != 0
+            && AttackModule::is_infliction_status(self.boma, *COLLISION_KIND_MASK_HIT) {
+            result |= masks[1] | masks[3];
+        }
+        if (masks[2] | masks[3]) != 0
+            && AttackModule::is_infliction_status(self.boma, *COLLISION_KIND_MASK_SHIELD) {
+            result |= masks[2] | masks[3];
+        }
+        result
+    }
+
+    unsafe fn aerial_configured(self) -> bool {
+        if !self.air { return false; }
+        let Some(fighter) = crate::slight::slight_consts::fighters::game_kind_name(self.kind) else {
             return false;
+        };
+        let costume = WorkModule::get_int(self.boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR);
+        RULES.try_read().is_some_and(|rules| rules.iter().any(|rule| {
+            rule.fighter == fighter && rule.motion == self.motion && rule.matches_costume(costume)
+                && (rule.target == CancelTarget::Input || CancelTarget::AERIALS.contains(&rule.target))
+        }))
+    }
+
+    unsafe fn blocked(self, permitted_queue: bool) -> Option<(&'static str, u32)> {
+        if !sources::source_allowed(self.kind, self.status) {
+            Some(("source_status", 1))
+        } else if StopModule::is_stop(self.boma) {
+            Some(("stop", 2))
+        } else if StatusModule::is_changing(self.boma) {
+            Some(("changing", 4))
+        } else if !permitted_queue
+            && StatusModule::status_kind_que_from_script(self.boma) as i32 != *FIGHTER_STATUS_KIND_NONE {
+            Some(("queued", 8))
+        } else if LinkModule::is_link(self.boma, *LINK_NO_CAPTURE)
+            || LinkModule::is_linked(self.boma, *LINK_NO_CAPTURE) {
+            Some(("capture", 16))
+        } else if ItemModule::is_have_item(self.boma, 0) {
+            Some(("item", 32))
+        } else {
+            None
         }
-        match rule.condition {
-            CancelCondition::Anytime => true,
-            CancelCondition::OnHit => hit,
-            CancelCondition::OnShield => shield,
-            CancelCondition::OnHitOrShield => hit || shield,
-            CancelCondition::OnWhiff => false,
+    }
+
+    unsafe fn same_source(self) -> bool {
+        StatusModule::status_kind(self.boma) == self.status
+            && MotionModule::motion_kind(self.boma) == self.motion
+            && !StatusModule::is_changing(self.boma)
+    }
+
+    unsafe fn queued(self) -> i32 {
+        StatusModule::status_kind_que_from_script(self.boma) as i32
+    }
+
+    unsafe fn still_current(self) -> bool {
+        self.same_source() && self.queued() == *FIGHTER_STATUS_KIND_NONE
+    }
+}
+
+// Store only observations, never a borrowed native object. Reset on rule
+// publication, object identity, status, motion or animation restart.
+struct WhiffEntry {
+    id: u32,
+    address: usize,
+    kind: i32,
+    costume: i32,
+    status: i32,
+    motion: u64,
+    history: whiff::WhiffHistory,
+}
+
+thread_local! {
+    static WHIFF_HISTORY: RefCell<(u64, Vec<WhiffEntry>)> =
+        const { RefCell::new((0, Vec::new())) };
+}
+
+unsafe fn forget_whiff(ctx: Context) {
+    if !HAS_WHIFF_RULES.load(Ordering::Acquire) { return; }
+    let id = (*ctx.boma).battle_object_id;
+    WHIFF_HISTORY.with(|history| history.borrow_mut().1.retain(|entry| entry.id != id));
+}
+
+unsafe fn observe_whiff_history(ctx: Context, costume: i32, frame: f32, epoch: u64) -> bool {
+    let id = (*ctx.boma).battle_object_id;
+    let address = ctx.boma as usize;
+    // Same direct-hitbox ID range as the existing live hitbox viewer.
+    let active = (0..8).any(|id| AttackModule::is_attack(ctx.boma, id, false));
+    let contact = AttackModule::is_infliction_status(ctx.boma, *COLLISION_KIND_MASK_HIT)
+        || AttackModule::is_infliction_status(ctx.boma, *COLLISION_KIND_MASK_SHIELD);
+    WHIFF_HISTORY.with(|history| {
+        let mut state = history.borrow_mut();
+        if state.0 != epoch {
+            state.0 = epoch;
+            state.1.clear();
         }
+        let entries = &mut state.1;
+        entries.retain(|entry| entry.id != id || (entry.address == address
+            && entry.kind == ctx.kind && entry.costume == costume
+            && entry.status == ctx.status && entry.motion == ctx.motion));
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+            return entry.history.observe(frame, active, contact);
+        }
+        if entries.len() >= 32 { entries.clear(); }
+        let mut history = whiff::WhiffHistory::new(frame);
+        let result = history.observe(frame, active, contact);
+        entries.push(WhiffEntry { id, address, kind: ctx.kind, costume, status: ctx.status,
+            motion: ctx.motion, history });
+        result
     })
 }
 
-#[skyline::hook(replace = smash::app::lua_bind::CancelModule::is_enable_cancel)]
-unsafe fn custom_cancel(boma: *mut BattleObjectModuleAccessor) -> bool {
-    let vanilla = original!()(boma);
-    vanilla || matching_rule(boma, None)
+#[derive(Clone, Copy)]
+struct TransitionScope {
+    context: Context,
+    target: CancelTarget,
+    saw_term: bool,
+    granted_term: bool,
+}
+
+// Observe the exact native ATTACK -> ATTACK_100 request. Do not suppress it
+// before we know that the chosen action can actually be attempted.
+#[derive(Clone, Copy)]
+struct RapidRequest {
+    context: Context,
+    frame_bits: u32,
+    clear_buffer: bool,
+}
+
+impl RapidRequest {
+    unsafe fn matches(self, ctx: Context) -> bool {
+        self.context.boma == ctx.boma && self.context.kind == ctx.kind
+            && self.context.status == ctx.status && self.context.motion == ctx.motion
+            && self.context.air == ctx.air && ctx.same_source()
+            && self.frame_bits == MotionModule::frame(ctx.boma).to_bits()
+            && ctx.queued() == *FIGHTER_STATUS_KIND_ATTACK_100
+    }
+}
+
+thread_local! {
+    static ACTIVE: Cell<Option<TransitionScope>> = const { Cell::new(None) };
+    static RAPID_REQUEST: Cell<Option<RapidRequest>> = const { Cell::new(None) };
+}
+
+struct ScopeGuard;
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE.with(|active| active.set(None));
+    }
+}
+
+fn aerial_mask() -> u64 {
+    CancelTarget::AERIALS.into_iter().fold(0, |mask, target| mask | target.bit())
+}
+
+// Native direction resolution is normally restricted to particular statuses.
+// Refresh only on a real attack input inside an eligible aerial window; never
+// fabricate command flags or force the destination motion.
+unsafe fn resolve_aerial(ctx: Context, fighter: &L2CFighterCommon, allowed: u64) -> Option<CancelTarget> {
+    if !ctx.air || allowed & aerial_mask() == 0 { return None; }
+    let native_commands = fighter.fighter_base.globals()[32].get_int() as u32;
+    let commands = ctx.commands | native_commands;
+    let attack_flags = (*FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_N
+        | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_S3 | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_HI3
+        | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_LW3 | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_S4
+        | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_HI4 | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_LW4
+        | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_N | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_F
+        | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_B | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_HI
+        | *FIGHTER_PAD_CMD_CAT1_FLAG_ATTACK_AIR_LW) as u32;
+    let fresh = ControlModule::check_button_trigger(ctx.boma, *CONTROL_PAD_BUTTON_ATTACK)
+        || ControlModule::check_button_trigger(ctx.boma, *CONTROL_PAD_BUTTON_CSTICK_ON);
+    let grab = commands & *FIGHTER_PAD_CMD_CAT1_FLAG_CATCH as u32 != 0
+        || ControlModule::check_button_on(ctx.boma, *CONTROL_PAD_BUTTON_CATCH);
+    if grab || (commands & attack_flags == 0 && !fresh) { return None; }
+    let before = ControlModule::get_attack_air_kind(ctx.boma);
+    if fresh || before == *FIGHTER_COMMAND_ATTACK_AIR_KIND_NONE {
+        FighterControlModuleImpl::update_attack_air_kind(ctx.boma, true);
+    }
+    let after = ControlModule::get_attack_air_kind(ctx.boma);
+    let target = if after == *FIGHTER_COMMAND_ATTACK_AIR_KIND_N {
+        Some(CancelTarget::AirN)
+    } else if after == *FIGHTER_COMMAND_ATTACK_AIR_KIND_F {
+        Some(CancelTarget::AirF)
+    } else if after == *FIGHTER_COMMAND_ATTACK_AIR_KIND_B {
+        Some(CancelTarget::AirB)
+    } else if after == *FIGHTER_COMMAND_ATTACK_AIR_KIND_HI {
+        Some(CancelTarget::AirU)
+    } else if after == *FIGHTER_COMMAND_ATTACK_AIR_KIND_LW {
+        Some(CancelTarget::AirD)
+    } else {
+        None
+    };
+    let matched = target.filter(|target| allowed & target.bit() != 0);
+    let bit = if matched.is_some() { 1 } else { 2 };
+    if PROBE_AIR_INPUT.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        crate::slight::diag::note(format!(
+            "CANCEL aerial_input kind={} motion={:#x} frame={:.2} cat1={:#x} native_cat1={native_commands:#x} direction={before}->{after} fresh={fresh} allowed={allowed:#x} matched={matched:?}",
+            ctx.kind, ctx.motion, MotionModule::frame(ctx.boma), ctx.commands));
+    }
+    matched
+}
+
+// Use the active fighter callback, not the global frame dispatcher. The native
+// helper owns status initialization, input consumption and resource checks.
+pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAccessor) {
+    if ACTIVE.with(|active| active.get().is_some()) {
+        return;
+    }
+    let rapid = RAPID_REQUEST.with(|request| request.take());
+    let Some(ctx) = Context::read(boma) else { return; };
+    let rapid = rapid.filter(|request| request.matches(ctx));
+    let allowed = ctx.eligible();
+    if ctx.air && PROBE_AIR_WINDOW.load(Ordering::Relaxed) != 3 && ctx.aerial_configured() {
+        let bit = if allowed & aerial_mask() != 0 { 1 } else { 2 };
+        if PROBE_AIR_WINDOW.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            crate::slight::diag::note(format!(
+                "CANCEL aerial_window kind={} status={} motion={:#x} frame={:.2} allowed={allowed:#x} cat1={:#x} queue={}",
+                ctx.kind, ctx.status, ctx.motion, MotionModule::frame(boma), ctx.commands, ctx.queued()));
+        }
+    }
+    if allowed == 0 { return; }
+
+    // A held item can change the meaning of an attack/guard command. Leave such
+    // cases to vanilla until exact item transitions have been verified.
+    if let Some((reason, bit)) = ctx.blocked(rapid.is_some()) {
+        if PROBE_BLOCK.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            crate::slight::diag::note(format!(
+                "CANCEL blocked={reason} kind={} status={} motion={:#x} frame={:.2} queue={} cat1={:#x} allowed={allowed:#x}",
+                ctx.kind, ctx.status, ctx.motion, MotionModule::frame(boma),
+                StatusModule::status_kind_que_from_script(boma) as i32, ctx.commands));
+        }
+        return;
+    }
+    // L2CFighterCommon embeds L2CFighterBase as its first member. The installed
+    // callback is restricted to fighters and Context::read verifies the category.
+    let fighter = &mut *(agent as *mut L2CFighterBase as *mut L2CFighterCommon);
+    let mut aerial = None;
+    let mut aerial_checked = false;
+    for target in CancelTarget::PRIORITY {
+        if allowed & target.bit() == 0 { continue; }
+        let requested = match target {
+            CancelTarget::Crouch => fighter.sub_check_command_squat().get_bool(),
+            CancelTarget::Walk => fighter.sub_check_command_walk().get_bool(),
+            CancelTarget::AirN | CancelTarget::AirF | CancelTarget::AirB
+            | CancelTarget::AirU | CancelTarget::AirD => {
+                if !aerial_checked {
+                    aerial = resolve_aerial(ctx, fighter, allowed);
+                    aerial_checked = true;
+                }
+                aerial == Some(target)
+            }
+            CancelTarget::AirLasso => ctx.commands2 & *FIGHTER_PAD_CMD_CAT2_FLAG_AIR_LASSO as u32 != 0,
+            CancelTarget::FastFall => fighter.sub_is_dive().get_bool(),
+            CancelTarget::DashAttack | CancelTarget::DashGrab | CancelTarget::PivotGrab =>
+                target.movement_attack_requested(ctx),
+            CancelTarget::PlatformDrop => ctx.commands2 & *FIGHTER_PAD_CMD_CAT2_FLAG_FALL_JUMP as u32 != 0
+                && GroundModule::is_passable_ground(boma),
+            _ => target.command_active(boma, ctx.commands),
+        };
+        if !requested { continue; }
+        if !ctx.same_source() { return; }
+        if ctx.air && target == CancelTarget::Jump
+            && WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_JUMP_COUNT)
+                >= WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_JUMP_COUNT_MAX)
+        {
+            return;
+        }
+
+        let frame = MotionModule::frame(boma);
+        // Only a recorded rapid-jab request for this fighter and motion frame
+        // is replaceable. A competing landing, hitstun or other queue is untouched.
+        let rapid = if let Some(request) = rapid {
+            if target == CancelTarget::Jab || !request.matches(ctx) {
+                return;
+            }
+            StatusModule::delete_status_request_from_script(boma);
+            if !ctx.still_current() {
+                if PROBE_RAPID_JAB.fetch_or(4, Ordering::Relaxed) & 4 == 0 {
+                    crate::slight::diag::note(format!(
+                        "CANCEL rapid_arbitration delete_failed kind={} frame={frame:.2} queue={}",
+                        ctx.kind, ctx.queued()));
+                }
+                return;
+            }
+            Some(request)
+        } else {
+            if !ctx.still_current() { return; }
+            None
+        };
+        ACTIVE.with(|active| active.set(Some(TransitionScope {
+            context: ctx, target, saw_term: false, granted_term: false,
+        })));
+        let scope_guard = ScopeGuard;
+        // Do not try another action after a helper: it can run fighter-specific
+        // callbacks and may have queued a transition even if its return is false.
+        let result = target.run_native(fighter, ctx);
+        let scope = ACTIVE.with(|active| active.get());
+        drop(scope_guard);
+        if let Some(request) = rapid {
+            // If the native helper did not queue/change a status, restore the
+            // original request with its original buffer argument.
+            let restored = ctx.still_current();
+            if restored {
+                StatusModule::change_status_request_from_script(
+                    boma, *FIGHTER_STATUS_KIND_ATTACK_100, request.clear_buffer);
+                RAPID_REQUEST.with(|pending| pending.set(None));
+            }
+            let bit = if restored { 2 } else { 1 };
+            if PROBE_RAPID_JAB.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                crate::slight::diag::note(format!(
+                    "CANCEL rapid_arbitration kind={} target={target:?} frame={frame:.2} native={result} restored={restored} clear_buffer={} queue={}",
+                    ctx.kind, request.clear_buffer, ctx.queued()));
+            }
+        }
+        let probe = if result { &PROBE_SUCCESS } else { &PROBE_FAILURE };
+        if probe.fetch_or(target.bit(), Ordering::Relaxed) & target.bit() == 0 {
+            crate::slight::diag::note(format!(
+                "CANCEL target={target:?} kind={} status={} motion={:#x} frame={frame:.2} air={} native={result} term={} granted={} after={} queue={}",
+                ctx.kind, ctx.status, ctx.motion, ctx.air,
+                scope.is_some_and(|s| s.saw_term), scope.is_some_and(|s| s.granted_term),
+                StatusModule::status_kind(boma),
+                StatusModule::status_kind_que_from_script(boma) as i32));
+        }
+        return;
+    }
 }
 
 #[skyline::hook(replace = smash::app::lua_bind::WorkModule::is_enable_transition_term)]
-unsafe fn custom_transition(
-    boma: *mut BattleObjectModuleAccessor,
-    transition_term: i32,
-) -> bool {
-    let vanilla = original!()(boma, transition_term);
-
-    // A valid custom action takes precedence over the native rapid-jab transition.
-    // Keep Attack100 untouched when no active custom command matches this frame.
-    if vanilla
-        && transition_term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ATTACK_100
-        && !boma.is_null()
-        && StatusModule::status_kind(boma) == *FIGHTER_STATUS_KIND_ATTACK
-        && matching_rule(boma, None)
-    {
-        return false;
+unsafe fn custom_transition(boma: *mut BattleObjectModuleAccessor, term: i32) -> bool {
+    let vanilla = original!()(boma, term);
+    if !HAS_RULES.load(Ordering::Acquire) {
+        return vanilla;
     }
+    if let Some(mut scope) = ACTIVE.with(|active| active.get()) {
+        if scope.context.boma == boma && scope.context.still_current() {
+            // Only the chosen action receives a temporary permission. Explicit
+            // native forbids remain authoritative. No WorkModule flags are mutated.
+            if !scope.target.matches_term(term, scope.context.air, scope.context.commands) {
+                return false;
+            }
+            let granted = vanilla || !WorkModule::is_enable_transition_term_forbid(boma, term);
+            scope.saw_term = true;
+            scope.granted_term |= granted;
+            ACTIVE.with(|active| active.set(Some(scope)));
+            return granted;
+        }
+        // Never leak the scoped override into another fighter or status init.
+        return vanilla;
+    }
+    vanilla
+}
 
-    vanilla || matching_rule(boma, Some(transition_term))
+#[skyline::hook(replace = smash::app::lua_bind::StatusModule::change_status_request_from_script)]
+unsafe fn observe_status_request(boma: *mut BattleObjectModuleAccessor, status: i32, clear_buffer: bool) -> u64 {
+    let candidate = if status == *FIGHTER_STATUS_KIND_ATTACK_100
+        && ACTIVE.with(|active| active.get().is_none()) {
+        Context::read(boma).filter(|ctx| !ctx.air && ctx.status == *FIGHTER_STATUS_KIND_ATTACK
+            && ctx.still_current()).map(|context| RapidRequest {
+                context, frame_bits: MotionModule::frame(boma).to_bits(), clear_buffer,
+            })
+    } else {
+        None
+    };
+    let result = original!()(boma, status, clear_buffer);
+    if let Some(request) = candidate {
+        if request.matches(request.context) {
+            RAPID_REQUEST.with(|pending| pending.set(Some(request)));
+        }
+    }
+    result
 }
 
 pub fn install() {
-    skyline::install_hooks!(custom_cancel, custom_transition);
+    if crate::slight::ver::is_13_0_5() {
+        skyline::install_hooks!(custom_transition, observe_status_request);
+        INSTALLED.store(true, Ordering::Release);
+    }
 }
