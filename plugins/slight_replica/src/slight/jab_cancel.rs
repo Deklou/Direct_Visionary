@@ -734,9 +734,6 @@ unsafe fn observe_status_request(boma: *mut BattleObjectModuleAccessor, status: 
 }
 
 pub fn install() {
-    if crate::slight::ver::is_13_0_5() {
-        // Isolate the status-request hook in the training reset crash test.
-        skyline::install_hooks!(custom_transition);
-        INSTALLED.store(true, Ordering::Release);
-    }
+    // Diagnostic: the 20-byte inline patch overlaps the next 16-byte wrapper.
+    // Keep both cancel hooks inactive until the reset test is complete.
 }
