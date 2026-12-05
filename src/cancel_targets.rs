@@ -38,7 +38,7 @@ pub enum CancelTarget {
     PivotGrab,
     AirLasso,
     PlatformDrop,
-    // Authoring-only mode, expanded into concrete actions before publication.
+    // Contextual mode, expanded into concrete actions by the runtime.
     Input,
 }
 
@@ -101,9 +101,21 @@ impl CancelTarget {
         !matches!(self, Self::Input | Self::AirLasso | Self::PlatformDrop)
     }
 
+    pub fn action_mask(self, air: bool) -> u64 {
+        if self == Self::Input {
+            Self::PRIORITY.into_iter()
+                .filter(|target| target.contextual() && target.supports_situation(air))
+                .fold(0, |mask, target| mask | target.bit())
+        } else if self.supports_situation(air) {
+            self.bit()
+        } else {
+            0
+        }
+    }
+
     pub fn supports_situation(self, air: bool) -> bool {
         match self {
-            Self::Input => false,
+            Self::Input => true,
             Self::Jump | Self::SpecialN | Self::SpecialS | Self::SpecialHi | Self::SpecialLw => true,
             Self::AirN | Self::AirF | Self::AirB | Self::AirU | Self::AirD | Self::AirDodge | Self::AirLasso => air,
             _ => !air,
@@ -140,6 +152,18 @@ mod tests {
             priority |= target.bit();
         }
         assert_eq!(priority, mask);
+    }
+
+    #[test]
+    fn contextual_masks_only_include_legal_concrete_actions() {
+        for air in [false, true] {
+            let mask = CancelTarget::Input.action_mask(air);
+            for target in CancelTarget::PRIORITY {
+                assert_eq!(mask & target.bit() != 0,
+                    target.contextual() && target.supports_situation(air));
+            }
+            assert_eq!(mask & CancelTarget::Input.bit(), 0);
+        }
     }
 
     #[test]

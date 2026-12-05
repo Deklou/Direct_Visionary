@@ -138,7 +138,7 @@ pub fn enabled_wires(
             let motion_hash = hash40::hash40(motion).0;
             for rule in rules.iter().filter(|rule| rule.enabled && rule.valid()) {
                 let targets: Vec<_> = if rule.targets.contains(&CancelTarget::Input) {
-                    CancelTarget::PRIORITY.into_iter().filter(|target| target.contextual()).collect()
+                    vec![CancelTarget::Input]
                 } else {
                     rule.targets.clone()
                 };
@@ -568,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn contextual_input_expands_only_supported_concrete_actions() {
+    fn contextual_input_publishes_one_rule_without_expanding_the_wire() {
         let rule = CancelRule {
             enabled: true, targets: vec![CancelTarget::Input, CancelTarget::AirLasso],
             ..Default::default()
@@ -579,11 +579,9 @@ mod tests {
             ("special_lw".to_owned(), vec![rule])
         ]))]);
         let wires = enabled_wires(&store);
-        assert_eq!(wires.len(), 30);
-        assert!(wires.iter().all(|wire| wire.target.contextual()));
-        assert!(wires.iter().any(|wire| wire.target == CancelTarget::AirN));
-        assert!(wires.iter().any(|wire| wire.target == CancelTarget::Jab));
-        assert!(wires.iter().any(|wire| wire.target == CancelTarget::Jump));
+        assert_eq!(wires.len(), 1);
+        assert_eq!(wires[0].target, CancelTarget::Input);
+        assert!(!wires[0].target.legacy_compatible());
     }
 
     #[test]

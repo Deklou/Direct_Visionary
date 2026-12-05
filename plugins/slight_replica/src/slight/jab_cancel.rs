@@ -231,7 +231,6 @@ impl CancelRule {
                 byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
             })
             && self.motion != 0
-            && self.target != CancelTarget::Input
             && !(self.condition == CancelCondition::OnWhiff && self.sync_combo)
             && self.start_frame >= 1
             && self.start_frame <= self.end_frame
@@ -242,6 +241,7 @@ const MAX_RULES: usize = 512;
 static RULES: parking_lot::RwLock<Vec<CancelRule>> = parking_lot::RwLock::new(Vec::new());
 static HAS_RULES: AtomicBool = AtomicBool::new(false);
 static RULES_EPOCH: AtomicU64 = AtomicU64::new(0);
+static HAS_WHIFF_RULES: AtomicBool = AtomicBool::new(false);
 // Bounded prototype diagnostics: one result of each kind per action and rules snapshot.
 static PROBE_SUCCESS: AtomicU64 = AtomicU64::new(0);
 static PROBE_FAILURE: AtomicU64 = AtomicU64::new(0);
@@ -256,6 +256,7 @@ pub fn set_rules(rules: Vec<CancelRule>) {
     let count = accepted.len();
     {
         let mut current = RULES.write();
+        HAS_WHIFF_RULES.store(accepted.iter().any(|rule| rule.condition == CancelCondition::OnWhiff), Ordering::Release);
         *current = accepted;
         RULES_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
@@ -338,7 +339,7 @@ impl Context {
                     CancelCondition::OnShield => 2, CancelCondition::OnHitOrShield => 3,
                     CancelCondition::OnWhiff => 4,
                 };
-                masks[index] |= rule.target.bit();
+                masks[index] |= rule.target.action_mask(self.air);
             }
         }
         let mut result = masks[0];
@@ -368,7 +369,7 @@ impl Context {
         let costume = WorkModule::get_int(self.boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR);
         RULES.try_read().is_some_and(|rules| rules.iter().any(|rule| {
             rule.fighter == fighter && rule.motion == self.motion && rule.matches_costume(costume)
-                && CancelTarget::AERIALS.contains(&rule.target)
+                && (rule.target == CancelTarget::Input || CancelTarget::AERIALS.contains(&rule.target))
         }))
     }
 
@@ -425,6 +426,7 @@ thread_local! {
 }
 
 unsafe fn forget_whiff(ctx: Context) {
+    if !HAS_WHIFF_RULES.load(Ordering::Acquire) { return; }
     let id = (*ctx.boma).battle_object_id;
     WHIFF_HISTORY.with(|history| history.borrow_mut().1.retain(|entry| entry.id != id));
 }

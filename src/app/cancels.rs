@@ -152,31 +152,30 @@ impl VisionaryApp {
                             ui.weak("Any supported input in the current situation. Air Lasso and Platform Drop are excluded until validated.");
                         }
                         ui.add_enabled_ui(!contextual, |ui| {
-                        for (family, choices) in [
-                            ("Grabs", &CancelTarget::GRABS[..]),
-                            ("Basic Attacks", &CancelTarget::JABS[..]),
-                            ("Tilts", &CancelTarget::TILTS[..]),
-                            ("Smashes", &CancelTarget::SMASHES[..]),
-                            ("Aerials", &CancelTarget::AERIALS[..]),
-                            ("Specials", &CancelTarget::SPECIALS[..]),
-                            ("Movement", &CancelTarget::MOVEMENT[..]),
-                            ("Defense", &CancelTarget::DEFENSE[..]),
-                        ] {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new(family).strong());
-                                for &target in choices {
-                                    let mut selected = rule.targets.contains(&target);
-                                    if ui.checkbox(&mut selected, target.label()).changed() {
-                                        if selected {
-                                            rule.targets.push(target);
-                                        } else {
-                                            rule.targets.retain(|entry| *entry != target);
+                            for (family, choices) in [
+                                ("Grabs", &CancelTarget::GRABS[..]),
+                                ("Basic Attacks", &CancelTarget::JABS[..]),
+                                ("Tilts", &CancelTarget::TILTS[..]),
+                                ("Smashes", &CancelTarget::SMASHES[..]),
+                                ("Aerials", &CancelTarget::AERIALS[..]),
+                                ("Specials", &CancelTarget::SPECIALS[..]),
+                                ("Movement", &CancelTarget::MOVEMENT[..]),
+                                ("Defense", &CancelTarget::DEFENSE[..]),
+                            ] {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new(family).strong());
+                                    for &target in choices {
+                                        let mut selected = rule.targets.contains(&target);
+                                        if ui.checkbox(&mut selected, target.label()).changed() {
+                                            if selected {
+                                                rule.targets.push(target);
+                                            } else {
+                                                rule.targets.retain(|entry| *entry != target);
+                                            }
                                         }
                                     }
-                                }
-                            });
-                        }
-
+                                });
+                            }
                         });
                         if rule.targets.contains(&CancelTarget::AirLasso) && !contextual {
                             ui.weak("Air Lasso is experimental; a crash after a successful cancel remains under investigation.");
@@ -191,7 +190,6 @@ impl VisionaryApp {
                                             &mut rule.condition, condition, condition.label(),
                                         );
                                     }
- 
                                 });
                         });
 
