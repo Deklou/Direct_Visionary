@@ -14,6 +14,10 @@ pub use targets::CancelTarget;
 #[path = "cancel_sources.rs"]
 mod sources;
 
+#[cfg(test)]
+#[path = "cancel_whiff.rs"]
+mod whiff;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelCondition {
@@ -26,11 +30,12 @@ pub enum CancelCondition {
 }
 
 impl CancelCondition {
-    pub const SUPPORTED: [Self; 4] = [
+    pub const SUPPORTED: [Self; 5] = [
         Self::Anytime,
         Self::OnHit,
         Self::OnShield,
         Self::OnHitOrShield,
+        Self::OnWhiff,
     ];
 
     pub fn label(self) -> &'static str {
@@ -39,7 +44,7 @@ impl CancelCondition {
             Self::OnHit => "On Hit",
             Self::OnShield => "On Shield",
             Self::OnHitOrShield => "On Hit or Shield",
-            Self::OnWhiff => "On Whiff (not supported yet)",
+            Self::OnWhiff => "On Whiff (direct hitboxes)",
         }
     }
 }
@@ -104,7 +109,7 @@ impl CancelRule {
         !self.targets.is_empty()
             && self.start_frame >= 1
             && self.start_frame <= self.end_frame
-            && self.condition != CancelCondition::OnWhiff
+            && !(self.condition == CancelCondition::OnWhiff && self.sync_combo)
     }
 }
 
@@ -132,9 +137,13 @@ pub fn enabled_wires(
         for (motion, rules) in moves {
             let motion_hash = hash40::hash40(motion).0;
             for rule in rules.iter().filter(|rule| rule.enabled && rule.valid()) {
-                for (target_index, &target) in rule.targets.iter().enumerate() {
-                    // One authoring rule must not send the same action twice.
-                    if rule.targets[..target_index].contains(&target) {
+                let targets: Vec<_> = if rule.targets.contains(&CancelTarget::Input) {
+                    CancelTarget::PRIORITY.into_iter().filter(|target| target.contextual()).collect()
+                } else {
+                    rule.targets.clone()
+                };
+                for (target_index, &target) in targets.iter().enumerate() {
+                    if targets[..target_index].contains(&target) {
                         continue;
                     }
                     wires.push(CancelRuleWire {
@@ -556,6 +565,34 @@ mod tests {
         assert_eq!(wires[0].target, CancelTarget::Jab);
         assert_eq!(wires[1].target, CancelTarget::AirN);
         assert_eq!(wires[1].end_frame, 200);
+    }
+
+    #[test]
+    fn contextual_input_expands_only_supported_concrete_actions() {
+        let rule = CancelRule {
+            enabled: true, targets: vec![CancelTarget::Input, CancelTarget::AirLasso],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&rule).unwrap();
+        assert_eq!(serde_json::from_str::<CancelRule>(&json).unwrap(), rule);
+        let store = HashMap::from([("ganon".to_owned(), HashMap::from([
+            ("special_lw".to_owned(), vec![rule])
+        ]))]);
+        let wires = enabled_wires(&store);
+        assert_eq!(wires.len(), 30);
+        assert!(wires.iter().all(|wire| wire.target.contextual()));
+        assert!(wires.iter().any(|wire| wire.target == CancelTarget::AirN));
+        assert!(wires.iter().any(|wire| wire.target == CancelTarget::Jab));
+        assert!(wires.iter().any(|wire| wire.target == CancelTarget::Jump));
+    }
+
+    #[test]
+    fn whiff_requires_explicit_frame_window() {
+        let mut rule = CancelRule { enabled: true, condition: CancelCondition::OnWhiff,
+            ..Default::default() };
+        assert!(rule.valid());
+        rule.sync_combo = true;
+        assert!(!rule.valid());
     }
 
     #[test]

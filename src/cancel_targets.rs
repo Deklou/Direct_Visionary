@@ -38,6 +38,8 @@ pub enum CancelTarget {
     PivotGrab,
     AirLasso,
     PlatformDrop,
+    // Authoring-only mode, expanded into concrete actions before publication.
+    Input,
 }
 
 impl CancelTarget {
@@ -87,6 +89,7 @@ impl CancelTarget {
             Self::PivotGrab => "Pivot Grab",
             Self::AirLasso => "Air Lasso",
             Self::PlatformDrop => "Platform Drop",
+            Self::Input => "Contextual Input",
         }
     }
 
@@ -94,8 +97,13 @@ impl CancelTarget {
         1u64 << (self as u8)
     }
 
+    pub fn contextual(self) -> bool {
+        !matches!(self, Self::Input | Self::AirLasso | Self::PlatformDrop)
+    }
+
     pub fn supports_situation(self, air: bool) -> bool {
         match self {
+            Self::Input => false,
             Self::Jump | Self::SpecialN | Self::SpecialS | Self::SpecialHi | Self::SpecialLw => true,
             Self::AirN | Self::AirF | Self::AirB | Self::AirU | Self::AirD | Self::AirDodge | Self::AirLasso => air,
             _ => !air,
@@ -105,7 +113,7 @@ impl CancelTarget {
     pub fn legacy_compatible(self) -> bool {
         !matches!(self, Self::Jab | Self::AirN | Self::AirF | Self::AirB | Self::AirU
             | Self::AirD | Self::Turn | Self::SpotDodge | Self::RollF | Self::RollB | Self::AirDodge
-            | Self::DashAttack | Self::DashGrab | Self::PivotGrab | Self::AirLasso | Self::PlatformDrop)
+            | Self::DashAttack | Self::DashGrab | Self::PivotGrab | Self::AirLasso | Self::PlatformDrop | Self::Input)
     }
 }
 

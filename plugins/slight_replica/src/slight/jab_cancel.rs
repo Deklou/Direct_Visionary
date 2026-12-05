@@ -1,5 +1,5 @@
 //! Opt-in per-motion cancels through the native transition helpers.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use serde::Deserialize;
 use smash::app::lua_bind::{AttackModule, ControlModule, FighterControlModuleImpl, GroundModule, ItemModule, LinkModule, MotionModule, StatusModule, StopModule, WorkModule};
@@ -13,6 +13,9 @@ pub use targets::CancelTarget;
 
 #[path = "../../../../src/cancel_sources.rs"]
 mod sources;
+
+#[path = "../../../../src/cancel_whiff.rs"]
+mod whiff;
 
 impl CancelTarget {
     unsafe fn command_flag(self) -> u32 {
@@ -43,7 +46,7 @@ impl CancelTarget {
             Self::Jump => *FIGHTER_PAD_CMD_CAT1_FLAG_JUMP | *FIGHTER_PAD_CMD_CAT1_FLAG_JUMP_BUTTON,
             Self::Dash => *FIGHTER_PAD_CMD_CAT1_FLAG_DASH | *FIGHTER_PAD_CMD_CAT1_FLAG_TURN_DASH,
             Self::Shield | Self::AirDodge | Self::DashAttack | Self::DashGrab
-            | Self::PivotGrab | Self::AirLasso | Self::PlatformDrop => 0,
+            | Self::PivotGrab | Self::AirLasso | Self::PlatformDrop | Self::Input => 0,
         }) as u32
     }
 
@@ -90,6 +93,7 @@ impl CancelTarget {
             Self::RollF => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ESCAPE_F,
             Self::RollB => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ESCAPE_B,
             Self::AirDodge => term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_ESCAPE_AIR,
+            Self::Input => false,
         }
     }
 
@@ -161,6 +165,7 @@ impl CancelTarget {
             Self::Shield => fighter.sub_transition_group_check_ground_guard(),
             Self::SpotDodge | Self::RollF | Self::RollB => fighter.sub_transition_group_check_ground_escape(),
             Self::AirDodge => fighter.sub_transition_group_check_air_escape(),
+            Self::Input => return false,
         }.get_bool()
     }
 }
@@ -226,7 +231,8 @@ impl CancelRule {
                 byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
             })
             && self.motion != 0
-            && self.condition != CancelCondition::OnWhiff
+            && self.target != CancelTarget::Input
+            && !(self.condition == CancelCondition::OnWhiff && self.sync_combo)
             && self.start_frame >= 1
             && self.start_frame <= self.end_frame
     }
@@ -235,6 +241,7 @@ impl CancelRule {
 const MAX_RULES: usize = 512;
 static RULES: parking_lot::RwLock<Vec<CancelRule>> = parking_lot::RwLock::new(Vec::new());
 static HAS_RULES: AtomicBool = AtomicBool::new(false);
+static RULES_EPOCH: AtomicU64 = AtomicU64::new(0);
 // Bounded prototype diagnostics: one result of each kind per action and rules snapshot.
 static PROBE_SUCCESS: AtomicU64 = AtomicU64::new(0);
 static PROBE_FAILURE: AtomicU64 = AtomicU64::new(0);
@@ -247,7 +254,11 @@ static PROBE_RAPID_JAB: AtomicU32 = AtomicU32::new(0);
 pub fn set_rules(rules: Vec<CancelRule>) {
     let accepted: Vec<_> = rules.into_iter().filter(CancelRule::valid).take(MAX_RULES).collect();
     let count = accepted.len();
-    *RULES.write() = accepted;
+    {
+        let mut current = RULES.write();
+        *current = accepted;
+        RULES_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
     PROBE_SUCCESS.store(0, Ordering::Relaxed);
     PROBE_FAILURE.store(0, Ordering::Relaxed);
     PROBE_BLOCK.store(0, Ordering::Relaxed);
@@ -304,11 +315,19 @@ impl Context {
         let frame = MotionModule::frame(self.boma);
         let combo = self.status == *FIGHTER_STATUS_KIND_ATTACK
             && WorkModule::is_flag(self.boma, *FIGHTER_STATUS_ATTACK_FLAG_ENABLE_COMBO);
-        let mut masks = [0u64; 4];
+        let mut masks = [0u64; 5];
+        let mut observe_whiff = false;
+        let epoch;
         {
-            let Some(rules) = RULES.try_read() else { return 0; };
+            let Some(rules) = RULES.try_read() else {
+                forget_whiff(self);
+                return 0;
+            };
+            epoch = RULES_EPOCH.load(Ordering::Acquire);
             for rule in rules.iter().filter(|r| r.motion == self.motion && r.fighter == fighter
-                && r.matches_costume(costume) && r.target.supports_situation(self.air)) {
+                && r.matches_costume(costume)) {
+                observe_whiff |= rule.condition == CancelCondition::OnWhiff;
+                if !rule.target.supports_situation(self.air) { continue; }
                 if !(if rule.sync_combo { combo } else {
                     frame >= f32::from(rule.start_frame) && frame <= f32::from(rule.end_frame)
                 }) {
@@ -317,12 +336,19 @@ impl Context {
                 let index = match rule.condition {
                     CancelCondition::Anytime => 0, CancelCondition::OnHit => 1,
                     CancelCondition::OnShield => 2, CancelCondition::OnHitOrShield => 3,
-                    CancelCondition::OnWhiff => continue,
+                    CancelCondition::OnWhiff => 4,
                 };
                 masks[index] |= rule.target.bit();
             }
         }
         let mut result = masks[0];
+        if observe_whiff {
+            if observe_whiff_history(self, costume, frame, epoch) {
+                result |= masks[4];
+            }
+        } else {
+            forget_whiff(self);
+        }
         if (masks[1] | masks[3]) != 0
             && AttackModule::is_infliction_status(self.boma, *COLLISION_KIND_MASK_HIT) {
             result |= masks[1] | masks[3];
@@ -379,6 +405,57 @@ impl Context {
     unsafe fn still_current(self) -> bool {
         self.same_source() && self.queued() == *FIGHTER_STATUS_KIND_NONE
     }
+}
+
+// Store only observations, never a borrowed native object. Reset on rule
+// publication, object identity, status, motion or animation restart.
+struct WhiffEntry {
+    id: u32,
+    address: usize,
+    kind: i32,
+    costume: i32,
+    status: i32,
+    motion: u64,
+    history: whiff::WhiffHistory,
+}
+
+thread_local! {
+    static WHIFF_HISTORY: RefCell<(u64, Vec<WhiffEntry>)> =
+        const { RefCell::new((0, Vec::new())) };
+}
+
+unsafe fn forget_whiff(ctx: Context) {
+    let id = (*ctx.boma).battle_object_id;
+    WHIFF_HISTORY.with(|history| history.borrow_mut().1.retain(|entry| entry.id != id));
+}
+
+unsafe fn observe_whiff_history(ctx: Context, costume: i32, frame: f32, epoch: u64) -> bool {
+    let id = (*ctx.boma).battle_object_id;
+    let address = ctx.boma as usize;
+    // Same direct-hitbox ID range as the existing live hitbox viewer.
+    let active = (0..8).any(|id| AttackModule::is_attack(ctx.boma, id, false));
+    let contact = AttackModule::is_infliction_status(ctx.boma, *COLLISION_KIND_MASK_HIT)
+        || AttackModule::is_infliction_status(ctx.boma, *COLLISION_KIND_MASK_SHIELD);
+    WHIFF_HISTORY.with(|history| {
+        let mut state = history.borrow_mut();
+        if state.0 != epoch {
+            state.0 = epoch;
+            state.1.clear();
+        }
+        let entries = &mut state.1;
+        entries.retain(|entry| entry.id != id || (entry.address == address
+            && entry.kind == ctx.kind && entry.costume == costume
+            && entry.status == ctx.status && entry.motion == ctx.motion));
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+            return entry.history.observe(frame, active, contact);
+        }
+        if entries.len() >= 32 { entries.clear(); }
+        let mut history = whiff::WhiffHistory::new(frame);
+        let result = history.observe(frame, active, contact);
+        entries.push(WhiffEntry { id, address, kind: ctx.kind, costume, status: ctx.status,
+            motion: ctx.motion, history });
+        result
+    })
 }
 
 #[derive(Clone, Copy)]

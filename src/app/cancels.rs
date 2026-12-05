@@ -114,6 +114,8 @@ impl VisionaryApp {
         for (index, rule) in rules.iter_mut().enumerate() {
             let targets = if rule.targets.is_empty() {
                 "No target selected".to_owned()
+            } else if rule.targets.contains(&CancelTarget::Input) {
+                CancelTarget::Input.label().to_owned()
             } else {
                 rule.targets.iter().map(|t| t.label()).collect::<Vec<_>>().join(", ")
             };
@@ -138,6 +140,18 @@ impl VisionaryApp {
                     });
 
                     ui.add_enabled_ui(rule.enabled, |ui| {
+                        let mut contextual = rule.targets.contains(&CancelTarget::Input);
+                        if ui.checkbox(&mut contextual, "Contextual Input").changed() {
+                            if contextual {
+                                rule.targets.push(CancelTarget::Input);
+                            } else {
+                                rule.targets.retain(|target| *target != CancelTarget::Input);
+                            }
+                        }
+                        if contextual {
+                            ui.weak("Any supported input in the current situation. Air Lasso and Platform Drop are excluded until validated.");
+                        }
+                        ui.add_enabled_ui(!contextual, |ui| {
                         for (family, choices) in [
                             ("Grabs", &CancelTarget::GRABS[..]),
                             ("Basic Attacks", &CancelTarget::JABS[..]),
@@ -163,12 +177,10 @@ impl VisionaryApp {
                             });
                         }
 
-                        ui.add_enabled(
-                            false,
-                            egui::Label::new(
-                                "Defense / Dodge, Roll · Character-specific (not yet available)",
-                            ),
-                        );
+                        });
+                        if rule.targets.contains(&CancelTarget::AirLasso) && !contextual {
+                            ui.weak("Air Lasso is experimental; a crash after a successful cancel remains under investigation.");
+                        }
                         ui.horizontal(|ui| {
                             ui.label("Condition");
                             egui::ComboBox::from_id_salt(("cancel_condition", index))
@@ -179,14 +191,15 @@ impl VisionaryApp {
                                             &mut rule.condition, condition, condition.label(),
                                         );
                                     }
-                                    ui.add_enabled(
-                                        false,
-                                        egui::Label::new(CancelCondition::OnWhiff.label()),
-                                    );
+ 
                                 });
                         });
 
-                        if has_native_combo {
+                        if rule.condition == CancelCondition::OnWhiff {
+                            rule.sync_combo = false;
+                            ui.weak("Direct fighter hitboxes only. Start the window after the final active frame; no hit or shield contact. Projectiles are not tracked.");
+                        }
+                        if has_native_combo && rule.condition != CancelCondition::OnWhiff {
                             ui.checkbox(&mut rule.sync_combo, "Follow native jab combo flag")
                                 .on_hover_text(
                                     concat!(
@@ -231,7 +244,7 @@ impl VisionaryApp {
         ui.separator();
         ui.weak("Actions are checked against the current ground/air situation. Jump and specials work in either.");
         ui.weak("Dash Attack / Dash Grab: forward dash + attack / grab, or the input during dash/run. Pivot Grab: turn dash + grab. Platform Drop: down flick on a passable platform.");
-        ui.weak("Experimental: protected or unknown source statuses and On Whiff remain unavailable.");
+        ui.weak("Protected or unknown source statuses remain unavailable.");
         ui.weak("Live plugin only; standalone Smashline export is not implemented.");
 
         if rules != original || reassigned {
