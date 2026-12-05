@@ -100,7 +100,7 @@ impl CancelTarget {
     }
 
     pub fn contextual(self) -> bool {
-        !matches!(self, Self::Input | Self::AirLasso | Self::PlatformDrop | Self::FastFall)
+        !matches!(self, Self::Input | Self::AirLasso | Self::FastFall)
     }
 
     pub fn action_mask(self, air: bool) -> u64 {
@@ -166,6 +166,18 @@ mod tests {
             }
             assert_eq!(mask & CancelTarget::Input.bit(), 0);
         }
+    }
+
+    #[test]
+    fn contextual_platform_drop_precedes_crouch_and_stays_ground_only() {
+        let ground = CancelTarget::Input.action_mask(false);
+        let air = CancelTarget::Input.action_mask(true);
+        assert_ne!(ground & CancelTarget::PlatformDrop.bit(), 0);
+        assert_eq!(air & CancelTarget::PlatformDrop.bit(), 0);
+        let priority = CancelTarget::PRIORITY;
+        assert!(priority.iter().position(|t| *t == CancelTarget::PlatformDrop).unwrap()
+            < priority.iter().position(|t| *t == CancelTarget::Crouch).unwrap());
+        assert_eq!((ground | air) & (CancelTarget::AirLasso.bit() | CancelTarget::FastFall.bit()), 0);
     }
 
     #[test]
