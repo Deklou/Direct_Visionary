@@ -149,7 +149,7 @@ impl VisionaryApp {
                             }
                         }
                         if contextual {
-                            ui.weak("Any supported input in the current situation. ZR and Fast Fall require explicit targets.");
+                            ui.weak("Any supported input in the current situation. Zair and Fast Fall require explicit targets.");
                         }
                         ui.add_enabled_ui(!contextual, |ui| {
                             for (family, choices) in [
@@ -178,7 +178,7 @@ impl VisionaryApp {
                             }
                         });
                         if rule.targets.contains(&CancelTarget::AirLasso) && !contextual {
-                            ui.weak("ZR is only available for fighters with a native aerial grab.");
+                            ui.weak("Zair is only available for fighters with a native aerial grab.");
                         }
                         if rule.targets.contains(&CancelTarget::FastFall) && !contextual {
                             ui.weak("Fast Fall requests the native dive flag; acceleration depends on the current move's kinetic.");
