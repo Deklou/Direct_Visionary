@@ -563,9 +563,6 @@ unsafe fn resolve_aerial(ctx: Context, fighter: &L2CFighterCommon, allowed: u64)
 // Use the active fighter callback, not the global frame dispatcher. The native
 // helper owns status initialization, input consumption and resource checks.
 pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAccessor) {
-    if !INSTALLED.load(Ordering::Acquire) || !HAS_RULES.load(Ordering::Acquire) {
-        return;
-    }
     if ACTIVE.with(|active| active.get().is_some()) {
         return;
     }
@@ -714,7 +711,7 @@ unsafe fn custom_transition(boma: *mut BattleObjectModuleAccessor, term: i32) ->
 }
 
 #[skyline::hook(replace = smash::app::lua_bind::StatusModule::change_status_request_from_script)]
-unsafe fn observe_status_request(boma: *mut BattleObjectModuleAccessor, status: i32, clear_buffer: bool) -> u64 {
+unsafe fn visionary_cancel_observe_status_request(boma: *mut BattleObjectModuleAccessor, status: i32, clear_buffer: bool) -> u64 {
     let candidate = if status == *FIGHTER_STATUS_KIND_ATTACK_100
         && ACTIVE.with(|active| active.get().is_none()) {
         Context::read(boma).filter(|ctx| !ctx.air && ctx.status == *FIGHTER_STATUS_KIND_ATTACK
@@ -734,6 +731,8 @@ unsafe fn observe_status_request(boma: *mut BattleObjectModuleAccessor, status: 
 }
 
 pub fn install() {
-    // Diagnostic: the 20-byte inline patch overlaps the next 16-byte wrapper.
-    // Keep both cancel hooks inactive until the reset test is complete.
+    if crate::slight::ver::is_13_0_5() {
+        skyline::install_hooks!(custom_transition, visionary_cancel_observe_status_request);
+        INSTALLED.store(true, Ordering::Release);
+    }
 }
