@@ -1,11 +1,13 @@
 //! Pure recovery policy shared by the plugin and host tests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Fall {
     Normal,
     Special,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Freefall {
     Native,
     Remove,
@@ -13,13 +15,15 @@ pub enum Freefall {
     Limit(u16),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Trigger {
     NaturalEnd,
     AtFrame(u16),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Special {
     Neutral,
     Side,
@@ -28,18 +32,18 @@ pub enum Special {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Rule {
+pub struct Rule<'a> {
     pub kind: i32,
     pub status: i32,
-    pub motions: &'static [u64],
-    pub costumes: &'static [u8],
+    pub motions: &'a [u64],
+    pub costumes: &'a [u8],
     pub expected: Fall,
     pub freefall: Freefall,
     pub trigger: Trigger,
     pub reuse: Option<Special>,
 }
 
-impl Rule {
+impl Rule<'_> {
     pub fn owns(self, kind: i32, costume: u8) -> bool {
         self.kind == kind && self.costumes.contains(&costume)
     }
@@ -68,6 +72,57 @@ impl Rule {
     }
 }
 
+/// Full replacement wire shared by the desktop and plugin. The native source
+/// catalog is deliberately limited to paths verified in game.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleWire {
+    pub fighter_kind: i32,
+    pub status: i32,
+    pub motions: Vec<u64>,
+    pub costume_slots: Vec<u8>,
+    pub expected: Fall,
+    pub freefall: Freefall,
+    pub trigger: Trigger,
+    pub reuse: Option<Special>,
+}
+
+impl RuleWire {
+    pub fn rule(&self) -> Rule<'_> {
+        Rule { kind: self.fighter_kind, status: self.status, motions: &self.motions,
+            costumes: &self.costume_slots, expected: self.expected, freefall: self.freefall,
+            trigger: self.trigger, reuse: self.reuse }
+    }
+
+    pub fn valid(&self) -> bool {
+        if self.costume_slots.is_empty() || self.motions.is_empty()
+            || self.motions.len() > 2 || self.rule().plan().is_none()
+            || self.freefall == Freefall::Native {
+            return false;
+        }
+        let (expected, motions, max_frame, reuse): (Fall, &[u64], u16, Option<Special>) =
+            match (self.fighter_kind, self.status) {
+                (47, 0x1dd) => (Fall::Special, &[0x1158d0953d], 43, None),
+                (0, 0x1de) => (Fall::Special, &[0xa28f17495, 0xed8a31e01], 37, Some(Special::Up)),
+                (0, 0x1dc) => (Fall::Normal, &[0xd483c0ed2], 54, None),
+                _ => return false,
+            };
+        self.expected == expected && self.motions.iter().all(|m| motions.contains(m))
+            && (self.reuse.is_none() || self.reuse == reuse)
+            && !matches!(self.trigger, Trigger::AtFrame(n) if n >= max_frame)
+    }
+}
+
+/// Reject the complete snapshot on malformed or overlapping ownership.
+pub fn valid_snapshot(rules: &[RuleWire]) -> bool {
+    rules.len() <= 512 && rules.iter().all(RuleWire::valid)
+        && rules.iter().enumerate().all(|(i, a)| !rules[..i].iter().any(|b| {
+            a.fighter_kind == b.fighter_kind && a.status == b.status
+                && a.motions.iter().any(|m| b.motions.contains(m))
+                && a.costume_slots.iter().any(|c| b.costume_slots.contains(c))
+        }))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Request {
     pub kind: i32,
@@ -90,12 +145,16 @@ pub struct Plan {
     pub reuse: Option<Special>,
 }
 
-pub fn plan(rules: &[Rule], request: Request) -> Option<Plan> {
+pub fn plan(rules: &[Rule<'_>], request: Request) -> Option<Plan> {
+    plan_iter(rules.iter().copied(), request)
+}
+
+pub fn plan_iter<'a>(rules: impl Iterator<Item = Rule<'a>>, request: Request) -> Option<Plan> {
     if !request.air || !request.ended || request.stopped || request.changing
         || request.queued || request.clear_buffer {
         return None;
     }
-    let mut matching = rules.iter().copied().filter(|rule| rule.matches(request));
+    let mut matching = rules.filter(|rule| rule.matches(request));
     let rule = matching.next()?;
     // Ambiguous ownership or overlapping rules must not change gameplay.
     if matching.next().is_some() { return None; }
@@ -104,7 +163,11 @@ pub fn plan(rules: &[Rule], request: Request) -> Option<Plan> {
 
 // AtFrame is an optional early Add. The ordinary natural ending remains the
 // fallback if the early crossing could not safely request a transition.
-pub fn early_plan(rules: &[Rule], request: Request, previous: f32, frame: f32) -> Option<Plan> {
+pub fn early_plan(rules: &[Rule<'_>], request: Request, previous: f32, frame: f32) -> Option<Plan> {
+    early_plan_iter(rules.iter().copied(), request, previous, frame)
+}
+
+pub fn early_plan_iter<'a>(rules: impl Iterator<Item = Rule<'a>>, request: Request, previous: f32, frame: f32) -> Option<Plan> {
     if !request.air || request.ended || request.stopped || request.changing
         || request.queued || request.clear_buffer || request.target != Fall::Normal
         || !previous.is_finite() || !frame.is_finite() || previous < 0.0 {
@@ -112,7 +175,7 @@ pub fn early_plan(rules: &[Rule], request: Request, previous: f32, frame: f32) -
     }
     // A competing rule for the same source is ambiguous even if it expects
     // a different native destination (there is no native request yet).
-    let mut matching = rules.iter().copied().filter(|rule| {
+    let mut matching = rules.filter(|rule| {
         rule.owns(request.kind, request.costume)
             && rule.status == request.status && rule.motions.contains(&request.motion)
     });
@@ -164,7 +227,7 @@ impl Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const RULE: Rule = Rule {
+    const RULE: Rule<'static> = Rule {
         kind: 47, status: 0x1dd, motions: &[123, 456], costumes: &[0, 1],
         expected: Fall::Special, freefall: Freefall::Remove, trigger: Trigger::NaturalEnd, reuse: None,
     };
@@ -237,6 +300,24 @@ mod tests {
         assert!(early_plan(&[Rule { trigger: Trigger::NaturalEnd, ..rule }], request, 39.0, 41.0).is_none());
         assert!(early_plan(&[Rule { trigger: Trigger::AtFrame(0), ..rule }], request, 0.0, 41.0).is_none());
         assert_eq!(plan(&rules, Request { ended: true, ..request }).unwrap().target, Fall::Special);
+    }
+
+    #[test]
+    fn wire_rejects_unknown_sources_and_conflicting_owners() {
+        let wire = RuleWire { fighter_kind: 0, status: 0x1dc,
+            motions: vec![0xd483c0ed2], costume_slots: vec![0, 1],
+            expected: Fall::Normal, freefall: Freefall::Add,
+            trigger: Trigger::AtFrame(40), reuse: None };
+        assert!(valid_snapshot(&[]));
+        assert!(valid_snapshot(&[wire.clone()]));
+        assert!(!valid_snapshot(&[wire.clone(), wire.clone()]));
+        assert!(valid_snapshot(&[wire.clone(), RuleWire { costume_slots: vec![8], ..wire.clone() }]));
+        assert!(!valid_snapshot(&[RuleWire { motions: vec![123], ..wire.clone() }]));
+        assert!(!valid_snapshot(&[RuleWire { trigger: Trigger::AtFrame(54), ..wire.clone() }]));
+        assert!(!valid_snapshot(&[RuleWire { costume_slots: vec![], ..wire.clone() }]));
+        assert!(!valid_snapshot(&[RuleWire { reuse: Some(Special::Up), ..wire.clone() }]));
+        let json = serde_json::to_string(&wire).unwrap();
+        assert_eq!(serde_json::from_str::<RuleWire>(&json).unwrap(), wire);
     }
 
     #[test]
