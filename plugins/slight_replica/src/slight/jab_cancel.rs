@@ -728,9 +728,8 @@ unsafe fn visionary_cancel_observe_status_request(boma: *mut BattleObjectModuleA
     } else {
         None
     };
-    let native_observation = if ACTIVE.with(|active| active.get().is_none()) {
-        crate::slight::recovery_trace::before_native_observation(boma, status, clear_buffer)
-    } else { None };
+    let native_observation = crate::slight::recovery_trace::before_native_observation(
+        boma, status, clear_buffer, ACTIVE.with(|active| active.get().is_some()));
     let recovery = crate::slight::recovery_trace::before_request(boma, status);
     let plan = if ACTIVE.with(|active| active.get().is_none()) {
         crate::slight::recovery_trace::request_plan(recovery, status, clear_buffer)
