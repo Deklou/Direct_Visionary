@@ -1,10 +1,10 @@
 //! Native per-source-ATTACK reaction frame override, Smash 13.0.5.
 use super::{is_injecting, numeric_arg_f32, rule_target, LuaArg, HitboxRule, RuntimeTarget, RULES, CAT_ADDITIONAL_HITSTUN};
 use smash::app::{lua_bind::AttackModule, sv_battle_object, sv_system, BattleObjectModuleAccessor};
-use std::sync::{OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Release, Relaxed}}};
+use std::sync::{OnceLock, atomic::{AtomicBool, Ordering::{Acquire, Release, Relaxed}}};
 
 static HAVE_RULES: AtomicBool = AtomicBool::new(false);
-static DIAG_BUDGET: AtomicUsize = AtomicUsize::new(32);
+static UNSUPPORTED_REPORTED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
     HAVE_RULES.store(rules.iter().any(|rule| rule.category == CAT_ADDITIONAL_HITSTUN), Release);
@@ -77,21 +77,12 @@ pub(super) unsafe fn apply(lua_state: u64, id: i32, frames: f32) {
     if !sv_battle_object::is_active(boid) || sv_battle_object::module_accessor(boid) != boma
         || !AttackModule::is_attack(boma, id, false) { return; }
     if !verified_fighter_setter(boma) {
-        if take_diag() {
+        if !UNSUPPORTED_REPORTED.swap(true, Relaxed) {
             crate::slight::diag::note(format!("HITSTUN unsupported setter fighter={} costume={} id={id}", target.fighter_kind, target.costume));
         }
         return;
     }
     AttackModule::set_add_reaction_frame_revised(boma, id, frames, false);
-    // Temporary bounded trace for the test branch. No per-frame or filesystem work.
-    if take_diag() {
-        let motion = smash::app::lua_bind::MotionModule::motion_kind(boma);
-        crate::slight::diag::note(format!("HITSTUN applied fighter={} costume={} motion={motion:#x} id={id} frames={frames:.1}", target.fighter_kind, target.costume));
-    }
-}
-
-fn take_diag() -> bool {
-    DIAG_BUDGET.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
 }
 
 #[cfg(test)]
