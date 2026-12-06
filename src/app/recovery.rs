@@ -21,6 +21,9 @@ impl VisionaryApp {
         let motion = self.state.selected_move.as_ref().map(|entry| entry.name.clone());
         let (Some(fighter), Some(motion)) = (fighter, motion) else { return; };
         ui.label(egui::RichText::new("Special fall").strong());
+        if let Some(error) = self.game_link.recovery_catalog_error() {
+            ui.weak(error);
+        }
         let key = self.roster.cancel_edit_target().cloned()
             .unwrap_or_else(|| RosterKey::fighter(&fighter));
         let Some(binding) = self.current_cancel_binding(&fighter, &key) else {
@@ -32,13 +35,13 @@ impl VisionaryApp {
             return;
         }
         let Some(kind) = super::fighter_kind_id(&fighter) else { return; };
-        let motion_hash = Self::motion_hash_from_name(&motion);
+        let Some(motion_hash) = self.current_motion_hash() else { return; };
         let mut sources = Vec::new();
         if let Some(source) = Source::from_selection(&fighter.to_ascii_lowercase(), &motion.to_ascii_lowercase()) {
             sources.push(source);
         }
-        // A saved source remains editable offline, even if the latest capture has
-        // not been repeated. New sources require a native in-game observation.
+        // Project edits and locally discovered sources remain available offline.
+        // Discovery itself still requires a native in-game observation.
         for edit in &self.recovery_edits {
             if let Source::Observed(observed) = edit.source {
                 if observed.fighter_kind == kind && observed.motion == motion_hash
@@ -62,7 +65,7 @@ impl VisionaryApp {
                 ui.weak("No natural air exit observed for this animation yet. Play it in game with this costume, without canceling or landing before its end.");
                 ui.weak("For multi-phase moves select the animation that actually ends in fall. Forced or conditional paths may not be detected.");
             } else {
-                ui.weak("Connect a compatible plugin to discover additional recovery sources.");
+                ui.weak("No known source for this animation and costume. Connect a compatible plugin to discover one.");
             }
             return;
         }
@@ -85,7 +88,7 @@ impl VisionaryApp {
         if discovered {
             ui.label(format!("Status {:#x} → {}", source.owner().1,
                 if source.expected() == Fall::Special { "FALL_SPECIAL" } else { "FALL" }));
-            ui.weak("Observed native path (experimental). Natural end only; special reuse and native resource restrictions are not audited.");
+            ui.weak("Previously observed native path. Natural end only; special reuse and native resource restrictions are not audited.");
             if !self.game_link.supports_observed_recovery() {
                 ui.weak("This source requires the discovery-capable plugin.");
             }
