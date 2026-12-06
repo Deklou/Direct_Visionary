@@ -1353,6 +1353,8 @@ struct Shared {
     scoped_cancels_supported: bool,
     general_cancels_supported: bool,
     scoped_recovery_supported: bool,
+    observed_recovery_supported: bool,
+    recovery_sources: Vec<crate::recovery_policy::SourceObservation>,
     scoped_acmd_supported: bool,
     scoped_hurtbox_ranges_supported: bool,
     scoped_aliases_supported: bool,
@@ -1529,6 +1531,8 @@ impl Default for Shared {
             scoped_cancels_supported: false,
             general_cancels_supported: false,
             scoped_recovery_supported: false,
+            observed_recovery_supported: false,
+            recovery_sources: Vec::new(),
             scoped_acmd_supported: false,
             scoped_hurtbox_ranges_supported: false,
             scoped_aliases_supported: false,
@@ -1818,6 +1822,23 @@ impl GameLink {
             && s.client_id.is_some() && s.scoped_recovery_supported)
     }
 
+    pub fn supports_observed_recovery(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.scoped_recovery_supported && s.observed_recovery_supported)
+    }
+
+    pub fn recovery_sources(&self, kind: i32, costume: u8, motion: u64)
+        -> Vec<crate::recovery_policy::ObservedSource> {
+        self.shared.lock().map(|s| {
+            if s.status != LinkStatus::Connected || !s.observed_recovery_supported {
+                return Vec::new();
+            }
+            s.recovery_sources.iter().filter(|o| s.client_id == Some(o.client)
+                && o.costume == costume && o.source.fighter_kind == kind && o.source.motion == motion)
+                .map(|o| o.source).collect()
+        }).unwrap_or_default()
+    }
+
     pub fn send_recovery_rules(&self, rules: &[crate::recovery_policy::RuleWire]) -> bool {
         if self.sends_suppressed() { return false; }
         let Ok(mut shared) = self.shared.lock() else { return false; };
@@ -1826,7 +1847,9 @@ impl GameLink {
             return false;
         }
         let valid = crate::recovery_policy::valid_snapshot(rules);
-        let rules = if valid { rules } else { &[] };
+        let rules: Vec<_> = if valid {
+            rules.iter().filter(|rule| shared.observed_recovery_supported || rule.audited()).collect()
+        } else { Vec::new() };
         let Ok(payload) = serde_json::to_string(&serde_json::json!({
             "recovery_client": client, "recovery_rules_scoped": rules
         })) else { return false; };
@@ -2478,6 +2501,8 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             s.scoped_cancels_supported = false;
             s.general_cancels_supported = false;
             s.scoped_recovery_supported = false;
+            s.observed_recovery_supported = false;
+            s.recovery_sources.clear();
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2502,6 +2527,8 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.scoped_cancels_supported = false;
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
+                s.observed_recovery_supported = false;
+                s.recovery_sources.clear();
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2516,6 +2543,8 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.scoped_cancels_supported = false;
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
+                s.observed_recovery_supported = false;
+                s.recovery_sources.clear();
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2796,6 +2825,17 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 }
             }
         }
+        "RecoverySource" => {
+            if !s.observed_recovery_supported { return; }
+            let Some(data) = body.get("RecoverySource") else { return; };
+            let Ok(observation) = serde_json::from_value::<crate::recovery_policy::SourceObservation>(data.clone())
+                else { return; };
+            if s.client_id != Some(observation.client) || !observation.source.valid()
+                || s.recovery_sources.contains(&observation) { return; }
+            // Bound transient discovery data; saved rules live in the project.
+            if s.recovery_sources.len() >= 4096 { s.recovery_sources.remove(0); }
+            s.recovery_sources.push(observation);
+        }
         "AcmdCapture" => {
             let Some(c) = body.get("AcmdCapture") else {
                 return;
@@ -3027,6 +3067,10 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 && body.get("GiveClientId")
                     .and_then(|data| data.get("scoped_recovery_v1"))
                     .and_then(|value| value.as_bool()) == Some(true);
+            s.observed_recovery_supported = s.scoped_recovery_supported
+                && body.get("GiveClientId").and_then(|data| data.get("observed_recovery_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            s.recovery_sources.clear();
             // Old recovery snapshots include the previous socket's client id.
             s.outbox.retain(|frame| !frame.contains("\"recovery_rules_scoped\":"));
             // A queued snapshot must not be sent to a different engine after reconnect.
@@ -3236,6 +3280,40 @@ mod tests {
         assert!(!link.supports_recovery());
         assert!(!link.send_recovery_rules(&[]));
         assert!(link.shared.lock().unwrap().outbox.is_empty());
+    }
+
+    #[test]
+    fn observed_recovery_is_scoped_to_the_current_socket_and_costume() {
+        use crate::recovery_policy::{Fall, Freefall, ObservedSource, Source, SourceObservation, Trigger};
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let source = ObservedSource { fighter_kind: 47, status: 0x1e2, motion: 0xfb29587f1, expected: Fall::Special };
+        let observed = Source::Observed(source).wire(vec![1], Freefall::Limit(20), Trigger::NaturalEnd, None);
+        let known = Source::WolfSide.wire(vec![1], Freefall::Limit(20), Trigger::NaturalEnd, None);
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4, "scoped_recovery_v1": true}
+        }))]);
+        assert!(!link.supports_observed_recovery());
+        assert!(link.send_recovery_rules(&[known.clone(), observed.clone()]));
+        assert!(!link.shared.lock().unwrap().outbox[0].contains(&source.motion.to_string()));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 5, "scoped_recovery_v1": true, "observed_recovery_v1": true}
+        }))]);
+        assert!(link.supports_observed_recovery());
+        assert!(link.send_recovery_rules(&[known, observed]));
+        assert!(link.shared.lock().unwrap().outbox[0].contains(&source.motion.to_string()));
+        let mut observation = SourceObservation { client: 4, costume: 1, source };
+        feed(&link, &[plugin_frame("RecoverySource", &serde_json::json!({"RecoverySource": observation}))]);
+        assert!(link.recovery_sources(47, 1, source.motion).is_empty());
+        observation.client = 5;
+        let frame = plugin_frame("RecoverySource", &serde_json::json!({"RecoverySource": observation}));
+        feed(&link, &[frame.clone(), frame]);
+        assert_eq!(link.recovery_sources(47, 1, source.motion), vec![source]);
+        assert!(link.recovery_sources(47, 0, source.motion).is_empty());
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 6, "scoped_recovery_v1": true, "observed_recovery_v1": true}
+        }))]);
+        assert!(link.recovery_sources(47, 1, source.motion).is_empty());
     }
 
     #[test]
