@@ -728,6 +728,9 @@ unsafe fn visionary_cancel_observe_status_request(boma: *mut BattleObjectModuleA
     } else {
         None
     };
+    let native_observation = if ACTIVE.with(|active| active.get().is_none()) {
+        crate::slight::recovery_trace::before_native_observation(boma, status, clear_buffer)
+    } else { None };
     let recovery = crate::slight::recovery_trace::before_request(boma, status);
     let plan = if ACTIVE.with(|active| active.get().is_none()) {
         crate::slight::recovery_trace::request_plan(recovery, status, clear_buffer)
@@ -737,6 +740,9 @@ unsafe fn visionary_cancel_observe_status_request(boma: *mut BattleObjectModuleA
     let applied = crate::slight::recovery_trace::applied_target(status, plan);
     let result = original!()(boma, applied, clear_buffer);
     crate::slight::recovery_trace::after_request(boma, recovery, status, applied, clear_buffer, result, plan);
+    if plan.is_none() {
+        crate::slight::recovery_trace::after_native_observation(boma, native_observation);
+    }
     if let Some(request) = candidate {
         if request.matches(request.context) {
             RAPID_REQUEST.with(|pending| pending.set(Some(request)));
