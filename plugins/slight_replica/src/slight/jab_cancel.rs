@@ -721,7 +721,9 @@ unsafe fn visionary_cancel_observe_status_request(boma: *mut BattleObjectModuleA
     } else {
         None
     };
+    let recovery = crate::slight::recovery_trace::before_request(boma, status);
     let result = original!()(boma, status, clear_buffer);
+    crate::slight::recovery_trace::after_request(boma, recovery, status, clear_buffer, result);
     if let Some(request) = candidate {
         if request.matches(request.context) {
             RAPID_REQUEST.with(|pending| pending.set(Some(request)));
