@@ -76,6 +76,10 @@ impl Snapshot {
     unsafe fn relevant(self) -> bool {
         self.status == *FIGHTER_STATUS_KIND_FALL_SPECIAL
             || self.status == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL
+            // Observe the entire Neutral B status, including any unexpected motion.
+            // No Neutral B rule is active: this is the native baseline for Add.
+            || (self.owner.kind == *FIGHTER_KIND_MARIO
+                && self.status == *FIGHTER_STATUS_KIND_SPECIAL_N)
             || TEST_RULES.iter().any(|rule| {
                 rule.owns(self.owner.kind, self.owner.costume) && rule.status == self.status
                     && rule.motions.contains(&self.motion)
