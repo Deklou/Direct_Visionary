@@ -13,6 +13,7 @@ pub mod jab_cancel;
 pub mod main_smash;
 pub mod math;
 pub mod pending;
+pub mod recovery_trace;
 pub mod roster_heap;
 pub mod roster_pin;
 pub mod rule_scope;
