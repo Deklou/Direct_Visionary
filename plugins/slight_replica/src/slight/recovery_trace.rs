@@ -611,8 +611,61 @@ pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
         s.owner.kind, s.owner.costume, s.status, s.motion, previous.frame, s.frame));
 }
 
+// Temporary passive trace: identify actual Up B phases, including motion loops
+// and exits that do not pass through either status-request API.
+static KIRBY_PHASE_LINES: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    static KIRBY_PHASE_PREVIOUS: RefCell<Vec<(u64, u64, Snapshot)>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe fn kirby_up_phase(status: i32) -> bool {
+    [*FIGHTER_STATUS_KIND_SPECIAL_HI, *FIGHTER_KIRBY_STATUS_KIND_SPECIAL_HI2,
+        *FIGHTER_KIRBY_STATUS_KIND_SPECIAL_HI3, *FIGHTER_KIRBY_STATUS_KIND_SPECIAL_HI4].contains(&status)
+}
+
+unsafe fn trace_kirby_phase(boma: *mut BattleObjectModuleAccessor) {
+    use crate::rust_extender::net::simple_server;
+    if KIRBY_PHASE_LINES.load(Ordering::Relaxed) >= 192 || !simple_server::has_client()
+        || crate::slight::frame_context::is_after_win() || boma.is_null()
+        || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER
+        || smash::app::utility::get_kind(&mut *boma) != *FIGHTER_KIND_KIRBY {
+        return;
+    }
+    let Some(s) = Snapshot::read_unscoped(boma) else { return; };
+    let now = crate::slight::frame_context::match_ticks();
+    let client = simple_server::client_id();
+    let old = KIRBY_PHASE_PREVIOUS.with(|state| {
+        let mut entries = state.borrow_mut();
+        let old = entries.iter().position(|(_, _, old)| old.owner.id == s.owner.id)
+            .map(|i| entries.remove(i));
+        if entries.len() >= 16 { entries.remove(0); }
+        entries.push((client, now, s));
+        old.filter(|(old_client, tick, old)| *old_client == client
+            && *tick <= now && now - *tick <= 4 && old.owner == s.owner)
+    });
+    let active = kirby_up_phase(s.status);
+    if !active && !old.is_some_and(|(_, _, p)| kirby_up_phase(p.status)) { return; }
+    let event = match old {
+        None => "entry",
+        Some((_, _, p)) if p.status != s.status || p.motion != s.motion
+            || p.situation != s.situation => "transition",
+        Some((_, _, p)) if s.frame < p.frame => "frame_restart",
+        Some((_, _, p)) if !p.end && s.end => "motion_end",
+        Some((_, _, p)) if p.queue != s.queue => "queue",
+        Some((_, tick, _)) if active && tick != now && now % 15 == 0 => "sample",
+        _ => return,
+    };
+    if KIRBY_PHASE_LINES.fetch_add(1, Ordering::Relaxed) >= 192 { return; }
+    let previous = old.map_or_else(|| "unobserved".to_owned(), |(_, _, p)| p.describe());
+    crate::slight::diag::note(format!(
+        "RECOVERY kirby phase tick={now} event={event} from=[{previous}] to=[{}] motion_end_frame={:.2} rate={:.2}",
+        s.describe(), MotionModule::end_frame(boma), MotionModule::rate(boma)
+    ));
+}
+
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     sync_generation();
+    trace_kirby_phase(boma);
     observe_native_entry(boma);
     refresh_reuse(boma, None);
     let current = Snapshot::read(boma);
