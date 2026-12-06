@@ -1,4 +1,4 @@
-//! Temporary read-only trace for Wolf Side B and Mario Up B.
+//! Temporary recovery experiment for Wolf Side B and Mario Up B.
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use smash::app::lua_bind::{MotionModule, StatusModule, StopModule, WorkModule};
@@ -26,8 +26,7 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     unsafe fn read(boma: *mut BattleObjectModuleAccessor) -> Option<Self> {
-        if LINES.load(Ordering::Relaxed) >= MAX_LINES
-            || boma.is_null()
+        if boma.is_null()
             || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER
         {
             return None;
@@ -92,18 +91,35 @@ pub(super) unsafe fn before_request(
         || target == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL).then_some(source)
 }
 
+// Only the two natural airborne endings confirmed by the baseline trace.
+pub(super) unsafe fn recovery_target(source: Option<Snapshot>, target: i32, clear_buffer: bool) -> i32 {
+    if target != *FIGHTER_STATUS_KIND_FALL_SPECIAL || clear_buffer {
+        return target;
+    }
+    let Some(s) = source else { return target; };
+    if s.situation != *SITUATION_KIND_AIR || !s.end || s.stop || s.changing
+        || s.queue != *FIGHTER_STATUS_KIND_NONE {
+        return target;
+    }
+    let wolf = s.kind == *FIGHTER_KIND_WOLF && s.status == 0x1dd && s.motion == 0x1158d0953d;
+    let mario = s.kind == *FIGHTER_KIND_MARIO && s.status == 0x1de && s.motion == 0xed8a31e01;
+    if wolf || mario { *FIGHTER_STATUS_KIND_FALL } else { target }
+}
+
 pub(super) unsafe fn after_request(
     boma: *mut BattleObjectModuleAccessor,
     source: Option<Snapshot>,
     target: i32,
+    applied: i32,
     clear_buffer: bool,
     result: u64,
 ) {
+    if LINES.load(Ordering::Relaxed) >= MAX_LINES { return; }
     let Some(source) = source else { return; };
     let after = StatusModule::status_kind(boma);
     let queue = StatusModule::status_kind_que_from_script(boma) as i32;
     note(format!(
-        "RECOVERY request {} target={target:#x} clear_buffer={clear_buffer} result={result:#x} after={after:#x} queue_after={queue:#x}",
+        "RECOVERY request {} target={target:#x} applied={applied:#x} clear_buffer={clear_buffer} result={result:#x} after={after:#x} queue_after={queue:#x}",
         source.describe()
     ));
 }
@@ -114,6 +130,7 @@ thread_local! {
 
 // The previous callback is an observation, not an exact transition timestamp.
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
+    if LINES.load(Ordering::Relaxed) >= MAX_LINES { return; }
     let Some(current) = Snapshot::read(boma) else { return; };
     let previous = PREVIOUS.with(|state| {
         let mut entries = state.borrow_mut();
