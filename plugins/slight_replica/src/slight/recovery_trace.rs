@@ -14,12 +14,12 @@ const MAX_LINES: u32 = 512;
 static LINES: AtomicU32 = AtomicU32::new(0);
 const FALL_SPECIAL_MOTION: u64 = 0xc016dd1c6;
 
-// V3 behaviour for the eight original costume slots. No wildcard owner.
+// Limit experiment on Wolf; Mario retains the validated removal preset.
 const BASE_COSTUMES: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
 const TEST_RULES: &[Rule] = &[
     Rule {
         kind: 47, status: 0x1dd, motions: &[0x1158d0953d], costumes: BASE_COSTUMES,
-        expected: Fall::Special, freefall: Freefall::Remove, reuse: None,
+        expected: Fall::Special, freefall: Freefall::Limit(20), reuse: None,
     },
     Rule {
         kind: 0, status: 0x1de, motions: &[0xa28f17495, 0xed8a31e01], costumes: BASE_COSTUMES,
@@ -339,8 +339,8 @@ unsafe fn advance_timer(boma: *mut BattleObjectModuleAccessor, current: Option<S
                     && s.situation == *SITUATION_KIND_AIR && !s.stop && !s.changing
                     && s.queue == *FIGHTER_STATUS_KIND_NONE {
                     StatusModule::change_status_request_from_script(boma, *FIGHTER_STATUS_KIND_FALL, false);
-                    note(format!("RECOVERY timer expired id={id} tick={now} queue={:#x}",
-                        StatusModule::status_kind_que_from_script(boma) as i32));
+                    note(format!("RECOVERY timer expired id={id} tick={now} motion_frame={:.2} queue={:#x}",
+                        s.frame, StatusModule::status_kind_que_from_script(boma) as i32));
                 }
             }
         }
