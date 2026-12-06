@@ -747,9 +747,46 @@ unsafe fn visionary_cancel_observe_status_request(boma: *mut BattleObjectModuleA
     result
 }
 
+// Temporary read-only probe: the native request API is distinct from the script hook.
+static KIRBY_NATIVE_PROBE_LINES: AtomicU32 = AtomicU32::new(0);
+
+#[skyline::hook(replace = smash::app::lua_bind::StatusModule::change_status_request)]
+unsafe fn visionary_recovery_probe_native_request(
+    boma: *mut BattleObjectModuleAccessor, target: i32, arg3: bool,
+) -> u64 {
+    let probe = if KIRBY_NATIVE_PROBE_LINES.load(Ordering::Relaxed) < 128
+        && crate::rust_extender::net::simple_server::has_client()
+        && !boma.is_null()
+        && smash::app::utility::get_category(&mut *boma) == *BATTLE_OBJECT_CATEGORY_FIGHTER
+        && smash::app::utility::get_kind(&mut *boma) == *FIGHTER_KIND_KIRBY
+    {
+        let source = StatusModule::status_kind(boma);
+        let phases = [*FIGHTER_STATUS_KIND_SPECIAL_HI, *FIGHTER_KIRBY_STATUS_KIND_SPECIAL_HI2,
+            *FIGHTER_KIRBY_STATUS_KIND_SPECIAL_HI3, *FIGHTER_KIRBY_STATUS_KIND_SPECIAL_HI4];
+        if (phases.contains(&source) || phases.contains(&target))
+            && KIRBY_NATIVE_PROBE_LINES.fetch_add(1, Ordering::Relaxed) < 128
+        {
+            Some(format!(
+                "RECOVERY kirby native tick={} id={} status={source:#x} motion={:#x} frame={:.2} situation={} end={} stop={} changing={} target={target:#x} arg3={arg3}",
+                crate::slight::frame_context::match_ticks(), (*boma).battle_object_id,
+                MotionModule::motion_kind(boma), MotionModule::frame(boma),
+                StatusModule::situation_kind(boma), MotionModule::is_end(boma),
+                StopModule::is_stop(boma), StatusModule::is_changing(boma)
+            ))
+        } else { None }
+    } else { None };
+    let result = original!()(boma, target, arg3);
+    if let Some(line) = probe {
+        crate::slight::diag::note(format!("{line} after={:#x} script_queue={:#x}",
+            StatusModule::status_kind(boma), StatusModule::status_kind_que_from_script(boma) as i32));
+    }
+    result
+}
+
 pub fn install() {
     if crate::slight::ver::is_13_0_5() {
-        skyline::install_hooks!(custom_transition, visionary_cancel_observe_status_request);
+        skyline::install_hooks!(custom_transition, visionary_cancel_observe_status_request,
+            visionary_recovery_probe_native_request);
         INSTALLED.store(true, Ordering::Release);
     }
 }
