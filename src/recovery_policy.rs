@@ -242,7 +242,7 @@ pub fn valid_snapshot(rules: &[RuleWire]) -> bool {
         }))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub kind: i32,
     pub costume: u8,
@@ -262,6 +262,31 @@ pub struct Plan {
     pub target: Fall,
     pub limit: Option<u16>,
     pub reuse: Option<Special>,
+}
+
+/// Receipt of a successful queued rewrite. Only an identical native request
+/// while that exact rewritten destination is still queued may reuse it.
+#[derive(Clone, Copy, Debug)]
+pub struct RewriteReceipt {
+    pub source: Request,
+    pub applied: Fall,
+    pub frame_bits: u32,
+    pub tick: u64,
+}
+
+impl RewriteReceipt {
+    pub fn repeat(self, request: Request, queued: Option<Fall>, frame_bits: u32, tick: u64) -> Option<Plan> {
+        if self.source.queued || !self.source.air || !self.source.ended
+            || self.source.stopped || self.source.changing || self.source.clear_buffer
+            || self.source.target == self.applied
+            || !request.queued || queued != Some(self.applied)
+            || frame_bits != self.frame_bits || tick != self.tick
+            || (Request { queued: false, ..request }) != self.source {
+            return None;
+        }
+        // Repeat the destination only, never rearm a timer or reuse lock.
+        Some(Plan { target: self.applied, limit: None, reuse: None })
+    }
 }
 
 pub fn plan(rules: &[Rule<'_>], request: Request) -> Option<Plan> {
@@ -346,6 +371,40 @@ impl Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_native_request_preserves_only_our_accepted_rewrite() {
+        let source = Request {
+            kind: 62, costume: 0, status: 0x1de, motion: 0xa28f17495,
+            target: Fall::Special, air: true, ended: true, stopped: false,
+            changing: false, queued: false, clear_buffer: false,
+        };
+        let receipt = RewriteReceipt { source, applied: Fall::Normal,
+            frame_bits: 65.0f32.to_bits(), tick: 100 };
+        let repeat = Request { queued: true, ..source };
+        let check = |request, queue, frame, tick| receipt.repeat(request, queue, frame, tick);
+        let frame = receipt.frame_bits;
+        assert_eq!(check(repeat, Some(Fall::Normal), frame, 100),
+            Some(Plan { target: Fall::Normal, limit: None, reuse: None }));
+        for different in [
+            Request { kind: 47, ..repeat }, Request { costume: 1, ..repeat },
+            Request { status: 0x1e2, ..repeat }, Request { motion: 123, ..repeat },
+            Request { target: Fall::Normal, ..repeat }, Request { air: false, ..repeat },
+            Request { ended: false, ..repeat }, Request { stopped: true, ..repeat },
+            Request { changing: true, ..repeat }, Request { clear_buffer: true, ..repeat },
+            Request { queued: false, ..repeat },
+        ] {
+            assert!(check(different, Some(Fall::Normal), frame, 100).is_none());
+        }
+        assert!(check(repeat, Some(Fall::Special), frame, 100).is_none());
+        assert!(check(repeat, None, frame, 100).is_none());
+        assert!(check(repeat, Some(Fall::Normal), frame, 101).is_none());
+        assert!(check(repeat, Some(Fall::Normal), 66.0f32.to_bits(), 100).is_none());
+        let add_source = Request { target: Fall::Normal, ..source };
+        let add = RewriteReceipt { source: add_source, applied: Fall::Special, ..receipt };
+        assert_eq!(add.repeat(Request { queued: true, ..add_source }, Some(Fall::Special), frame, 100),
+            Some(Plan { target: Fall::Special, limit: None, reuse: None }));
+    }
+
     const RULE: Rule<'static> = Rule {
         kind: 47, status: 0x1dd, motions: &[123, 456], costumes: &[0, 1],
         expected: Fall::Special, freefall: Freefall::Remove, trigger: Trigger::NaturalEnd, reuse: None,
