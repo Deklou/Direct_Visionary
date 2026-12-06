@@ -3895,7 +3895,9 @@ impl VisionaryApp {
             acmd_src_buffer: None,
             acmd_src_view: SourceView::Source,
             eff_editor: crate::eff_editor::EffEditor::default(),
-            game_link: crate::game_link::GameLink::default(),
+            game_link: crate::game_link::GameLink::with_recovery_catalog(
+                if load_preferences { config_path(crate::recovery_catalog::FILE_NAME) } else { None },
+            ),
             cancel_rules_store: HashMap::new(),
             recovery_edits: Vec::new(),
             cancel_base_slots: BTreeMap::new(),
