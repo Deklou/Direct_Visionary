@@ -37,6 +37,7 @@ mod rate_hooks;
 mod sound_hooks;
 mod self_damage;
 mod attacker_hitlag;
+mod hitstun_probe;
 mod rule_match;
 pub use rule_match::{CAT_ATTACK, HbOverrides, HitboxRule, InjectRule, LuaArg};
 use rule_match::{numeric_arg_f32, select_attack_rule};
@@ -3129,6 +3130,9 @@ macro_rules! attack_hook {
             original!()(lua_state);
             if let Some((id, multiplier)) = shieldstun {
                 apply_shieldstun(lua_state, id, multiplier);
+            }
+            if $func == "ATTACK" {
+                hitstun_probe::after_attack(lua_state, &args);
             }
         }
     };
