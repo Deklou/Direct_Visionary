@@ -1405,6 +1405,7 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
         let mut guard = RULES.lock();
         self_damage::note_rules(&rules);
         attacker_hitlag::note_rules(&rules);
+        additional_hitstun::note_rules(&rules);
         *guard = rules;
     }
     HAVE_NATIVE_HURT_RANGES.store(have_native_ranges, std::sync::atomic::Ordering::Release);
