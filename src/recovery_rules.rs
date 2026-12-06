@@ -14,7 +14,7 @@ pub struct RecoveryEdit {
 
 impl RecoveryEdit {
     pub fn wire(&self) -> Option<RuleWire> {
-        if !self.binding.scope.fighter.eq_ignore_ascii_case(self.source.fighter())
+        if crate::app::fighter_kind_id(&self.binding.scope.fighter) != Some(self.source.owner().0)
             || (self.lock_reuse && self.source.reuse_slot().is_none()) {
             return None;
         }
