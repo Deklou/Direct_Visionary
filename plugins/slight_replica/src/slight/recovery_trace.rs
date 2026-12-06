@@ -14,7 +14,7 @@ const MAX_LINES: u32 = 512;
 static LINES: AtomicU32 = AtomicU32::new(0);
 const FALL_SPECIAL_MOTION: u64 = 0xc016dd1c6;
 
-// Limit experiment on Wolf; Mario retains the validated removal preset.
+// Validated Wolf limit and Mario Up B removal; experimental Mario Neutral B addition.
 const BASE_COSTUMES: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
 const TEST_RULES: &[Rule] = &[
     Rule {
@@ -24,6 +24,10 @@ const TEST_RULES: &[Rule] = &[
     Rule {
         kind: 0, status: 0x1de, motions: &[0xa28f17495, 0xed8a31e01], costumes: BASE_COSTUMES,
         expected: Fall::Special, freefall: Freefall::Remove, reuse: Some(Special::Up),
+    },
+    Rule {
+        kind: 0, status: 0x1dc, motions: &[0xd483c0ed2], costumes: BASE_COSTUMES,
+        expected: Fall::Normal, freefall: Freefall::Add, reuse: None,
     },
 ];
 
@@ -77,7 +81,6 @@ impl Snapshot {
         self.status == *FIGHTER_STATUS_KIND_FALL_SPECIAL
             || self.status == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL
             // Observe the entire Neutral B status, including any unexpected motion.
-            // No Neutral B rule is active: this is the native baseline for Add.
             || (self.owner.kind == *FIGHTER_KIND_MARIO
                 && self.status == *FIGHTER_STATUS_KIND_SPECIAL_N)
             || TEST_RULES.iter().any(|rule| {
