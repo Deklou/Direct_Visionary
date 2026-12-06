@@ -198,6 +198,7 @@ fn scoped_fighter(
         scope_move_map(&fighter.capture_branch_warnings, selected_move);
     // The source-only ACMD exporter cannot install live cancel hooks.
     scoped.cancel_rules.clear();
+    scoped.recovery_rules.clear();
     scoped.hurtbox_geometry.clear();
     if let Some(name) = selected_move {
         let motion = name.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok())
@@ -261,6 +262,7 @@ impl ModProjectFile {
                 && f.eff.as_ref().map(|e| e.is_empty()).unwrap_or(true)
                 && f.live_tweaks.is_empty()
                 && f.cancel_rules.is_empty()
+                && f.recovery_rules.is_empty()
                 && f.hurtbox_geometry.is_empty()
                 && f.self_damage.is_empty()
                 && f.shieldstun.is_empty()
@@ -1060,6 +1062,8 @@ pub struct FighterMod {
         deserialize_with = "crate::cancel_rules::deserialize_rule_map"
     )]
     pub cancel_rules: HashMap<String, Vec<crate::cancel_rules::CancelRule>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_rules: Vec<crate::recovery_rules::RecoveryEdit>,
     /// authored .eff edits for this fighter's effect file
     #[serde(default)]
     pub eff: Option<EffMod>,
