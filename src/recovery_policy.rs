@@ -85,8 +85,8 @@ pub enum Source {
 }
 
 /// An exact terminal path observed in game, not a guessed status for a motion name.
-/// Only natural exits are supported for these sources until their individual
-/// early-exit and reuse behavior has been audited.
+/// Early Add is opt-in for observed normal exits; native resources and
+/// special reuse are not audited by discovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservedSource {
@@ -184,7 +184,7 @@ impl Source {
 }
 
 /// Full replacement wire shared by the desktop and plugin. Audited sources
-/// permit their verified options; other sources are natural-end only.
+/// permit their verified options; observed normal exits may also opt into early Add.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleWire {
@@ -210,6 +210,11 @@ impl RuleWire {
             self.motions.as_slice() == source.motions())
     }
 
+    /// Older discovery-capable plugins reject early rules for observed paths.
+    pub fn requires_observed_early(&self) -> bool {
+        !self.audited() && matches!(self.trigger, Trigger::AtFrame(_))
+    }
+
     pub fn valid(&self) -> bool {
         if self.costume_slots.is_empty() || self.motions.is_empty()
             || self.motions.len() > 2 || self.rule().plan().is_none()
@@ -228,7 +233,7 @@ impl RuleWire {
         let [motion] = self.motions.as_slice() else { return false; };
         ObservedSource { fighter_kind: self.fighter_kind, status: self.status,
             motion: *motion, expected: self.expected }.valid()
-            && self.trigger == Trigger::NaturalEnd && self.reuse.is_none()
+            && self.reuse.is_none()
     }
 }
 
@@ -518,8 +523,33 @@ mod tests {
         assert!(plan(&[wire.rule()], Request { status: 0x1dd, ..request }).is_none());
         assert!(plan(&[wire.rule()], Request { target: Fall::Normal, ..request }).is_none());
         let normal = Source::Observed(ObservedSource { expected: Fall::Normal, ..source });
-        assert!(!normal.wire(vec![1], Freefall::Add, Trigger::AtFrame(20), None).valid());
+        assert!(normal.wire(vec![1], Freefall::Add, Trigger::AtFrame(20), None).valid());
         assert!(normal.wire(vec![1], Freefall::Add, Trigger::NaturalEnd, None).valid());
+    }
+
+    #[test]
+    fn observed_early_add_is_exact_and_opt_in() {
+        let source = Source::Observed(ObservedSource { fighter_kind: 24, status: 0x36,
+            motion: 0xa12345678, expected: Fall::Normal });
+        let wire = source.wire(vec![0], Freefall::AddLimited(20), Trigger::AtFrame(30), None);
+        assert!(wire.valid());
+        assert!(wire.requires_observed_early());
+        let request = Request { kind: 24, costume: 0, status: 0x36,
+            motion: 0xa12345678, target: Fall::Normal, ended: false, ..REQUEST };
+        assert_eq!(early_plan(&[wire.rule()], request, 29.5, 30.5),
+            Some(Plan { target: Fall::Special, limit: Some(20), reuse: None }));
+        for wrong in [
+            Request { kind: 0, ..request }, Request { costume: 1, ..request },
+            Request { status: 0x1de, ..request }, Request { motion: 1, ..request },
+            Request { air: false, ..request }, Request { queued: true, ..request },
+            Request { changing: true, ..request }, Request { stopped: true, ..request },
+        ] { assert!(early_plan(&[wire.rule()], wrong, 29.5, 30.5).is_none()); }
+        assert!(!RuleWire { trigger: Trigger::AtFrame(0), ..wire.clone() }.valid());
+        assert!(!RuleWire { expected: Fall::Special, freefall: Freefall::Remove, ..wire.clone() }.valid());
+        assert!(!RuleWire { reuse: Some(Special::Up), ..wire.clone() }.valid());
+        assert!(!RuleWire { freefall: Freefall::AddLimited(0), ..wire.clone() }.valid());
+        assert!(plan(&[wire.rule()], Request { ended: true, ..request }).is_some());
+        assert!(!Source::MarioNeutral.wire(vec![0], Freefall::Add, Trigger::AtFrame(40), None).requires_observed_early());
     }
 
     #[test]
