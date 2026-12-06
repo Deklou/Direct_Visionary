@@ -81,6 +81,37 @@ pub enum Source {
     WolfSide,
     MarioUp,
     MarioNeutral,
+    Observed(ObservedSource),
+}
+
+/// An exact terminal path observed in game, not a guessed status for a motion name.
+/// Only natural exits are supported for these sources until their individual
+/// early-exit and reuse behavior has been audited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedSource {
+    pub fighter_kind: i32,
+    pub status: i32,
+    pub motion: u64,
+    pub expected: Fall,
+}
+
+impl ObservedSource {
+    pub fn valid(self) -> bool {
+        (0..=0x5d).contains(&self.fighter_kind)
+            && (self.status == 0x36 || (0x1dc..=0x3ff).contains(&self.status)
+                && self.status != 0x1e0)
+            && self.motion > 0 && self.motion <= 0xff_ffff_ffff
+            && self.motion != 0xc016dd1c6
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceObservation {
+    pub client: u64,
+    pub costume: u8,
+    pub source: ObservedSource,
 }
 
 impl Source {
@@ -108,35 +139,35 @@ impl Source {
             Self::WolfSide => (47, 0x1dd),
             Self::MarioUp => (0, 0x1de),
             Self::MarioNeutral => (0, 0x1dc),
+            Self::Observed(source) => (source.fighter_kind, source.status),
         }
     }
 
-    pub fn fighter(self) -> &'static str {
-        match self { Self::WolfSide => "wolf", _ => "mario" }
-    }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::WolfSide => "Wolf Side B (air end)",
             Self::MarioUp => "Mario Up B (ground + air)",
             Self::MarioNeutral => "Mario Neutral B (air)",
+            Self::Observed(_) => "Observed natural exit",
         }
     }
 
     pub fn expected(self) -> Fall {
-        match self { Self::MarioNeutral => Fall::Normal, _ => Fall::Special }
+        match self { Self::MarioNeutral => Fall::Normal, Self::Observed(source) => source.expected, _ => Fall::Special }
     }
 
-    pub fn motions(self) -> &'static [u64] {
+    pub fn motions(&self) -> &[u64] {
         match self {
             Self::WolfSide => &[0x1158d0953d],
             Self::MarioUp => &[0xa28f17495, 0xed8a31e01],
             Self::MarioNeutral => &[0xd483c0ed2],
+            Self::Observed(source) => std::slice::from_ref(&source.motion),
         }
     }
 
     pub fn end_frame(self) -> u16 {
-        match self { Self::WolfSide => 43, Self::MarioUp => 37, Self::MarioNeutral => 54 }
+        match self { Self::WolfSide => 43, Self::MarioUp => 37, Self::MarioNeutral => 54, Self::Observed(_) => 0 }
     }
 
     pub fn reuse_slot(self) -> Option<Special> {
@@ -179,10 +210,19 @@ impl RuleWire {
             || self.freefall == Freefall::Native {
             return false;
         }
-        let Some(source) = Source::from_status(self.fighter_kind, self.status) else { return false; };
-        self.expected == source.expected() && self.motions.as_slice() == source.motions()
-            && (self.reuse.is_none() || self.reuse == source.reuse_slot())
-            && !matches!(self.trigger, Trigger::AtFrame(n) if n >= source.end_frame())
+        if let Some(source) = Source::from_status(self.fighter_kind, self.status) {
+            if self.motions.as_slice() == source.motions() {
+                return self.expected == source.expected()
+                    && (self.reuse.is_none() || self.reuse == source.reuse_slot())
+                    && !matches!(self.trigger, Trigger::AtFrame(n) if n >= source.end_frame());
+            }
+            // Never use a partial observed source to bypass a grouped audited path.
+            if self.motions.iter().any(|m| source.motions().contains(m)) { return false; }
+        }
+        let [motion] = self.motions.as_slice() else { return false; };
+        ObservedSource { fighter_kind: self.fighter_kind, status: self.status,
+            motion: *motion, expected: self.expected }.valid()
+            && self.trigger == Trigger::NaturalEnd && self.reuse.is_none()
     }
 }
 
@@ -395,6 +435,26 @@ mod tests {
         assert!(!valid_snapshot(&[RuleWire { reuse: Some(Special::Up), ..wire.clone() }]));
         let json = serde_json::to_string(&wire).unwrap();
         assert_eq!(serde_json::from_str::<RuleWire>(&json).unwrap(), wire);
+    }
+
+    #[test]
+    fn observed_sources_only_modify_exact_natural_paths() {
+        let source = ObservedSource { fighter_kind: 47, status: 0x1e2,
+            motion: 0xfb29587f1, expected: Fall::Special };
+        let wire = Source::Observed(source).wire(vec![1], Freefall::Limit(20), Trigger::NaturalEnd, None);
+        assert!(wire.valid());
+        assert!(!RuleWire { status: 0x1e0, ..wire.clone() }.valid());
+        assert!(!RuleWire { status: 0x47, ..wire.clone() }.valid());
+        assert!(!RuleWire { fighter_kind: 0x60, ..wire.clone() }.valid());
+        assert!(!RuleWire { reuse: Some(Special::Up), ..wire.clone() }.valid());
+        let request = Request { kind: 47, costume: 1, status: source.status, motion: source.motion, ..REQUEST };
+        assert_eq!(plan(&[wire.rule()], request).unwrap().limit, Some(20));
+        assert!(plan(&[wire.rule()], Request { costume: 2, ..request }).is_none());
+        assert!(plan(&[wire.rule()], Request { status: 0x1dd, ..request }).is_none());
+        assert!(plan(&[wire.rule()], Request { target: Fall::Normal, ..request }).is_none());
+        let normal = Source::Observed(ObservedSource { expected: Fall::Normal, ..source });
+        assert!(!normal.wire(vec![1], Freefall::Add, Trigger::AtFrame(20), None).valid());
+        assert!(normal.wire(vec![1], Freefall::Add, Trigger::NaturalEnd, None).valid());
     }
 
     #[test]
