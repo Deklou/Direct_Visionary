@@ -14,6 +14,12 @@ pub enum Freefall {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    NaturalEnd,
+    AtFrame(u16),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Special {
     Neutral,
     Side,
@@ -29,6 +35,7 @@ pub struct Rule {
     pub costumes: &'static [u8],
     pub expected: Fall,
     pub freefall: Freefall,
+    pub trigger: Trigger,
     pub reuse: Option<Special>,
 }
 
@@ -45,6 +52,10 @@ impl Rule {
     }
 
     fn plan(self) -> Option<Plan> {
+        // Only Add supports an early exit in this experiment.
+        if let Trigger::AtFrame(frame) = self.trigger {
+            if frame == 0 || self.freefall != Freefall::Add { return None; }
+        }
         let (target, limit) = match (self.freefall, self.expected) {
             (Freefall::Native, target) => (target, None),
             (Freefall::Remove, Fall::Special) => (Fall::Normal, None),
@@ -91,6 +102,28 @@ pub fn plan(rules: &[Rule], request: Request) -> Option<Plan> {
     rule.plan()
 }
 
+// AtFrame is an optional early Add. The ordinary natural ending remains the
+// fallback if the early crossing could not safely request a transition.
+pub fn early_plan(rules: &[Rule], request: Request, previous: f32, frame: f32) -> Option<Plan> {
+    if !request.air || request.ended || request.stopped || request.changing
+        || request.queued || request.clear_buffer || request.target != Fall::Normal
+        || !previous.is_finite() || !frame.is_finite() || previous < 0.0 {
+        return None;
+    }
+    // A competing rule for the same source is ambiguous even if it expects
+    // a different native destination (there is no native request yet).
+    let mut matching = rules.iter().copied().filter(|rule| {
+        rule.owns(request.kind, request.costume)
+            && rule.status == request.status && rule.motions.contains(&request.motion)
+    });
+    let rule = matching.next()?;
+    if matching.next().is_some() || !rule.matches(request) { return None; }
+    let Trigger::AtFrame(threshold) = rule.trigger else { return None; };
+    let threshold = f32::from(threshold);
+    if previous >= threshold || frame < threshold { return None; }
+    rule.plan()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Timer {
     Waiting(u16),
@@ -133,7 +166,7 @@ mod tests {
     use super::*;
     const RULE: Rule = Rule {
         kind: 47, status: 0x1dd, motions: &[123, 456], costumes: &[0, 1],
-        expected: Fall::Special, freefall: Freefall::Remove, reuse: None,
+        expected: Fall::Special, freefall: Freefall::Remove, trigger: Trigger::NaturalEnd, reuse: None,
     };
     const REQUEST: Request = Request {
         kind: 47, costume: 0, status: 0x1dd, motion: 123,
@@ -178,6 +211,32 @@ mod tests {
         for freefall in [Freefall::Add, Freefall::Limit(0)] {
             assert!(plan(&[Rule { freefall, ..RULE }], REQUEST).is_none());
         }
+    }
+
+    #[test]
+    fn early_add_crosses_threshold_without_replacing_other_requests() {
+        let rule = Rule { expected: Fall::Normal, freefall: Freefall::Add,
+            trigger: Trigger::AtFrame(40), ..RULE };
+        let request = Request { target: Fall::Normal, ended: false, ..REQUEST };
+        let rules = [rule];
+        assert_eq!(early_plan(&rules, request, 39.13, 40.87).unwrap().target, Fall::Special);
+        for (previous, frame) in [(38.0, 39.0), (40.0, 41.0), (41.0, 1.0), (39.0, f32::NAN)] {
+            assert!(early_plan(&rules, request, previous, frame).is_none());
+        }
+        for request in [
+            Request { air: false, ..request },
+            Request { stopped: true, ..request },
+            Request { changing: true, ..request },
+            Request { queued: true, ..request },
+            Request { clear_buffer: true, ..request },
+            Request { ended: true, ..request },
+            Request { motion: 789, ..request },
+            Request { costume: 2, ..request },
+        ] { assert!(early_plan(&rules, request, 39.0, 41.0).is_none()); }
+        assert!(early_plan(&[rule, RULE], request, 39.0, 41.0).is_none());
+        assert!(early_plan(&[Rule { trigger: Trigger::NaturalEnd, ..rule }], request, 39.0, 41.0).is_none());
+        assert!(early_plan(&[Rule { trigger: Trigger::AtFrame(0), ..rule }], request, 0.0, 41.0).is_none());
+        assert_eq!(plan(&rules, Request { ended: true, ..request }).unwrap().target, Fall::Special);
     }
 
     #[test]
