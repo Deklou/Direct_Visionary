@@ -10,6 +10,7 @@ mod carrier_motion;
 mod carrier_support;
 mod cancel_rules;
 mod recovery_policy;
+mod recovery_catalog;
 mod recovery_rules;
 mod credits;
 mod data;
