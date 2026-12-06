@@ -562,6 +562,10 @@ unsafe fn resolve_aerial(ctx: Context, fighter: &L2CFighterCommon, allowed: u64)
 
 // Use the active fighter callback, not the global frame dispatcher. The native
 // helper owns status initialization, input consumption and resource checks.
+pub(super) fn recovery_can_request() -> bool {
+    INSTALLED.load(Ordering::Acquire) && ACTIVE.with(|active| active.get().is_none())
+}
+
 pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAccessor) {
     if ACTIVE.with(|active| active.get().is_some()) {
         return;
