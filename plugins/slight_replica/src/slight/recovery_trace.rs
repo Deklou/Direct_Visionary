@@ -146,6 +146,7 @@ fn arm_reuse(source: Snapshot) {
     REUSE_LOCKS.with(|state| {
         let mut locks = state.borrow_mut();
         locks.retain(|entry| entry.id != source.id);
+        if locks.len() >= 16 { locks.remove(0); }
         locks.push(ReuseLock { id: source.id, address: source.address, reported: false });
     });
     note(format!("RECOVERY reuse armed id={} motion={:#x}", source.id, source.motion));
