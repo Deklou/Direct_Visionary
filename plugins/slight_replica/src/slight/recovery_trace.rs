@@ -16,31 +16,45 @@ const FALL_SPECIAL_MOTION: u64 = 0xc016dd1c6;
 
 static RULES: parking_lot::RwLock<Vec<RuleWire>> = parking_lot::RwLock::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+static RULES_SESSION: AtomicU64 = AtomicU64::new(0);
 
 /// Called on the game thread by the scoped live snapshot receiver.
-pub fn set_rules(mut rules: Vec<RuleWire>) {
+fn set_rules(mut rules: Vec<RuleWire>, session: u64) {
     if !policy::valid_snapshot(&rules) {
         crate::slight::diag::note("RECOVERY invalid snapshot — cleared".to_owned());
         rules.clear();
     }
     let mut current = RULES.write();
-    if *current == rules { return; }
+    if *current == rules && RULES_SESSION.load(Ordering::Acquire) == session { return; }
+    let count = rules.len();
     *current = rules;
+    RULES_SESSION.store(session, Ordering::Release);
     GENERATION.fetch_add(1, Ordering::Release);
+    crate::slight::diag::note(format!("RECOVERY rules={count} client={session}"));
 }
 
-pub fn receive(value: &serde_json::Value) {
+fn session_current(session: u64) -> bool {
+    use crate::rust_extender::net::simple_server;
+    session != 0 && simple_server::has_client() && simple_server::client_id() == session
+}
+
+pub fn receive(value: &serde_json::Value, session: Option<u64>) {
+    let Some(session) = session.filter(|id| session_current(*id)) else { return; };
     match serde_json::from_value::<Vec<RuleWire>>(value.clone()) {
-        Ok(rules) => set_rules(rules),
+        Ok(rules) => set_rules(rules, session),
         Err(error) => {
             crate::slight::diag::note(format!("RECOVERY snapshot parse error: {error}"));
-            set_rules(Vec::new());
+            set_rules(Vec::new(), session);
         }
     }
 }
 
 // Reset transient state on replacement, not on identical re-publication.
 fn sync_generation() {
+    let session = RULES_SESSION.load(Ordering::Acquire);
+    if session != 0 && !session_current(session) {
+        set_rules(Vec::new(), 0);
+    }
     let now = GENERATION.load(Ordering::Acquire);
     GENERATION_SEEN.with(|seen| {
         if seen.replace(now) != now {
@@ -76,7 +90,7 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     unsafe fn read(boma: *mut BattleObjectModuleAccessor) -> Option<Self> {
-        if boma.is_null()
+        if RULES_SESSION.load(Ordering::Acquire) == 0 || boma.is_null()
             || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER {
             return None;
         }
