@@ -164,28 +164,52 @@ unsafe fn fall_kind(status: i32) -> Option<Fall> {
     else { None }
 }
 
+// Temporary, separate budget: discovery must still be traceable with zero rules.
+static DISCOVERY_LINES: AtomicU32 = AtomicU32::new(0);
+
+fn discovery_note(line: impl FnOnce() -> String) {
+    if DISCOVERY_LINES.load(Ordering::Relaxed) < 256
+        && DISCOVERY_LINES.fetch_add(1, Ordering::Relaxed) < 256 {
+        crate::slight::diag::note(line());
+    }
+}
+
 /// Capture only native motion-end requests, outside a custom cancel scope.
 pub(super) unsafe fn before_native_observation(
-    boma: *mut BattleObjectModuleAccessor, target: i32, clear_buffer: bool,
+    boma: *mut BattleObjectModuleAccessor, target: i32, clear_buffer: bool, cancel_active: bool,
 ) -> Option<NativeCandidate> {
     use crate::rust_extender::net::simple_server;
     let expected = fall_kind(target)?;
-    if clear_buffer || !simple_server::has_client()
-        || crate::slight::frame_context::is_after_win() { return None; }
+    if !simple_server::has_client() { return None; }
     let client = simple_server::client_id();
     let s = Snapshot::read_unscoped(boma)?;
     let source = ObservedSource { fighter_kind: s.owner.kind, status: s.status,
         motion: s.motion, expected };
-    if !source.valid() || s.situation != *SITUATION_KIND_AIR || !s.end
-        || s.stop || s.changing || s.queue != *FIGHTER_STATUS_KIND_NONE {
-        return None;
+    let reason = if cancel_active { "cancel_scope" }
+        else if clear_buffer { "clear_buffer" }
+        else if crate::slight::frame_context::is_after_win() { "after_win" }
+        else if !source.valid() { "source" }
+        else if s.situation != *SITUATION_KIND_AIR { "situation" }
+        else if !s.end { "motion_end" }
+        else if s.stop { "stop" }
+        else if s.changing { "changing" }
+        else if s.queue != *FIGHTER_STATUS_KIND_NONE { "queue" }
+        else { "candidate" };
+    // Report all special-fall requests and structurally eligible normal-fall
+    // requests, not ordinary movement/idle transitions.
+    if expected == Fall::Special || source.valid() {
+        discovery_note(|| format!("RECOVERY discovery request {} target={target:#x} clear_buffer={clear_buffer} cancel_active={cancel_active} reason={reason} client={client}", s.describe()));
     }
+    if reason != "candidate" { return None; }
     // A configured rule may alter the path: do not learn from a modified move,
     // even if its requested destination happens to remain unchanged.
     if RULES.read().iter().map(RuleWire::rule).any(|rule| {
         rule.owns(s.owner.kind, s.owner.costume) && rule.status == s.status
             && rule.motions.contains(&s.motion)
-    }) { return None; }
+    }) {
+        discovery_note(|| format!("RECOVERY discovery configured {}", s.describe()));
+        return None;
+    }
     Some(NativeCandidate { owner: s.owner, source, client, target,
         tick: crate::slight::frame_context::match_ticks() })
 }
@@ -205,6 +229,8 @@ pub(super) unsafe fn after_native_observation(
     let Some(candidate) = candidate else { return; };
     let after = StatusModule::status_kind(boma);
     let queue = StatusModule::status_kind_que_from_script(boma) as i32;
+    discovery_note(|| format!("RECOVERY discovery result id={} target={:#x} after={after:#x} queue={queue:#x} tick={}",
+        candidate.owner.id, candidate.target, candidate.tick));
     if after != candidate.target && queue != candidate.target { return; }
     NATIVE_PENDING.with(|pending| {
         let mut pending = pending.borrow_mut();
@@ -235,10 +261,13 @@ unsafe fn observe_native_entry(boma: *mut BattleObjectModuleAccessor) {
         && s.queue == candidate.target && s.situation == *SITUATION_KIND_AIR);
     if !reached && waiting { return; }
     NATIVE_PENDING.with(|pending| pending.borrow_mut().retain(|p| p.owner.id != id));
+    discovery_note(|| format!("RECOVERY discovery entry id={id} reached={reached} valid={valid} tick={now} source_tick={} current=[{}]",
+        candidate.tick, current.map_or_else(|| "none".to_owned(), Snapshot::describe)));
     if reached {
         let observation = SourceObservation { client: candidate.client,
             costume: candidate.owner.costume, source: candidate.source };
         crate::rust_extender::debuggable_server::notify_recovery_source(&observation);
+        discovery_note(|| format!("RECOVERY discovery emitted {:?}", observation));
     }
 }
 
