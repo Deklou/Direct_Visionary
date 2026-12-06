@@ -12,6 +12,7 @@ pub enum Freefall {
     Native,
     Remove,
     Add,
+    AddLimited(u16),
     Limit(u16),
 }
 
@@ -58,17 +59,95 @@ impl Rule<'_> {
     fn plan(self) -> Option<Plan> {
         // Only Add supports an early exit in this experiment.
         if let Trigger::AtFrame(frame) = self.trigger {
-            if frame == 0 || self.freefall != Freefall::Add { return None; }
+            if frame == 0 || !matches!(self.freefall, Freefall::Add | Freefall::AddLimited(_)) { return None; }
         }
         let (target, limit) = match (self.freefall, self.expected) {
             (Freefall::Native, target) => (target, None),
             (Freefall::Remove, Fall::Special) => (Fall::Normal, None),
             (Freefall::Add, Fall::Normal) => (Fall::Special, None),
+            (Freefall::AddLimited(frames), Fall::Normal) if frames > 0 =>
+                (Fall::Special, Some(frames)),
             (Freefall::Limit(frames), Fall::Special) if frames > 0 =>
                 (Fall::Special, Some(frames)),
             _ => return None,
         };
         Some(Plan { target, limit, reuse: self.reuse })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    WolfSide,
+    MarioUp,
+    MarioNeutral,
+}
+
+impl Source {
+    pub fn from_selection(fighter: &str, motion: &str) -> Option<Self> {
+        match (fighter, motion) {
+            ("wolf", "special_s_start" | "special_air_s_start" | "special_s" | "special_air_s"
+                | "special_s_end" | "special_air_s_end") => Some(Self::WolfSide),
+            ("mario", "special_hi" | "special_air_hi") => Some(Self::MarioUp),
+            ("mario", "special_n" | "special_air_n") => Some(Self::MarioNeutral),
+            _ => None,
+        }
+    }
+
+    pub fn from_status(kind: i32, status: i32) -> Option<Self> {
+        match (kind, status) {
+            (47, 0x1dd) => Some(Self::WolfSide),
+            (0, 0x1de) => Some(Self::MarioUp),
+            (0, 0x1dc) => Some(Self::MarioNeutral),
+            _ => None,
+        }
+    }
+
+    pub fn owner(self) -> (i32, i32) {
+        match self {
+            Self::WolfSide => (47, 0x1dd),
+            Self::MarioUp => (0, 0x1de),
+            Self::MarioNeutral => (0, 0x1dc),
+        }
+    }
+
+    pub fn fighter(self) -> &'static str {
+        match self { Self::WolfSide => "wolf", _ => "mario" }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WolfSide => "Wolf Side B (air end)",
+            Self::MarioUp => "Mario Up B (ground + air)",
+            Self::MarioNeutral => "Mario Neutral B (air)",
+        }
+    }
+
+    pub fn expected(self) -> Fall {
+        match self { Self::MarioNeutral => Fall::Normal, _ => Fall::Special }
+    }
+
+    pub fn motions(self) -> &'static [u64] {
+        match self {
+            Self::WolfSide => &[0x1158d0953d],
+            Self::MarioUp => &[0xa28f17495, 0xed8a31e01],
+            Self::MarioNeutral => &[0xd483c0ed2],
+        }
+    }
+
+    pub fn end_frame(self) -> u16 {
+        match self { Self::WolfSide => 43, Self::MarioUp => 37, Self::MarioNeutral => 54 }
+    }
+
+    pub fn reuse_slot(self) -> Option<Special> {
+        match self { Self::MarioUp => Some(Special::Up), _ => None }
+    }
+
+    pub fn wire(self, costume_slots: Vec<u8>, freefall: Freefall, trigger: Trigger,
+        reuse: Option<Special>) -> RuleWire {
+        let (fighter_kind, status) = self.owner();
+        RuleWire { fighter_kind, status, motions: self.motions().to_vec(), costume_slots,
+            expected: self.expected(), freefall, trigger, reuse }
     }
 }
 
@@ -100,16 +179,10 @@ impl RuleWire {
             || self.freefall == Freefall::Native {
             return false;
         }
-        let (expected, motions, max_frame, reuse): (Fall, &[u64], u16, Option<Special>) =
-            match (self.fighter_kind, self.status) {
-                (47, 0x1dd) => (Fall::Special, &[0x1158d0953d], 43, None),
-                (0, 0x1de) => (Fall::Special, &[0xa28f17495, 0xed8a31e01], 37, Some(Special::Up)),
-                (0, 0x1dc) => (Fall::Normal, &[0xd483c0ed2], 54, None),
-                _ => return false,
-            };
-        self.expected == expected && self.motions.iter().all(|m| motions.contains(m))
-            && (self.reuse.is_none() || self.reuse == reuse)
-            && !matches!(self.trigger, Trigger::AtFrame(n) if n >= max_frame)
+        let Some(source) = Source::from_status(self.fighter_kind, self.status) else { return false; };
+        self.expected == source.expected() && self.motions.as_slice() == source.motions()
+            && (self.reuse.is_none() || self.reuse == source.reuse_slot())
+            && !matches!(self.trigger, Trigger::AtFrame(n) if n >= source.end_frame())
     }
 }
 
@@ -300,6 +373,10 @@ mod tests {
         assert!(early_plan(&[Rule { trigger: Trigger::NaturalEnd, ..rule }], request, 39.0, 41.0).is_none());
         assert!(early_plan(&[Rule { trigger: Trigger::AtFrame(0), ..rule }], request, 0.0, 41.0).is_none());
         assert_eq!(plan(&rules, Request { ended: true, ..request }).unwrap().target, Fall::Special);
+        let limited = Rule { freefall: Freefall::AddLimited(20), ..rule };
+        assert_eq!(early_plan(&[limited], request, 39.0, 40.0).unwrap().limit, Some(20));
+        assert_eq!(plan(&[limited], Request { ended: true, ..request }).unwrap().limit, Some(20));
+        assert!(early_plan(&[Rule { freefall: Freefall::AddLimited(0), ..rule }], request, 39.0, 40.0).is_none());
     }
 
     #[test]
