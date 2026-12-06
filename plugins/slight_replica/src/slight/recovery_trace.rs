@@ -644,9 +644,9 @@ unsafe fn trace_kirby_phase(boma: *mut BattleObjectModuleAccessor) {
             && *tick <= now && now - *tick <= 4 && old.owner == s.owner)
     });
     let active = kirby_up_phase(s.status);
-    if !active && !old.is_some_and(|(_, _, p)| kirby_up_phase(p.status)) { return; }
+    if !active && old.is_some_and(|(_, _, p)| !kirby_up_phase(p.status)) { return; }
     let event = match old {
-        None => "entry",
+        None => "first_sample",
         Some((_, _, p)) if p.status != s.status || p.motion != s.motion
             || p.situation != s.situation => "transition",
         Some((_, _, p)) if s.frame < p.frame => "frame_restart",
