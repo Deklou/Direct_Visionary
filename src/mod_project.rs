@@ -27,7 +27,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 10: scoped shield pushback overrides.
 /// 11: scoped per-hitbox attacker hitlag overrides.
 /// 12: saved, scoped animation playback ranges.
-pub const PROJECT_VERSION: u32 = 12;
+/// 13: scoped native additional reaction frames per source ATTACK.
+pub const PROJECT_VERSION: u32 = 13;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -205,6 +206,7 @@ fn scoped_fighter(
         scoped.shieldstun.retain(|edit| edit.motion == motion);
         scoped.shield_pushback.retain(|edit| edit.motion == motion);
         scoped.attacker_hitlag.retain(|edit| edit.motion == motion);
+        scoped.additional_hitstun.retain(|edit| edit.motion == motion);
         scoped.animation_speed.retain(|edit| edit.motion == motion);
     }
     scoped.live_tweaks = fighter
@@ -264,6 +266,7 @@ impl ModProjectFile {
                 && f.shieldstun.is_empty()
                 && f.shield_pushback.is_empty()
                 && f.attacker_hitlag.is_empty()
+                && f.additional_hitstun.is_empty()
                 && f.animation_speed.is_empty()
                 && f.params.is_empty()
         }) && self.roster.is_empty()
@@ -695,6 +698,47 @@ impl AnimationSpeedEdit {
     }
 }
 
+/// Native additional reaction-frame override for an identifiable original ATTACK phase.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdditionalHitstunEdit {
+    pub binding: crate::cancel_rules::CancelBinding,
+    pub motion: u64,
+    pub hitbox_id: u32,
+    pub active_start: u32,
+    pub active_end: u32,
+    pub source_attack: [f32; 5],
+    pub frames: f32,
+}
+
+impl AdditionalHitstunEdit {
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.motion == other.motion && self.hitbox_id == other.hitbox_id
+            && (self.source_attack == other.source_attack
+                || (self.active_start <= other.active_end && other.active_start <= self.active_end))
+    }
+
+    pub fn wire(&self) -> Option<crate::game_link::HitboxRuleWire> {
+        use crate::game_link::{HbOverridesWire, HitboxRuleWire, CAT_ADDITIONAL_HITSTUN};
+        let slots = &self.binding.scope.slots;
+        if self.motion == 0 || self.motion > 0xffffffffff
+            || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1])
+            || self.hitbox_id >= 8 || self.active_start > self.active_end || self.active_end > 100_000
+            || !self.source_attack.iter().all(|value| value.is_finite())
+            || !self.frames.is_finite() || !(-40.0..=60.0).contains(&self.frames)
+            || (self.frames * 2.0).fract() != 0.0
+        { return None; }
+        Some(HitboxRuleWire {
+            motion: self.motion, category: CAT_ADDITIONAL_HITSTUN,
+            hitbox_id: Some(self.hitbox_id as u64), suppress: false,
+            frame_start: None, frame_end: None,
+            overrides: Some(HbOverridesWire {
+                source_attack: Some(self.source_attack), atk_mod_value: Some(self.frames), ..Default::default()
+            }),
+            inject: None, func: Some("ATTACK".into()),
+        })
+    }
+}
+
 /// Independent absolute attacker multiplier; the native ACMD hitlag remains the victim/shared value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AttackerHitlagEdit {
@@ -731,6 +775,60 @@ impl AttackerHitlagEdit {
             overrides: Some(HbOverridesWire { atk_mod_value: Some(self.multiplier), ..Default::default() }),
             inject: None, func: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod additional_hitstun_tests {
+    use super::*;
+
+    #[test]
+    fn native_hitstun_values_are_scoped_bounded_and_saved() {
+        let mut edit = AdditionalHitstunEdit {
+            binding: crate::cancel_rules::CancelBinding {
+                scope: crate::roster::edit_scope::EditScope {
+                    key: crate::roster::RosterKey::fighter("marth"),
+                    fighter: "marth".into(), slots: vec![0, 1],
+                },
+                authored_name_id: None,
+            },
+            motion: hash40::hash40("attack_s3_s").0,
+            hitbox_id: 2, active_start: 8, active_end: 11,
+            source_attack: [12.0, 361.0, 85.0, 0.0, 55.0], frames: 2.5,
+        };
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("marth".into()).or_default().additional_hitstun.push(edit.clone());
+        assert!(!project.is_empty());
+        let json = serde_json::to_string(&project).unwrap();
+        let restored: ModProjectFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.fighters["marth"].additional_hitstun, vec![edit.clone()]);
+        let rule = edit.wire().unwrap();
+        assert_eq!(rule.category, crate::game_link::CAT_ADDITIONAL_HITSTUN);
+        assert_eq!(rule.hitbox_id, Some(2));
+        assert_eq!(rule.frame_start, None);
+        let values = rule.overrides.unwrap();
+        assert_eq!(values.atk_mod_value, Some(2.5));
+        assert_eq!(values.source_attack, Some(edit.source_attack));
+        for value in [-40.0, -5.0, 0.0, 2.5, 60.0] {
+            edit.frames = value;
+            assert!(edit.wire().is_some());
+        }
+        for value in [-40.5, 60.5, 2.25, f32::NAN, f32::INFINITY] {
+            edit.frames = value;
+            assert!(edit.wire().is_none());
+        }
+        edit.frames = 0.0;
+        edit.hitbox_id = 8;
+        assert!(edit.wire().is_none());
+        edit.hitbox_id = 2;
+        let mut late = edit.clone();
+        late.active_start = 20;
+        late.active_end = 24;
+        assert!(edit.overlaps(&late), "identical source signatures cannot be distinguished");
+        late.source_attack[0] += 1.0;
+        assert!(!edit.overlaps(&late));
+        let old: FighterMod = serde_json::from_str("{}").unwrap();
+        assert!(old.additional_hitstun.is_empty());
     }
 }
 
@@ -882,6 +980,8 @@ pub struct FighterMod {
     pub shield_pushback: Vec<ShieldPushbackEdit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attacker_hitlag: Vec<AttackerHitlagEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_hitstun: Vec<AdditionalHitstunEdit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub animation_speed: Vec<AnimationSpeedEdit>,
     /// Independent ACMD banks; the historical maps below remain unassigned until

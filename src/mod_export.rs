@@ -98,6 +98,9 @@ pub fn source_project(project: &ModProjectFile) -> Result<Option<GeneratedSource
     if project.fighters.values().any(|fighter| !fighter.animation_speed.is_empty()) {
         anyhow::bail!("Animation speed ranges are live-only in this build; standalone source export is not implemented.");
     }
+    if project.fighters.values().any(|fighter| !fighter.additional_hitstun.is_empty()) {
+        anyhow::bail!("Additional hitstun is live-only in this build; standalone source export is not implemented.");
+    }
     if project.fighters.values().any(|fighter| !fighter.attacker_hitlag.is_empty()) {
         anyhow::bail!("Independent attacker hitlag is live-only in this build; standalone source export is not implemented.");
     }
@@ -868,6 +871,8 @@ pub fn validate_project(project: &ModProjectFile) -> Result<()> {
     let mut pushback_count = 0;
     let mut hitlag_claims: std::collections::HashMap<(i32, u8, u64, u32), Vec<(u32, u32)>> = std::collections::HashMap::new();
     let mut hitlag_count = 0;
+    let mut hitstun_count = 0;
+    let mut hitstun_claims: std::collections::HashMap<(i32, u8, u64, u32), Vec<&crate::mod_project::AdditionalHitstunEdit>> = std::collections::HashMap::new();
     let mut animation_claims = std::collections::HashSet::new();
     let mut animation_count = 0;
     for (fighter, edits) in &project.fighters {
@@ -880,6 +885,19 @@ pub fn validate_project(project: &ModProjectFile) -> Result<()> {
             {
                 bail!("invalid or overlapping animation speed edits for {fighter}");
             }
+        }
+        for edit in &edits.additional_hitstun {
+            hitstun_count += 1;
+            let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown additional hitstun fighter {fighter}"); };
+            if hitstun_count > 2048 || edit.wire().is_none()
+                || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
+                || !edit.binding.scope.slots.iter().all(|slot| {
+                    let claims = hitstun_claims.entry((kind, *slot, edit.motion, edit.hitbox_id)).or_default();
+                    if claims.iter().any(|other| edit.overlaps(other)) { return false; }
+                    claims.push(edit);
+                    true
+                })
+            { bail!("invalid or overlapping additional hitstun edits for {fighter}"); }
         }
         for edit in &edits.attacker_hitlag {
             hitlag_count += 1;

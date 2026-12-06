@@ -1,7 +1,7 @@
 use super::*;
 use crate::cancel_rules::CancelBinding;
 use crate::data::{FighterEntry, FighterSource};
-use crate::mod_project::{AnimationSpeedEdit, AnimationSpeedRange, AttackerHitlagEdit, ShieldPushbackEdit, ShieldstunEdit};
+use crate::mod_project::{AdditionalHitstunEdit, AnimationSpeedEdit, AnimationSpeedRange, AttackerHitlagEdit, ShieldPushbackEdit, ShieldstunEdit};
 use crate::self_damage::{Edit as SelfDamageEdit, Source};
 
 const MOTION: u64 = 0x1234;
@@ -92,6 +92,40 @@ fn history_round_trip<E: Clone + std::fmt::Debug + PartialEq>(
 #[test]
 fn edit_consistency_animation_speed_history() {
     history_round_trip(|app| &mut app.animation_speed_edits, speed);
+}
+
+fn additional_hitstun(binding: CancelBinding, motion: u64) -> AdditionalHitstunEdit {
+    let hb = Hitbox::default();
+    AdditionalHitstunEdit {
+        binding, motion, hitbox_id: 0, active_start: 4, active_end: 7,
+        source_attack: [hb.damage, hb.angle as f32, hb.kb_scaling as f32, hb.fkb as f32, hb.kb_base as f32],
+        frames: 10.0,
+    }
+}
+
+#[test]
+fn edit_consistency_additional_hitstun_history() {
+    history_round_trip(|app| &mut app.additional_hitstun_edits, additional_hitstun);
+}
+
+#[test]
+fn edit_consistency_additional_hitstun_structural_changes() {
+    let mut app = editor();
+    app.state.selected_move.as_mut().unwrap().name = format!("0x{MOTION:x}");
+    let owner = app.active_acmd_binding.clone().unwrap();
+    let edit = additional_hitstun(owner, MOTION);
+    app.additional_hitstun_edits.push(edit.clone());
+    assert_eq!(app.additional_hitstun_wire_rules().len(), 1);
+    app.begin_history_frame();
+    app.state.hitboxes[0].active_end += 1;
+    app.commit_current_edits();
+    app.finish_history_frame();
+    assert!(app.additional_hitstun_wire_rules().is_empty());
+    app.apply_history_action(HistoryAction::Undo);
+    assert_eq!(app.additional_hitstun_wire_rules().len(), 1);
+    app.apply_history_action(HistoryAction::Redo);
+    assert!(app.additional_hitstun_wire_rules().is_empty());
+    assert_eq!(app.additional_hitstun_edits, vec![edit]);
 }
 
 #[test]

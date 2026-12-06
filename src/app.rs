@@ -5,6 +5,7 @@ mod recovery_rate;
 mod self_damage;
 mod shieldstun;
 mod attacker_hitlag;
+mod additional_hitstun;
 mod cancels;
 mod acmd_banks;
 mod hitbox_lifetime;
@@ -591,6 +592,7 @@ struct MoveLiveEdits {
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
     shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
     attacker_hitlag_edits: Vec<crate::mod_project::AttackerHitlagEdit>,
+    additional_hitstun_edits: Vec<crate::mod_project::AdditionalHitstunEdit>,
     animation_speed_edits: Vec<crate::mod_project::AnimationSpeedEdit>,
 }
 
@@ -3223,6 +3225,7 @@ pub struct VisionaryApp {
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
     shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
     attacker_hitlag_edits: Vec<crate::mod_project::AttackerHitlagEdit>,
+    additional_hitstun_edits: Vec<crate::mod_project::AdditionalHitstunEdit>,
     animation_speed_edits: Vec<crate::mod_project::AnimationSpeedEdit>,
     hurtbox_warnings: Vec<crate::data::HurtboxLoadWarning>,
     /// Persistent viewport preference; it remains true across fighters even when a fighter has
@@ -3803,6 +3806,7 @@ impl VisionaryApp {
             shieldstun_edits: Vec::new(),
             shield_pushback_edits: Vec::new(),
             attacker_hitlag_edits: Vec::new(),
+            additional_hitstun_edits: Vec::new(),
             animation_speed_edits: Vec::new(),
             hurtbox_warnings: Vec::new(),
             show_hurtboxes: load_preferences && load_hurtbox_visibility(),
@@ -4214,6 +4218,7 @@ impl VisionaryApp {
         self.shieldstun_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shield_pushback_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.attacker_hitlag_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
+        self.additional_hitstun_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.animation_speed_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.send_live_hitbox_rules();
         self.send_live_hurtbox_rules();
@@ -11107,6 +11112,7 @@ impl VisionaryApp {
                                 ))
                                 .max(FIRST_GAME_FRAME);
                             let mut hitlag = self.attacker_hitlag_controls(idx);
+                            let mut hitstun = self.additional_hitstun_controls(idx);
                             if let Some(hb) = self.state.hitboxes.get_mut(idx) {
                                 ui.separator();
                                 let (cat_label, cat_color, cat_description) = match hb.category {
@@ -11546,6 +11552,9 @@ impl VisionaryApp {
                                         if let Some(controls) = hitlag.as_mut() {
                                             controls.draw(ui, hb);
                                         }
+                                        if let Some(controls) = hitstun.as_mut() {
+                                            controls.draw(ui, hb);
+                                        }
                                         wide_slider_f32(
                                             ui,
                                             &mut hb.sdi_mult,
@@ -11687,6 +11696,9 @@ impl VisionaryApp {
                             }
                             if let Some(controls) = hitlag {
                                 self.apply_attacker_hitlag(idx, controls);
+                            }
+                            if let Some(controls) = hitstun {
+                                self.apply_additional_hitstun(idx, controls);
                             }
                         }
                     });
@@ -18521,6 +18533,8 @@ If you step every basis for a                          type and NONE of them mat
                 .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
             attacker_hitlag_edits: self.attacker_hitlag_edits.iter()
                 .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            additional_hitstun_edits: self.additional_hitstun_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
             animation_speed_edits: self.animation_speed_edits.iter()
                 .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
         }
@@ -18539,7 +18553,9 @@ If you step every basis for a                          type and NONE of them mat
         self.shield_pushback_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
         self.shield_pushback_edits.extend(edits.shield_pushback_edits.iter().cloned());
         self.attacker_hitlag_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.additional_hitstun_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
         self.attacker_hitlag_edits.extend(edits.attacker_hitlag_edits.iter().cloned());
+        self.additional_hitstun_edits.extend(edits.additional_hitstun_edits.iter().cloned());
         self.animation_speed_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
         self.animation_speed_edits.extend(edits.animation_speed_edits.iter().cloned());
     }
@@ -18933,6 +18949,7 @@ If you step every basis for a                          type and NONE of them mat
         extra.extend(self.shieldstun_wire_rules());
         extra.extend(self.shield_pushback_wire_rules());
         extra.extend(self.attacker_hitlag_wire_rules());
+        extra.extend(self.additional_hitstun_wire_rules());
         extra.extend(self.animation_speed_wire_rules());
         self.send_scoped_acmd_union(&self.hitbox_rules_store, |bank| &bank.hitboxes, |rules| {
             let mut union: Vec<(i32, &[u8], &crate::game_link::HitboxRuleWire)> = rules.to_vec();
@@ -19195,6 +19212,7 @@ If you step every basis for a                          type and NONE of them mat
             || self.shieldstun_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.shield_pushback_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.attacker_hitlag_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+            || self.additional_hitstun_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.animation_speed_edits.iter().any(|e| e.binding == binding && e.motion == motion))
             || self.state.hitboxes != self.state.hitboxes_pristine
             || self.state.effects != self.state.effects_pristine
@@ -19638,6 +19656,9 @@ If you step every basis for a                          type and NONE of them mat
         }
         for edit in &self.attacker_hitlag_edits {
             project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().attacker_hitlag.push(edit.clone());
+        }
+        for edit in &self.additional_hitstun_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().additional_hitstun.push(edit.clone());
         }
         for edit in &self.animation_speed_edits {
             project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().animation_speed.push(edit.clone());
@@ -21592,6 +21613,7 @@ If you step every basis for a                          type and NONE of them mat
             self.shieldstun_edits.append(&mut fm.shieldstun);
             self.shield_pushback_edits.append(&mut fm.shield_pushback);
             self.attacker_hitlag_edits.append(&mut fm.attacker_hitlag);
+            self.additional_hitstun_edits.append(&mut fm.additional_hitstun);
             self.animation_speed_edits.append(&mut fm.animation_speed);
             if !fm.costume_slots.is_empty() {
                 self.legacy_acmd_costumes.insert(fighter.clone(), fm.costume_slots.clone());
@@ -22121,6 +22143,7 @@ If you step every basis for a                          type and NONE of them mat
         self.shieldstun_edits.clear();
         self.shield_pushback_edits.clear();
         self.attacker_hitlag_edits.clear();
+        self.additional_hitstun_edits.clear();
         self.animation_speed_edits.clear();
         self.hurtbox_volumes = self.hurtbox_original_volumes.clone();
         self.game_link.send_hurtbox_geometry_rules(&[]);
