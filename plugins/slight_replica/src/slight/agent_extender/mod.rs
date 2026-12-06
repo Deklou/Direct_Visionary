@@ -198,6 +198,7 @@ fn run_one_frame() {
 
     crate::slight::main_smash::on_fighter_frame();
     crate::slight::main_smash::on_weapon_frame();
+    crate::slight::hitbox_viewer::hitstun_probe_tick();
 
     // DIAG heartbeat: periodic stats + buffer flush (file I/O only every 30 frames). The
     // STATS `frame=` field IS the driver heartbeat — if it never appears (or freezes) during

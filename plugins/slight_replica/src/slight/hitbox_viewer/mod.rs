@@ -4668,6 +4668,10 @@ pub unsafe fn self_damage_tick(boma: *mut smash::app::BattleObjectModuleAccessor
     self_damage::tick(boma);
 }
 
+pub fn hitstun_probe_tick() {
+    hitstun_probe::tick();
+}
+
 pub fn install() {
     capture_archive::init();
     skyline::install_hooks!(

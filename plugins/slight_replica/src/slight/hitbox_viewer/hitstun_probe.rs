@@ -1,16 +1,21 @@
-//! Temporary probe: Marth ftilt tipper only, on an empty live-rule set.
+//! Temporary measured hitstun probe: Marth ftilt only, on an empty live-rule set.
 use super::{any_rules, is_injecting, numeric_arg_f32, rule_target, LuaArg};
-use smash::app::{lua_bind::{AttackModule, MotionModule}, sv_battle_object, sv_system, BattleObjectModuleAccessor};
-use std::sync::OnceLock;
+use smash::app::{lua_bind::{AttackModule, DamageModule, KineticModule, MotionModule, StatusModule, StopModule, WorkModule}, sv_battle_object, sv_system, BattleObjectModuleAccessor};
+use smash::lib::lua_const::*;
+use std::sync::{OnceLock, atomic::{AtomicBool, Ordering::{Acquire, Release}}};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::LazyLock;
+use super::RuntimeTarget;
 
 const MOTION: u64 = 0xb7dd72b57;
 const ID: i32 = 2;
 
-fn test_case(costume: i32) -> Option<(&'static str, Option<bool>)> {
+fn test_case(costume: i32) -> Option<(&'static str, Option<f32>)> {
     match costume {
         0 => Some(("vanilla", None)),
-        1 => Some(("classic+10", Some(false))),
-        2 => Some(("revised+10", Some(true))),
+        1 => Some(("revised-5", Some(-5.0))),
+        2 => Some(("revised+10", Some(10.0))),
         _ => None,
     }
 }
@@ -72,7 +77,7 @@ pub(super) unsafe fn after_attack(lua_state: u64, args: &[LuaArg]) {
     {
         return;
     }
-    let Some((label, revised)) = test_case(target.costume) else { return; };
+    let Some((label, delta)) = test_case(target.costume) else { return; };
     let boid = (*boma).battle_object_id;
     if !sv_battle_object::is_active(boid) || sv_battle_object::module_accessor(boid) != boma
         || !AttackModule::is_attack(boma, ID, false)
@@ -81,18 +86,96 @@ pub(super) unsafe fn after_attack(lua_state: u64, args: &[LuaArg]) {
         return;
     }
     let Some((text, rodata)) = verified_text() else { return; };
-    let Some([classic, revised_target, spawn, clear, data]) = virtual_targets(boma, text, rodata) else {
-        crate::slight::diag::note("HITSTUN probe skipped: virtual target outside main text");
+    if virtual_targets(boma, text, rodata) != Some([0x3e2c00, 0x3e2c80, 0x3dc180, 0x3dbdf0, 0x3dda80]) {
+        crate::slight::diag::note("HITSTUN probe skipped: unexpected virtual target");
         return;
-    };
-    let frame = MotionModule::frame(boma);
-    crate::slight::diag::note(format!(
-        "HITSTUN probe case={label} costume={} id={ID} motion_frame={frame:.2} classic=main+{classic:#x} revised=main+{revised_target:#x} spawn=main+{spawn:#x} clear=main+{clear:#x} data=main+{data:#x}",
-        target.costume,
-    ));
-    match revised {
-        None => (),
-        Some(false) => AttackModule::set_add_reaction_frame(boma, ID, 10.0, false),
-        Some(true) => AttackModule::set_add_reaction_frame_revised(boma, ID, 10.0, false),
     }
+    let before = reaction_values(boma);
+    if let Some(value) = delta {
+        AttackModule::set_add_reaction_frame_revised(boma, ID, value, false);
+    }
+    let after = reaction_values(boma);
+    crate::slight::diag::note(format!(
+        "HITSTUN spawn case={label} costume={} id={ID} motion_frame={:.2} before={before:?} after={after:?}",
+        target.costume, MotionModule::frame(boma),
+    ));
+    ARMED.store(true, Release);
+}
+
+// Verified fighter revised(false) stores s0 at ordinary slot +0xb0, and
+// attack_data(false) returns that slot's base (stride 0x130).
+unsafe fn reaction_values(boma: *mut BattleObjectModuleAccessor) -> [Option<f32>; 3] {
+    std::array::from_fn(|id| {
+        if !AttackModule::is_attack(boma, id as i32, false) { return None; }
+        let data = AttackModule::attack_data(boma, id as i32, false) as usize;
+        if data == 0 { return None; }
+        Some(((data + 0xb0) as *const f32).read_unaligned())
+    })
+}
+
+static ARMED: AtomicBool = AtomicBool::new(false);
+pub(super) fn armed() -> bool { ARMED.load(Acquire) }
+
+struct Sample {
+    victim_ptr: usize,
+    case: &'static str,
+    id: u8,
+    start: u64,
+    seen_damage: bool,
+}
+static PENDING: LazyLock<Mutex<HashMap<u32, Sample>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// Called only from the existing verified fighter attacker hitlag callsite,
+// after its live AttackData, collision type, part and victim checks.
+pub(super) unsafe fn collision(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget,
+    motion: u64, id: u8, frame: f32, victim: u32, data: usize)
+{
+    if !armed() || any_rules() || target.fighter_kind != *FIGHTER_KIND_MARTH
+        || motion != MOTION || id > 2
+    { return; }
+    let Some((label, _)) = test_case(target.costume) else { return; };
+    let Some((text, rodata)) = verified_text() else { return; };
+    if virtual_targets(boma, text, rodata) != Some([0x3e2c00, 0x3e2c80, 0x3dc180, 0x3dbdf0, 0x3dda80]) { return; }
+    let victim_boma = sv_battle_object::module_accessor(victim);
+    if victim_boma.is_null() || (*victim_boma).battle_object_id != victim { return; }
+    let Some(mut pending) = PENDING.try_lock() else { return; };
+    if pending.len() >= 8 && !pending.contains_key(&victim) { return; }
+    let start = crate::slight::frame_context::match_ticks();
+    let added = ((data + 0xb0) as *const f32).read_unaligned();
+    let damage = DamageModule::damage(victim_boma, 0);
+    let status = StatusModule::status_kind(victim_boma);
+    crate::slight::diag::note(format!("HITSTUN hit case={label} id={id} victim={victim:#x} tick={start} frame={frame:.2} added={added:.3} damage_at_call={damage:.3} status={status:#x}"));
+    pending.insert(victim, Sample { victim_ptr: victim_boma as usize, case: label, id, start, seen_damage: false });
+}
+
+// Once per existing game-frame driver. Read only; the engine's reaction values
+// are recorded separately from hitlag and damage velocity.
+pub(super) fn tick() {
+    if !armed() { return; }
+    let Some(mut pending) = PENDING.try_lock() else { return; };
+    if any_rules() { pending.clear(); return; }
+    let now = crate::slight::frame_context::match_ticks();
+    pending.retain(|&victim, sample| unsafe {
+        if !sv_battle_object::is_active(victim) || sv_battle_object::category(victim) != 0 { return false; }
+        let boma = sv_battle_object::module_accessor(victim);
+        if boma.is_null() || boma as usize != sample.victim_ptr || (*boma).battle_object_id != victim { return false; }
+        let elapsed = now.saturating_sub(sample.start);
+        if elapsed > 180 { return false; }
+        let status = StatusModule::status_kind(boma);
+        let damage_status = [*FIGHTER_STATUS_KIND_DAMAGE, *FIGHTER_STATUS_KIND_DAMAGE_AIR,
+            *FIGHTER_STATUS_KIND_DAMAGE_FLY, *FIGHTER_STATUS_KIND_DAMAGE_FLY_ROLL,
+            *FIGHTER_STATUS_KIND_DAMAGE_FLY_METEOR].contains(&status);
+        let stopped = StopModule::is_stop(boma);
+        let reaction = WorkModule::get_float(boma, *FIGHTER_INSTANCE_WORK_ID_FLOAT_DAMAGE_REACTION_FRAME);
+        let last = WorkModule::get_float(boma, *FIGHTER_INSTANCE_WORK_ID_FLOAT_DAMAGE_REACTION_FRAME_LAST);
+        let status_reaction = damage_status.then(|| WorkModule::get_float(boma, *FIGHTER_STATUS_DAMAGE_WORK_FLOAT_REACTION_FRAME));
+        let vx = KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_DAMAGE);
+        let vy = KineticModule::get_sum_speed_y(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_DAMAGE);
+        let damage = DamageModule::damage(boma, 0);
+        let frame = MotionModule::frame(boma);
+        crate::slight::diag::note(format!("HITSTUN sample case={} id={} victim={victim:#x} hit_tick={} tick={now} elapsed={elapsed} status={status:#x} stop={stopped} reaction={reaction:.3} last={last:.3} status_reaction={status_reaction:?} vx={vx:.4} vy={vy:.4} damage={damage:.3} motion_frame={frame:.2}", sample.case, sample.id, sample.start));
+        let ended = sample.seen_damage && !damage_status && !stopped;
+        sample.seen_damage |= damage_status;
+        !ended && (sample.seen_damage || elapsed < 45)
+    });
 }

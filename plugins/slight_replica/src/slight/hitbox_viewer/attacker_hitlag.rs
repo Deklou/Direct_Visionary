@@ -39,7 +39,8 @@ fn multiplier_for(target: super::RuntimeTarget, motion: u64, id: u8, frame: f32)
 // still the caller's BOMA/live AttackData/event at the calculator entry.
 #[skyline::hook(offset = 0x4067c8, inline)]
 unsafe fn calc_in(ctx: &mut skyline::hooks::InlineCtx) {
-    if !HAVE_RULES.load(Acquire) { return; }
+    let have_rules = HAVE_RULES.load(Acquire);
+    if !have_rules && !super::hitstun_probe::armed() { return; }
     let fp = ctx.registers[29].x() as usize;
     let lr = *((fp + 8) as *const usize);
     if lr != TEXT.load(Relaxed) + CALLER + 4 { return; }
@@ -63,6 +64,8 @@ unsafe fn calc_in(ctx: &mut skyline::hooks::InlineCtx) {
     let motion = MotionModule::motion_kind(boma);
     let frame = MotionModule::frame(boma);
     if !frame.is_finite() { return; }
+    super::hitstun_probe::collision(boma, target, motion, id, frame, victim, data);
+    if !have_rules { return; }
     let Some(multiplier) = multiplier_for(target, motion, id, frame) else { return; };
     let previous = ((data + 0x3c) as *const f32).read_unaligned();
     if !previous.is_finite() || (multiplier != 0.0 && previous == multiplier) { return; }
