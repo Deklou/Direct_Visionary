@@ -2,6 +2,7 @@ use crate::data::{fighter_display_name, AppState, Hitbox, MoveEntry};
 use crate::renderer::{HitboxRenderState, ViewportCallback};
 use egui::{Color32, RichText, ScrollArea, Ui};
 mod recovery_rate;
+mod recovery;
 mod self_damage;
 mod shieldstun;
 mod attacker_hitlag;
@@ -3401,6 +3402,7 @@ pub struct VisionaryApp {
     /// TCP client to the slight_replica plugin (:7878).
     game_link: crate::game_link::GameLink,
     cancel_rules_store: HashMap<String, HashMap<String, Vec<crate::cancel_rules::CancelRule>>>,
+    recovery_edits: Vec<crate::recovery_rules::RecoveryEdit>,
     cancel_base_slots: BTreeMap<String, Vec<u8>>,
     /// Debounced live-pin push for an edited effect call (index, last edit time).
     /// Shared per-kind runtime overrides (Effects panel + Eff Editor game panel).
@@ -3895,6 +3897,7 @@ impl VisionaryApp {
             eff_editor: crate::eff_editor::EffEditor::default(),
             game_link: crate::game_link::GameLink::default(),
             cancel_rules_store: HashMap::new(),
+            recovery_edits: Vec::new(),
             cancel_base_slots: BTreeMap::new(),
             last_live_trait_rules: Vec::new(),
             live_overrides: crate::game_link::LiveOverrides::default(),
@@ -4335,6 +4338,7 @@ impl VisionaryApp {
 
         self.state.fighters.remove(index);
         self.publish_cancel_rules();
+        self.publish_recovery_rules();
         if was_selected {
             self.state.selected_fighter = None;
             self.state.selected_move = None;
@@ -11747,6 +11751,8 @@ impl VisionaryApp {
             self.draw_motion_rate_section(ui);
         }
         if matches!(self.primary_tab, PrimaryEditorTab::Cancels) {
+            self.draw_recovery_section(ui);
+            ui.separator();
             self.draw_cancel_rules_section(ui);
         }
         if matches!(self.primary_tab, PrimaryEditorTab::AudioFeedback) {
@@ -18966,6 +18972,7 @@ If you step every basis for a                          type and NONE of them mat
         self.send_live_spawn_rules();
         self.send_live_effect_control_rules();
         self.publish_cancel_rules();
+        self.publish_recovery_rules();
         self.send_live_hurtbox_rules();
     }
 
@@ -19682,6 +19689,9 @@ If you step every basis for a                          type and NONE of them mat
         }
         for (fighter, moves) in &self.cancel_rules_store {
             project.fighters.entry(fighter.clone()).or_default().cancel_rules = moves.clone();
+        }
+        for edit in &self.recovery_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().recovery_rules.push(edit.clone());
         }
         // Legacy scopes are retained from the saved file, never inferred from whichever
         // costume happens to be previewed while saving another character's edits.
@@ -21298,6 +21308,9 @@ If you step every basis for a                          type and NONE of them mat
         if project.fighters.values().any(|f| !f.hurtbox_geometry.is_empty()) {
             warnings.push("Hurtbox geometry is saved in modproject.json but is not installed by standalone mod export.".into());
         }
+        if project.fighters.values().any(|f| !f.recovery_rules.is_empty()) {
+            warnings.push("Special fall settings are saved in modproject.json but require the live plugin; standalone mod export does not install them.".into());
+        }
 
         // `run_export` has no generated source to create the destination for an overlay-only
         // project. Create it after verification succeeds, preserving the all-or-nothing refusal
@@ -21624,6 +21637,7 @@ If you step every basis for a                          type and NONE of them mat
             if !fm.cancel_rules.is_empty() {
                 self.cancel_rules_store.insert(fighter.clone(), std::mem::take(&mut fm.cancel_rules));
             }
+            self.recovery_edits.extend(std::mem::take(&mut fm.recovery_rules));
             for (move_name, snapshot) in &fm.move_sources {
                 self.move_source_cache
                     .insert(Self::move_key(&fighter, move_name), snapshot.clone());
@@ -22149,6 +22163,8 @@ If you step every basis for a                          type and NONE of them mat
         self.game_link.send_hurtbox_geometry_rules(&[]);
         self.parked_live_acmd.clear();
         self.cancel_rules_store.clear();
+        self.recovery_edits.clear();
+        self.game_link.send_recovery_rules(&[]);
         self.game_link.clear_cancel_rules();
         self.game_link.send_trait_rules(&[]);
         self.send_live_spawn_rules();
