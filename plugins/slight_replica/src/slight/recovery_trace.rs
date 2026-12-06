@@ -7,7 +7,7 @@ use smash::lib::lua_const::*;
 
 #[path = "../../../../src/recovery_policy.rs"]
 mod policy;
-use policy::{Fall, Observation, Request, RuleWire, Special, Step, Timer, Trigger};
+use policy::{Fall, Observation, ObservedSource, Request, RuleWire, SourceObservation, Special, Step, Timer, Trigger};
 pub(super) use policy::Plan;
 
 const MAX_LINES: u32 = 512;
@@ -98,7 +98,11 @@ impl Snapshot {
         if !RULES.read().iter().any(|rule| rule.fighter_kind == kind) { return None; }
         let costume = u8::try_from(WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR)).ok()?;
         if !RULES.read().iter().any(|rule| rule.rule().owns(kind, costume)) { return None; }
-        Some(Self {
+        Some(Self::read_fields(boma, kind, costume))
+    }
+
+    unsafe fn read_fields(boma: *mut BattleObjectModuleAccessor, kind: i32, costume: u8) -> Self {
+        Self {
             owner: Owner { id: (*boma).battle_object_id, address: boma as usize, kind, costume },
             status: StatusModule::status_kind(boma),
             motion: MotionModule::motion_kind(boma),
@@ -109,7 +113,17 @@ impl Snapshot {
             changing: StatusModule::is_changing(boma),
             end: MotionModule::is_end(boma),
             landing: WorkModule::get_float(boma, *FIGHTER_INSTANCE_WORK_ID_FLOAT_LANDING_FRAME),
-        })
+        }
+    }
+
+    unsafe fn read_unscoped(boma: *mut BattleObjectModuleAccessor) -> Option<Self> {
+        if boma.is_null()
+            || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER {
+            return None;
+        }
+        let kind = smash::app::utility::get_kind(&mut *boma);
+        let costume = u8::try_from(WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR)).ok()?;
+        Some(Self::read_fields(boma, kind, costume))
     }
 
     unsafe fn relevant(self) -> bool {
@@ -148,6 +162,84 @@ unsafe fn fall_kind(status: i32) -> Option<Fall> {
     if status == *FIGHTER_STATUS_KIND_FALL { Some(Fall::Normal) }
     else if status == *FIGHTER_STATUS_KIND_FALL_SPECIAL { Some(Fall::Special) }
     else { None }
+}
+
+/// Capture only native motion-end requests, outside a custom cancel scope.
+pub(super) unsafe fn before_native_observation(
+    boma: *mut BattleObjectModuleAccessor, target: i32, clear_buffer: bool,
+) -> Option<NativeCandidate> {
+    use crate::rust_extender::net::simple_server;
+    let expected = fall_kind(target)?;
+    if clear_buffer || !simple_server::has_client()
+        || crate::slight::frame_context::is_after_win() { return None; }
+    let client = simple_server::client_id();
+    let s = Snapshot::read_unscoped(boma)?;
+    let source = ObservedSource { fighter_kind: s.owner.kind, status: s.status,
+        motion: s.motion, expected };
+    if !source.valid() || s.situation != *SITUATION_KIND_AIR || !s.end
+        || s.stop || s.changing || s.queue != *FIGHTER_STATUS_KIND_NONE {
+        return None;
+    }
+    // A configured rule may alter the path: do not learn from a modified move,
+    // even if its requested destination happens to remain unchanged.
+    if RULES.read().iter().map(RuleWire::rule).any(|rule| {
+        rule.owns(s.owner.kind, s.owner.costume) && rule.status == s.status
+            && rule.motions.contains(&s.motion)
+    }) { return None; }
+    Some(NativeCandidate { owner: s.owner, source, client, target,
+        tick: crate::slight::frame_context::match_ticks() })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NativeCandidate {
+    owner: Owner,
+    source: ObservedSource,
+    client: u64,
+    target: i32,
+    tick: u64,
+}
+
+pub(super) unsafe fn after_native_observation(
+    boma: *mut BattleObjectModuleAccessor, candidate: Option<NativeCandidate>,
+) {
+    let Some(candidate) = candidate else { return; };
+    let after = StatusModule::status_kind(boma);
+    let queue = StatusModule::status_kind_que_from_script(boma) as i32;
+    if after != candidate.target && queue != candidate.target { return; }
+    NATIVE_PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        pending.retain(|p| p.owner.id != candidate.owner.id);
+        if pending.len() >= 16 { pending.remove(0); }
+        pending.push(candidate);
+    });
+}
+
+/// Confirm actual entry on the fighter callback before advertising a source.
+/// An accepted queue alone does not establish a native recovery path.
+unsafe fn observe_native_entry(boma: *mut BattleObjectModuleAccessor) {
+    if boma.is_null() || NATIVE_PENDING.with(|pending| pending.borrow().is_empty()) { return; }
+    let id = (*boma).battle_object_id;
+    let Some(candidate) = NATIVE_PENDING.with(|pending| {
+        let pending = pending.borrow();
+        pending.iter().find(|p| p.owner.id == id).copied()
+    }) else { return; };
+    let now = crate::slight::frame_context::match_ticks();
+    let current = Snapshot::read_unscoped(boma);
+    let valid = session_current(candidate.client)
+        && now >= candidate.tick && now - candidate.tick <= 4
+        && !crate::slight::frame_context::is_after_win();
+    let reached = valid && current.is_some_and(|s| s.owner == candidate.owner
+        && s.status == candidate.target && s.situation == *SITUATION_KIND_AIR);
+    let waiting = valid && current.is_some_and(|s| s.owner == candidate.owner
+        && s.status == candidate.source.status && s.motion == candidate.source.motion
+        && s.queue == candidate.target && s.situation == *SITUATION_KIND_AIR);
+    if !reached && waiting { return; }
+    NATIVE_PENDING.with(|pending| pending.borrow_mut().retain(|p| p.owner.id != id));
+    if reached {
+        let observation = SourceObservation { client: candidate.client,
+            costume: candidate.owner.costume, source: candidate.source };
+        crate::rust_extender::debuggable_server::notify_recovery_source(&observation);
+    }
 }
 
 pub(super) unsafe fn before_request(
@@ -214,6 +306,7 @@ struct TimedFall {
 
 thread_local! {
     static GENERATION_SEEN: Cell<u64> = const { Cell::new(0) };
+    static NATIVE_PENDING: RefCell<Vec<NativeCandidate>> = const { RefCell::new(Vec::new()) };
     static EARLY_PREVIOUS: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
     static PREVIOUS: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
     static REUSE_LOCKS: RefCell<Vec<ReuseLock>> = const { RefCell::new(Vec::new()) };
@@ -441,6 +534,7 @@ pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
 
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     sync_generation();
+    observe_native_entry(boma);
     refresh_reuse(boma, None);
     let current = Snapshot::read(boma);
     advance_timer(boma, current);
