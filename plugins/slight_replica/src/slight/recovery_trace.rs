@@ -7,7 +7,7 @@ use smash::lib::lua_const::*;
 
 #[path = "../../../../src/recovery_policy.rs"]
 mod policy;
-use policy::{Fall, Freefall, Observation, Request, Rule, Special, Step, Timer};
+use policy::{Fall, Freefall, Observation, Request, Rule, Special, Step, Timer, Trigger};
 pub(super) use policy::Plan;
 
 const MAX_LINES: u32 = 512;
@@ -19,15 +19,15 @@ const BASE_COSTUMES: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
 const TEST_RULES: &[Rule] = &[
     Rule {
         kind: 47, status: 0x1dd, motions: &[0x1158d0953d], costumes: BASE_COSTUMES,
-        expected: Fall::Special, freefall: Freefall::Limit(20), reuse: None,
+        expected: Fall::Special, freefall: Freefall::Limit(20), trigger: Trigger::NaturalEnd, reuse: None,
     },
     Rule {
         kind: 0, status: 0x1de, motions: &[0xa28f17495, 0xed8a31e01], costumes: BASE_COSTUMES,
-        expected: Fall::Special, freefall: Freefall::Remove, reuse: Some(Special::Up),
+        expected: Fall::Special, freefall: Freefall::Remove, trigger: Trigger::NaturalEnd, reuse: Some(Special::Up),
     },
     Rule {
         kind: 0, status: 0x1dc, motions: &[0xd483c0ed2], costumes: BASE_COSTUMES,
-        expected: Fall::Normal, freefall: Freefall::Add, reuse: None,
+        expected: Fall::Normal, freefall: Freefall::Add, trigger: Trigger::AtFrame(40), reuse: None,
     },
 ];
 
@@ -180,6 +180,7 @@ struct TimedFall {
 }
 
 thread_local! {
+    static EARLY_PREVIOUS: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
     static PREVIOUS: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
     static REUSE_LOCKS: RefCell<Vec<ReuseLock>> = const { RefCell::new(Vec::new()) };
     static TIMERS: RefCell<Vec<TimedFall>> = const { RefCell::new(Vec::new()) };
@@ -352,6 +353,52 @@ unsafe fn advance_timer(boma: *mut BattleObjectModuleAccessor, current: Option<S
             }
         }
     }
+}
+
+// Runs after the cancel callback. A queued or completed cancel wins.
+// Keep this state independent of the diagnostic line budget.
+pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
+    if boma.is_null() || !crate::slight::ver::is_13_0_5() { return; }
+    let id = (*boma).battle_object_id;
+    let current = Snapshot::read(boma).filter(|s| {
+        TEST_RULES.iter().any(|rule| matches!(rule.trigger, Trigger::AtFrame(_))
+            && rule.owns(s.owner.kind, s.owner.costume) && rule.status == s.status
+            && rule.motions.contains(&s.motion))
+    });
+    let after_win = crate::slight::frame_context::is_after_win();
+    let (Some(s), Some(previous)) = EARLY_PREVIOUS.with(|state| {
+        let mut entries = state.borrow_mut();
+        let old = entries.iter().position(|p| p.owner.id == id).map(|i| entries.remove(i));
+        let Some(s) = current else { return (None, None); };
+        if after_win || s.situation != *SITUATION_KIND_AIR
+            || s.queue != *FIGHTER_STATUS_KIND_NONE || !s.frame.is_finite() {
+            return (None, None);
+        }
+        let previous = old.filter(|p| p.owner == s.owner && p.status == s.status
+            && p.motion == s.motion && p.frame <= s.frame);
+        // Keep the last active sample during stop; never act on an interrupted move.
+        let sample = if s.stop || s.changing { previous.unwrap_or(s) } else { s };
+        if entries.len() >= 16 { entries.remove(0); }
+        entries.push(sample);
+        (Some(s), previous)
+    }) else { return; };
+    let request = Request {
+        kind: s.owner.kind, costume: s.owner.costume, status: s.status, motion: s.motion,
+        target: Fall::Normal, air: s.situation == *SITUATION_KIND_AIR,
+        ended: s.end, stopped: s.stop, changing: s.changing,
+        queued: s.queue != *FIGHTER_STATUS_KIND_NONE, clear_buffer: false,
+    };
+    let Some(plan) = policy::early_plan(TEST_RULES, request, previous.frame, s.frame) else { return; };
+    let target = fall_status(plan.target);
+    // No re-tries or clearing of the queue. The natural ending is still a fallback.
+    StatusModule::change_status_request_from_script(boma, target, false);
+    let after = StatusModule::status_kind(boma);
+    let queue = StatusModule::status_kind_que_from_script(boma) as i32;
+    if queue == target || after == target {
+        if let Some(slot) = plan.reuse { arm_reuse(s, slot); }
+    }
+    note(format!("RECOVERY early id={id} previous={:.2} frame={:.2} target={target:#x} after={after:#x} queue={queue:#x}",
+        previous.frame, s.frame));
 }
 
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
