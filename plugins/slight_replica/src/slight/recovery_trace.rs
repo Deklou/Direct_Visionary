@@ -358,7 +358,7 @@ unsafe fn advance_timer(boma: *mut BattleObjectModuleAccessor, current: Option<S
 // Runs after the cancel callback. A queued or completed cancel wins.
 // Keep this state independent of the diagnostic line budget.
 pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
-    if boma.is_null() || !crate::slight::ver::is_13_0_5() { return; }
+    if boma.is_null() || !crate::slight::jab_cancel::recovery_can_request() { return; }
     let id = (*boma).battle_object_id;
     let current = Snapshot::read(boma).filter(|s| {
         TEST_RULES.iter().any(|rule| matches!(rule.trigger, Trigger::AtFrame(_))
