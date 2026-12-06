@@ -204,6 +204,11 @@ impl RuleWire {
             trigger: self.trigger, reuse: self.reuse }
     }
 
+    pub fn audited(&self) -> bool {
+        Source::from_status(self.fighter_kind, self.status).is_some_and(|source|
+            self.motions.as_slice() == source.motions())
+    }
+
     pub fn valid(&self) -> bool {
         if self.costume_slots.is_empty() || self.motions.is_empty()
             || self.motions.len() > 2 || self.rule().plan().is_none()
