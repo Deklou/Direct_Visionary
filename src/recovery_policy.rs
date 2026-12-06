@@ -98,6 +98,8 @@ pub struct ObservedSource {
 
 impl ObservedSource {
     pub fn valid(self) -> bool {
+        // Fighter kinds and status families from the pinned 13.0.5 constants.
+        // This is a conservative structural check, not an audit of every status.
         (0..=0x5d).contains(&self.fighter_kind)
             && (self.status == 0x36 || (0x1dc..=0x3ff).contains(&self.status)
                 && self.status != 0x1e0)
@@ -143,7 +145,6 @@ impl Source {
         }
     }
 
-
     pub fn label(self) -> &'static str {
         match self {
             Self::WolfSide => "Wolf Side B (air end)",
@@ -182,8 +183,8 @@ impl Source {
     }
 }
 
-/// Full replacement wire shared by the desktop and plugin. The native source
-/// catalog is deliberately limited to paths verified in game.
+/// Full replacement wire shared by the desktop and plugin. Audited sources
+/// permit their verified options; other sources are natural-end only.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleWire {
