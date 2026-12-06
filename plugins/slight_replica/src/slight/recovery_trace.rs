@@ -65,6 +65,7 @@ fn sync_generation() {
             REWRITES.with(|state| state.borrow_mut().clear());
             NATIVE_PENDING.with(|state| state.borrow_mut().clear());
             DESCENTS.with(|state| state.borrow_mut().clear());
+            MANUAL_PHASES.with(|state| state.borrow_mut().clear());
         }
     });
 }
@@ -207,7 +208,7 @@ pub(super) unsafe fn before_native_observation(
     // A configured rule may alter the path: do not learn from a modified move,
     // even if its requested destination happens to remain unchanged.
     if RULES.read().iter().map(RuleWire::rule).any(|rule| {
-        rule.owns(s.owner.kind, s.owner.costume) && rule.status == s.status
+        rule.owns(s.owner.kind, s.owner.costume) && (rule.status == s.status || rule.trigger.is_manual())
             && rule.motions.contains(&s.motion)
     }) {
         discovery_note(|| format!("RECOVERY discovery configured {}", s.describe()));
@@ -377,6 +378,7 @@ struct TimedFall {
     source_motion: u64,
     timer: Timer,
     last_tick: Option<u64>,
+    after_cancel: bool,
 }
 
 thread_local! {
@@ -465,13 +467,17 @@ pub(super) unsafe fn reuse_blocked(boma: *mut BattleObjectModuleAccessor, term: 
 }
 
 fn arm_timer(source: Snapshot, frames: u16) {
+    arm_fall_timer(source, frames, false);
+}
+
+fn arm_fall_timer(source: Snapshot, frames: u16, after_cancel: bool) {
     TIMERS.with(|state| {
         let mut timers = state.borrow_mut();
         timers.retain(|entry| entry.owner.id != source.owner.id);
         if timers.len() >= 16 { timers.remove(0); }
         timers.push(TimedFall {
             owner: source.owner, source_status: source.status, source_motion: source.motion,
-            timer: Timer::Waiting(frames), last_tick: None,
+            timer: Timer::Waiting(frames), last_tick: None, after_cancel,
         });
     });
     note(format!("RECOVERY timer queued id={} frames={frames}", source.owner.id));
@@ -499,14 +505,14 @@ unsafe fn timer_observation(timer: &TimedFall, s: Snapshot) -> Observation {
 #[derive(PartialEq, Eq)]
 enum TimerEvent { None, Started, Cancelled, Expired }
 
-unsafe fn advance_timer(boma: *mut BattleObjectModuleAccessor, current: Option<Snapshot>) {
+unsafe fn advance_timer(boma: *mut BattleObjectModuleAccessor, current: Option<Snapshot>, after_cancel: bool) {
     if boma.is_null() || TIMERS.with(|state| state.borrow().is_empty()) { return; }
     let id = (*boma).battle_object_id;
     let now = crate::slight::frame_context::match_ticks();
     let after_win = crate::slight::frame_context::is_after_win();
     let event = TIMERS.with(|state| {
         let mut timers = state.borrow_mut();
-        let Some(i) = timers.iter().position(|entry| entry.owner.id == id) else {
+        let Some(i) = timers.iter().position(|entry| entry.owner.id == id && entry.after_cancel == after_cancel) else {
             return TimerEvent::None;
         };
         let timer = &mut timers[i];
@@ -570,6 +576,9 @@ pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
         return;
     }
     let current = Snapshot::read(boma);
+    advance_timer(boma, current, true);
+    let current = Snapshot::read(boma);
+    if manual_tick(boma, current) { return; }
     if descent_tick(boma, current) { return; }
     let current = current.filter(|s| {
         RULES.read().iter().map(RuleWire::rule).any(|rule| matches!(rule.trigger, Trigger::AtFrame(_))
@@ -612,6 +621,79 @@ pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
     }
     note(format!("RECOVERY early id={id} kind={} costume={} status={:#x} motion={:#x} previous={:.2} frame={:.2} target={target:#x} after={after:#x} queue={queue:#x}",
         s.owner.kind, s.owner.costume, s.status, s.motion, previous.frame, s.frame));
+}
+
+struct ManualPhase {
+    sample: Snapshot,
+    tick: u64,
+    clock: Option<policy::ManualClock>,
+}
+
+thread_local! {
+    static MANUAL_PHASES: RefCell<Vec<ManualPhase>> = const { RefCell::new(Vec::new()) };
+}
+
+// Match the selected motion to its live status. Only a witnessed phase entry
+// arms the clock; frame zero in a loop or enabling a rule mid-move does not.
+unsafe fn manual_tick(boma: *mut BattleObjectModuleAccessor, current: Option<Snapshot>) -> bool {
+    let id = (*boma).battle_object_id;
+    let scoped = current.filter(|s| RULES.read().iter().any(|r| r.requires_manual()
+        && r.rule().owns(s.owner.kind, s.owner.costume)));
+    let Some(s) = scoped.filter(|_| !crate::slight::frame_context::is_after_win()) else {
+        MANUAL_PHASES.with(|state| state.borrow_mut().retain(|p| p.sample.owner.id != id));
+        return false;
+    };
+    let now = crate::slight::frame_context::match_ticks();
+    let air = s.situation == *SITUATION_KIND_AIR;
+    let queued = s.queue != *FIGHTER_STATUS_KIND_NONE;
+    let selected = if air {
+        policy::manual_plan(RULES.read().iter().map(RuleWire::rule),
+            s.owner.kind, s.owner.costume, s.status, s.motion)
+    } else { None };
+    let (started, exit) = MANUAL_PHASES.with(|state| {
+        let mut entries = state.borrow_mut();
+        let old = entries.iter().position(|p| p.sample.owner.id == id).map(|i| entries.remove(i));
+        let old = old.filter(|p| p.sample.owner == s.owner && now >= p.tick && now - p.tick <= 4);
+        let same = old.as_ref().is_some_and(|p| p.sample.status == s.status
+            && p.sample.motion == s.motion && p.sample.situation == s.situation);
+        let witnessed = old.is_some() && !same || old.is_none() && s.changing && s.frame == 0.0;
+        let mut clock = if same { old.and_then(|p| p.clock) } else { None };
+        let mut started = false;
+        let mut exit = false;
+        if let Some((trigger, _)) = selected {
+            if witnessed && !queued {
+                clock = policy::ManualClock::new(trigger, now, s.frame);
+                started = clock.is_some();
+            } else if let Some(clock) = clock.as_mut() {
+                exit = clock.step(now, s.frame, s.stop || s.changing, queued);
+            }
+        } else {
+            clock = None;
+        }
+        if entries.len() >= 16 { entries.remove(0); }
+        entries.push(ManualPhase { sample: s, tick: now, clock });
+        (started, exit)
+    });
+    let Some((trigger, plan)) = selected else { return false; };
+    if started {
+        note(format!("RECOVERY manual started id={id} status={:#x} motion={:#x} trigger={trigger:?} tick={now} frame={:.2}",
+            s.status, s.motion, s.frame));
+    }
+    if exit && Snapshot::read(boma).is_some_and(|p| p.owner == s.owner && p.status == s.status
+        && p.motion == s.motion && p.situation == *SITUATION_KIND_AIR
+        && p.queue == *FIGHTER_STATUS_KIND_NONE && !p.stop && !p.changing)
+    {
+        let target = fall_status(plan.target);
+        StatusModule::change_status_request_from_script(boma, target, false);
+        let after = StatusModule::status_kind(boma);
+        let queue = StatusModule::status_kind_que_from_script(boma) as i32;
+        if after == target || queue == target {
+            if let Some(frames) = plan.limit { arm_fall_timer(s, frames, true); }
+        }
+        note(format!("RECOVERY manual exit id={id} status={:#x} motion={:#x} tick={now} frame={:.2} target={target:#x} after={after:#x} queue={queue:#x}",
+            s.status, s.motion, s.frame));
+    }
+    true
 }
 
 struct ActiveDescent {
@@ -682,7 +764,7 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
                 && fall_kind(s.queue) == Some(receipt.applied)))
         }));
     }
-    advance_timer(boma, current);
+    advance_timer(boma, current, false);
     if LINES.load(Ordering::Relaxed) >= MAX_LINES { return; }
     let Some(current) = current else { return; };
     let previous = PREVIOUS.with(|state| {

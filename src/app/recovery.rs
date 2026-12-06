@@ -1,7 +1,7 @@
 //! Live special-fall controls; source ownership is shared with the runtime.
 use super::VisionaryApp;
 use crate::cancel_rules::CancelBinding;
-use crate::recovery_policy::{Fall, Freefall, Source, Trigger};
+use crate::recovery_policy::{Fall, Freefall, ManualSource, Source, Trigger};
 use crate::recovery_rules::{self, RecoveryEdit};
 use crate::roster::RosterKey;
 use egui::Ui;
@@ -67,10 +67,13 @@ impl VisionaryApp {
             } else {
                 ui.weak("No known source for this animation and costume. Connect a compatible plugin to discover one.");
             }
-            return;
         }
         if !self.game_link.supports_recovery() {
             ui.weak("Requires a compatible live plugin. Settings can be saved offline.");
+        }
+        let manual = ManualSource { fighter_kind: kind, motion: motion_hash };
+        if manual.valid() {
+            sources.push(Source::Manual(manual));
         }
         for source in sources {
             let (kind, status) = source.owner();
@@ -85,6 +88,13 @@ impl VisionaryApp {
         ui.label(format!("{} — {}", source.label(), binding.scope.slots.iter()
             .map(|slot| format!("c{slot:02}")).collect::<Vec<_>>().join(", ")));
         let forced = source.is_forced_descent();
+        let manual = source.is_manual();
+        if manual {
+            ui.weak("Experimental: uses the live aerial status of this animation. May interrupt native phases or leave move-specific resources. Queued exits win.");
+            if !self.game_link.supports_manual_recovery() {
+                ui.weak("Requires the updated plugin. Rule inactive with older builds.");
+            }
+        }
         let discovered = matches!(source, Source::Observed(_));
         if forced {
             ui.weak("Forced descent (not FALL_SPECIAL). Experimental native exit to FALL from special_hi3 only.");
@@ -114,7 +124,7 @@ impl VisionaryApp {
         let original = self.recovery_edits.iter().find(|edit| same(edit)).cloned();
         let mut edit = original.clone().unwrap_or_else(|| RecoveryEdit {
             binding: binding.clone(), source, freefall: Freefall::Native,
-            trigger: if forced { Trigger::ForcedDescent } else { Trigger::NaturalEnd },
+            trigger: if manual { Trigger::ManualFrame(1) } else if forced { Trigger::ForcedDescent } else { Trigger::NaturalEnd },
             lock_reuse: source.reuse_slot().is_some(),
         });
 
@@ -130,11 +140,17 @@ impl VisionaryApp {
             ui.label("Mode");
             egui::ComboBox::from_id_salt(("recovery_mode", key.as_str(), source.label()))
                 .selected_text(match mode {
+                    1 if manual => "Force FALL", 3 if manual => "Force FALL_SPECIAL",
+                    4 if manual => "Force FALL_SPECIAL with limit",
                     1 => "Remove", 2 => "Limit", 3 => "Add", 4 => "Add with limit", _ => "Native",
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut mode, 0, "Native");
-                    if source.expected() == Fall::Special {
+                    if manual {
+                        ui.selectable_value(&mut mode, 1, "Force FALL");
+                        ui.selectable_value(&mut mode, 3, "Force FALL_SPECIAL");
+                        ui.selectable_value(&mut mode, 4, "Force FALL_SPECIAL with limit");
+                    } else if source.expected() == Fall::Special {
                         ui.selectable_value(&mut mode, 1, "Remove");
                         ui.selectable_value(&mut mode, 2, "Limit");
                     } else {
@@ -151,7 +167,7 @@ impl VisionaryApp {
                 4 => Freefall::AddLimited(20),
                 _ => Freefall::Native,
             };
-            if !matches!(edit.freefall, Freefall::Add | Freefall::AddLimited(_)) {
+            if !manual && !matches!(edit.freefall, Freefall::Add | Freefall::AddLimited(_)) {
                 edit.trigger = if forced { Trigger::ForcedDescent } else { Trigger::NaturalEnd };
             }
         }
@@ -164,7 +180,34 @@ impl VisionaryApp {
             } else { "Counts active game ticks after entering special fall; hitstop does not count." });
             edit.freefall = if mode == 2 { Freefall::Limit(frames) } else { Freefall::AddLimited(frames) };
         }
-        if matches!(edit.freefall, Freefall::Add | Freefall::AddLimited(_)) {
+        if manual && edit.freefall != Freefall::Native {
+            let (mut by_ticks, mut threshold) = match edit.trigger {
+                Trigger::ManualTicks(n) => (true, n),
+                Trigger::ManualFrame(n) => (false, n),
+                _ => (false, 1),
+            };
+            let old_by_ticks = by_ticks;
+            ui.horizontal(|ui| {
+                ui.label("Trigger");
+                ui.selectable_value(&mut by_ticks, false, "Animation frame");
+                ui.selectable_value(&mut by_ticks, true, "Active ticks");
+            });
+            let max_frame = self.state.selected_move.as_ref().map(|m| m.frame_count)
+                .filter(|&count| count > 1)
+                .map(|count| count.saturating_sub(1).min(u32::from(u16::MAX)) as u16)
+                .unwrap_or(u16::MAX);
+            if by_ticks != old_by_ticks && !by_ticks { threshold = threshold.min(max_frame); }
+            ui.horizontal(|ui| {
+                ui.label(if by_ticks { "Ticks after air entry" } else { "Trigger frame" });
+                let upper = if by_ticks { u16::MAX } else { max_frame.max(threshold) };
+                if ui.add(egui::DragValue::new(&mut threshold).range(1..=upper)).changed() && !by_ticks {
+                    threshold = threshold.min(max_frame);
+                }
+            });
+            edit.trigger = if by_ticks { Trigger::ManualTicks(threshold) } else { Trigger::ManualFrame(threshold) };
+            ui.weak("One request per observed air phase. Ticks ignore animation loops and hitstop. No retry if a competing transition interrupts the phase. Remove conflicting automatic settings first.");
+        }
+        if !manual && matches!(edit.freefall, Freefall::Add | Freefall::AddLimited(_)) {
             let max_frame = if discovered {
                 // Animation frame_count includes frame zero; the last index
                 // is not an early exit. Timeline extent may include ACMD edits.

@@ -22,6 +22,14 @@ pub enum Trigger {
     NaturalEnd,
     AtFrame(u16),
     ForcedDescent,
+    ManualFrame(u16),
+    ManualTicks(u16),
+}
+
+impl Trigger {
+    pub fn is_manual(self) -> bool {
+        matches!(self, Self::ManualFrame(_) | Self::ManualTicks(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -59,7 +67,7 @@ impl Rule<'_> {
 
     fn plan(self) -> Option<Plan> {
         // Forced descents use their own active-tick policy, never a request rewrite.
-        if self.trigger == Trigger::ForcedDescent { return None; }
+        if self.trigger == Trigger::ForcedDescent || self.trigger.is_manual() { return None; }
         // Only Add supports an early exit in this experiment.
         if let Trigger::AtFrame(frame) = self.trigger {
             if frame == 0 || !matches!(self.freefall, Freefall::Add | Freefall::AddLimited(_)) { return None; }
@@ -86,6 +94,7 @@ pub enum Source {
     MarioNeutral,
     KirbyUpDescent,
     Observed(ObservedSource),
+    Manual(ManualSource),
 }
 
 /// An exact terminal path observed in game, not a guessed status for a motion name.
@@ -98,6 +107,32 @@ pub struct ObservedSource {
     pub status: i32,
     pub motion: u64,
     pub expected: Fall,
+}
+
+/// Manual rules bind to a motion, not to an assumed character-specific status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualSource {
+    pub fighter_kind: i32,
+    pub motion: u64,
+}
+
+pub const MANUAL_STATUS: i32 = -1;
+
+impl ManualSource {
+    pub fn valid(self) -> bool {
+        (0..=0x5d).contains(&self.fighter_kind)
+            && self.motion > 0 && self.motion <= 0xff_ffff_ffff
+            && self.motion != 0xc016dd1c6
+    }
+}
+
+// Common aerial actions and fighter-specific specials, not damage, capture,
+// death, landing, ledge, ordinary fall or the common Final Smash status.
+// Verified against the pinned 13.0.5 constants; this is not a cleanup audit.
+pub fn manual_status_allowed(status: i32) -> bool {
+    matches!(status, 0xb | 0xc | 0x22 | 0x23 | 0x36 | 0xf8 | 0xf9 | 0x8f | 0x94 | 0x95)
+        || ((0x1dc..=0x3ff).contains(&status) && status != 0x1e0)
 }
 
 pub const KIRBY_DESCENT_KIND: i32 = 6;
@@ -158,6 +193,7 @@ impl Source {
             Self::MarioNeutral => (0, 0x1dc),
             Self::KirbyUpDescent => (KIRBY_DESCENT_KIND, KIRBY_DESCENT_STATUS),
             Self::Observed(source) => (source.fighter_kind, source.status),
+            Self::Manual(source) => (source.fighter_kind, MANUAL_STATUS),
         }
     }
 
@@ -168,15 +204,17 @@ impl Source {
             Self::MarioNeutral => "Mario Neutral B (air)",
             Self::KirbyUpDescent => "Kirby Up B (forced descent)",
             Self::Observed(_) => "Observed natural exit",
+            Self::Manual(_) => "Manual air exit",
         }
     }
 
     pub fn is_forced_descent(self) -> bool { self == Self::KirbyUpDescent }
+    pub fn is_manual(self) -> bool { matches!(self, Self::Manual(_)) }
 
     pub fn expected(self) -> Fall {
         // ForcedDescent uses Special only to select Remove/Limit controls.
         // It is not a native request to FALL_SPECIAL.
-        match self { Self::MarioNeutral => Fall::Normal, Self::Observed(source) => source.expected, _ => Fall::Special }
+        match self { Self::MarioNeutral | Self::Manual(_) => Fall::Normal, Self::Observed(source) => source.expected, _ => Fall::Special }
     }
 
     pub fn motions(&self) -> &[u64] {
@@ -186,11 +224,12 @@ impl Source {
             Self::MarioNeutral => &[0xd483c0ed2],
             Self::KirbyUpDescent => &[KIRBY_DESCENT_MOTION],
             Self::Observed(source) => std::slice::from_ref(&source.motion),
+            Self::Manual(source) => std::slice::from_ref(&source.motion),
         }
     }
 
     pub fn end_frame(self) -> u16 {
-        match self { Self::WolfSide => 43, Self::MarioUp => 37, Self::MarioNeutral => 54, Self::KirbyUpDescent => 5, Self::Observed(_) => 0 }
+        match self { Self::WolfSide => 43, Self::MarioUp => 37, Self::MarioNeutral => 54, Self::KirbyUpDescent => 5, Self::Observed(_) | Self::Manual(_) => 0 }
     }
 
     pub fn reuse_slot(self) -> Option<Special> {
@@ -241,7 +280,18 @@ impl RuleWire {
         self.trigger == Trigger::ForcedDescent
     }
 
+    pub fn requires_manual(&self) -> bool { self.trigger.is_manual() }
+
     pub fn valid(&self) -> bool {
+        if self.requires_manual() {
+            let [motion] = self.motions.as_slice() else { return false; };
+            return self.status == MANUAL_STATUS && !self.costume_slots.is_empty()
+                && ManualSource { fighter_kind: self.fighter_kind, motion: *motion }.valid()
+                && self.expected == Fall::Normal && self.reuse.is_none()
+                && matches!(self.trigger, Trigger::ManualFrame(1..=u16::MAX) | Trigger::ManualTicks(1..=u16::MAX))
+                && matches!(self.freefall, Freefall::Remove | Freefall::Add | Freefall::AddLimited(1..=u16::MAX));
+        }
+        if self.status == MANUAL_STATUS { return false; }
         if self.requires_forced_descent() {
             return !self.costume_slots.is_empty() && self.fighter_kind == KIRBY_DESCENT_KIND
                 && self.status == KIRBY_DESCENT_STATUS && self.motions.as_slice() == [KIRBY_DESCENT_MOTION]
@@ -275,7 +325,7 @@ impl RuleWire {
 pub fn valid_snapshot(rules: &[RuleWire]) -> bool {
     rules.len() <= 512 && rules.iter().all(RuleWire::valid)
         && rules.iter().enumerate().all(|(i, a)| !rules[..i].iter().any(|b| {
-            a.fighter_kind == b.fighter_kind && a.status == b.status
+            a.fighter_kind == b.fighter_kind && (a.status == b.status || a.requires_manual() || b.requires_manual())
                 && a.motions.iter().any(|m| b.motions.contains(m))
                 && a.costume_slots.iter().any(|c| b.costume_slots.contains(c))
         }))
@@ -368,6 +418,64 @@ pub fn early_plan_iter<'a>(rules: impl Iterator<Item = Rule<'a>>, request: Reque
     let threshold = f32::from(threshold);
     if previous >= threshold || frame < threshold { return None; }
     rule.plan()
+}
+
+/// Return the only manually selected destination for the live status/motion.
+pub fn manual_plan<'a>(rules: impl Iterator<Item = Rule<'a>>, kind: i32, costume: u8,
+    status: i32, motion: u64) -> Option<(Trigger, Plan)> {
+    if !manual_status_allowed(status) || !(ManualSource { fighter_kind: kind, motion }).valid() {
+        return None;
+    }
+    let mut matching = rules.filter(|r| r.owns(kind, costume) && r.motions.contains(&motion)
+        && (r.status == status || r.trigger.is_manual()));
+    let r = matching.next()?;
+    if matching.next().is_some() || !r.trigger.is_manual() || r.status != MANUAL_STATUS
+        || r.expected != Fall::Normal || r.reuse.is_some()
+        || !matches!(r.trigger, Trigger::ManualFrame(1..=u16::MAX) | Trigger::ManualTicks(1..=u16::MAX)) {
+        return None;
+    }
+    let (target, limit) = match r.freefall {
+        Freefall::Remove => (Fall::Normal, None),
+        Freefall::Add => (Fall::Special, None),
+        Freefall::AddLimited(n) if n > 0 => (Fall::Special, Some(n)),
+        _ => return None,
+    };
+    Some((r.trigger, Plan { target, limit, reuse: None }))
+}
+
+pub enum ManualClock {
+    Frame { threshold: f32, previous: f32, last_tick: u64, done: bool },
+    Ticks(DescentClock),
+}
+
+impl ManualClock {
+    pub fn new(trigger: Trigger, now: u64, frame: f32) -> Option<Self> {
+        if !frame.is_finite() || frame < 0.0 { return None; }
+        match trigger {
+            Trigger::ManualFrame(n) if n > 0 => Some(Self::Frame {
+                threshold: f32::from(n), previous: frame, last_tick: now, done: false,
+            }),
+            Trigger::ManualTicks(n) if n > 0 => Some(Self::Ticks(DescentClock::new(n, now))),
+            _ => None,
+        }
+    }
+
+    pub fn step(&mut self, now: u64, frame: f32, paused: bool, interrupted: bool) -> bool {
+        let interrupted = interrupted || !frame.is_finite() || frame < 0.0;
+        match self {
+            Self::Ticks(clock) => clock.step(now, paused, interrupted),
+            Self::Frame { threshold, previous, last_tick, done } => {
+                if interrupted || now < *last_tick { *done = true; }
+                if *done || now == *last_tick { return false; }
+                *last_tick = now;
+                if paused { return false; }
+                let crossed = *previous < *threshold && frame >= *threshold;
+                *previous = frame;
+                if crossed { *done = true; }
+                crossed
+            }
+        }
+    }
 }
 
 // The looping animation is not a clock. Only distinct active game ticks
@@ -633,6 +741,63 @@ mod tests {
         assert!(!RuleWire { freefall: Freefall::AddLimited(0), ..wire.clone() }.valid());
         assert!(plan(&[wire.rule()], Request { ended: true, ..request }).is_some());
         assert!(!Source::MarioNeutral.wire(vec![0], Freefall::Add, Trigger::AtFrame(40), None).requires_observed_early());
+    }
+
+    #[test]
+    fn manual_rules_bind_motion_and_live_status_without_overlapping_native_rules() {
+        let source = Source::Manual(ManualSource { fighter_kind: 24, motion: 0xc3a4e2597 });
+        let wire = source.wire(vec![0], Freefall::Remove, Trigger::ManualFrame(12), None);
+        assert!(wire.valid());
+        assert!(wire.requires_manual());
+        assert!(!wire.audited());
+        let plan = manual_plan([wire.rule()].into_iter(), 24, 0, 0x36, wire.motions[0]).unwrap().1;
+        assert_eq!(plan.target, Fall::Normal);
+        for (kind, costume, status, motion) in [
+            (0, 0, 0x36, wire.motions[0]), (24, 1, 0x36, wire.motions[0]),
+            (24, 0, 0xb5, wire.motions[0]), (24, 0, 0x10, wire.motions[0]),
+            (24, 0, 0x1e0, wire.motions[0]), (24, 0, 0x36, 1),
+        ] { assert!(manual_plan([wire.rule()].into_iter(), kind, costume, status, motion).is_none()); }
+        for status in [0x36, 0x1de, 0x1fd] {
+            assert!(manual_plan([wire.rule()].into_iter(), 24, 0, status, wire.motions[0]).is_some());
+        }
+        let add = source.wire(vec![0], Freefall::AddLimited(20), Trigger::ManualTicks(3), None);
+        assert_eq!(manual_plan([add.rule()].into_iter(), 24, 0, 0x36, wire.motions[0]).unwrap().1,
+            Plan { target: Fall::Special, limit: Some(20), reuse: None });
+        let native = Source::Observed(ObservedSource { fighter_kind: 24, status: 0x36,
+            motion: wire.motions[0], expected: Fall::Normal })
+            .wire(vec![0], Freefall::Add, Trigger::NaturalEnd, None);
+        assert!(!valid_snapshot(&[wire.clone(), native.clone()]));
+        assert!(valid_snapshot(&[wire.clone(), RuleWire { costume_slots: vec![1], ..native }]));
+        for invalid in [
+            RuleWire { status: 0x36, ..wire.clone() },
+            RuleWire { trigger: Trigger::ManualTicks(0), ..wire.clone() },
+            RuleWire { trigger: Trigger::NaturalEnd, ..wire.clone() },
+            RuleWire { expected: Fall::Special, ..wire.clone() },
+            RuleWire { freefall: Freefall::Limit(20), ..wire.clone() },
+            RuleWire { reuse: Some(Special::Up), ..wire.clone() },
+            RuleWire { motions: vec![0xc016dd1c6], ..wire.clone() },
+        ] { assert!(!invalid.valid()); }
+    }
+
+    #[test]
+    fn manual_clock_crosses_once_and_counts_ticks_across_loops() {
+        let mut frame = ManualClock::new(Trigger::ManualFrame(4), 100, 0.0).unwrap();
+        assert!(!frame.step(101, 2.0, false, false));
+        assert!(!frame.step(102, 4.0, true, false));
+        assert!(frame.step(103, 5.0, false, false));
+        assert!(!frame.step(104, 0.0, false, false));
+        assert!(!frame.step(105, 5.0, false, false));
+        let mut ticks = ManualClock::new(Trigger::ManualTicks(5), 10, 0.0).unwrap();
+        for (t, f) in [(11, 1.0), (12, 2.0), (13, 0.0), (14, 1.0)] {
+            assert!(!ticks.step(t, f, false, false));
+            assert!(!ticks.step(t, f, false, false));
+        }
+        assert!(!ticks.step(15, 2.0, true, false));
+        assert!(ticks.step(16, 2.0, false, false));
+        assert!(!ticks.step(17, 0.0, false, false));
+        let mut interrupted = ManualClock::new(Trigger::ManualFrame(2), 1, 0.0).unwrap();
+        assert!(!interrupted.step(2, 1.0, false, true));
+        assert!(!interrupted.step(3, 3.0, false, false));
     }
 
     #[test]

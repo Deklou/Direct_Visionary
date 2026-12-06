@@ -88,6 +88,20 @@ mod tests {
     }
 
     #[test]
+    fn manual_settings_survive_reload_without_a_guessed_status() {
+        use crate::recovery_policy::ManualSource;
+        let mut edit = edit();
+        edit.source = Source::Manual(ManualSource { fighter_kind: 0, motion: 0xed8a31e01 });
+        edit.freefall = Freefall::AddLimited(20);
+        edit.trigger = Trigger::ManualTicks(4);
+        let wire = edit.wire().unwrap();
+        let json = serde_json::to_string(&edit).unwrap();
+        assert_eq!(serde_json::from_str::<RecoveryEdit>(&json).unwrap().wire(), Some(wire));
+        edit.lock_reuse = true;
+        assert!(edit.wire().is_none());
+    }
+
+    #[test]
     fn forced_descent_settings_survive_reload_with_exact_owner() {
         let mut edit = edit();
         edit.binding.scope.key = RosterKey::fighter("kirby");

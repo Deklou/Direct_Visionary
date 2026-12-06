@@ -1356,6 +1356,7 @@ struct Shared {
     observed_recovery_supported: bool,
     observed_early_recovery_supported: bool,
     forced_descent_supported: bool,
+    manual_recovery_supported: bool,
     recovery_catalog: crate::recovery_catalog::Catalog,
     recovery_catalog_path: Option<std::path::PathBuf>,
     recovery_catalog_error: Option<String>,
@@ -1538,6 +1539,7 @@ impl Default for Shared {
             observed_recovery_supported: false,
             observed_early_recovery_supported: false,
             forced_descent_supported: false,
+            manual_recovery_supported: false,
             recovery_catalog: Default::default(),
             recovery_catalog_path: None,
             recovery_catalog_error: None,
@@ -1867,6 +1869,11 @@ impl GameLink {
             && s.client_id.is_some() && s.forced_descent_supported)
     }
 
+    pub fn supports_manual_recovery(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.manual_recovery_supported)
+    }
+
     pub fn recovery_sources(&self, kind: i32, costume: u8, motion: u64)
         -> Vec<crate::recovery_policy::ObservedSource> {
         self.shared.lock().map(|s| s.recovery_catalog.sources(kind, costume, motion))
@@ -1882,9 +1889,10 @@ impl GameLink {
         }
         let valid = crate::recovery_policy::valid_snapshot(rules);
         let rules: Vec<_> = if valid {
-            rules.iter().filter(|rule| (shared.observed_recovery_supported || rule.audited())
+            rules.iter().filter(|rule| (shared.observed_recovery_supported || rule.audited() || rule.requires_manual())
                 && (shared.observed_early_recovery_supported || !rule.requires_observed_early())
-                && (shared.forced_descent_supported || !rule.requires_forced_descent())).collect()
+                && (shared.forced_descent_supported || !rule.requires_forced_descent())
+                && (shared.manual_recovery_supported || !rule.requires_manual())).collect()
         } else { Vec::new() };
         let Ok(payload) = serde_json::to_string(&serde_json::json!({
             "recovery_client": client, "recovery_rules_scoped": rules
@@ -2540,6 +2548,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             s.observed_recovery_supported = false;
             s.observed_early_recovery_supported = false;
             s.forced_descent_supported = false;
+            s.manual_recovery_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2567,6 +2576,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.observed_recovery_supported = false;
                 s.observed_early_recovery_supported = false;
                 s.forced_descent_supported = false;
+                s.manual_recovery_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2584,6 +2594,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.observed_recovery_supported = false;
                 s.observed_early_recovery_supported = false;
                 s.forced_descent_supported = false;
+                s.manual_recovery_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -3125,6 +3136,9 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             s.forced_descent_supported = s.scoped_recovery_supported
                 && body.get("GiveClientId").and_then(|data| data.get("forced_descent_v1"))
                     .and_then(|value| value.as_bool()) == Some(true);
+            s.manual_recovery_supported = s.scoped_recovery_supported
+                && body.get("GiveClientId").and_then(|data| data.get("manual_recovery_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
             // Old recovery snapshots include the previous socket's client id.
             s.outbox.retain(|frame| !frame.contains("\"recovery_rules_scoped\":"));
             // A queued snapshot must not be sent to a different engine after reconnect.
@@ -3310,6 +3324,27 @@ mod tests {
         }))]);
         assert!(!link.supports_scoped_cancels());
         assert!(!link.send_scoped_cancel_rules(&[]));
+    }
+
+    #[test]
+    fn manual_recovery_is_filtered_without_its_capability() {
+        use crate::recovery_policy::{Freefall, ManualSource, Source, Trigger};
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let manual = Source::Manual(ManualSource { fighter_kind: 24, motion: 0xc3a4e2597 })
+            .wire(vec![0], Freefall::AddLimited(20), Trigger::ManualTicks(5), None);
+        let native = Source::WolfSide.wire(vec![0], Freefall::Remove, Trigger::NaturalEnd, None);
+        for (client, supported) in [(1, false), (2, true), (3, false)] {
+            feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+                "GiveClientId": {"client_id": client, "scoped_recovery_v1": true,
+                    "manual_recovery_v1": supported}
+            }))]);
+            assert_eq!(link.supports_manual_recovery(), supported);
+            assert!(link.send_recovery_rules(&[manual.clone(), native.clone()]));
+            let shared = link.shared.lock().unwrap();
+            assert!(shared.outbox[0].contains(&native.motions[0].to_string()));
+            assert_eq!(shared.outbox[0].contains("manual_ticks"), supported);
+        }
     }
 
     #[test]
