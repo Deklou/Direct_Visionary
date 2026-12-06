@@ -88,7 +88,7 @@ impl VisionaryApp {
         if discovered {
             ui.label(format!("Status {:#x} → {}", source.owner().1,
                 if source.expected() == Fall::Special { "FALL_SPECIAL" } else { "FALL" }));
-            ui.weak("Previously observed native path. Natural end only; special reuse and native resource restrictions are not audited.");
+            ui.weak("Previously observed native path. Special reuse and native resource restrictions are not audited.");
             if !self.game_link.supports_observed_recovery() {
                 ui.weak("This source requires the discovery-capable plugin.");
             }
@@ -154,18 +154,43 @@ impl VisionaryApp {
             }).response.on_hover_text("Counts active game ticks after entering special fall; hitstop does not count.");
             edit.freefall = if mode == 2 { Freefall::Limit(frames) } else { Freefall::AddLimited(frames) };
         }
-        if !discovered && matches!(edit.freefall, Freefall::Add | Freefall::AddLimited(_)) {
+        if matches!(edit.freefall, Freefall::Add | Freefall::AddLimited(_)) {
+            let max_frame = if discovered {
+                // Animation frame_count includes frame zero; the last index
+                // is not an early exit. Timeline extent may include ACMD edits.
+                self.state.selected_move.as_ref().map(|m| m.frame_count)
+                    .filter(|&count| count > 2)
+                    .map(|count| count.saturating_sub(2).min(u32::from(u16::MAX)) as u16)
+            } else {
+                Some(source.end_frame().saturating_sub(1).max(1))
+            };
             let mut custom = matches!(edit.trigger, Trigger::AtFrame(_));
-            if ui.checkbox(&mut custom, "Trigger at custom animation frame").changed() {
-                edit.trigger = if custom { Trigger::AtFrame(40) } else { Trigger::NaturalEnd };
+            if ui.add_enabled(max_frame.is_some() || custom,
+                egui::Checkbox::new(&mut custom, "Trigger at custom animation frame")).changed() {
+                edit.trigger = if custom {
+                    Trigger::AtFrame(40.min(max_frame.unwrap_or(40)))
+                } else { Trigger::NaturalEnd };
             }
             if let Trigger::AtFrame(mut frame) = edit.trigger {
                 ui.horizontal(|ui| {
                     ui.label("Trigger frame");
-                    ui.add(egui::DragValue::new(&mut frame).range(1..=source.end_frame() - 1));
+                    // Preserve existing values if the asset changed; do not
+                    // silently alter a saved rule just by opening the move.
+                    let upper = max_frame.unwrap_or(u16::MAX).max(frame);
+                    if ui.add(egui::DragValue::new(&mut frame).range(1..=upper)).changed() {
+                        frame = frame.min(max_frame.unwrap_or(u16::MAX));
+                        edit.trigger = Trigger::AtFrame(frame);
+                    }
                 });
-                edit.trigger = Trigger::AtFrame(frame);
-                ui.weak("An earlier exit cuts the animation short. Already queued transitions take priority.");
+                ui.weak("An earlier exit cuts the animation short. Already queued transitions take priority; if the crossing is missed, Add applies at the natural end.");
+                if discovered {
+                    ui.weak("Experimental early exit: test native cleanup, landing and resource behavior.");
+                    if !self.game_link.supports_observed_early_recovery() {
+                        ui.weak("Custom frame requires the updated plugin. Rule inactive with older builds.");
+                    }
+                }
+            } else if max_frame.is_none() {
+                ui.weak("Animation length unavailable; custom frame cannot be set.");
             }
         }
         if edit.freefall != Freefall::Native && source.reuse_slot().is_some() {
