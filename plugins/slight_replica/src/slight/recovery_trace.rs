@@ -176,68 +176,11 @@ fn discovery_note(line: impl FnOnce() -> String) {
     }
 }
 
-// Temporary read-only trace for the unresolved Kirby path. Independent of
-// the gameplay rules and discovery budget.
-static PATH_LINES: AtomicU32 = AtomicU32::new(0);
-thread_local! {
-    static PATH_PREVIOUS: RefCell<Vec<(u64, u64, Snapshot)>> = const { RefCell::new(Vec::new()) };
-}
-
-fn path_note(line: impl FnOnce() -> String) {
-    if PATH_LINES.load(Ordering::Relaxed) < 256
-        && PATH_LINES.fetch_add(1, Ordering::Relaxed) < 256 {
-        crate::slight::diag::note(line());
-    }
-}
-
-unsafe fn path_snapshot(boma: *mut BattleObjectModuleAccessor) -> Option<(u64, Snapshot)> {
-    use crate::rust_extender::net::simple_server;
-    if PATH_LINES.load(Ordering::Relaxed) >= 256 || !simple_server::has_client()
-        || crate::slight::frame_context::is_after_win() || boma.is_null()
-        || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER
-        || smash::app::utility::get_kind(&mut *boma) != *FIGHTER_KIND_KIRBY {
-        return None;
-    }
-    Some((simple_server::client_id(), Snapshot::read_unscoped(boma)?))
-}
-
-fn path_relevant(s: Snapshot) -> bool {
-    ObservedSource { fighter_kind: s.owner.kind, status: s.status,
-        motion: s.motion, expected: Fall::Normal }.valid()
-}
-
-unsafe fn trace_path_tick(boma: *mut BattleObjectModuleAccessor) {
-    let Some((client, s)) = path_snapshot(boma) else { return; };
-    let now = crate::slight::frame_context::match_ticks();
-    let previous = PATH_PREVIOUS.with(|state| {
-        let mut entries = state.borrow_mut();
-        let old = entries.iter().position(|(_, _, old)| old.owner.id == s.owner.id)
-            .map(|i| entries.remove(i));
-        if entries.len() >= 16 { entries.remove(0); }
-        entries.push((client, now, s));
-        old.filter(|(old_client, tick, old)| *old_client == client
-            && *tick <= now && now - *tick <= 4 && old.owner == s.owner)
-            .map(|(_, _, old)| old)
-    });
-    let changed = previous.is_none_or(|old| old.status != s.status
-        || old.motion != s.motion || old.situation != s.situation);
-    if changed && (path_relevant(s) || previous.is_some_and(path_relevant)) {
-        path_note(|| format!("RECOVERY path tick={now} from=[{}] to=[{}]",
-            previous.map_or_else(|| "unobserved".to_owned(), Snapshot::describe), s.describe()));
-    }
-}
-
 /// Capture only native motion-end requests, outside a custom cancel scope.
 pub(super) unsafe fn before_native_observation(
     boma: *mut BattleObjectModuleAccessor, target: i32, clear_buffer: bool, cancel_active: bool,
 ) -> Option<NativeCandidate> {
     use crate::rust_extender::net::simple_server;
-    if let Some((_, s)) = path_snapshot(boma) {
-        if path_relevant(s) {
-            path_note(|| format!("RECOVERY path request tick={} {} target={target:#x} clear_buffer={clear_buffer} cancel_active={cancel_active}",
-                crate::slight::frame_context::match_ticks(), s.describe()));
-        }
-    }
     let expected = fall_kind(target)?;
     if !simple_server::has_client() { return None; }
     let client = simple_server::client_id();
@@ -618,9 +561,13 @@ unsafe fn advance_timer(boma: *mut BattleObjectModuleAccessor, current: Option<S
 // Runs after the cancel callback. A queued or completed cancel wins.
 // Keep this state independent of the diagnostic line budget.
 pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
-    if boma.is_null() || !crate::slight::jab_cancel::recovery_can_request() { return; }
+    if boma.is_null() { return; }
     sync_generation();
     let id = (*boma).battle_object_id;
+    if !crate::slight::jab_cancel::recovery_can_request() {
+        EARLY_PREVIOUS.with(|state| state.borrow_mut().retain(|p| p.owner.id != id));
+        return;
+    }
     let current = Snapshot::read(boma).filter(|s| {
         RULES.read().iter().map(RuleWire::rule).any(|rule| matches!(rule.trigger, Trigger::AtFrame(_))
             && rule.owns(s.owner.kind, s.owner.costume) && rule.status == s.status
@@ -660,13 +607,12 @@ pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
         if let Some(slot) = plan.reuse { arm_reuse(s, slot); }
         if let Some(frames) = plan.limit { arm_timer(s, frames); }
     }
-    note(format!("RECOVERY early id={id} previous={:.2} frame={:.2} target={target:#x} after={after:#x} queue={queue:#x}",
-        previous.frame, s.frame));
+    note(format!("RECOVERY early id={id} kind={} costume={} status={:#x} motion={:#x} previous={:.2} frame={:.2} target={target:#x} after={after:#x} queue={queue:#x}",
+        s.owner.kind, s.owner.costume, s.status, s.motion, previous.frame, s.frame));
 }
 
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     sync_generation();
-    trace_path_tick(boma);
     observe_native_entry(boma);
     refresh_reuse(boma, None);
     let current = Snapshot::read(boma);
