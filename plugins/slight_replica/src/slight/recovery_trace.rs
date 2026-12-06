@@ -1,35 +1,56 @@
-//! Recovery experiment. The preset is separate from the generic runtime.
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, Ordering};
+//! Scoped live recovery rules. No gameplay changes until the editor sends a valid snapshot.
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use smash::app::lua_bind::{MotionModule, StatusModule, StopModule, WorkModule};
 use smash::app::BattleObjectModuleAccessor;
 use smash::lib::lua_const::*;
 
 #[path = "../../../../src/recovery_policy.rs"]
 mod policy;
-use policy::{Fall, Freefall, Observation, Request, Rule, Special, Step, Timer, Trigger};
+use policy::{Fall, Observation, Request, RuleWire, Special, Step, Timer, Trigger};
 pub(super) use policy::Plan;
 
 const MAX_LINES: u32 = 512;
 static LINES: AtomicU32 = AtomicU32::new(0);
 const FALL_SPECIAL_MOTION: u64 = 0xc016dd1c6;
 
-// Validated Wolf limit and Mario Up B removal; experimental Mario Neutral B addition.
-const BASE_COSTUMES: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
-const TEST_RULES: &[Rule] = &[
-    Rule {
-        kind: 47, status: 0x1dd, motions: &[0x1158d0953d], costumes: BASE_COSTUMES,
-        expected: Fall::Special, freefall: Freefall::Limit(20), trigger: Trigger::NaturalEnd, reuse: None,
-    },
-    Rule {
-        kind: 0, status: 0x1de, motions: &[0xa28f17495, 0xed8a31e01], costumes: BASE_COSTUMES,
-        expected: Fall::Special, freefall: Freefall::Remove, trigger: Trigger::NaturalEnd, reuse: Some(Special::Up),
-    },
-    Rule {
-        kind: 0, status: 0x1dc, motions: &[0xd483c0ed2], costumes: BASE_COSTUMES,
-        expected: Fall::Normal, freefall: Freefall::Add, trigger: Trigger::AtFrame(40), reuse: None,
-    },
-];
+static RULES: parking_lot::RwLock<Vec<RuleWire>> = parking_lot::RwLock::new(Vec::new());
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Called on the game thread by the scoped live snapshot receiver.
+pub fn set_rules(mut rules: Vec<RuleWire>) {
+    if !policy::valid_snapshot(&rules) {
+        crate::slight::diag::note("RECOVERY invalid snapshot — cleared".to_owned());
+        rules.clear();
+    }
+    let mut current = RULES.write();
+    if *current == rules { return; }
+    *current = rules;
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
+pub fn receive(value: &serde_json::Value) {
+    match serde_json::from_value::<Vec<RuleWire>>(value.clone()) {
+        Ok(rules) => set_rules(rules),
+        Err(error) => {
+            crate::slight::diag::note(format!("RECOVERY snapshot parse error: {error}"));
+            set_rules(Vec::new());
+        }
+    }
+}
+
+// Reset transient state on replacement, not on identical re-publication.
+fn sync_generation() {
+    let now = GENERATION.load(Ordering::Acquire);
+    GENERATION_SEEN.with(|seen| {
+        if seen.replace(now) != now {
+            PREVIOUS.with(|state| state.borrow_mut().clear());
+            EARLY_PREVIOUS.with(|state| state.borrow_mut().clear());
+            REUSE_LOCKS.with(|state| state.borrow_mut().clear());
+            TIMERS.with(|state| state.borrow_mut().clear());
+        }
+    });
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Owner {
@@ -60,9 +81,9 @@ impl Snapshot {
             return None;
         }
         let kind = smash::app::utility::get_kind(&mut *boma);
-        if !TEST_RULES.iter().any(|rule| rule.kind == kind) { return None; }
+        if !RULES.read().iter().any(|rule| rule.fighter_kind == kind) { return None; }
         let costume = u8::try_from(WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR)).ok()?;
-        if !TEST_RULES.iter().any(|rule| rule.owns(kind, costume)) { return None; }
+        if !RULES.read().iter().any(|rule| rule.rule().owns(kind, costume)) { return None; }
         Some(Self {
             owner: Owner { id: (*boma).battle_object_id, address: boma as usize, kind, costume },
             status: StatusModule::status_kind(boma),
@@ -80,10 +101,7 @@ impl Snapshot {
     unsafe fn relevant(self) -> bool {
         self.status == *FIGHTER_STATUS_KIND_FALL_SPECIAL
             || self.status == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL
-            // Observe the entire Neutral B status, including any unexpected motion.
-            || (self.owner.kind == *FIGHTER_KIND_MARIO
-                && self.status == *FIGHTER_STATUS_KIND_SPECIAL_N)
-            || TEST_RULES.iter().any(|rule| {
+            || RULES.read().iter().map(RuleWire::rule).any(|rule| {
                 rule.owns(self.owner.kind, self.owner.costume) && rule.status == self.status
                     && rule.motions.contains(&self.motion)
             })
@@ -121,6 +139,7 @@ unsafe fn fall_kind(status: i32) -> Option<Fall> {
 pub(super) unsafe fn before_request(
     boma: *mut BattleObjectModuleAccessor, target: i32,
 ) -> Option<Snapshot> {
+    sync_generation();
     let source = Snapshot::read(boma)?;
     (source.relevant() || target == *FIGHTER_STATUS_KIND_FALL_SPECIAL
         || target == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL).then_some(source)
@@ -130,7 +149,7 @@ pub(super) unsafe fn request_plan(
     source: Option<Snapshot>, target: i32, clear_buffer: bool,
 ) -> Option<Plan> {
     let s = source?;
-    policy::plan(TEST_RULES, Request {
+    policy::plan_iter(RULES.read().iter().map(RuleWire::rule), Request {
         kind: s.owner.kind, costume: s.owner.costume, status: s.status, motion: s.motion,
         target: fall_kind(target)?, air: s.situation == *SITUATION_KIND_AIR,
         ended: s.end, stopped: s.stop, changing: s.changing,
@@ -180,6 +199,7 @@ struct TimedFall {
 }
 
 thread_local! {
+    static GENERATION_SEEN: Cell<u64> = const { Cell::new(0) };
     static EARLY_PREVIOUS: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
     static PREVIOUS: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
     static REUSE_LOCKS: RefCell<Vec<ReuseLock>> = const { RefCell::new(Vec::new()) };
@@ -253,6 +273,7 @@ unsafe fn refresh_reuse(boma: *mut BattleObjectModuleAccessor, check: Option<Spe
 }
 
 pub(super) unsafe fn reuse_blocked(boma: *mut BattleObjectModuleAccessor, term: i32) -> bool {
+    sync_generation();
     if REUSE_LOCKS.with(|state| state.borrow().is_empty()) { return false; }
     match slot_for_term(term) {
         Some(slot) => refresh_reuse(boma, Some(slot)),
@@ -359,9 +380,10 @@ unsafe fn advance_timer(boma: *mut BattleObjectModuleAccessor, current: Option<S
 // Keep this state independent of the diagnostic line budget.
 pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
     if boma.is_null() || !crate::slight::jab_cancel::recovery_can_request() { return; }
+    sync_generation();
     let id = (*boma).battle_object_id;
     let current = Snapshot::read(boma).filter(|s| {
-        TEST_RULES.iter().any(|rule| matches!(rule.trigger, Trigger::AtFrame(_))
+        RULES.read().iter().map(RuleWire::rule).any(|rule| matches!(rule.trigger, Trigger::AtFrame(_))
             && rule.owns(s.owner.kind, s.owner.costume) && rule.status == s.status
             && rule.motions.contains(&s.motion))
     });
@@ -388,7 +410,8 @@ pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
         ended: s.end, stopped: s.stop, changing: s.changing,
         queued: s.queue != *FIGHTER_STATUS_KIND_NONE, clear_buffer: false,
     };
-    let Some(plan) = policy::early_plan(TEST_RULES, request, previous.frame, s.frame) else { return; };
+    let plan = policy::early_plan_iter(RULES.read().iter().map(RuleWire::rule), request, previous.frame, s.frame);
+    let Some(plan) = plan else { return; };
     let target = fall_status(plan.target);
     // No re-tries or clearing of the queue. The natural ending is still a fallback.
     StatusModule::change_status_request_from_script(boma, target, false);
@@ -402,6 +425,7 @@ pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
 }
 
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
+    sync_generation();
     refresh_reuse(boma, None);
     let current = Snapshot::read(boma);
     advance_timer(boma, current);
