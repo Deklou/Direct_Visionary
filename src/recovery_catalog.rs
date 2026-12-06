@@ -55,16 +55,17 @@ impl Catalog {
         let mut bytes = Vec::new();
         file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
         anyhow::ensure!(bytes.len() as u64 <= MAX_BYTES, "Recovery catalog too large");
-        let catalog: Self = serde_json::from_slice(&bytes)?;
+        let mut catalog: Self = serde_json::from_slice(&bytes)?;
         anyhow::ensure!(catalog.schema == 1 && catalog.game_version == "13.0.5",
             "Incompatible recovery catalog");
         anyhow::ensure!(catalog.entries.len() <= MAX_ENTRIES
             && catalog.entries.iter().all(|entry| entry.source.valid()), "Invalid recovery catalog");
-        let mut unique = Self::default();
-        for entry in catalog.entries {
-            unique.remember(SourceObservation { client: 0, costume: entry.costume, source: entry.source });
-        }
-        Ok(unique)
+        catalog.entries.sort_unstable_by_key(|entry| (
+            entry.source.fighter_kind, entry.costume, entry.source.motion, entry.source.status,
+            entry.source.expected == crate::recovery_policy::Fall::Special,
+        ));
+        catalog.entries.dedup();
+        Ok(catalog)
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
