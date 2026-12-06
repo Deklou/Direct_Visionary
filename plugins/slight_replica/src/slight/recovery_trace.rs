@@ -88,7 +88,8 @@ pub(super) unsafe fn before_request(
 ) -> Option<Snapshot> {
     let source = Snapshot::read(boma)?;
     (source.relevant() || target == *FIGHTER_STATUS_KIND_FALL_SPECIAL
-        || target == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL).then_some(source)
+        || target == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL
+        || (source.kind == *FIGHTER_KIND_MARIO && target == *FIGHTER_STATUS_KIND_SPECIAL_HI)).then_some(source)
 }
 
 // Only the two natural airborne endings confirmed by the baseline trace.
@@ -102,7 +103,8 @@ pub(super) unsafe fn recovery_target(source: Option<Snapshot>, target: i32, clea
         return target;
     }
     let wolf = s.kind == *FIGHTER_KIND_WOLF && s.status == 0x1dd && s.motion == 0x1158d0953d;
-    let mario = s.kind == *FIGHTER_KIND_MARIO && s.status == 0x1de && s.motion == 0xed8a31e01;
+    let mario = s.kind == *FIGHTER_KIND_MARIO && s.status == *FIGHTER_STATUS_KIND_SPECIAL_HI
+        && matches!(s.motion, 0xa28f17495 | 0xed8a31e01);
     if wolf || mario { *FIGHTER_STATUS_KIND_FALL } else { target }
 }
 
@@ -114,22 +116,104 @@ pub(super) unsafe fn after_request(
     clear_buffer: bool,
     result: u64,
 ) {
-    if LINES.load(Ordering::Relaxed) >= MAX_LINES { return; }
     let Some(source) = source else { return; };
     let after = StatusModule::status_kind(boma);
     let queue = StatusModule::status_kind_que_from_script(boma) as i32;
+    if source.kind == *FIGHTER_KIND_MARIO && target == *FIGHTER_STATUS_KIND_FALL_SPECIAL
+        && applied == *FIGHTER_STATUS_KIND_FALL
+        && (queue == applied || after == applied) {
+        arm_reuse(source);
+    }
+    if LINES.load(Ordering::Relaxed) >= MAX_LINES { return; }
     note(format!(
         "RECOVERY request {} target={target:#x} applied={applied:#x} clear_buffer={clear_buffer} result={result:#x} after={after:#x} queue_after={queue:#x}",
         source.describe()
     ));
 }
 
+struct ReuseLock {
+    id: u32,
+    address: usize,
+    reported: bool,
+}
+
 thread_local! {
     static PREVIOUS: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
+    static REUSE_LOCKS: RefCell<Vec<ReuseLock>> = const { RefCell::new(Vec::new()) };
+}
+
+fn arm_reuse(source: Snapshot) {
+    REUSE_LOCKS.with(|state| {
+        let mut locks = state.borrow_mut();
+        locks.retain(|entry| entry.id != source.id);
+        locks.push(ReuseLock { id: source.id, address: source.address, reported: false });
+    });
+    note(format!("RECOVERY reuse armed id={} motion={:#x}", source.id, source.motion));
+}
+
+// Experimental policy, separate from freefall: one Mario Up B per airtime,
+// renewed by ground, cliff, damage or stock reset. No native flags are written.
+unsafe fn refresh_reuse(boma: *mut BattleObjectModuleAccessor, check: bool) -> bool {
+    if boma.is_null() || REUSE_LOCKS.with(|state| state.borrow().is_empty()) {
+        return false;
+    }
+    let id = (*boma).battle_object_id;
+    let address = boma as usize;
+    let tracked = REUSE_LOCKS.with(|state| {
+        let mut locks = state.borrow_mut();
+        locks.retain(|entry| entry.id != id || entry.address == address);
+        locks.iter().any(|entry| entry.id == id && entry.address == address)
+    });
+    if !tracked { return false; }
+
+    let mario = smash::app::utility::get_category(&mut *boma) == *BATTLE_OBJECT_CATEGORY_FIGHTER
+        && smash::app::utility::get_kind(&mut *boma) == *FIGHTER_KIND_MARIO;
+    let (status, situation) = if mario {
+        (StatusModule::status_kind(boma), StatusModule::situation_kind(boma))
+    } else {
+        (-1, -1)
+    };
+    let reset = !mario || situation == *SITUATION_KIND_GROUND
+        || situation == *SITUATION_KIND_CLIFF
+        || [*FIGHTER_STATUS_KIND_ENTRY, *FIGHTER_STATUS_KIND_DEAD,
+            *FIGHTER_STATUS_KIND_REBIRTH, *FIGHTER_STATUS_KIND_DAMAGE,
+            *FIGHTER_STATUS_KIND_DAMAGE_AIR, *FIGHTER_STATUS_KIND_DAMAGE_FLY,
+            *FIGHTER_STATUS_KIND_DAMAGE_FLY_ROLL, *FIGHTER_STATUS_KIND_DAMAGE_FLY_METEOR,
+            *FIGHTER_STATUS_KIND_DAMAGE_FLY_REFLECT_LR, *FIGHTER_STATUS_KIND_DAMAGE_FLY_REFLECT_U,
+            *FIGHTER_STATUS_KIND_DAMAGE_FLY_REFLECT_D, *FIGHTER_STATUS_KIND_DAMAGE_FALL,
+            *FIGHTER_STATUS_KIND_DAMAGE_FLY_REFLECT_JUMP_BOARD].contains(&status);
+    if reset {
+        REUSE_LOCKS.with(|state| state.borrow_mut().retain(|entry| entry.id != id));
+        note(format!("RECOVERY reuse reset id={id} status={status:#x} situation={situation}"));
+        return false;
+    }
+
+    if check && situation == *SITUATION_KIND_AIR {
+        let first = REUSE_LOCKS.with(|state| {
+            let mut locks = state.borrow_mut();
+            if let Some(entry) = locks.iter_mut().find(|entry| entry.id == id && entry.address == address) {
+                let first = !entry.reported;
+                entry.reported = true;
+                first
+            } else {
+                false
+            }
+        });
+        if first {
+            note(format!("RECOVERY reuse blocked id={id} status={status:#x}"));
+        }
+        return true;
+    }
+    false
+}
+
+pub(super) unsafe fn reuse_blocked(boma: *mut BattleObjectModuleAccessor) -> bool {
+    refresh_reuse(boma, true)
 }
 
 // The previous callback is an observation, not an exact transition timestamp.
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
+    refresh_reuse(boma, false);
     if LINES.load(Ordering::Relaxed) >= MAX_LINES { return; }
     let Some(current) = Snapshot::read(boma) else { return; };
     let previous = PREVIOUS.with(|state| {
