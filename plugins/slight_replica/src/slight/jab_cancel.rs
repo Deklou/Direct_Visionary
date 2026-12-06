@@ -688,8 +688,7 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
 #[skyline::hook(replace = smash::app::lua_bind::WorkModule::is_enable_transition_term)]
 unsafe fn custom_transition(boma: *mut BattleObjectModuleAccessor, term: i32) -> bool {
     let vanilla = original!()(boma, term);
-    if term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_HI
-        && crate::slight::recovery_trace::reuse_blocked(boma) {
+    if crate::slight::recovery_trace::reuse_blocked(boma, term) {
         return false;
     }
     if !HAS_RULES.load(Ordering::Acquire) {
@@ -726,13 +725,14 @@ unsafe fn visionary_cancel_observe_status_request(boma: *mut BattleObjectModuleA
         None
     };
     let recovery = crate::slight::recovery_trace::before_request(boma, status);
-    let applied = if ACTIVE.with(|active| active.get().is_none()) {
-        crate::slight::recovery_trace::recovery_target(recovery, status, clear_buffer)
+    let plan = if ACTIVE.with(|active| active.get().is_none()) {
+        crate::slight::recovery_trace::request_plan(recovery, status, clear_buffer)
     } else {
-        status
+        None
     };
+    let applied = crate::slight::recovery_trace::applied_target(status, plan);
     let result = original!()(boma, applied, clear_buffer);
-    crate::slight::recovery_trace::after_request(boma, recovery, status, applied, clear_buffer, result);
+    crate::slight::recovery_trace::after_request(boma, recovery, status, applied, clear_buffer, result, plan);
     if let Some(request) = candidate {
         if request.matches(request.context) {
             RAPID_REQUEST.with(|pending| pending.set(Some(request)));
