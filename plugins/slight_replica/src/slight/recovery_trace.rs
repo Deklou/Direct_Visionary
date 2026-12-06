@@ -576,8 +576,10 @@ pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
         return;
     }
     let current = Snapshot::read(boma);
-    advance_timer(boma, current, true);
-    let current = Snapshot::read(boma);
+    let current = if TIMERS.with(|state| state.borrow().iter().any(|entry| entry.owner.id == id && entry.after_cancel)) {
+        advance_timer(boma, current, true);
+        Snapshot::read(boma)
+    } else { current };
     if manual_tick(boma, current) { return; }
     if descent_tick(boma, current) { return; }
     let current = current.filter(|s| {

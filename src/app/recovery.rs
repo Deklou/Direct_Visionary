@@ -62,10 +62,10 @@ impl VisionaryApp {
         }
         if sources.is_empty() {
             if self.game_link.supports_observed_recovery() {
-                ui.weak("No natural air exit observed for this animation yet. Play it in game with this costume, without canceling or landing before its end.");
+                ui.weak("Automatic: no natural air exit observed yet. Play the animation in game with this costume, or use Manual air exit below.");
                 ui.weak("For multi-phase moves select the animation that actually ends in fall. Forced or conditional paths may not be detected.");
             } else {
-                ui.weak("No known source for this animation and costume. Connect a compatible plugin to discover one.");
+                ui.weak("Automatic: no known source for this animation and costume. Connect a compatible plugin to discover one.");
             }
         }
         if !self.game_link.supports_recovery() {

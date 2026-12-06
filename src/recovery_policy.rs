@@ -767,6 +767,11 @@ mod tests {
             motion: wire.motions[0], expected: Fall::Normal })
             .wire(vec![0], Freefall::Add, Trigger::NaturalEnd, None);
         assert!(!valid_snapshot(&[wire.clone(), native.clone()]));
+        let descent = Source::KirbyUpDescent.wire(vec![0], Freefall::Limit(20), Trigger::ForcedDescent, None);
+        let manual_descent = Source::Manual(ManualSource { fighter_kind: 6, motion: KIRBY_DESCENT_MOTION })
+            .wire(vec![0], Freefall::Remove, Trigger::ManualTicks(1), None);
+        assert!(!valid_snapshot(&[descent.clone(), manual_descent]));
+        assert!(valid_snapshot(&[wire.clone(), descent]));
         assert!(valid_snapshot(&[wire.clone(), RuleWire { costume_slots: vec![1], ..native }]));
         for invalid in [
             RuleWire { status: 0x36, ..wire.clone() },
