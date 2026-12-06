@@ -88,6 +88,21 @@ mod tests {
     }
 
     #[test]
+    fn forced_descent_settings_survive_reload_with_exact_owner() {
+        let mut edit = edit();
+        edit.binding.scope.key = RosterKey::fighter("kirby");
+        edit.binding.scope.fighter = "kirby".into();
+        edit.source = Source::KirbyUpDescent;
+        edit.freefall = Freefall::Limit(20);
+        edit.trigger = Trigger::ForcedDescent;
+        let wire = edit.wire().unwrap();
+        let json = serde_json::to_string(&edit).unwrap();
+        assert_eq!(serde_json::from_str::<RecoveryEdit>(&json).unwrap().wire(), Some(wire));
+        edit.binding.scope.fighter = "mario".into();
+        assert!(edit.wire().is_none());
+    }
+
+    #[test]
     fn recovery_scope_and_persistence() {
         let edit = edit();
         let mut project = crate::mod_project::ModProjectFile::default();

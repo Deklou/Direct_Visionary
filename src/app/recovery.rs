@@ -84,7 +84,14 @@ impl VisionaryApp {
         let key = &binding.scope.key;
         ui.label(format!("{} — {}", source.label(), binding.scope.slots.iter()
             .map(|slot| format!("c{slot:02}")).collect::<Vec<_>>().join(", ")));
+        let forced = source.is_forced_descent();
         let discovered = matches!(source, Source::Observed(_));
+        if forced {
+            ui.weak("Forced descent (not FALL_SPECIAL). Experimental native exit to FALL from special_hi3 only.");
+            if !self.game_link.supports_forced_descent() {
+                ui.weak("Requires the updated plugin. Rule inactive with older builds.");
+            }
+        }
         if discovered {
             ui.label(format!("Status {:#x} → {}", source.owner().1,
                 if source.expected() == Fall::Special { "FALL_SPECIAL" } else { "FALL" }));
@@ -107,7 +114,8 @@ impl VisionaryApp {
         let original = self.recovery_edits.iter().find(|edit| same(edit)).cloned();
         let mut edit = original.clone().unwrap_or_else(|| RecoveryEdit {
             binding: binding.clone(), source, freefall: Freefall::Native,
-            trigger: Trigger::NaturalEnd, lock_reuse: source.reuse_slot().is_some(),
+            trigger: if forced { Trigger::ForcedDescent } else { Trigger::NaturalEnd },
+            lock_reuse: source.reuse_slot().is_some(),
         });
 
         let mut mode = match edit.freefall {
@@ -144,14 +152,16 @@ impl VisionaryApp {
                 _ => Freefall::Native,
             };
             if !matches!(edit.freefall, Freefall::Add | Freefall::AddLimited(_)) {
-                edit.trigger = Trigger::NaturalEnd;
+                edit.trigger = if forced { Trigger::ForcedDescent } else { Trigger::NaturalEnd };
             }
         }
         if let Freefall::Limit(mut frames) | Freefall::AddLimited(mut frames) = edit.freefall {
             ui.horizontal(|ui| {
-                ui.label("Active fall frames");
+                ui.label(if forced { "Active descent ticks" } else { "Active fall frames" });
                 ui.add(egui::DragValue::new(&mut frames).range(1..=u16::MAX));
-            }).response.on_hover_text("Counts active game ticks after entering special fall; hitstop does not count.");
+            }).response.on_hover_text(if forced {
+                "Counts active game ticks from entry to the forced descent, independently of animation loops."
+            } else { "Counts active game ticks after entering special fall; hitstop does not count." });
             edit.freefall = if mode == 2 { Freefall::Limit(frames) } else { Freefall::AddLimited(frames) };
         }
         if matches!(edit.freefall, Freefall::Add | Freefall::AddLimited(_)) {
@@ -197,6 +207,7 @@ impl VisionaryApp {
             ui.checkbox(&mut edit.lock_reuse, "Prevent repeated Up B in the air")
                 .on_hover_text("Separate reuse lock until ground, ledge or damage. Also blocks custom Up B permission while active.");
         }
+        if forced { ui.weak("Remove exits on the first active tick. Limit exits after the selected ticks. Landing, ledge and queued transitions take priority."); }
         ui.weak("Live only. Landing behavior remains native; replay the move after editing.");
 
         let replacement = (edit.freefall != Freefall::Native).then_some(edit);

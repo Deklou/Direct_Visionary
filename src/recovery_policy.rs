@@ -21,6 +21,7 @@ pub enum Freefall {
 pub enum Trigger {
     NaturalEnd,
     AtFrame(u16),
+    ForcedDescent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -57,6 +58,8 @@ impl Rule<'_> {
     }
 
     fn plan(self) -> Option<Plan> {
+        // Forced descents use their own active-tick policy, never a request rewrite.
+        if self.trigger == Trigger::ForcedDescent { return None; }
         // Only Add supports an early exit in this experiment.
         if let Trigger::AtFrame(frame) = self.trigger {
             if frame == 0 || !matches!(self.freefall, Freefall::Add | Freefall::AddLimited(_)) { return None; }
@@ -81,6 +84,7 @@ pub enum Source {
     WolfSide,
     MarioUp,
     MarioNeutral,
+    KirbyUpDescent,
     Observed(ObservedSource),
 }
 
@@ -96,6 +100,14 @@ pub struct ObservedSource {
     pub expected: Fall,
 }
 
+pub const KIRBY_DESCENT_KIND: i32 = 6;
+pub const KIRBY_DESCENT_STATUS: i32 = 0x1fd;
+pub const KIRBY_DESCENT_MOTION: u64 = 0xbed9f1824;
+
+pub fn is_forced_descent(kind: i32, status: i32, motion: u64) -> bool {
+    kind == KIRBY_DESCENT_KIND && status == KIRBY_DESCENT_STATUS && motion == KIRBY_DESCENT_MOTION
+}
+
 impl ObservedSource {
     pub fn valid(self) -> bool {
         // Fighter kinds and status families from the pinned 13.0.5 constants.
@@ -105,6 +117,7 @@ impl ObservedSource {
                 && self.status != 0x1e0)
             && self.motion > 0 && self.motion <= 0xff_ffff_ffff
             && self.motion != 0xc016dd1c6
+            && !is_forced_descent(self.fighter_kind, self.status, self.motion)
     }
 }
 
@@ -123,6 +136,7 @@ impl Source {
                 | "special_s_end" | "special_air_s_end") => Some(Self::WolfSide),
             ("mario", "special_hi" | "special_air_hi") => Some(Self::MarioUp),
             ("mario", "special_n" | "special_air_n") => Some(Self::MarioNeutral),
+            ("kirby", "special_hi3") => Some(Self::KirbyUpDescent),
             _ => None,
         }
     }
@@ -132,6 +146,7 @@ impl Source {
             (47, 0x1dd) => Some(Self::WolfSide),
             (0, 0x1de) => Some(Self::MarioUp),
             (0, 0x1dc) => Some(Self::MarioNeutral),
+            (KIRBY_DESCENT_KIND, KIRBY_DESCENT_STATUS) => Some(Self::KirbyUpDescent),
             _ => None,
         }
     }
@@ -141,6 +156,7 @@ impl Source {
             Self::WolfSide => (47, 0x1dd),
             Self::MarioUp => (0, 0x1de),
             Self::MarioNeutral => (0, 0x1dc),
+            Self::KirbyUpDescent => (KIRBY_DESCENT_KIND, KIRBY_DESCENT_STATUS),
             Self::Observed(source) => (source.fighter_kind, source.status),
         }
     }
@@ -150,11 +166,16 @@ impl Source {
             Self::WolfSide => "Wolf Side B (air end)",
             Self::MarioUp => "Mario Up B (ground + air)",
             Self::MarioNeutral => "Mario Neutral B (air)",
+            Self::KirbyUpDescent => "Kirby Up B (forced descent)",
             Self::Observed(_) => "Observed natural exit",
         }
     }
 
+    pub fn is_forced_descent(self) -> bool { self == Self::KirbyUpDescent }
+
     pub fn expected(self) -> Fall {
+        // ForcedDescent uses Special only to select Remove/Limit controls.
+        // It is not a native request to FALL_SPECIAL.
         match self { Self::MarioNeutral => Fall::Normal, Self::Observed(source) => source.expected, _ => Fall::Special }
     }
 
@@ -163,12 +184,13 @@ impl Source {
             Self::WolfSide => &[0x1158d0953d],
             Self::MarioUp => &[0xa28f17495, 0xed8a31e01],
             Self::MarioNeutral => &[0xd483c0ed2],
+            Self::KirbyUpDescent => &[KIRBY_DESCENT_MOTION],
             Self::Observed(source) => std::slice::from_ref(&source.motion),
         }
     }
 
     pub fn end_frame(self) -> u16 {
-        match self { Self::WolfSide => 43, Self::MarioUp => 37, Self::MarioNeutral => 54, Self::Observed(_) => 0 }
+        match self { Self::WolfSide => 43, Self::MarioUp => 37, Self::MarioNeutral => 54, Self::KirbyUpDescent => 5, Self::Observed(_) => 0 }
     }
 
     pub fn reuse_slot(self) -> Option<Special> {
@@ -215,7 +237,19 @@ impl RuleWire {
         !self.audited() && matches!(self.trigger, Trigger::AtFrame(_))
     }
 
+    pub fn requires_forced_descent(&self) -> bool {
+        self.trigger == Trigger::ForcedDescent
+    }
+
     pub fn valid(&self) -> bool {
+        if self.requires_forced_descent() {
+            return !self.costume_slots.is_empty() && self.fighter_kind == KIRBY_DESCENT_KIND
+                && self.status == KIRBY_DESCENT_STATUS && self.motions.as_slice() == [KIRBY_DESCENT_MOTION]
+                && self.expected == Fall::Special && self.reuse.is_none()
+                && matches!(self.freefall, Freefall::Remove | Freefall::Limit(1..=u16::MAX));
+        }
+        if self.fighter_kind == KIRBY_DESCENT_KIND && self.status == KIRBY_DESCENT_STATUS
+            && self.motions.contains(&KIRBY_DESCENT_MOTION) { return false; }
         if self.costume_slots.is_empty() || self.motions.is_empty()
             || self.motions.len() > 2 || self.rule().plan().is_none()
             || self.freefall == Freefall::Native {
@@ -334,6 +368,53 @@ pub fn early_plan_iter<'a>(rules: impl Iterator<Item = Rule<'a>>, request: Reque
     let threshold = f32::from(threshold);
     if previous >= threshold || frame < threshold { return None; }
     rule.plan()
+}
+
+// The looping animation is not a clock. Only distinct active game ticks
+// after the observed entry count, and an interruption permanently consumes this entry.
+pub fn descent_duration<'a>(rules: impl Iterator<Item = Rule<'a>>, kind: i32, costume: u8,
+    status: i32, motion: u64) -> Option<u16> {
+    if !is_forced_descent(kind, status, motion) { return None; }
+    let mut matching = rules.filter(|r| r.owns(kind, costume) && r.status == status
+        && r.motions.contains(&motion));
+    let r = matching.next()?;
+    if matching.next().is_some() || r.trigger != Trigger::ForcedDescent
+        || r.expected != Fall::Special || r.reuse.is_some() { return None; }
+    match r.freefall {
+        Freefall::Remove => Some(0),
+        Freefall::Limit(n) if n > 0 => Some(n),
+        _ => None,
+    }
+}
+
+pub struct DescentClock {
+    remaining: Option<u16>,
+    last_tick: u64,
+}
+
+impl DescentClock {
+    pub fn new(duration: u16, entry_tick: u64) -> Self {
+        Self { remaining: Some(duration), last_tick: entry_tick }
+    }
+
+    // True exactly once, when requesting a native exit becomes eligible.
+    pub fn step(&mut self, now: u64, paused: bool, interrupted: bool) -> bool {
+        if interrupted || now < self.last_tick {
+            self.remaining = None;
+            return false;
+        }
+        if now == self.last_tick { return false; }
+        self.last_tick = now;
+        let Some(n) = self.remaining else { return false; };
+        if paused { return false; }
+        if n <= 1 {
+            self.remaining = None;
+            true
+        } else {
+            self.remaining = Some(n - 1);
+            false
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -552,6 +633,56 @@ mod tests {
         assert!(!RuleWire { freefall: Freefall::AddLimited(0), ..wire.clone() }.valid());
         assert!(plan(&[wire.rule()], Request { ended: true, ..request }).is_some());
         assert!(!Source::MarioNeutral.wire(vec![0], Freefall::Add, Trigger::AtFrame(40), None).requires_observed_early());
+    }
+
+    #[test]
+    fn forced_descent_is_exact_and_never_rewrites_native_requests() {
+        let source = Source::KirbyUpDescent;
+        assert_eq!(Source::from_selection("kirby", "special_hi3"), Some(source));
+        assert_eq!(Source::from_selection("kirby", "special_air_hi2"), None);
+        let wire = source.wire(vec![0], Freefall::Limit(20), Trigger::ForcedDescent, None);
+        assert!(wire.valid());
+        assert!(wire.requires_forced_descent());
+        assert!(source.wire(vec![0], Freefall::Remove, Trigger::ForcedDescent, None).valid());
+        for invalid in [
+            RuleWire { trigger: Trigger::NaturalEnd, ..wire.clone() },
+            RuleWire { trigger: Trigger::AtFrame(1), ..wire.clone() },
+            RuleWire { fighter_kind: 0, ..wire.clone() },
+            RuleWire { status: 0x1fc, ..wire.clone() },
+            RuleWire { motions: vec![0xf6d0a2d85], ..wire.clone() },
+            RuleWire { expected: Fall::Normal, ..wire.clone() },
+            RuleWire { reuse: Some(Special::Up), ..wire.clone() },
+            RuleWire { freefall: Freefall::Limit(0), ..wire.clone() },
+            RuleWire { freefall: Freefall::Add, ..wire.clone() },
+        ] { assert!(!invalid.valid()); }
+        let rule = wire.rule();
+        assert_eq!(descent_duration([rule].into_iter(), 6, 0, 0x1fd, KIRBY_DESCENT_MOTION), Some(20));
+        assert_eq!(descent_duration([rule].into_iter(), 6, 1, 0x1fd, KIRBY_DESCENT_MOTION), None);
+        assert_eq!(descent_duration([rule, rule].into_iter(), 6, 0, 0x1fd, KIRBY_DESCENT_MOTION), None);
+        assert!(plan(&[rule], Request { kind: 6, status: 0x1fd, motion: KIRBY_DESCENT_MOTION,
+            ..REQUEST }).is_none());
+    }
+
+    #[test]
+    fn descent_clock_counts_active_ticks_once_and_never_retries() {
+        let mut clock = DescentClock::new(20, 100);
+        assert!(!clock.step(100, false, false));
+        for tick in 101..=110 {
+            assert!(!clock.step(tick, false, false));
+            assert!(!clock.step(tick, false, false));
+        }
+        for tick in 111..=115 { assert!(!clock.step(tick, true, false)); }
+        for tick in 116..125 { assert!(!clock.step(tick, false, false)); }
+        assert!(clock.step(125, false, false));
+        assert!(!clock.step(126, false, false));
+        let mut remove = DescentClock::new(0, 200);
+        assert!(!remove.step(200, false, false));
+        assert!(remove.step(201, false, false));
+        assert!(!remove.step(202, false, false));
+        let mut interrupted = DescentClock::new(2, 300);
+        assert!(!interrupted.step(301, false, true));
+        assert!(!interrupted.step(302, false, false));
+        assert!(!interrupted.step(303, false, false));
     }
 
     #[test]
