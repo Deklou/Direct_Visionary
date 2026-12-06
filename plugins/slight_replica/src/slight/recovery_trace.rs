@@ -7,7 +7,7 @@ use smash::lib::lua_const::*;
 
 #[path = "../../../../src/recovery_policy.rs"]
 mod policy;
-use policy::{Fall, Observation, ObservedSource, Request, RuleWire, SourceObservation, Special, Step, Timer, Trigger};
+use policy::{Fall, Observation, ObservedSource, Request, RewriteReceipt, RuleWire, SourceObservation, Special, Step, Timer, Trigger};
 pub(super) use policy::Plan;
 
 const MAX_LINES: u32 = 512;
@@ -62,6 +62,8 @@ fn sync_generation() {
             EARLY_PREVIOUS.with(|state| state.borrow_mut().clear());
             REUSE_LOCKS.with(|state| state.borrow_mut().clear());
             TIMERS.with(|state| state.borrow_mut().clear());
+            REWRITES.with(|state| state.borrow_mut().clear());
+            NATIVE_PENDING.with(|state| state.borrow_mut().clear());
         }
     });
 }
@@ -280,16 +282,45 @@ pub(super) unsafe fn before_request(
         || target == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL).then_some(source)
 }
 
-pub(super) unsafe fn request_plan(
-    source: Option<Snapshot>, target: i32, clear_buffer: bool,
-) -> Option<Plan> {
-    let s = source?;
-    policy::plan_iter(RULES.read().iter().map(RuleWire::rule), Request {
+unsafe fn policy_request(s: Snapshot, target: i32, clear_buffer: bool) -> Option<Request> {
+    Some(Request {
         kind: s.owner.kind, costume: s.owner.costume, status: s.status, motion: s.motion,
         target: fall_kind(target)?, air: s.situation == *SITUATION_KIND_AIR,
         ended: s.end, stopped: s.stop, changing: s.changing,
         queued: s.queue != *FIGHTER_STATUS_KIND_NONE, clear_buffer,
     })
+}
+
+pub(super) unsafe fn request_plan(
+    boma: *mut BattleObjectModuleAccessor, source: Option<Snapshot>,
+    target: i32, clear_buffer: bool, cancel_active: bool,
+) -> Option<Plan> {
+    if boma.is_null() { return None; }
+    let id = (*boma).battle_object_id;
+    let now = crate::slight::frame_context::match_ticks();
+    let allowed = !cancel_active && !crate::slight::frame_context::is_after_win();
+    let request = source.and_then(|s| policy_request(s, target, clear_buffer));
+    let repeat = REWRITES.with(|state| {
+        let mut entries = state.borrow_mut();
+        let i = entries.iter().position(|(owner, _)| owner.id == id)?;
+        let (owner, receipt) = entries[i];
+        let plan = if allowed {
+            source.zip(request).and_then(|(s, request)| {
+                if owner != s.owner { return None; }
+                receipt.repeat(request, fall_kind(s.queue), s.frame.to_bits(), now)
+            })
+        } else { None };
+        // Any intervening nonmatching request invalidates this receipt.
+        if plan.is_none() { entries.remove(i); }
+        plan
+    });
+    if let Some(plan) = repeat {
+        note(format!("RECOVERY repeat rewrite id={id} target={target:#x} applied={:#x} tick={now}",
+            fall_status(plan.target)));
+        return Some(plan);
+    }
+    if !allowed { return None; }
+    policy::plan_iter(RULES.read().iter().map(RuleWire::rule), request?)
 }
 
 pub(super) unsafe fn applied_target(target: i32, plan: Option<Plan>) -> i32 {
@@ -306,6 +337,20 @@ pub(super) unsafe fn after_request(
     let Some(source) = source else { return; };
     let after = StatusModule::status_kind(boma);
     let queue = StatusModule::status_kind_que_from_script(boma) as i32;
+    if queue == applied && after == source.status
+        && source.queue == *FIGHTER_STATUS_KIND_NONE && target != applied && plan.is_some()
+    {
+        if let (Some(request), Some(applied)) = (policy_request(source, target, clear_buffer), fall_kind(applied)) {
+            let receipt = RewriteReceipt { source: request, applied,
+                frame_bits: source.frame.to_bits(), tick: crate::slight::frame_context::match_ticks() };
+            REWRITES.with(|state| {
+                let mut entries = state.borrow_mut();
+                entries.retain(|(owner, _)| owner.id != source.owner.id);
+                if entries.len() >= 16 { entries.remove(0); }
+                entries.push((source.owner, receipt));
+            });
+        }
+    }
     if queue == applied || after == applied {
         if let Some(plan) = plan {
             if let Some(slot) = plan.reuse { arm_reuse(source, slot); }
@@ -340,6 +385,7 @@ thread_local! {
     static PREVIOUS: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
     static REUSE_LOCKS: RefCell<Vec<ReuseLock>> = const { RefCell::new(Vec::new()) };
     static TIMERS: RefCell<Vec<TimedFall>> = const { RefCell::new(Vec::new()) };
+    static REWRITES: RefCell<Vec<(Owner, RewriteReceipt)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn arm_reuse(source: Snapshot, slot: Special) {
@@ -566,6 +612,17 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     observe_native_entry(boma);
     refresh_reuse(boma, None);
     let current = Snapshot::read(boma);
+    let now = crate::slight::frame_context::match_ticks();
+    if !boma.is_null() {
+        let id = (*boma).battle_object_id;
+        REWRITES.with(|state| state.borrow_mut().retain(|(owner, receipt)| {
+            receipt.tick == now && (owner.id != id || current.is_some_and(|s|
+                s.owner == *owner && s.status == receipt.source.status
+                && s.motion == receipt.source.motion && s.frame.to_bits() == receipt.frame_bits
+                && s.situation == *SITUATION_KIND_AIR && !s.stop && !s.changing && s.end
+                && fall_kind(s.queue) == Some(receipt.applied)))
+        }));
+    }
     advance_timer(boma, current);
     if LINES.load(Ordering::Relaxed) >= MAX_LINES { return; }
     let Some(current) = current else { return; };
