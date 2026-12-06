@@ -1354,7 +1354,9 @@ struct Shared {
     general_cancels_supported: bool,
     scoped_recovery_supported: bool,
     observed_recovery_supported: bool,
-    recovery_sources: Vec<crate::recovery_policy::SourceObservation>,
+    recovery_catalog: crate::recovery_catalog::Catalog,
+    recovery_catalog_path: Option<std::path::PathBuf>,
+    recovery_catalog_error: Option<String>,
     scoped_acmd_supported: bool,
     scoped_hurtbox_ranges_supported: bool,
     scoped_aliases_supported: bool,
@@ -1532,7 +1534,9 @@ impl Default for Shared {
             general_cancels_supported: false,
             scoped_recovery_supported: false,
             observed_recovery_supported: false,
-            recovery_sources: Vec::new(),
+            recovery_catalog: Default::default(),
+            recovery_catalog_path: None,
+            recovery_catalog_error: None,
             scoped_acmd_supported: false,
             scoped_hurtbox_ranges_supported: false,
             scoped_aliases_supported: false,
@@ -1596,6 +1600,28 @@ impl Default for GameLink {
 }
 
 impl GameLink {
+    pub fn with_recovery_catalog(path: Option<std::path::PathBuf>) -> Self {
+        let link = Self::default();
+        if let Some(path) = path {
+            let mut shared = link.shared.lock().unwrap();
+            match crate::recovery_catalog::Catalog::load(&path) {
+                Ok(catalog) => {
+                    shared.recovery_catalog = catalog;
+                    shared.recovery_catalog_path = Some(path);
+                }
+                // Do not overwrite an unreadable or incompatible catalog.
+                Err(error) => {
+                    shared.recovery_catalog_error = Some(format!("Recovery catalog not loaded: {error}"));
+                }
+            }
+        }
+        link
+    }
+
+    pub fn recovery_catalog_error(&self) -> Option<String> {
+        self.shared.lock().ok().and_then(|s| s.recovery_catalog_error.clone())
+    }
+
     /// Temporarily hold live rule replacements while a project is materialized. The editor
     /// builds each move through the ordinary pushers, but the plugin must receive only the
     /// final flattened replacement for each rule family.
@@ -1829,14 +1855,8 @@ impl GameLink {
 
     pub fn recovery_sources(&self, kind: i32, costume: u8, motion: u64)
         -> Vec<crate::recovery_policy::ObservedSource> {
-        self.shared.lock().map(|s| {
-            if s.status != LinkStatus::Connected || !s.observed_recovery_supported {
-                return Vec::new();
-            }
-            s.recovery_sources.iter().filter(|o| s.client_id == Some(o.client)
-                && o.costume == costume && o.source.fighter_kind == kind && o.source.motion == motion)
-                .map(|o| o.source).collect()
-        }).unwrap_or_default()
+        self.shared.lock().map(|s| s.recovery_catalog.sources(kind, costume, motion))
+            .unwrap_or_default()
     }
 
     pub fn send_recovery_rules(&self, rules: &[crate::recovery_policy::RuleWire]) -> bool {
@@ -2502,7 +2522,6 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             s.general_cancels_supported = false;
             s.scoped_recovery_supported = false;
             s.observed_recovery_supported = false;
-            s.recovery_sources.clear();
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2528,7 +2547,6 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
                 s.observed_recovery_supported = false;
-                s.recovery_sources.clear();
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2544,7 +2562,6 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
                 s.observed_recovery_supported = false;
-                s.recovery_sources.clear();
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2830,11 +2847,21 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             let Some(data) = body.get("RecoverySource") else { return; };
             let Ok(observation) = serde_json::from_value::<crate::recovery_policy::SourceObservation>(data.clone())
                 else { return; };
-            if s.client_id != Some(observation.client) || !observation.source.valid()
-                || s.recovery_sources.contains(&observation) { return; }
-            // Bound transient discovery data; saved rules live in the project.
-            if s.recovery_sources.len() >= 4096 { s.recovery_sources.remove(0); }
-            s.recovery_sources.push(observation);
+            if s.client_id != Some(observation.client) || !observation.source.valid() {
+                return;
+            }
+            if s.recovery_catalog.remember(observation) {
+                if let Some(path) = s.recovery_catalog_path.clone() {
+                    let catalog = s.recovery_catalog.clone();
+                    // Disk I/O stays off the game and UI threads and outside the shared lock.
+                    drop(s);
+                    let error = catalog.save(&path).err().map(|error|
+                        format!("Recovery catalog not saved: {error}"));
+                    if let Ok(mut s) = shared.lock() {
+                        s.recovery_catalog_error = error;
+                    }
+                }
+            }
         }
         "AcmdCapture" => {
             let Some(c) = body.get("AcmdCapture") else {
@@ -3070,7 +3097,6 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             s.observed_recovery_supported = s.scoped_recovery_supported
                 && body.get("GiveClientId").and_then(|data| data.get("observed_recovery_v1"))
                     .and_then(|value| value.as_bool()) == Some(true);
-            s.recovery_sources.clear();
             // Old recovery snapshots include the previous socket's client id.
             s.outbox.retain(|frame| !frame.contains("\"recovery_rules_scoped\":"));
             // A queued snapshot must not be sent to a different engine after reconnect.
@@ -3313,7 +3339,38 @@ mod tests {
         feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
             "GiveClientId": {"client_id": 6, "scoped_recovery_v1": true, "observed_recovery_v1": true}
         }))]);
-        assert!(link.recovery_sources(47, 1, source.motion).is_empty());
+        assert_eq!(link.recovery_sources(47, 1, source.motion), vec![source]);
+        observation.costume = 2;
+        feed(&link, &[plugin_frame("RecoverySource", &serde_json::json!({"RecoverySource": observation}))]);
+        assert!(link.recovery_sources(47, 2, source.motion).is_empty());
+        link.shared.lock().unwrap().status = LinkStatus::Disconnected;
+        assert_eq!(link.recovery_sources(47, 1, source.motion), vec![source]);
+    }
+
+    #[test]
+    fn discovery_catalog_is_saved_and_reloaded_without_gameplay_rules() {
+        use crate::recovery_policy::{Fall, ObservedSource, SourceObservation};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::recovery_catalog::FILE_NAME);
+        let link = GameLink::with_recovery_catalog(Some(path.clone()));
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let source = ObservedSource { fighter_kind: 47, status: 0x1e2, motion: 0xfb29587f1, expected: Fall::Special };
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 1, "scoped_recovery_v1": true, "observed_recovery_v1": true}
+        }))]);
+        let observation = SourceObservation { client: 1, costume: 0, source };
+        feed(&link, &[plugin_frame("RecoverySource", &serde_json::json!({"RecoverySource": observation}))]);
+        assert!(path.is_file());
+        assert!(link.recovery_catalog_error().is_none());
+        let reopened = GameLink::with_recovery_catalog(Some(path.clone()));
+        assert_eq!(reopened.recovery_sources(47, 0, source.motion), vec![source]);
+        assert!(reopened.shared.lock().unwrap().outbox.is_empty());
+
+        std::fs::write(&path, "broken").unwrap();
+        let broken = GameLink::with_recovery_catalog(Some(path.clone()));
+        assert!(broken.recovery_catalog_error().is_some());
+        assert!(broken.shared.lock().unwrap().recovery_catalog_path.is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "broken");
     }
 
     #[test]
