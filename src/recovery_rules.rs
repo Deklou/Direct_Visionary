@@ -18,6 +18,11 @@ impl RecoveryEdit {
             || (self.lock_reuse && self.source.reuse_slot().is_none()) {
             return None;
         }
+        if let Source::Observed(observed) = self.source {
+            if !observed.valid() || self.trigger != Trigger::NaturalEnd || self.lock_reuse {
+                return None;
+            }
+        }
         let reuse = if self.lock_reuse { self.source.reuse_slot() } else { None };
         let wire = self.source.wire(self.binding.scope.slots.clone(), self.freefall, self.trigger, reuse);
         wire.valid().then_some(wire)
@@ -54,6 +59,26 @@ mod tests {
             source: Source::MarioNeutral, freefall: Freefall::AddLimited(20),
             trigger: Trigger::AtFrame(40), lock_reuse: false,
         }
+    }
+
+    #[test]
+    fn discovered_settings_survive_reload_but_cannot_force_early_exit() {
+        use crate::recovery_policy::{Fall, ObservedSource};
+        let mut edit = edit();
+        edit.source = Source::Observed(ObservedSource {
+            fighter_kind: 0, status: 0x36, motion: 0x123456789, expected: Fall::Normal,
+        });
+        edit.trigger = Trigger::NaturalEnd;
+        assert!(edit.wire().is_some());
+        let json = serde_json::to_string(&edit).unwrap();
+        let restored: RecoveryEdit = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, edit);
+        assert!(resolved_wires(&[restored], |binding| Some(binding.clone())).len() == 1);
+        edit.trigger = Trigger::AtFrame(10);
+        assert!(edit.wire().is_none());
+        edit.trigger = Trigger::NaturalEnd;
+        edit.binding.scope.fighter = "wolf".into();
+        assert!(edit.wire().is_none());
     }
 
     #[test]
