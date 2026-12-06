@@ -372,6 +372,11 @@ fn parse_tcp_payload(raw: &str) -> Option<ParsedEdit> {
         return None;
     }
 
+    if let Some(value) = v.get("recovery_rules_scoped") {
+        crate::slight::recovery_trace::receive(value);
+        return None;
+    }
+
     // An explicit scoped command is ignored by older plugins, rather than being
     // deserialized as legacy fighter-wide cancels and affecting the vanilla donor.
     if let Some(value) = v.get("cancel_rules_scoped") {
