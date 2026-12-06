@@ -433,6 +433,7 @@ pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
     let queue = StatusModule::status_kind_que_from_script(boma) as i32;
     if queue == target || after == target {
         if let Some(slot) = plan.reuse { arm_reuse(s, slot); }
+        if let Some(frames) = plan.limit { arm_timer(s, frames); }
     }
     note(format!("RECOVERY early id={id} previous={:.2} frame={:.2} target={target:#x} after={after:#x} queue={queue:#x}",
         previous.frame, s.frame));
