@@ -19,7 +19,7 @@ impl RecoveryEdit {
             return None;
         }
         if let Source::Observed(observed) = self.source {
-            if !observed.valid() || self.trigger != Trigger::NaturalEnd || self.lock_reuse {
+            if !observed.valid() || self.lock_reuse {
                 return None;
             }
         }
@@ -62,7 +62,7 @@ mod tests {
     }
 
     #[test]
-    fn discovered_settings_survive_reload_but_cannot_force_early_exit() {
+    fn discovered_settings_and_early_add_survive_reload() {
         use crate::recovery_policy::{Fall, ObservedSource};
         let mut edit = edit();
         edit.source = Source::Observed(ObservedSource {
@@ -75,7 +75,13 @@ mod tests {
         assert_eq!(restored, edit);
         assert!(resolved_wires(&[restored], |binding| Some(binding.clone())).len() == 1);
         edit.trigger = Trigger::AtFrame(10);
+        let wire = edit.wire().unwrap();
+        assert!(wire.requires_observed_early());
+        let json = serde_json::to_string(&edit).unwrap();
+        assert_eq!(serde_json::from_str::<RecoveryEdit>(&json).unwrap().wire(), Some(wire));
+        edit.lock_reuse = true;
         assert!(edit.wire().is_none());
+        edit.lock_reuse = false;
         edit.trigger = Trigger::NaturalEnd;
         edit.binding.scope.fighter = "wolf".into();
         assert!(edit.wire().is_none());
