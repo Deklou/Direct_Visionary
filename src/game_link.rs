@@ -1354,6 +1354,7 @@ struct Shared {
     general_cancels_supported: bool,
     scoped_recovery_supported: bool,
     observed_recovery_supported: bool,
+    observed_early_recovery_supported: bool,
     recovery_catalog: crate::recovery_catalog::Catalog,
     recovery_catalog_path: Option<std::path::PathBuf>,
     recovery_catalog_error: Option<String>,
@@ -1534,6 +1535,7 @@ impl Default for Shared {
             general_cancels_supported: false,
             scoped_recovery_supported: false,
             observed_recovery_supported: false,
+            observed_early_recovery_supported: false,
             recovery_catalog: Default::default(),
             recovery_catalog_path: None,
             recovery_catalog_error: None,
@@ -1853,6 +1855,11 @@ impl GameLink {
             && s.client_id.is_some() && s.scoped_recovery_supported && s.observed_recovery_supported)
     }
 
+    pub fn supports_observed_early_recovery(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.observed_early_recovery_supported)
+    }
+
     pub fn recovery_sources(&self, kind: i32, costume: u8, motion: u64)
         -> Vec<crate::recovery_policy::ObservedSource> {
         self.shared.lock().map(|s| s.recovery_catalog.sources(kind, costume, motion))
@@ -1868,7 +1875,8 @@ impl GameLink {
         }
         let valid = crate::recovery_policy::valid_snapshot(rules);
         let rules: Vec<_> = if valid {
-            rules.iter().filter(|rule| shared.observed_recovery_supported || rule.audited()).collect()
+            rules.iter().filter(|rule| (shared.observed_recovery_supported || rule.audited())
+                && (shared.observed_early_recovery_supported || !rule.requires_observed_early())).collect()
         } else { Vec::new() };
         let Ok(payload) = serde_json::to_string(&serde_json::json!({
             "recovery_client": client, "recovery_rules_scoped": rules
@@ -2522,6 +2530,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             s.general_cancels_supported = false;
             s.scoped_recovery_supported = false;
             s.observed_recovery_supported = false;
+            s.observed_early_recovery_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2547,6 +2556,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
                 s.observed_recovery_supported = false;
+                s.observed_early_recovery_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2562,6 +2572,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
                 s.observed_recovery_supported = false;
+                s.observed_early_recovery_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -3097,6 +3108,9 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             s.observed_recovery_supported = s.scoped_recovery_supported
                 && body.get("GiveClientId").and_then(|data| data.get("observed_recovery_v1"))
                     .and_then(|value| value.as_bool()) == Some(true);
+            s.observed_early_recovery_supported = s.observed_recovery_supported
+                && body.get("GiveClientId").and_then(|data| data.get("observed_early_recovery_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
             // Old recovery snapshots include the previous socket's client id.
             s.outbox.retain(|frame| !frame.contains("\"recovery_rules_scoped\":"));
             // A queued snapshot must not be sent to a different engine after reconnect.
@@ -3306,6 +3320,30 @@ mod tests {
         assert!(!link.supports_recovery());
         assert!(!link.send_recovery_rules(&[]));
         assert!(link.shared.lock().unwrap().outbox.is_empty());
+    }
+
+    #[test]
+    fn observed_early_rules_require_the_new_capability() {
+        use crate::recovery_policy::{Fall, Freefall, ObservedSource, Source, Trigger};
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let early = Source::Observed(ObservedSource {
+            fighter_kind: 24, status: 0x36, motion: 0xa12345678, expected: Fall::Normal,
+        }).wire(vec![0], Freefall::Add, Trigger::AtFrame(20), None);
+        let natural = Source::WolfSide.wire(vec![0], Freefall::Limit(20), Trigger::NaturalEnd, None);
+        let rules = [early.clone(), natural.clone()];
+        for (client, supported) in [(1, false), (2, true), (3, false)] {
+            feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+                "GiveClientId": {"client_id": client, "scoped_recovery_v1": true,
+                    "observed_recovery_v1": true, "observed_early_recovery_v1": supported}
+            }))]);
+            assert_eq!(link.supports_observed_early_recovery(), supported);
+            assert!(link.send_recovery_rules(&rules));
+            let shared = link.shared.lock().unwrap();
+            assert_eq!(shared.outbox.len(), 1);
+            assert!(shared.outbox[0].contains(&natural.motions[0].to_string()));
+            assert_eq!(shared.outbox[0].contains(&early.motions[0].to_string()), supported);
+        }
     }
 
     #[test]
