@@ -37,7 +37,7 @@ mod rate_hooks;
 mod sound_hooks;
 mod self_damage;
 mod attacker_hitlag;
-mod hitstun_probe;
+mod additional_hitstun;
 mod rule_match;
 pub use rule_match::{CAT_ATTACK, HbOverrides, HitboxRule, InjectRule, LuaArg};
 use rule_match::{numeric_arg_f32, select_attack_rule};
@@ -284,6 +284,7 @@ pub const CAT_SELF_DAMAGE_ADD: u8 = 40;
 pub const CAT_SHIELDSTUN: u8 = 41;
 pub const CAT_SHIELD_PUSHBACK: u8 = 42;
 pub const CAT_ATTACKER_HITLAG: u8 = 43;
+pub const CAT_ADDITIONAL_HITSTUN: u8 = 44;
 
 /// Targetless rule key for `SET_AIR`. Must equal `game_link::KINETIC_KEY_SET_AIR`.
 const KINETIC_KEY_SET_AIR: u64 = u64::MAX - 2;
@@ -1473,6 +1474,7 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
                     CAT_SHIELDSTUN => "shieldstun",
                     CAT_SHIELD_PUSHBACK => "shield_pushback",
                     CAT_ATTACKER_HITLAG => "attacker_hitlag",
+                    CAT_ADDITIONAL_HITSTUN => "additional_hitstun",
                     _ => "unknown",
                 };
                 format!("{name}={count}")
@@ -3097,6 +3099,7 @@ macro_rules! attack_hook {
             // sphere hitboxes push Void capsule slots mid-args.
             let args = read_args_exact(lua_state, ATTACK_ARGC);
             let mut shieldstun = None;
+            let mut additional_hitstun = None;
             if args.len() >= 12 {
                 // Capture the PRISTINE script line (even when suppressed/modified).
                 record(lua_state, $func, &args);
@@ -3124,6 +3127,9 @@ macro_rules! attack_hook {
                         if let Some(id) = args.first().and_then(shieldstun_id) {
                             shieldstun = shieldstun_multiplier(boma, motion, frame).map(|multiplier| (id, multiplier));
                         }
+                        if $func == "ATTACK" {
+                            additional_hitstun = additional_hitstun::value_for(boma, motion, &args);
+                        }
                     }
                 }
             }
@@ -3131,8 +3137,8 @@ macro_rules! attack_hook {
             if let Some((id, multiplier)) = shieldstun {
                 apply_shieldstun(lua_state, id, multiplier);
             }
-            if $func == "ATTACK" {
-                hitstun_probe::after_attack(lua_state, &args);
+            if let Some((id, frames)) = additional_hitstun {
+                additional_hitstun::apply(lua_state, id, frames);
             }
         }
     };
@@ -4666,10 +4672,6 @@ pub unsafe fn inject_tick(lua_state: u64) {
 
 pub unsafe fn self_damage_tick(boma: *mut smash::app::BattleObjectModuleAccessor) {
     self_damage::tick(boma);
-}
-
-pub fn hitstun_probe_tick() {
-    hitstun_probe::tick();
 }
 
 pub fn install() {
