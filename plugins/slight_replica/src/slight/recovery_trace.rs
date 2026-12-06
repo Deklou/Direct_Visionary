@@ -1,18 +1,43 @@
-//! Temporary recovery experiment for Wolf Side B and Mario Up B.
+//! Recovery experiment. The preset is separate from the generic runtime.
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use smash::app::lua_bind::{MotionModule, StatusModule, StopModule, WorkModule};
 use smash::app::BattleObjectModuleAccessor;
 use smash::lib::lua_const::*;
 
+#[path = "../../../../src/recovery_policy.rs"]
+mod policy;
+use policy::{Fall, Freefall, Observation, Request, Rule, Special, Step, Timer};
+pub(super) use policy::Plan;
+
 const MAX_LINES: u32 = 512;
 static LINES: AtomicU32 = AtomicU32::new(0);
+const FALL_SPECIAL_MOTION: u64 = 0xc016dd1c6;
 
-#[derive(Clone, Copy)]
-pub(super) struct Snapshot {
+// V3 behaviour for the eight original costume slots. No wildcard owner.
+const BASE_COSTUMES: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
+const TEST_RULES: &[Rule] = &[
+    Rule {
+        kind: 47, status: 0x1dd, motions: &[0x1158d0953d], costumes: BASE_COSTUMES,
+        expected: Fall::Special, freefall: Freefall::Remove, reuse: None,
+    },
+    Rule {
+        kind: 0, status: 0x1de, motions: &[0xa28f17495, 0xed8a31e01], costumes: BASE_COSTUMES,
+        expected: Fall::Special, freefall: Freefall::Remove, reuse: Some(Special::Up),
+    },
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Owner {
     id: u32,
     address: usize,
     kind: i32,
+    costume: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Snapshot {
+    owner: Owner,
     status: i32,
     motion: u64,
     frame: f32,
@@ -27,18 +52,15 @@ pub(super) struct Snapshot {
 impl Snapshot {
     unsafe fn read(boma: *mut BattleObjectModuleAccessor) -> Option<Self> {
         if boma.is_null()
-            || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER
-        {
+            || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER {
             return None;
         }
         let kind = smash::app::utility::get_kind(&mut *boma);
-        if kind != *FIGHTER_KIND_WOLF && kind != *FIGHTER_KIND_MARIO {
-            return None;
-        }
+        if !TEST_RULES.iter().any(|rule| rule.kind == kind) { return None; }
+        let costume = u8::try_from(WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR)).ok()?;
+        if !TEST_RULES.iter().any(|rule| rule.owns(kind, costume)) { return None; }
         Some(Self {
-            id: (*boma).battle_object_id,
-            address: boma as usize,
-            kind,
+            owner: Owner { id: (*boma).battle_object_id, address: boma as usize, kind, costume },
             status: StatusModule::status_kind(boma),
             motion: MotionModule::motion_kind(boma),
             frame: MotionModule::frame(boma),
@@ -52,35 +74,41 @@ impl Snapshot {
     }
 
     unsafe fn relevant(self) -> bool {
-        if self.status == *FIGHTER_STATUS_KIND_FALL_SPECIAL
+        self.status == *FIGHTER_STATUS_KIND_FALL_SPECIAL
             || self.status == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL
-        {
-            return true;
-        }
-        if self.kind == *FIGHTER_KIND_WOLF {
-            // special_s_start / special_air_s_start / special_s / special_air_s /
-            // special_s_end / special_air_s_end
-            matches!(self.motion, 0xf3c6351ed | 0x1337fadc39 | 0x976c3b29b |
-                0xd2b3a620b | 0xdb8bd3614 | 0x1158d0953d)
-        } else {
-            // special_hi / special_air_hi (Mario+0x3860).
-            matches!(self.motion, 0xa28f17495 | 0xed8a31e01)
-        }
+            || TEST_RULES.iter().any(|rule| {
+                rule.owns(self.owner.kind, self.owner.costume) && rule.status == self.status
+                    && rule.motions.contains(&self.motion)
+            })
     }
 
     fn describe(self) -> String {
         format!(
-            "id={} kind={} status={:#x} motion={:#x} frame={:.2} situation={} queue={:#x} stop={} changing={} end={} landing={:.2}",
-            self.id, self.kind, self.status, self.motion, self.frame, self.situation,
-            self.queue, self.stop, self.changing, self.end, self.landing
+            "id={} kind={} costume={} status={:#x} motion={:#x} frame={:.2} situation={} queue={:#x} stop={} changing={} end={} landing={:.2}",
+            self.owner.id, self.owner.kind, self.owner.costume, self.status, self.motion,
+            self.frame, self.situation, self.queue, self.stop, self.changing, self.end, self.landing
         )
     }
 }
 
 fn note(line: String) {
-    if LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES {
+    if LINES.load(Ordering::Relaxed) < MAX_LINES
+        && LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES {
         crate::slight::diag::note(line);
     }
+}
+
+unsafe fn fall_status(fall: Fall) -> i32 {
+    match fall {
+        Fall::Normal => *FIGHTER_STATUS_KIND_FALL,
+        Fall::Special => *FIGHTER_STATUS_KIND_FALL_SPECIAL,
+    }
+}
+
+unsafe fn fall_kind(status: i32) -> Option<Fall> {
+    if status == *FIGHTER_STATUS_KIND_FALL { Some(Fall::Normal) }
+    else if status == *FIGHTER_STATUS_KIND_FALL_SPECIAL { Some(Fall::Special) }
+    else { None }
 }
 
 pub(super) unsafe fn before_request(
@@ -88,41 +116,40 @@ pub(super) unsafe fn before_request(
 ) -> Option<Snapshot> {
     let source = Snapshot::read(boma)?;
     (source.relevant() || target == *FIGHTER_STATUS_KIND_FALL_SPECIAL
-        || target == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL
-        || (source.kind == *FIGHTER_KIND_MARIO && target == *FIGHTER_STATUS_KIND_SPECIAL_HI)).then_some(source)
+        || target == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL).then_some(source)
 }
 
-// Only the two natural airborne endings confirmed by the baseline trace.
-pub(super) unsafe fn recovery_target(source: Option<Snapshot>, target: i32, clear_buffer: bool) -> i32 {
-    if target != *FIGHTER_STATUS_KIND_FALL_SPECIAL || clear_buffer {
-        return target;
+pub(super) unsafe fn request_plan(
+    source: Option<Snapshot>, target: i32, clear_buffer: bool,
+) -> Option<Plan> {
+    let s = source?;
+    policy::plan(TEST_RULES, Request {
+        kind: s.owner.kind, costume: s.owner.costume, status: s.status, motion: s.motion,
+        target: fall_kind(target)?, air: s.situation == *SITUATION_KIND_AIR,
+        ended: s.end, stopped: s.stop, changing: s.changing,
+        queued: s.queue != *FIGHTER_STATUS_KIND_NONE, clear_buffer,
+    })
+}
+
+pub(super) unsafe fn applied_target(target: i32, plan: Option<Plan>) -> i32 {
+    match plan {
+        Some(plan) => fall_status(plan.target),
+        None => target,
     }
-    let Some(s) = source else { return target; };
-    if s.situation != *SITUATION_KIND_AIR || !s.end || s.stop || s.changing
-        || s.queue != *FIGHTER_STATUS_KIND_NONE {
-        return target;
-    }
-    let wolf = s.kind == *FIGHTER_KIND_WOLF && s.status == 0x1dd && s.motion == 0x1158d0953d;
-    let mario = s.kind == *FIGHTER_KIND_MARIO && s.status == *FIGHTER_STATUS_KIND_SPECIAL_HI
-        && matches!(s.motion, 0xa28f17495 | 0xed8a31e01);
-    if wolf || mario { *FIGHTER_STATUS_KIND_FALL } else { target }
 }
 
 pub(super) unsafe fn after_request(
-    boma: *mut BattleObjectModuleAccessor,
-    source: Option<Snapshot>,
-    target: i32,
-    applied: i32,
-    clear_buffer: bool,
-    result: u64,
+    boma: *mut BattleObjectModuleAccessor, source: Option<Snapshot>,
+    target: i32, applied: i32, clear_buffer: bool, result: u64, plan: Option<Plan>,
 ) {
     let Some(source) = source else { return; };
     let after = StatusModule::status_kind(boma);
     let queue = StatusModule::status_kind_que_from_script(boma) as i32;
-    if source.kind == *FIGHTER_KIND_MARIO && target == *FIGHTER_STATUS_KIND_FALL_SPECIAL
-        && applied == *FIGHTER_STATUS_KIND_FALL
-        && (queue == applied || after == applied) {
-        arm_reuse(source);
+    if queue == applied || after == applied {
+        if let Some(plan) = plan {
+            if let Some(slot) = plan.reuse { arm_reuse(source, slot); }
+            if let Some(frames) = plan.limit { arm_timer(source, frames); }
+        }
     }
     if LINES.load(Ordering::Relaxed) >= MAX_LINES { return; }
     note(format!(
@@ -132,98 +159,205 @@ pub(super) unsafe fn after_request(
 }
 
 struct ReuseLock {
-    id: u32,
-    address: usize,
+    owner: Owner,
+    slot: Special,
     reported: bool,
+}
+
+struct TimedFall {
+    owner: Owner,
+    source_status: i32,
+    source_motion: u64,
+    timer: Timer,
+    last_tick: Option<u64>,
 }
 
 thread_local! {
     static PREVIOUS: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
     static REUSE_LOCKS: RefCell<Vec<ReuseLock>> = const { RefCell::new(Vec::new()) };
+    static TIMERS: RefCell<Vec<TimedFall>> = const { RefCell::new(Vec::new()) };
 }
 
-fn arm_reuse(source: Snapshot) {
+fn arm_reuse(source: Snapshot, slot: Special) {
     REUSE_LOCKS.with(|state| {
         let mut locks = state.borrow_mut();
-        locks.retain(|entry| entry.id != source.id);
-        if locks.len() >= 16 { locks.remove(0); }
-        locks.push(ReuseLock { id: source.id, address: source.address, reported: false });
+        locks.retain(|entry| entry.owner.id != source.owner.id
+            || (entry.owner == source.owner && entry.slot != slot));
+        if locks.len() >= 64 { locks.remove(0); }
+        locks.push(ReuseLock { owner: source.owner, slot, reported: false });
     });
-    note(format!("RECOVERY reuse armed id={} motion={:#x}", source.id, source.motion));
+    note(format!("RECOVERY reuse armed id={} slot={slot:?} motion={:#x}", source.owner.id, source.motion));
 }
 
-// Experimental policy, separate from freefall: one Mario Up B per airtime,
-// renewed by ground, cliff, damage or stock reset. No native flags are written.
-unsafe fn refresh_reuse(boma: *mut BattleObjectModuleAccessor, check: bool) -> bool {
-    if boma.is_null() || REUSE_LOCKS.with(|state| state.borrow().is_empty()) {
-        return false;
-    }
-    let id = (*boma).battle_object_id;
-    let address = boma as usize;
-    let tracked = REUSE_LOCKS.with(|state| {
-        let mut locks = state.borrow_mut();
-        locks.retain(|entry| entry.id != id || entry.address == address);
-        locks.iter().any(|entry| entry.id == id && entry.address == address)
-    });
-    if !tracked { return false; }
-
-    let mario = smash::app::utility::get_category(&mut *boma) == *BATTLE_OBJECT_CATEGORY_FIGHTER
-        && smash::app::utility::get_kind(&mut *boma) == *FIGHTER_KIND_MARIO;
-    let (status, situation) = if mario {
-        (StatusModule::status_kind(boma), StatusModule::situation_kind(boma))
-    } else {
-        (-1, -1)
-    };
-    let reset = !mario || situation == *SITUATION_KIND_GROUND
-        || situation == *SITUATION_KIND_CLIFF
+unsafe fn resets_reuse(status: i32, situation: i32) -> bool {
+    situation == *SITUATION_KIND_GROUND || situation == *SITUATION_KIND_CLIFF
         || [*FIGHTER_STATUS_KIND_ENTRY, *FIGHTER_STATUS_KIND_DEAD,
             *FIGHTER_STATUS_KIND_REBIRTH, *FIGHTER_STATUS_KIND_DAMAGE,
             *FIGHTER_STATUS_KIND_DAMAGE_AIR, *FIGHTER_STATUS_KIND_DAMAGE_FLY,
             *FIGHTER_STATUS_KIND_DAMAGE_FLY_ROLL, *FIGHTER_STATUS_KIND_DAMAGE_FLY_METEOR,
             *FIGHTER_STATUS_KIND_DAMAGE_FLY_REFLECT_LR, *FIGHTER_STATUS_KIND_DAMAGE_FLY_REFLECT_U,
             *FIGHTER_STATUS_KIND_DAMAGE_FLY_REFLECT_D, *FIGHTER_STATUS_KIND_DAMAGE_FALL,
-            *FIGHTER_STATUS_KIND_DAMAGE_FLY_REFLECT_JUMP_BOARD].contains(&status);
-    if reset {
-        REUSE_LOCKS.with(|state| state.borrow_mut().retain(|entry| entry.id != id));
-        note(format!("RECOVERY reuse reset id={id} status={status:#x} situation={situation}"));
+            *FIGHTER_STATUS_KIND_DAMAGE_FLY_REFLECT_JUMP_BOARD].contains(&status)
+}
+
+unsafe fn slot_for_term(term: i32) -> Option<Special> {
+    if term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_N { Some(Special::Neutral) }
+    else if term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_S { Some(Special::Side) }
+    else if term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_HI { Some(Special::Up) }
+    else if term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_LW { Some(Special::Down) }
+    else { None }
+}
+
+unsafe fn refresh_reuse(boma: *mut BattleObjectModuleAccessor, check: Option<Special>) -> bool {
+    if boma.is_null() || REUSE_LOCKS.with(|state| state.borrow().is_empty()) { return false; }
+    let id = (*boma).battle_object_id;
+    if !REUSE_LOCKS.with(|state| state.borrow().iter().any(|entry| entry.owner.id == id)) {
         return false;
     }
-
-    if check && situation == *SITUATION_KIND_AIR {
-        let first = REUSE_LOCKS.with(|state| {
-            let mut locks = state.borrow_mut();
-            if let Some(entry) = locks.iter_mut().find(|entry| entry.id == id && entry.address == address) {
-                let first = !entry.reported;
-                entry.reported = true;
-                first
-            } else {
-                false
-            }
-        });
-        if first {
-            note(format!("RECOVERY reuse blocked id={id} status={status:#x}"));
-        }
-        return true;
+    let current = Snapshot::read(boma);
+    let reset = current.is_none_or(|s| resets_reuse(s.status, s.situation));
+    let removed = REUSE_LOCKS.with(|state| {
+        let mut locks = state.borrow_mut();
+        let before = locks.len();
+        locks.retain(|entry| entry.owner.id != id || (!reset
+            && current.is_some_and(|s| s.owner == entry.owner)));
+        before != locks.len()
+    });
+    if removed {
+        let (status, situation) = current.map_or((-1, -1), |s| (s.status, s.situation));
+        note(format!("RECOVERY reuse reset id={id} status={status:#x} situation={situation}"));
     }
-    false
+
+    let (Some(slot), Some(s)) = (check, current) else { return false; };
+    if reset || s.situation != *SITUATION_KIND_AIR { return false; }
+    let (blocked, first) = REUSE_LOCKS.with(|state| {
+        let mut locks = state.borrow_mut();
+        if let Some(entry) = locks.iter_mut().find(|entry| entry.owner == s.owner && entry.slot == slot) {
+            let first = !entry.reported;
+            entry.reported = true;
+            (true, first)
+        } else { (false, false) }
+    });
+    if first {
+        note(format!("RECOVERY reuse blocked id={id} slot={slot:?} status={:#x}", s.status));
+    }
+    blocked
 }
 
-pub(super) unsafe fn reuse_blocked(boma: *mut BattleObjectModuleAccessor) -> bool {
-    refresh_reuse(boma, true)
+pub(super) unsafe fn reuse_blocked(boma: *mut BattleObjectModuleAccessor, term: i32) -> bool {
+    if REUSE_LOCKS.with(|state| state.borrow().is_empty()) { return false; }
+    match slot_for_term(term) {
+        Some(slot) => refresh_reuse(boma, Some(slot)),
+        None => false,
+    }
 }
 
-// The previous callback is an observation, not an exact transition timestamp.
+fn arm_timer(source: Snapshot, frames: u16) {
+    TIMERS.with(|state| {
+        let mut timers = state.borrow_mut();
+        timers.retain(|entry| entry.owner.id != source.owner.id);
+        if timers.len() >= 16 { timers.remove(0); }
+        timers.push(TimedFall {
+            owner: source.owner, source_status: source.status, source_motion: source.motion,
+            timer: Timer::Waiting(frames), last_tick: None,
+        });
+    });
+    note(format!("RECOVERY timer queued id={} frames={frames}", source.owner.id));
+}
+
+unsafe fn timer_observation(timer: &TimedFall, s: Snapshot) -> Observation {
+    if s.owner != timer.owner || s.situation != *SITUATION_KIND_AIR {
+        return Observation::Interrupted;
+    }
+    if s.status == *FIGHTER_STATUS_KIND_FALL_SPECIAL && s.queue == *FIGHTER_STATUS_KIND_NONE {
+        if s.motion == FALL_SPECIAL_MOTION {
+            return Observation::InFall { paused: s.stop || s.changing };
+        }
+        if s.changing && matches!(timer.timer, Timer::Waiting(_)) {
+            return Observation::Awaiting;
+        }
+    }
+    if s.status == timer.source_status && s.motion == timer.source_motion
+        && s.queue == *FIGHTER_STATUS_KIND_FALL_SPECIAL {
+        return Observation::Awaiting;
+    }
+    Observation::Interrupted
+}
+
+#[derive(PartialEq, Eq)]
+enum TimerEvent { None, Started, Cancelled, Expired }
+
+unsafe fn advance_timer(boma: *mut BattleObjectModuleAccessor, current: Option<Snapshot>) {
+    if boma.is_null() || TIMERS.with(|state| state.borrow().is_empty()) { return; }
+    let id = (*boma).battle_object_id;
+    let now = crate::slight::frame_context::match_ticks();
+    let after_win = crate::slight::frame_context::is_after_win();
+    let event = TIMERS.with(|state| {
+        let mut timers = state.borrow_mut();
+        let Some(i) = timers.iter().position(|entry| entry.owner.id == id) else {
+            return TimerEvent::None;
+        };
+        let timer = &mut timers[i];
+        let observation = if after_win || timer.last_tick.is_some_and(|last| now < last) {
+            Observation::Interrupted
+        } else {
+            current.map_or(Observation::Interrupted, |s| timer_observation(timer, s))
+        };
+        // One sample per match tick, not one per motion frame. Interruptions
+        // still cancel immediately, even during a repeated callback.
+        if observation != Observation::Interrupted && timer.last_tick == Some(now) {
+            return TimerEvent::None;
+        }
+        match timer.timer.step(observation) {
+            Step::Keep(next) => {
+                let started = matches!(timer.timer, Timer::Waiting(_))
+                    && matches!(next, Timer::Running(_));
+                timer.timer = next;
+                if matches!(observation, Observation::InFall { .. }) {
+                    timer.last_tick = Some(now);
+                }
+                if started { TimerEvent::Started } else { TimerEvent::None }
+            }
+            Step::Cancel => {
+                timers.remove(i);
+                TimerEvent::Cancelled
+            }
+            Step::Expire => {
+                timers.remove(i);
+                TimerEvent::Expired
+            }
+        }
+    });
+    match event {
+        TimerEvent::None => (),
+        TimerEvent::Started => note(format!("RECOVERY timer started id={id} tick={now}")),
+        TimerEvent::Cancelled => note(format!("RECOVERY timer cancelled id={id} tick={now}")),
+        TimerEvent::Expired => {
+            // No retries or forced status changes. Native queued exits win.
+            if let Some(s) = Snapshot::read(boma) {
+                if s.status == *FIGHTER_STATUS_KIND_FALL_SPECIAL && s.motion == FALL_SPECIAL_MOTION
+                    && s.situation == *SITUATION_KIND_AIR && !s.stop && !s.changing
+                    && s.queue == *FIGHTER_STATUS_KIND_NONE {
+                    StatusModule::change_status_request_from_script(boma, *FIGHTER_STATUS_KIND_FALL, false);
+                    note(format!("RECOVERY timer expired id={id} tick={now} queue={:#x}",
+                        StatusModule::status_kind_que_from_script(boma) as i32));
+                }
+            }
+        }
+    }
+}
+
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
-    refresh_reuse(boma, false);
+    refresh_reuse(boma, None);
+    let current = Snapshot::read(boma);
+    advance_timer(boma, current);
     if LINES.load(Ordering::Relaxed) >= MAX_LINES { return; }
-    let Some(current) = Snapshot::read(boma) else { return; };
+    let Some(current) = current else { return; };
     let previous = PREVIOUS.with(|state| {
         let mut entries = state.borrow_mut();
-        let old = entries.iter().position(|p| p.id == current.id);
-        if let Some(i) = old {
+        if let Some(i) = entries.iter().position(|p| p.owner.id == current.owner.id) {
             let previous = std::mem::replace(&mut entries[i], current);
-            (previous.address == current.address && previous.kind == current.kind)
-                .then_some(previous)
+            (previous.owner == current.owner).then_some(previous)
         } else {
             if entries.len() >= 16 { entries.remove(0); }
             entries.push(current);
