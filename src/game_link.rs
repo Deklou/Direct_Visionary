@@ -1352,6 +1352,7 @@ struct Shared {
     /// Only a matching plugin can consume the scoped-cancel wire format.
     scoped_cancels_supported: bool,
     general_cancels_supported: bool,
+    scoped_recovery_supported: bool,
     scoped_acmd_supported: bool,
     scoped_hurtbox_ranges_supported: bool,
     scoped_aliases_supported: bool,
@@ -1424,6 +1425,7 @@ const FULL_REPLACE_MARKERS: &[&str] = &[
     "\"hurtbox_geometry_rules\":",
     "\"cancel_rules\":",
     "\"cancel_rules_scoped\":",
+    "\"recovery_rules_scoped\":",
     "\"effect_control_rules\":",
     "\"effect_aliases\":",
     "\"donor_effs\":",
@@ -1526,6 +1528,7 @@ impl Default for Shared {
             client_id: None,
             scoped_cancels_supported: false,
             general_cancels_supported: false,
+            scoped_recovery_supported: false,
             scoped_acmd_supported: false,
             scoped_hurtbox_ranges_supported: false,
             scoped_aliases_supported: false,
@@ -1808,6 +1811,28 @@ impl GameLink {
         queue_latest_full_replace(&mut shared.outbox, frame);
         shared.edits_tx += 1;
         true
+    }
+
+    pub fn supports_recovery(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.scoped_recovery_supported)
+    }
+
+    pub fn send_recovery_rules(&self, rules: &[crate::recovery_policy::RuleWire]) -> bool {
+        if self.sends_suppressed() { return false; }
+        let Ok(mut shared) = self.shared.lock() else { return false; };
+        let Some(client) = shared.client_id else { return false; };
+        if shared.status != LinkStatus::Connected || !shared.scoped_recovery_supported {
+            return false;
+        }
+        let valid = crate::recovery_policy::valid_snapshot(rules);
+        let rules = if valid { rules } else { &[] };
+        let Ok(payload) = serde_json::to_string(&serde_json::json!({
+            "recovery_client": client, "recovery_rules_scoped": rules
+        })) else { return false; };
+        queue_latest_full_replace(&mut shared.outbox, format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"));
+        shared.edits_tx += 1;
+        valid
     }
 
     pub fn supports_scoped_cancels(&self) -> bool {
@@ -2452,6 +2477,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             s.client_id = None;
             s.scoped_cancels_supported = false;
             s.general_cancels_supported = false;
+            s.scoped_recovery_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2475,6 +2501,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.client_id = None;
                 s.scoped_cancels_supported = false;
                 s.general_cancels_supported = false;
+                s.scoped_recovery_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2488,6 +2515,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.client_id = None;
                 s.scoped_cancels_supported = false;
                 s.general_cancels_supported = false;
+                s.scoped_recovery_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2533,6 +2561,9 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
             // The editor republishes its current, revalidated state after GiveClientId.
             if !s.scoped_cancels_supported {
                 pending.retain(|frame| !frame.contains("\"cancel_rules_scoped\":"));
+            }
+            if !s.scoped_recovery_supported {
+                pending.retain(|frame| !frame.contains("\"recovery_rules_scoped\":"));
             }
             if !s.scoped_acmd_supported {
                 pending.retain(|frame| ![
@@ -2992,6 +3023,12 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 && body.get("GiveClientId")
                     .and_then(|data| data.get("general_cancels_v3"))
                     .and_then(|value| value.as_bool()) == Some(true);
+            s.scoped_recovery_supported = client_id.is_some()
+                && body.get("GiveClientId")
+                    .and_then(|data| data.get("scoped_recovery_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            // Old recovery snapshots include the previous socket's client id.
+            s.outbox.retain(|frame| !frame.contains("\"recovery_rules_scoped\":"));
             // A queued snapshot must not be sent to a different engine after reconnect.
             if !s.general_cancels_supported {
                 s.outbox.retain(|frame| !frame.contains("\"cancel_rules_scoped\":"));
@@ -3175,6 +3212,30 @@ mod tests {
         }))]);
         assert!(!link.supports_scoped_cancels());
         assert!(!link.send_scoped_cancel_rules(&[]));
+    }
+
+    #[test]
+    fn recovery_requires_current_handshake_and_replaces_snapshot() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        assert!(!link.send_recovery_rules(&[]));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4, "scoped_recovery_v1": true}
+        }))]);
+        assert!(link.supports_recovery());
+        assert!(link.send_recovery_rules(&[]));
+        assert!(link.send_recovery_rules(&[]));
+        {
+            let shared = link.shared.lock().unwrap();
+            assert_eq!(shared.outbox.len(), 1);
+            assert!(shared.outbox[0].contains(r#""recovery_client":4"#));
+        }
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 5}
+        }))]);
+        assert!(!link.supports_recovery());
+        assert!(!link.send_recovery_rules(&[]));
+        assert!(link.shared.lock().unwrap().outbox.is_empty());
     }
 
     #[test]
