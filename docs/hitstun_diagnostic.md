@@ -28,3 +28,21 @@ V2 88457db validée en jeu Ryujinx BSD : 33 collisions. Tipper à 0 % initial : 
 Effet secondaire : premier tick stop=false, vanilla vx/vy=(2,2735;1,1797), -5=(2,0709;1,0746), +10=(4,2946;2,2284). +10 modifie aussi la décroissance du compteur (38,900 puis 36,954 puis 35,150), et passe au statut 0x16 au tick relatif 28 au lieu de 33 pour vanilla/-5. La vitesse initiale durant le hitlag est inchangée mais la trajectoire après hitlag ne l'est pas. Ne pas promettre une hitstun indépendante du knockback ni déduire la première frame actionable de la seule valeur initiale. La sonde V2 s'arrête trop tôt (sortie de DAMAGE_AIR).
 
 V3 : conserve 0/1/2, ajoute costume 3 = -40 (réaction théorique négative), 4 = +60, 5 = +2,5. Les valeurs sont expérimentales, pas des limites moteur. Trace prolongée jusqu'à 10 ticks après réaction <=0 hors stop, ou 180 ticks maximum. Position XY ajoutée. Aucune nouvelle adresse hookée, pas de changement de la logique hitlag. Build 2026-12-06-hitstun-limits. Essai sur même adversaire à 0 %, même position, pas de DI, attendre au moins 3 secondes avant reset ; deux impacts tipper pour costumes 0,2,3,4,5. Fournir diag.txt. V3 non compilée/testée lors du commit.
+
+## Résultats V3 — validée sur Ryujinx BSD
+
+Ganondorf à 0 %, 10 collisions ID2 (2 par valeur), résultat identique pour chaque paire. Dégâts 14,4, 16 ticks stop=true, vitesse pendant stop (2,1162 ; 1,0981) dans chaque scénario.
+
+| Addition | Réaction brute | Compteur initial | Premier tick hors stop à zéro (relatif collision) | Premier vx hors stop | X à fin de trace |
+|---|---:|---:|---:|---:|---:|
+| -40 | -8,211742 | 0 | 17 (déjà à zéro durant stop) | 2,0709 | 20,2904 (trace tronquée en vol) |
+| 0 | 31,788258 | 31 | 47 | 2,2735 | 34,8482 |
+| +2,5 | 34,288258 | 34 | 49 | 2,8812 | 34,8542 |
+| +10 | 41,788258 | 41 | 54 | 4,2946 | 34,5946 |
+| +60 | 91,78825 | 91 | 74 | 11,7465 | 35,0624 |
+
+- Fraction acceptée dans le calcul flottant, puis conversion du compteur en entier. Réaction brute négative possible, compteur borné à zéro dans le cas -40. Ce dernier reste néanmoins en DAMAGE_AIR jusqu'à la fin prématurée de la trace (tick 27).
+- +60 déclenche DOWN (0x50, tick 20), DOWN_WAIT (0x53, tick 45), DOWN_STAND (0x57, tick 82), ce qui confirme la mise au sol observée par le testeur. Noms confirmés dans skyline-smash 258a566. Vanilla/+2,5/+10 passent en LANDING (0x16) aux ticks 33/32/28. +10 revient à WAIT au tick 62, vanilla et +2,5 encore en LANDING à la fin de trace.
+- L'accélération post-hitlag ne correspond pas à une multiplication du knockback initial : déplacement final voisin de 35 unités, trajectoire temporelle différente. Le moteur consomme parfois plusieurs frames de réaction par tick. Dans Ghidra, FighterUtil::check_damage_speed_up main+0x693e50 accepte un float et teste un seuil paramétré ainsi que des flags du log de dégâts ; lien exact avec ce cas non encore démontré. Ne pas désactiver globalement cette mécanique.
+- Le contrôle natif doit être présenté comme une addition aux frames de réaction, pas une garantie de durée réelle d'inaction ni de trajectoire inchangée. Limites expérimentales -40/+60, pas bornes moteur. Pas de crash apparent dans cette session.
+- Aucun test supplémentaire de bornes nécessaire pour concevoir un premier contrôle natif. L'actionabilité exacte, les projectiles/throws, les remplacements natifs et les rééditions live restent à valider séparément.
