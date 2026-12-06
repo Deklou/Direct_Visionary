@@ -1,6 +1,6 @@
 //! Temporary measured hitstun probe: Marth ftilt only, on an empty live-rule set.
 use super::{any_rules, is_injecting, numeric_arg_f32, rule_target, LuaArg};
-use smash::app::{lua_bind::{AttackModule, DamageModule, KineticModule, MotionModule, StatusModule, StopModule, WorkModule}, sv_battle_object, sv_system, BattleObjectModuleAccessor};
+use smash::app::{lua_bind::{AttackModule, DamageModule, KineticModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule}, sv_battle_object, sv_system, BattleObjectModuleAccessor};
 use smash::lib::lua_const::*;
 use std::sync::{OnceLock, atomic::{AtomicBool, Ordering::{Acquire, Release}}};
 use parking_lot::Mutex;
@@ -16,6 +16,9 @@ fn test_case(costume: i32) -> Option<(&'static str, Option<f32>)> {
         0 => Some(("vanilla", None)),
         1 => Some(("revised-5", Some(-5.0))),
         2 => Some(("revised+10", Some(10.0))),
+        3 => Some(("revised-40", Some(-40.0))),
+        4 => Some(("revised+60", Some(60.0))),
+        5 => Some(("revised+2.5", Some(2.5))),
         _ => None,
     }
 }
@@ -122,6 +125,7 @@ struct Sample {
     id: u8,
     start: u64,
     seen_damage: bool,
+    zero_since: Option<u64>,
 }
 static PENDING: LazyLock<Mutex<HashMap<u32, Sample>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -145,7 +149,7 @@ pub(super) unsafe fn collision(boma: *mut BattleObjectModuleAccessor, target: Ru
     let damage = DamageModule::damage(victim_boma, 0);
     let status = StatusModule::status_kind(victim_boma);
     crate::slight::diag::note(format!("HITSTUN hit case={label} id={id} victim={victim:#x} tick={start} frame={frame:.2} added={added:.3} damage_at_call={damage:.3} status={status:#x}"));
-    pending.insert(victim, Sample { victim_ptr: victim_boma as usize, case: label, id, start, seen_damage: false });
+    pending.insert(victim, Sample { victim_ptr: victim_boma as usize, case: label, id, start, seen_damage: false, zero_since: None });
 }
 
 // Once per existing game-frame driver. Read only; the engine's reaction values
@@ -160,7 +164,10 @@ pub(super) fn tick() {
         let boma = sv_battle_object::module_accessor(victim);
         if boma.is_null() || boma as usize != sample.victim_ptr || (*boma).battle_object_id != victim { return false; }
         let elapsed = now.saturating_sub(sample.start);
-        if elapsed > 180 { return false; }
+        if elapsed > 180 {
+            crate::slight::diag::note(format!("HITSTUN end case={} id={} hit_tick={} reason=timeout", sample.case, sample.id, sample.start));
+            return false;
+        }
         let status = StatusModule::status_kind(boma);
         let damage_status = [*FIGHTER_STATUS_KIND_DAMAGE, *FIGHTER_STATUS_KIND_DAMAGE_AIR,
             *FIGHTER_STATUS_KIND_DAMAGE_FLY, *FIGHTER_STATUS_KIND_DAMAGE_FLY_ROLL,
@@ -173,9 +180,20 @@ pub(super) fn tick() {
         let vy = KineticModule::get_sum_speed_y(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_DAMAGE);
         let damage = DamageModule::damage(boma, 0);
         let frame = MotionModule::frame(boma);
-        crate::slight::diag::note(format!("HITSTUN sample case={} id={} victim={victim:#x} hit_tick={} tick={now} elapsed={elapsed} status={status:#x} stop={stopped} reaction={reaction:.3} last={last:.3} status_reaction={status_reaction:?} vx={vx:.4} vy={vy:.4} damage={damage:.3} motion_frame={frame:.2}", sample.case, sample.id, sample.start));
-        let ended = sample.seen_damage && !damage_status && !stopped;
+        let x = PostureModule::pos_x(boma);
+        let y = PostureModule::pos_y(boma);
+        crate::slight::diag::note(format!("HITSTUN sample case={} id={} victim={victim:#x} hit_tick={} tick={now} elapsed={elapsed} status={status:#x} stop={stopped} reaction={reaction:.3} last={last:.3} status_reaction={status_reaction:?} vx={vx:.4} vy={vy:.4} damage={damage:.3} motion_frame={frame:.2} x={x:.4} y={y:.4}", sample.case, sample.id, sample.start));
         sample.seen_damage |= damage_status;
-        !ended && (sample.seen_damage || elapsed < 45)
+        // Continue through landing, even if damage status ends before reaction reaches zero.
+        if !stopped && reaction <= 0.0 {
+            let since = *sample.zero_since.get_or_insert(now);
+            if now.saturating_sub(since) >= 10 {
+                crate::slight::diag::note(format!("HITSTUN end case={} id={} hit_tick={} reason=zero zero_tick={since}", sample.case, sample.id, sample.start));
+                return false;
+            }
+        } else {
+            sample.zero_since = None;
+        }
+        true
     });
 }
