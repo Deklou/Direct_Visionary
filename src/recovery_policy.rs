@@ -499,7 +499,9 @@ mod tests {
         assert!(valid_snapshot(&[wire.clone()]));
         assert!(!valid_snapshot(&[wire.clone(), wire.clone()]));
         assert!(valid_snapshot(&[wire.clone(), RuleWire { costume_slots: vec![8], ..wire.clone() }]));
-        assert!(!valid_snapshot(&[RuleWire { motions: vec![123], ..wire.clone() }]));
+        // Observed paths are structurally validated rather than restricted to
+        // the audited motion list. An invalid hash must still be rejected.
+        assert!(!valid_snapshot(&[RuleWire { motions: vec![0], ..wire.clone() }]));
         assert!(!valid_snapshot(&[RuleWire { trigger: Trigger::AtFrame(54), ..wire.clone() }]));
         assert!(!valid_snapshot(&[RuleWire { costume_slots: vec![], ..wire.clone() }]));
         assert!(!valid_snapshot(&[RuleWire { reuse: Some(Special::Up), ..wire.clone() }]));
