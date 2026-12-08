@@ -168,7 +168,7 @@ unsafe fn fall_kind(status: i32) -> Option<Fall> {
     else { None }
 }
 
-// Temporary, separate budget: discovery must still be traceable with zero rules.
+// Separate budget for confirmed native sources, including sessions with zero rules.
 static DISCOVERY_LINES: AtomicU32 = AtomicU32::new(0);
 
 fn discovery_note(line: impl FnOnce() -> String) {
@@ -199,11 +199,6 @@ pub(super) unsafe fn before_native_observation(
         else if s.changing { "changing" }
         else if s.queue != *FIGHTER_STATUS_KIND_NONE { "queue" }
         else { "candidate" };
-    // Report all special-fall requests and structurally eligible normal-fall
-    // requests, not ordinary movement/idle transitions.
-    if expected == Fall::Special || source.valid() {
-        discovery_note(|| format!("RECOVERY discovery request {} target={target:#x} clear_buffer={clear_buffer} cancel_active={cancel_active} reason={reason} client={client}", s.describe()));
-    }
     if reason != "candidate" { return None; }
     // A configured rule may alter the path: do not learn from a modified move,
     // even if its requested destination happens to remain unchanged.
@@ -211,7 +206,6 @@ pub(super) unsafe fn before_native_observation(
         rule.owns(s.owner.kind, s.owner.costume) && (rule.status == s.status || rule.trigger.is_manual())
             && rule.motions.contains(&s.motion)
     }) {
-        discovery_note(|| format!("RECOVERY discovery configured {}", s.describe()));
         return None;
     }
     Some(NativeCandidate { owner: s.owner, source, client, target,
@@ -233,8 +227,6 @@ pub(super) unsafe fn after_native_observation(
     let Some(candidate) = candidate else { return; };
     let after = StatusModule::status_kind(boma);
     let queue = StatusModule::status_kind_que_from_script(boma) as i32;
-    discovery_note(|| format!("RECOVERY discovery result id={} target={:#x} after={after:#x} queue={queue:#x} tick={}",
-        candidate.owner.id, candidate.target, candidate.tick));
     if after != candidate.target && queue != candidate.target { return; }
     NATIVE_PENDING.with(|pending| {
         let mut pending = pending.borrow_mut();
@@ -265,8 +257,6 @@ unsafe fn observe_native_entry(boma: *mut BattleObjectModuleAccessor) {
         && s.queue == candidate.target && s.situation == *SITUATION_KIND_AIR);
     if !reached && waiting { return; }
     NATIVE_PENDING.with(|pending| pending.borrow_mut().retain(|p| p.owner.id != id));
-    discovery_note(|| format!("RECOVERY discovery entry id={id} reached={reached} valid={valid} tick={now} source_tick={} current=[{}]",
-        candidate.tick, current.map_or_else(|| "none".to_owned(), Snapshot::describe)));
     if reached {
         let observation = SourceObservation { client: candidate.client,
             costume: candidate.owner.costume, source: candidate.source };
