@@ -3341,6 +3341,27 @@ mod tests {
     }
 
     #[test]
+    fn special_reuse_is_filtered_without_its_capability() {
+        use crate::recovery_policy::{Freefall, ReuseSource, Source, Special, Trigger};
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let reuse = Source::Reuse(ReuseSource { fighter_kind: 0x47, motion: 0x123456789, target: Special::Up })
+            .wire(vec![0], Freefall::Native, Trigger::ReuseOnAir, Some(Special::Up));
+        let native = Source::WolfSide.wire(vec![0], Freefall::Remove, Trigger::NaturalEnd, None);
+        for (client, supported) in [(1, false), (2, true), (3, false)] {
+            feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+                "GiveClientId": {"client_id": client, "scoped_recovery_v1": true,
+                    "special_reuse_v1": supported}
+            }))]);
+            assert_eq!(link.supports_special_reuse(), supported);
+            assert!(link.send_recovery_rules(&[reuse.clone(), native.clone()]));
+            let shared = link.shared.lock().unwrap();
+            assert!(shared.outbox[0].contains(&native.motions[0].to_string()));
+            assert_eq!(shared.outbox[0].contains("reuse_on_air"), supported);
+        }
+    }
+
+    #[test]
     fn manual_recovery_is_filtered_without_its_capability() {
         use crate::recovery_policy::{Freefall, ManualSource, Source, Trigger};
         let link = GameLink::default();
