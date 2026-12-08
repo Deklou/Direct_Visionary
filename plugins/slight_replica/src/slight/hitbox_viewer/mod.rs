@@ -38,6 +38,7 @@ mod sound_hooks;
 mod self_damage;
 mod attacker_hitlag;
 mod additional_hitstun;
+mod throw_hitstun_probe;
 mod rule_match;
 pub use rule_match::{CAT_ATTACK, HbOverrides, HitboxRule, InjectRule, LuaArg};
 use rule_match::{numeric_arg_f32, select_attack_rule};
@@ -3539,7 +3540,17 @@ unsafe fn hook_attack_abs(lua_state: u64) {
         }
     }
     original!()(lua_state);
-    additional_hitstun::probe_throw(lua_state, &args);
+    throw_hitstun_probe::after_spawn(lua_state, &args);
+}
+
+#[skyline::hook(replace = smash::app::sv_animcmd::ATK_HIT_ABS)]
+unsafe fn hook_atk_hit_abs(lua_state: u64) {
+    throw_hitstun_probe::before_hit(lua_state);
+    original!()(lua_state)
+}
+
+pub fn throw_hitstun_probe_tick() {
+    throw_hitstun_probe::tick();
 }
 
 // ── Hurtbox state hooks ──────────────────────────────────────────────────────
@@ -4691,6 +4702,7 @@ pub fn install() {
         hook_erase_wind,
         hook_attack_clear_all,
         hook_attack_abs,
+        hook_atk_hit_abs,
         hook_hit_node,
         hook_hit_no,
         hook_whole_hit,
