@@ -11753,9 +11753,15 @@ impl VisionaryApp {
             self.draw_motion_rate_section(ui);
         }
         if matches!(self.primary_tab, PrimaryEditorTab::Cancels) {
-            self.draw_recovery_section(ui);
-            ui.separator();
-            self.draw_cancel_rules_section(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("cancels_panel")
+                .auto_shrink([false, false])
+                .max_height(ui.available_height())
+                .show(ui, |ui| {
+                    self.draw_recovery_section(ui);
+                    ui.separator();
+                    self.draw_cancel_rules_section(ui);
+                });
         }
         if matches!(self.primary_tab, PrimaryEditorTab::AudioFeedback) {
             self.draw_sound_section(ui);

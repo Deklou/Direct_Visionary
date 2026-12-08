@@ -90,7 +90,9 @@ impl VisionaryApp {
         let forced = source.is_forced_descent();
         let manual = source.is_manual();
         if manual {
-            ui.weak("Experimental: uses the live aerial status of this animation. May interrupt native phases or leave move-specific resources. Queued exits win.");
+            ui.weak("Experimental · native cleanup not guaranteed").on_hover_text(
+                "Uses the live aerial status of this animation. May interrupt native phases or leave move-specific resources. Queued exits win."
+            );
             if !self.game_link.supports_manual_recovery() {
                 ui.weak("Requires the updated plugin. Rule inactive with older builds.");
             }
@@ -105,7 +107,9 @@ impl VisionaryApp {
         if discovered {
             ui.label(format!("Status {:#x} → {}", source.owner().1,
                 if source.expected() == Fall::Special { "FALL_SPECIAL" } else { "FALL" }));
-            ui.weak("Previously observed native path. Special reuse and native resource restrictions are not audited.");
+            ui.weak("Observed path · reuse not audited").on_hover_text(
+                "Previously observed native path. Special reuse and native resource restrictions are not audited."
+            );
             if !self.game_link.supports_observed_recovery() {
                 ui.weak("This source requires the discovery-capable plugin.");
             }
@@ -205,7 +209,9 @@ impl VisionaryApp {
                 }
             });
             edit.trigger = if by_ticks { Trigger::ManualTicks(threshold) } else { Trigger::ManualFrame(threshold) };
-            ui.weak("One request per observed air phase. Ticks ignore animation loops and hitstop. No retry if a competing transition interrupts the phase. Remove conflicting automatic settings first.");
+            ui.weak("Queued transitions take priority").on_hover_text(
+                "One request per observed air phase. Ticks ignore animation loops and hitstop. No retry if a competing transition interrupts the phase. Remove conflicting automatic settings first."
+            );
         }
         if !manual && matches!(edit.freefall, Freefall::Add | Freefall::AddLimited(_)) {
             let max_frame = if discovered {
@@ -251,7 +257,7 @@ impl VisionaryApp {
                 .on_hover_text("Separate reuse lock until ground, ledge or damage. Also blocks custom Up B permission while active.");
         }
         if forced { ui.weak("Remove exits on the first active tick. Limit exits after the selected ticks. Landing, ledge and queued transitions take priority."); }
-        ui.weak("Live only. Landing behavior remains native; replay the move after editing.");
+        ui.weak("Live only · native landing").on_hover_text("Landing behavior remains native; replay the move after editing.");
 
         let replacement = (edit.freefall != Freefall::Native).then_some(edit);
         if replacement == original { return; }
