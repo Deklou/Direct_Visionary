@@ -143,8 +143,8 @@ impl VisionaryApp {
         let unique_current = if absolute { unique_throw(&self.state.hitboxes).is_some() }
             else { unique_phase(&self.state.hitboxes, id, start, end).is_some() };
         let context = self.self_damage_context().map(|(binding, _, motion)| (binding, motion));
-        if absolute && !context.as_ref().is_some_and(|(binding, motion)|
-            AdditionalHitstunEdit::supports_absolute(binding, *motion)) { return None; }
+        if absolute && !context.as_ref().is_some_and(|(_, motion)|
+            AdditionalHitstunEdit::supports_absolute(*motion)) { return None; }
         let original = context.as_ref().and_then(|(binding, motion)| {
             self.additional_hitstun_edits.iter().find(|edit| &edit.binding == binding
                 && edit.absolute == absolute && edit.motion == *motion && edit.hitbox_id == id

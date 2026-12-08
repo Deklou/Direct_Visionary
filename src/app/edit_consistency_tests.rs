@@ -150,43 +150,45 @@ fn edit_consistency_additional_hitstun_duration_changes() {
 
 #[test]
 fn edit_consistency_throw_hitstun_coexists_with_attack_and_excludes_catch() {
-    let mut app = editor();
-    app.state.fighters[0].name = "marth".into();
-    app.cancel_base_slots.insert("marth".into(), vec![0]);
-    let owner = app.acmd_binding_for_slot("marth", 0).unwrap();
-    app.active_acmd_binding = Some(owner.clone());
-    let motion = hash40::hash40("throw_lw").0;
-    let selected = app.state.selected_move.as_mut().unwrap();
-    selected.name = "throw_lw".into();
-    selected.hash = motion;
-    assert_eq!(app.current_motion_hash(), Some(motion));
+    for fighter in ["marth", "mario", "koopa", "gaogaen", "trail"] {
+        let mut app = editor();
+        app.state.fighters[0].name = fighter.into();
+        app.cancel_base_slots.insert(fighter.into(), vec![0]);
+        let owner = app.acmd_binding_for_slot(fighter, 0).unwrap();
+        app.active_acmd_binding = Some(owner.clone());
+        let motion = hash40::hash40("throw_lw").0;
+        let selected = app.state.selected_move.as_mut().unwrap();
+        selected.name = "throw_lw".into();
+        selected.hash = motion;
+        assert_eq!(app.current_motion_hash(), Some(motion));
 
-    let mut absolute = additional_hitstun(owner.clone(), motion);
-    absolute.absolute = true;
-    absolute.active_end = u32::MAX;
-    let throw = Hitbox {
-        category: crate::data::CAT_ABS, func: "ATTACK_ABS".into(),
-        id: 0, active_start: 4, active_end: u32::MAX,
-        abs: Some(crate::data::AbsExtras {
-            kind: "FIGHTER_ATTACK_ABSOLUTE_KIND_THROW".into(), unknowns: (1.0, 0.0, true),
-        }),
-        ..Default::default()
-    };
-    let mut catch = throw.clone();
-    catch.abs.as_mut().unwrap().kind = "FIGHTER_ATTACK_ABSOLUTE_KIND_CATCH".into();
-    app.state.hitboxes.extend([throw.clone(), catch.clone()]);
-    app.state.hitboxes_pristine.extend([throw, catch]);
-    app.additional_hitstun_edits.extend([additional_hitstun(owner, motion), absolute]);
-    let rules = app.additional_hitstun_wire_rules();
-    assert_eq!(rules.len(), 2);
-    assert!(rules.iter().any(|(_, _, rule)| rule.func.as_deref() == Some("ATTACK_ABS")));
-    assert!(rules.iter().any(|(_, _, rule)| rule.func.as_deref() == Some("ATTACK")));
-    assert!(app.additional_hitstun_controls(1).is_some());
-    assert!(app.additional_hitstun_controls(2).is_none());
-    app.state.hitboxes[1].active_start += 1;
-    let rules = app.additional_hitstun_wire_rules();
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].2.func.as_deref(), Some("ATTACK"));
+        let mut absolute = additional_hitstun(owner.clone(), motion);
+        absolute.absolute = true;
+        absolute.active_end = u32::MAX;
+        let throw = Hitbox {
+            category: crate::data::CAT_ABS, func: "ATTACK_ABS".into(),
+            id: 0, active_start: 4, active_end: u32::MAX,
+            abs: Some(crate::data::AbsExtras {
+                kind: "FIGHTER_ATTACK_ABSOLUTE_KIND_THROW".into(), unknowns: (1.0, 0.0, true),
+            }),
+            ..Default::default()
+        };
+        let mut catch = throw.clone();
+        catch.abs.as_mut().unwrap().kind = "FIGHTER_ATTACK_ABSOLUTE_KIND_CATCH".into();
+        app.state.hitboxes.extend([throw.clone(), catch.clone()]);
+        app.state.hitboxes_pristine.extend([throw, catch]);
+        app.additional_hitstun_edits.extend([additional_hitstun(owner, motion), absolute]);
+        let rules = app.additional_hitstun_wire_rules();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().any(|(_, _, rule)| rule.func.as_deref() == Some("ATTACK_ABS")));
+        assert!(rules.iter().any(|(_, _, rule)| rule.func.as_deref() == Some("ATTACK")));
+        assert!(app.additional_hitstun_controls(1).is_some());
+        assert!(app.additional_hitstun_controls(2).is_none());
+        app.state.hitboxes[1].active_start += 1;
+        let rules = app.additional_hitstun_wire_rules();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].2.func.as_deref(), Some("ATTACK"));
+    }
 }
 
 #[test]

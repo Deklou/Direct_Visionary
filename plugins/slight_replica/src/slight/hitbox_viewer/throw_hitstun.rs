@@ -1,4 +1,4 @@
-//! Native reaction override for a single normal Marth THROW definition.
+//! Native reaction override for a single normal THROW definition on compatible fighters.
 use super::{additional_hitstun::{verified_fighter_setter, verified_text}, is_injecting, numeric_arg_f32, rule_target, HitboxRule, LuaArg, RuntimeTarget, RULES, CAT_ADDITIONAL_HITSTUN};
 use parking_lot::Mutex;
 use smash::app::{lua_bind::{AttackModule, MotionModule}, sv_battle_object, sv_system, BattleObjectModuleAccessor};
@@ -62,9 +62,9 @@ unsafe fn absolute_slot(boma: *mut BattleObjectModuleAccessor) -> Option<usize> 
 
 unsafe fn reaction(slot: usize) -> f32 { ((slot + 0xc0) as *const f32).read() }
 
-fn report_unsupported() {
+fn report_unsupported(target: RuntimeTarget) {
     if !UNSUPPORTED_REPORTED.swap(true, Relaxed) {
-        crate::slight::diag::note("THROW_HITSTUN unsupported or inactive absolute slot");
+        crate::slight::diag::note(format!("THROW_HITSTUN unsupported or inactive absolute slot fighter={} costume={}", target.fighter_kind, target.costume));
     }
 }
 
@@ -75,7 +75,6 @@ pub(super) unsafe fn on_definition(lua_state: u64, args: &[LuaArg], apply: bool)
     if args.first().and_then(numeric_arg_f32) != Some(0.0) { return; }
     let boma = sv_system::battle_object_module_accessor(lua_state) as *mut BattleObjectModuleAccessor;
     let Some(target) = rule_target(boma) else { return; };
-    if target.fighter_kind != *FIGHTER_KIND_MARTH { return; }
     let boid = (*boma).battle_object_id;
     if !sv_battle_object::is_active(boid) || sv_battle_object::module_accessor(boid) != boma { return; }
     let value = if apply && HAVE_RULES.load(Acquire) && !is_injecting()
@@ -96,12 +95,12 @@ pub(super) unsafe fn on_definition(lua_state: u64, args: &[LuaArg], apply: bool)
         HAVE_PENDING.store(!owned.is_empty(), Release);
         return;
     }
-    let Some(slot) = absolute_slot(boma) else { report_unsupported(); return; };
+    let Some(slot) = absolute_slot(boma) else { report_unsupported(target); return; };
     if let Some(previous) = previous {
         if slot == previous.slot && reaction(slot).to_bits() == previous.applied.to_bits() {
             AttackModule::set_add_reaction_frame_revised(boma, 0, previous.native, true);
             if reaction(slot).to_bits() != previous.native.to_bits() {
-                report_unsupported();
+                report_unsupported(target);
                 return;
             }
         }
@@ -114,7 +113,7 @@ pub(super) unsafe fn on_definition(lua_state: u64, args: &[LuaArg], apply: bool)
             AttackModule::set_add_reaction_frame_revised(boma, 0, frames, true);
             if reaction(slot).to_bits() == frames.to_bits() {
                 owned.insert(boid, Owned { accessor: boma as usize, slot, native, applied: frames });
-            } else { report_unsupported(); }
+            } else { report_unsupported(target); }
         }
     }
     HAVE_PENDING.store(!owned.is_empty(), Release);
@@ -141,6 +140,13 @@ mod tests {
         let mut args = [LuaArg::Int(0), LuaArg::Int(0), LuaArg::Num(4.0),
             LuaArg::Int(100), LuaArg::Int(80), LuaArg::Int(0), LuaArg::Int(50)];
         assert_eq!(matching_value(&[rule.clone()], target, 123, &args), Some(40.0));
+        assert_eq!(matching_value(&[rule.clone()], RuntimeTarget { fighter_kind: 0, costume: 1 }, 123, &args), None);
+        assert_eq!(matching_value(&[rule.clone()], RuntimeTarget { fighter_kind: 21, costume: 8 }, 123, &args), None);
+        let mut added_slot_rule = rule.clone();
+        added_slot_rule.fighter_kind = Some(15);
+        added_slot_rule.costume_slots = Some(vec![8, 15]);
+        assert_eq!(matching_value(&[added_slot_rule.clone()], RuntimeTarget { fighter_kind: 15, costume: 8 }, 123, &args), Some(40.0));
+        assert_eq!(matching_value(&[added_slot_rule], RuntimeTarget { fighter_kind: 15, costume: 0 }, 123, &args), None);
         assert_eq!(matching_value(&[rule.clone(), rule.clone()], target, 123, &args), None);
         args[0] = LuaArg::Int(1);
         assert_eq!(matching_value(&[rule], target, 123, &args), None);

@@ -715,10 +715,9 @@ pub struct AdditionalHitstunEdit {
 }
 
 impl AdditionalHitstunEdit {
-    pub(crate) fn supports_absolute(binding: &crate::cancel_rules::CancelBinding, motion: u64) -> bool {
-        binding.scope.fighter.eq_ignore_ascii_case("marth")
-            && ["throw_lw", "throw_f", "throw_b", "throw_hi"].iter()
-                .any(|name| hash40::hash40(name).0 == motion)
+    pub(crate) fn supports_absolute(motion: u64) -> bool {
+        ["throw_lw", "throw_f", "throw_b", "throw_hi"].iter()
+            .any(|name| hash40::hash40(name).0 == motion)
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
@@ -734,7 +733,7 @@ impl AdditionalHitstunEdit {
             || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1])
             || self.hitbox_id >= 8 || self.active_start > self.active_end || self.active_start > 100_000
             || (self.active_end > 100_000 && !(self.absolute && self.active_end == u32::MAX))
-            || (self.absolute && (self.hitbox_id != 0 || !Self::supports_absolute(&self.binding, self.motion)))
+            || (self.absolute && (self.hitbox_id != 0 || !Self::supports_absolute(self.motion)))
             || !self.source_attack.iter().all(|value| value.is_finite())
             || !self.frames.is_finite() || !(-40.0..=60.0).contains(&self.frames)
             || (self.frames * 2.0).fract() != 0.0
@@ -809,7 +808,17 @@ mod additional_hitstun_tests {
             active_start: 1, active_end: u32::MAX,
             source_attack: [4.0, 100.0, 80.0, 0.0, 50.0], frames: 40.0,
         };
-        assert_eq!(edit.wire().unwrap().func.as_deref(), Some("ATTACK_ABS"));
+        for fighter in ["marth", "mario", "koopa", "gaogaen", "trail"] {
+            edit.binding.scope.key = crate::roster::RosterKey::fighter(fighter);
+            edit.binding.scope.fighter = fighter.into();
+            for slots in [vec![0], vec![8, 15, 20]] {
+                edit.binding.scope.slots = slots;
+                for motion in ["throw_lw", "throw_f", "throw_b", "throw_hi"] {
+                    edit.motion = hash40::hash40(motion).0;
+                    assert_eq!(edit.wire().unwrap().func.as_deref(), Some("ATTACK_ABS"));
+                }
+            }
+        }
         let mut json = serde_json::to_value(&edit).unwrap();
         json.as_object_mut().unwrap().remove("absolute");
         let legacy: AdditionalHitstunEdit = serde_json::from_value(json).unwrap();
