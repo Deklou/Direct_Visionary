@@ -700,9 +700,11 @@ impl AnimationSpeedEdit {
     }
 }
 
-/// Native additional reaction-frame override for an identifiable original ATTACK phase.
+/// Native additional reaction-frame override for an identifiable original attack phase.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AdditionalHitstunEdit {
+    #[serde(default)]
+    pub absolute: bool,
     pub binding: crate::cancel_rules::CancelBinding,
     pub motion: u64,
     pub hitbox_id: u32,
@@ -713,8 +715,13 @@ pub struct AdditionalHitstunEdit {
 }
 
 impl AdditionalHitstunEdit {
+    pub(crate) fn supports_absolute(motion: u64) -> bool {
+        ["throw_lw", "throw_f", "throw_b", "throw_hi"].iter()
+            .any(|name| hash40::hash40(name).0 == motion)
+    }
+
     pub fn overlaps(&self, other: &Self) -> bool {
-        self.motion == other.motion && self.hitbox_id == other.hitbox_id
+        self.absolute == other.absolute && self.motion == other.motion && self.hitbox_id == other.hitbox_id
             && (self.source_attack == other.source_attack
                 || (self.active_start <= other.active_end && other.active_start <= self.active_end))
     }
@@ -724,7 +731,9 @@ impl AdditionalHitstunEdit {
         let slots = &self.binding.scope.slots;
         if self.motion == 0 || self.motion > 0xffffffffff
             || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1])
-            || self.hitbox_id >= 8 || self.active_start > self.active_end || self.active_end > 100_000
+            || self.hitbox_id >= 8 || self.active_start > self.active_end || self.active_start > 100_000
+            || (self.active_end > 100_000 && !(self.absolute && self.active_end == u32::MAX))
+            || (self.absolute && (self.hitbox_id != 0 || !Self::supports_absolute(self.motion)))
             || !self.source_attack.iter().all(|value| value.is_finite())
             || !self.frames.is_finite() || !(-40.0..=60.0).contains(&self.frames)
             || (self.frames * 2.0).fract() != 0.0
@@ -736,7 +745,7 @@ impl AdditionalHitstunEdit {
             overrides: Some(HbOverridesWire {
                 source_attack: Some(self.source_attack), atk_mod_value: Some(self.frames), ..Default::default()
             }),
-            inject: None, func: Some("ATTACK".into()),
+            inject: None, func: Some(if self.absolute { "ATTACK_ABS" } else { "ATTACK" }.into()),
         })
     }
 }
@@ -785,8 +794,46 @@ mod additional_hitstun_tests {
     use super::*;
 
     #[test]
+    fn absolute_wire_is_distinct_and_legacy_edits_default_to_attack() {
+        let mut edit = AdditionalHitstunEdit {
+            absolute: true,
+            binding: crate::cancel_rules::CancelBinding {
+                scope: crate::roster::edit_scope::EditScope {
+                    key: crate::roster::RosterKey::fighter("marth"),
+                    fighter: "marth".into(), slots: vec![0],
+                },
+                authored_name_id: None,
+            },
+            motion: hash40::hash40("throw_lw").0, hitbox_id: 0,
+            active_start: 1, active_end: u32::MAX,
+            source_attack: [4.0, 100.0, 80.0, 0.0, 50.0], frames: 40.0,
+        };
+        for fighter in ["marth", "mario", "koopa", "gaogaen", "trail"] {
+            edit.binding.scope.key = crate::roster::RosterKey::fighter(fighter);
+            edit.binding.scope.fighter = fighter.into();
+            for slots in [vec![0], vec![8, 15, 20]] {
+                edit.binding.scope.slots = slots;
+                for motion in ["throw_lw", "throw_f", "throw_b", "throw_hi"] {
+                    edit.motion = hash40::hash40(motion).0;
+                    assert_eq!(edit.wire().unwrap().func.as_deref(), Some("ATTACK_ABS"));
+                }
+            }
+        }
+        let mut json = serde_json::to_value(&edit).unwrap();
+        json.as_object_mut().unwrap().remove("absolute");
+        let legacy: AdditionalHitstunEdit = serde_json::from_value(json).unwrap();
+        assert!(!legacy.absolute && !legacy.overlaps(&edit));
+        edit.hitbox_id = 1;
+        assert!(edit.wire().is_none());
+        edit.hitbox_id = 0;
+        edit.motion = hash40::hash40("attack_air_hi").0;
+        assert!(edit.wire().is_none());
+    }
+
+    #[test]
     fn native_hitstun_values_are_scoped_bounded_and_saved() {
         let mut edit = AdditionalHitstunEdit {
+            absolute: false,
             binding: crate::cancel_rules::CancelBinding {
                 scope: crate::roster::edit_scope::EditScope {
                     key: crate::roster::RosterKey::fighter("marth"),

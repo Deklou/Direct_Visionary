@@ -11340,6 +11340,9 @@ impl VisionaryApp {
                                 // only one member of this family. These are genuinely the same arguments,
                                 // in a different slot order, which is why the family gets its own table.
                                 if hb.category == crate::data::CAT_ABS {
+                                    if let Some(controls) = hitstun.as_mut() {
+                                        controls.draw(ui, hb);
+                                    }
                                     wide_slider_f32(ui, &mut hb.damage, 0.0..=50.0, "Damage");
                                     angle_picker(ui, &mut hb.angle);
                                     wide_slider_i32(ui, &mut hb.kb_base, 0..=200, "KB Base");

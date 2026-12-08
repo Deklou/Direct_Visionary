@@ -7,7 +7,8 @@ static HAVE_RULES: AtomicBool = AtomicBool::new(false);
 static UNSUPPORTED_REPORTED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
-    HAVE_RULES.store(rules.iter().any(|rule| rule.category == CAT_ADDITIONAL_HITSTUN), Release);
+    HAVE_RULES.store(rules.iter().any(|rule| rule.category == CAT_ADDITIONAL_HITSTUN
+        && rule.func.as_deref() == Some("ATTACK")), Release);
 }
 
 fn matching_value(rules: &[HitboxRule], target: RuntimeTarget, motion: u64, id: i32, args: &[LuaArg]) -> Option<f32> {
@@ -38,7 +39,7 @@ pub(super) unsafe fn value_for(boma: *mut BattleObjectModuleAccessor, motion: u6
 
 static TEXT_RANGE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
 
-fn verified_text() -> Option<(usize, usize)> {
+pub(super) fn verified_text() -> Option<(usize, usize)> {
     *TEXT_RANGE.get_or_init(|| unsafe {
         let text = skyline::hooks::getRegionAddress(skyline::hooks::Region::Text) as usize;
         let rodata = skyline::hooks::getRegionAddress(skyline::hooks::Region::Rodata) as usize;
@@ -60,7 +61,7 @@ fn verified_text() -> Option<(usize, usize)> {
 }
 
 // The typed setter is only enabled for the fighter implementation verified by the probe.
-unsafe fn verified_fighter_setter(boma: *mut BattleObjectModuleAccessor) -> bool {
+pub(super) unsafe fn verified_fighter_setter(boma: *mut BattleObjectModuleAccessor) -> bool {
     let Some((text, rodata)) = verified_text() else { return false; };
     let module = ((boma as usize + 0xa0) as *const usize).read();
     if module == 0 || module % 8 != 0 { return false; }
