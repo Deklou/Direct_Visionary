@@ -24,6 +24,7 @@ pub enum Trigger {
     ForcedDescent,
     ManualFrame(u16),
     ManualTicks(u16),
+    ReuseOnAir,
 }
 
 impl Trigger {
@@ -67,7 +68,7 @@ impl Rule<'_> {
 
     fn plan(self) -> Option<Plan> {
         // Forced descents use their own active-tick policy, never a request rewrite.
-        if self.trigger == Trigger::ForcedDescent || self.trigger.is_manual() { return None; }
+        if self.trigger == Trigger::ForcedDescent || self.trigger.is_manual() || self.trigger == Trigger::ReuseOnAir { return None; }
         // Only Add supports an early exit in this experiment.
         if let Trigger::AtFrame(frame) = self.trigger {
             if frame == 0 || !matches!(self.freefall, Freefall::Add | Freefall::AddLimited(_)) { return None; }
@@ -95,6 +96,7 @@ pub enum Source {
     KirbyUpDescent,
     Observed(ObservedSource),
     Manual(ManualSource),
+    Reuse(ReuseSource),
 }
 
 /// An exact terminal path observed in game, not a guessed status for a motion name.
@@ -117,7 +119,16 @@ pub struct ManualSource {
     pub motion: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReuseSource {
+    pub fighter_kind: i32,
+    pub motion: u64,
+    pub target: Special,
+}
+
 pub const MANUAL_STATUS: i32 = -1;
+pub const REUSE_STATUS: i32 = -2;
 
 impl ManualSource {
     pub fn valid(self) -> bool {
@@ -194,6 +205,7 @@ impl Source {
             Self::KirbyUpDescent => (KIRBY_DESCENT_KIND, KIRBY_DESCENT_STATUS),
             Self::Observed(source) => (source.fighter_kind, source.status),
             Self::Manual(source) => (source.fighter_kind, MANUAL_STATUS),
+            Self::Reuse(source) => (source.fighter_kind, REUSE_STATUS),
         }
     }
 
@@ -205,6 +217,7 @@ impl Source {
             Self::KirbyUpDescent => "Kirby Up B (forced descent)",
             Self::Observed(_) => "Observed natural exit",
             Self::Manual(_) => "Manual air exit",
+            Self::Reuse(_) => "Special reuse",
         }
     }
 
@@ -214,7 +227,7 @@ impl Source {
     pub fn expected(self) -> Fall {
         // ForcedDescent uses Special only to select Remove/Limit controls.
         // It is not a native request to FALL_SPECIAL.
-        match self { Self::MarioNeutral | Self::Manual(_) => Fall::Normal, Self::Observed(source) => source.expected, _ => Fall::Special }
+        match self { Self::MarioNeutral | Self::Manual(_) | Self::Reuse(_) => Fall::Normal, Self::Observed(source) => source.expected, _ => Fall::Special }
     }
 
     pub fn motions(&self) -> &[u64] {
@@ -225,15 +238,16 @@ impl Source {
             Self::KirbyUpDescent => &[KIRBY_DESCENT_MOTION],
             Self::Observed(source) => std::slice::from_ref(&source.motion),
             Self::Manual(source) => std::slice::from_ref(&source.motion),
+            Self::Reuse(source) => std::slice::from_ref(&source.motion),
         }
     }
 
     pub fn end_frame(self) -> u16 {
-        match self { Self::WolfSide => 43, Self::MarioUp => 37, Self::MarioNeutral => 54, Self::KirbyUpDescent => 5, Self::Observed(_) | Self::Manual(_) => 0 }
+        match self { Self::WolfSide => 43, Self::MarioUp => 37, Self::MarioNeutral => 54, Self::KirbyUpDescent => 5, Self::Observed(_) | Self::Manual(_) | Self::Reuse(_) => 0 }
     }
 
     pub fn reuse_slot(self) -> Option<Special> {
-        match self { Self::MarioUp => Some(Special::Up), _ => None }
+        match self { Self::MarioUp => Some(Special::Up), Self::Reuse(source) => Some(source.target), _ => None }
     }
 
     pub fn wire(self, costume_slots: Vec<u8>, freefall: Freefall, trigger: Trigger,
@@ -282,7 +296,17 @@ impl RuleWire {
 
     pub fn requires_manual(&self) -> bool { self.trigger.is_manual() }
 
+    pub fn requires_reuse(&self) -> bool { self.trigger == Trigger::ReuseOnAir }
+
     pub fn valid(&self) -> bool {
+        if self.requires_reuse() {
+            let [motion] = self.motions.as_slice() else { return false; };
+            return self.status == REUSE_STATUS && !self.costume_slots.is_empty()
+                && ManualSource { fighter_kind: self.fighter_kind, motion: *motion }.valid()
+                && self.expected == Fall::Normal && self.freefall == Freefall::Native
+                && self.reuse.is_some();
+        }
+        if self.status == REUSE_STATUS { return false; }
         if self.requires_manual() {
             let [motion] = self.motions.as_slice() else { return false; };
             return self.status == MANUAL_STATUS && !self.costume_slots.is_empty()
@@ -325,9 +349,14 @@ impl RuleWire {
 pub fn valid_snapshot(rules: &[RuleWire]) -> bool {
     rules.len() <= 512 && rules.iter().all(RuleWire::valid)
         && rules.iter().enumerate().all(|(i, a)| !rules[..i].iter().any(|b| {
-            a.fighter_kind == b.fighter_kind && (a.status == b.status || a.requires_manual() || b.requires_manual())
+            let same_scope = a.fighter_kind == b.fighter_kind
                 && a.motions.iter().any(|m| b.motions.contains(m))
-                && a.costume_slots.iter().any(|c| b.costume_slots.contains(c))
+                && a.costume_slots.iter().any(|c| b.costume_slots.contains(c));
+            same_scope && if a.requires_reuse() || b.requires_reuse() {
+                a.requires_reuse() && b.requires_reuse() && a.reuse == b.reuse
+            } else {
+                a.status == b.status || a.requires_manual() || b.requires_manual()
+            }
         }))
 }
 
@@ -565,6 +594,22 @@ impl Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_reuse_rules_can_coexist_with_manual_fall_and_other_slots() {
+        let source = |target| Source::Reuse(ReuseSource {
+            fighter_kind: 0x47, motion: 0x123456789, target,
+        }).wire(vec![0], Freefall::Native, Trigger::ReuseOnAir, Some(target));
+        let up = source(Special::Up);
+        let side = source(Special::Side);
+        let manual = Source::Manual(ManualSource { fighter_kind: 0x47, motion: 0x123456789 })
+            .wire(vec![0], Freefall::Remove, Trigger::ManualFrame(12), None);
+        assert!(valid_snapshot(&[up.clone(), side, manual]));
+        assert!(!valid_snapshot(&[up.clone(), up.clone()]));
+        let mut malformed = up;
+        malformed.reuse = None;
+        assert!(!malformed.valid());
+    }
     #[test]
     fn repeated_native_request_preserves_only_our_accepted_rewrite() {
         let source = Request {

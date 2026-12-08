@@ -566,10 +566,16 @@ pub(super) fn recovery_can_request() -> bool {
     INSTALLED.load(Ordering::Acquire) && ACTIVE.with(|active| active.get().is_none())
 }
 
+pub(super) fn reuse_source_allowed(kind: i32, status: i32) -> bool {
+    sources::source_allowed(kind, status)
+}
+
 pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAccessor) {
     if ACTIVE.with(|active| active.get().is_some()) {
         return;
     }
+    // Arm before invoking a custom transition helper, even on the first frame.
+    crate::slight::recovery_trace::observe_special_reuse(boma);
     let rapid = RAPID_REQUEST.with(|request| request.take());
     let Some(ctx) = Context::read(boma) else { return; };
     let rapid = rapid.filter(|request| request.matches(ctx));
@@ -623,6 +629,17 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
         };
         if !requested { continue; }
         if !ctx.same_source() { return; }
+        // Native helper queries also pass through custom_transition. Explicitly
+        // reject a locked custom special before running fighter-specific callbacks.
+        let special_term = match target {
+            CancelTarget::SpecialN => Some(*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_N),
+            CancelTarget::SpecialS => Some(*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_S),
+            CancelTarget::SpecialHi => Some(*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_HI),
+            CancelTarget::SpecialLw => Some(*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_LW),
+            _ => None,
+        };
+        if ctx.air && special_term.is_some_and(|term|
+            crate::slight::recovery_trace::reuse_blocked(boma, term)) { return; }
         if ctx.air && target == CancelTarget::Jump
             && WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_JUMP_COUNT)
                 >= WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_JUMP_COUNT_MAX)

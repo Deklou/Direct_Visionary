@@ -1357,6 +1357,7 @@ struct Shared {
     observed_early_recovery_supported: bool,
     forced_descent_supported: bool,
     manual_recovery_supported: bool,
+    special_reuse_supported: bool,
     recovery_catalog: crate::recovery_catalog::Catalog,
     recovery_catalog_path: Option<std::path::PathBuf>,
     recovery_catalog_error: Option<String>,
@@ -1540,6 +1541,7 @@ impl Default for Shared {
             observed_early_recovery_supported: false,
             forced_descent_supported: false,
             manual_recovery_supported: false,
+            special_reuse_supported: false,
             recovery_catalog: Default::default(),
             recovery_catalog_path: None,
             recovery_catalog_error: None,
@@ -1874,6 +1876,11 @@ impl GameLink {
             && s.client_id.is_some() && s.manual_recovery_supported)
     }
 
+    pub fn supports_special_reuse(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.special_reuse_supported)
+    }
+
     pub fn recovery_sources(&self, kind: i32, costume: u8, motion: u64)
         -> Vec<crate::recovery_policy::ObservedSource> {
         self.shared.lock().map(|s| s.recovery_catalog.sources(kind, costume, motion))
@@ -1889,10 +1896,11 @@ impl GameLink {
         }
         let valid = crate::recovery_policy::valid_snapshot(rules);
         let rules: Vec<_> = if valid {
-            rules.iter().filter(|rule| (shared.observed_recovery_supported || rule.audited() || rule.requires_manual())
+            rules.iter().filter(|rule| (shared.observed_recovery_supported || rule.audited() || rule.requires_manual() || rule.requires_reuse())
                 && (shared.observed_early_recovery_supported || !rule.requires_observed_early())
                 && (shared.forced_descent_supported || !rule.requires_forced_descent())
-                && (shared.manual_recovery_supported || !rule.requires_manual())).collect()
+                && (shared.manual_recovery_supported || !rule.requires_manual())
+                && (shared.special_reuse_supported || !rule.requires_reuse())).collect()
         } else { Vec::new() };
         let Ok(payload) = serde_json::to_string(&serde_json::json!({
             "recovery_client": client, "recovery_rules_scoped": rules
@@ -2549,6 +2557,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             s.observed_early_recovery_supported = false;
             s.forced_descent_supported = false;
             s.manual_recovery_supported = false;
+            s.special_reuse_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2577,6 +2586,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.observed_early_recovery_supported = false;
                 s.forced_descent_supported = false;
                 s.manual_recovery_supported = false;
+                s.special_reuse_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2595,6 +2605,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.observed_early_recovery_supported = false;
                 s.forced_descent_supported = false;
                 s.manual_recovery_supported = false;
+                s.special_reuse_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -3138,6 +3149,9 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                     .and_then(|value| value.as_bool()) == Some(true);
             s.manual_recovery_supported = s.scoped_recovery_supported
                 && body.get("GiveClientId").and_then(|data| data.get("manual_recovery_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            s.special_reuse_supported = s.scoped_recovery_supported
+                && body.get("GiveClientId").and_then(|data| data.get("special_reuse_v1"))
                     .and_then(|value| value.as_bool()) == Some(true);
             // Old recovery snapshots include the previous socket's client id.
             s.outbox.retain(|frame| !frame.contains("\"recovery_rules_scoped\":"));

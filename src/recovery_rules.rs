@@ -23,6 +23,9 @@ impl RecoveryEdit {
                 return None;
             }
         }
+        if matches!(self.source, Source::Reuse(_)) != (self.trigger == Trigger::ReuseOnAir) {
+            return None;
+        }
         let reuse = if self.lock_reuse { self.source.reuse_slot() } else { None };
         let wire = self.source.wire(self.binding.scope.slots.clone(), self.freefall, self.trigger, reuse);
         wire.valid().then_some(wire)
@@ -113,6 +116,22 @@ mod tests {
         let json = serde_json::to_string(&edit).unwrap();
         assert_eq!(serde_json::from_str::<RecoveryEdit>(&json).unwrap().wire(), Some(wire));
         edit.binding.scope.fighter = "mario".into();
+        assert!(edit.wire().is_none());
+    }
+
+    #[test]
+    fn independent_reuse_survives_reload() {
+        use crate::recovery_policy::{ReuseSource, Special};
+        let mut edit = edit();
+        edit.source = Source::Reuse(ReuseSource { fighter_kind: 0, motion: 0xed8a31e01, target: Special::Up });
+        edit.freefall = Freefall::Native;
+        edit.trigger = Trigger::ReuseOnAir;
+        edit.lock_reuse = true;
+        let wire = edit.wire().unwrap();
+        let json = serde_json::to_string(&edit).unwrap();
+        assert_eq!(serde_json::from_str::<RecoveryEdit>(&json).unwrap().wire(), Some(wire));
+        assert!(resolved_wires(&[edit.clone()], |_| None).is_empty());
+        edit.lock_reuse = false;
         assert!(edit.wire().is_none());
     }
 

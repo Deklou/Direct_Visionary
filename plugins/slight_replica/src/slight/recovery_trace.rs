@@ -381,6 +381,31 @@ thread_local! {
     static REWRITES: RefCell<Vec<(Owner, RewriteReceipt)>> = const { RefCell::new(Vec::new()) };
 }
 
+// Arm independent locks from the actual airborne animation, not from a
+// guessed end status. Do not rearm or reset the diagnostic on each frame.
+unsafe fn arm_configured_reuse(source: Snapshot) {
+    if source.situation != *SITUATION_KIND_AIR || resets_reuse(source.status, source.situation)
+        || crate::slight::frame_context::is_after_win()
+        || !super::jab_cancel::reuse_source_allowed(source.owner.kind, source.status) {
+        return;
+    }
+    let slots: Vec<_> = RULES.read().iter().filter(|wire| wire.requires_reuse()
+        && wire.rule().owns(source.owner.kind, source.owner.costume)
+        && wire.motions.contains(&source.motion)).filter_map(|wire| wire.reuse).collect();
+    for slot in slots {
+        let exists = REUSE_LOCKS.with(|state| state.borrow().iter()
+            .any(|entry| entry.owner == source.owner && entry.slot == slot));
+        if !exists { arm_reuse(source, slot); }
+    }
+}
+
+pub(super) unsafe fn observe_special_reuse(boma: *mut BattleObjectModuleAccessor) {
+    sync_generation();
+    if let Some(source) = Snapshot::read(boma) {
+        arm_configured_reuse(source);
+    }
+}
+
 fn arm_reuse(source: Snapshot, slot: Special) {
     REUSE_LOCKS.with(|state| {
         let mut locks = state.borrow_mut();
@@ -756,6 +781,7 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
                 && fall_kind(s.queue) == Some(receipt.applied)))
         }));
     }
+    if let Some(source) = current { arm_configured_reuse(source); }
     advance_timer(boma, current, false);
     if LINES.load(Ordering::Relaxed) >= MAX_LINES { return; }
     let Some(current) = current else { return; };

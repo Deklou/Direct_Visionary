@@ -1,7 +1,7 @@
 //! Live special-fall controls; source ownership is shared with the runtime.
 use super::VisionaryApp;
 use crate::cancel_rules::CancelBinding;
-use crate::recovery_policy::{Fall, Freefall, ManualSource, Source, Trigger};
+use crate::recovery_policy::{Fall, Freefall, ManualSource, ReuseSource, Source, Special, Trigger};
 use crate::recovery_rules::{self, RecoveryEdit};
 use crate::roster::RosterKey;
 use egui::Ui;
@@ -80,6 +80,42 @@ impl VisionaryApp {
             ui.push_id((kind, status, source.motions().first().copied(), source.expected() == Fall::Special), |ui| {
                 self.draw_recovery_source(ui, &binding, source);
             });
+        }
+        if manual.valid() {
+            ui.separator();
+            self.draw_special_reuse(ui, &binding, kind, motion_hash);
+        }
+    }
+
+    fn draw_special_reuse(&mut self, ui: &mut Ui, binding: &CancelBinding, kind: i32, motion: u64) {
+        ui.label(egui::RichText::new("Special reuse").strong())
+            .on_hover_text("Locks selected specials when this animation is played in the air, including after a custom cancel.");
+        ui.weak("Reset: ground / ledge / hitstun");
+        if !self.game_link.supports_special_reuse() {
+            ui.weak("Requires the updated live plugin.");
+        }
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            for (slot, label) in [(Special::Up, "Up B"), (Special::Side, "Side B"),
+                (Special::Neutral, "Neutral B"), (Special::Down, "Down B")] {
+                let source = Source::Reuse(ReuseSource { fighter_kind: kind, motion, target: slot });
+                let same = |edit: &RecoveryEdit| edit.source == source && &edit.binding == binding;
+                let mut enabled = self.recovery_edits.iter().any(same);
+                if ui.checkbox(&mut enabled, label).changed() {
+                    self.recovery_edits.retain(|edit| !same(edit));
+                    if enabled {
+                        self.recovery_edits.push(RecoveryEdit {
+                            binding: binding.clone(), source, freefall: Freefall::Native,
+                            trigger: Trigger::ReuseOnAir, lock_reuse: true,
+                        });
+                    }
+                    changed = true;
+                }
+            }
+        });
+        if changed {
+            self.publish_recovery_rules();
+            self.state.status = "Special reuse updated — replay the move to test.".into();
         }
     }
 
