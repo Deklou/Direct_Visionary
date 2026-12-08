@@ -33,10 +33,33 @@ fn source_signature(pristine: &[Hitbox], id: u32, start: u32, end: u32) -> Optio
         && hb.func == "ATTACK" && signature(hb) == value).count() == 1).then_some(value)
 }
 
+// Match the native spawn by ID and start, just like the live ATTACK editor.
+fn native_phase(current: &[Hitbox], pristine: &[Hitbox], id: u32, start: u32) -> Option<(u32, [f32; 5])> {
+    let mut edited = current.iter().filter(|hb|
+        hb.category == 0 && hb.id == id && hb.active_start == start);
+    let hit = edited.next()?;
+    if edited.next().is_some() || unique_phase(current, id, start, hit.active_end).is_none() {
+        return None;
+    }
+    let mut sources = pristine.iter().filter(|hb|
+        hb.category == 0 && hb.id == id && hb.active_start == start);
+    let source = sources.next()?;
+    if sources.next().is_some() { return None; }
+    let value = source_signature(pristine, id, start, source.active_end)?;
+    if hit.active_end != source.active_end {
+        VisionaryApp::attack_lifetime_rules(1, source, hit, current).ok()?;
+        // Do not extend through another native spawn, even if it was edited away.
+        if pristine.iter().any(|other| other.category == 0 && other.id == id
+            && other.active_start > start && other.active_start <= hit.active_end) {
+            return None;
+        }
+    }
+    Some((source.active_end, value))
+}
+
 fn phase_matches(current: &[Hitbox], pristine: &[Hitbox], edit: &AdditionalHitstunEdit) -> bool {
-    unique_phase(current, edit.hitbox_id, edit.active_start, edit.active_end).is_some()
-        && source_signature(pristine, edit.hitbox_id, edit.active_start, edit.active_end)
-            == Some(edit.source_attack)
+    native_phase(current, pristine, edit.hitbox_id, edit.active_start)
+        == Some((edit.active_end, edit.source_attack))
 }
 
 fn saved_phase_matches(
@@ -90,13 +113,13 @@ impl VisionaryApp {
     pub(super) fn additional_hitstun_controls(&self, index: usize) -> Option<AdditionalHitstunControls> {
         let hb = self.state.hitboxes.get(index).filter(|hb| hb.category == 0)?;
         let (id, start, end) = (hb.id, hb.active_start, hb.active_end);
-        let source = source_signature(&self.state.hitboxes_pristine, id, start, end);
+        let source = native_phase(&self.state.hitboxes, &self.state.hitboxes_pristine, id, start);
         let unique_current = unique_phase(&self.state.hitboxes, id, start, end).is_some();
         let context = self.self_damage_context().map(|(binding, _, motion)| (binding, motion));
         let original = context.as_ref().and_then(|(binding, motion)| {
             self.additional_hitstun_edits.iter().find(|edit| &edit.binding == binding
                 && edit.motion == *motion && edit.hitbox_id == id
-                && edit.active_start == start && edit.active_end == end)
+                && edit.active_start == start)
         });
         Some(AdditionalHitstunControls {
             context, id, start, end, source, unique_current,
@@ -113,11 +136,11 @@ impl VisionaryApp {
         if !same_phase(hb, id, start, end) { return; }
         let same = |other: &AdditionalHitstunEdit| other.binding == binding
             && other.motion == motion && other.hitbox_id == id
-            && other.active_start == start && other.active_end == end;
+            && other.active_start == start;
         if enabled {
-            let Some(source_attack) = source else { return; };
+            let Some((native_end, source_attack)) = source else { return; };
             let edit = AdditionalHitstunEdit {
-                binding: binding.clone(), motion, hitbox_id: id, active_start: start, active_end: end,
+                binding: binding.clone(), motion, hitbox_id: id, active_start: start, active_end: native_end,
                 source_attack, frames: (frames * 2.0).round() / 2.0,
             };
             if !phase_matches(&self.state.hitboxes, &self.state.hitboxes_pristine, &edit)
@@ -144,7 +167,7 @@ pub(super) struct AdditionalHitstunControls {
     id: u32,
     start: u32,
     end: u32,
-    source: Option<[f32; 5]>,
+    source: Option<(u32, [f32; 5])>,
     unique_current: bool,
     enabled: bool,
     frames: f32,
@@ -163,7 +186,7 @@ impl AdditionalHitstunControls {
             ).on_hover_text("Added native reaction frames, not guaranteed extra actionable frames. Can alter launch speed, animation and knockdown.").changed();
         }
         if !available {
-            ui.weak("Additional hitstun requires a verified fighter and an unchanged native ATTACK phase (ID 0–7, part 0) with a unique source signature.");
+            ui.weak("Additional hitstun requires a verified fighter and a native ATTACK spawn (ID 0–7, part 0) with an unchanged start, valid duration and unique source signature.");
         }
     }
 }
@@ -184,5 +207,29 @@ mod tests {
         let mut moved = original.clone();
         moved.active_start = 9;
         assert!(unique_phase(&[moved], 2, 8, 11).is_none());
+    }
+
+    #[test]
+    fn native_spawn_accepts_duration_changes_but_not_ambiguous_or_moved_phases() {
+        let original = Hitbox { id: 2, active_start: 8, active_end: 11, ..Default::default() };
+        let expected = Some((11, signature(&original)));
+        let mut edited = original.clone();
+        edited.active_end = 14;
+        edited.damage += 2.0;
+        assert_eq!(native_phase(&[edited.clone()], &[original.clone()], 2, 8), expected);
+        edited.active_end = 9;
+        assert_eq!(native_phase(&[edited.clone()], &[original.clone()], 2, 8), expected);
+        edited.active_end = 9999;
+        assert!(native_phase(&[edited.clone()], &[original.clone()], 2, 8).is_none());
+        edited.active_end = 14;
+        let mut later = original.clone();
+        later.active_start = 13;
+        later.active_end = 16;
+        later.damage += 1.0;
+        assert!(native_phase(&[edited.clone(), later.clone()], &[original.clone(), later.clone()], 2, 8).is_none());
+        assert!(native_phase(&[edited.clone()], &[original.clone(), later], 2, 8).is_none());
+        edited.active_start = 9;
+        assert!(native_phase(&[edited.clone()], &[original.clone()], 2, 9).is_none());
+        assert!(native_phase(&[edited], &[], 2, 9).is_none());
     }
 }
