@@ -3538,7 +3538,8 @@ unsafe fn hook_attack_abs(lua_state: u64) {
             }
         }
     }
-    original!()(lua_state)
+    original!()(lua_state);
+    additional_hitstun::probe_throw(lua_state, &args);
 }
 
 // ── Hurtbox state hooks ──────────────────────────────────────────────────────
