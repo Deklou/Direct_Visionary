@@ -109,7 +109,7 @@ fn edit_consistency_additional_hitstun_history() {
 }
 
 #[test]
-fn edit_consistency_additional_hitstun_structural_changes() {
+fn edit_consistency_additional_hitstun_moved_spawn() {
     let mut app = editor();
     app.state.selected_move.as_mut().unwrap().name = format!("0x{MOTION:x}");
     let owner = app.active_acmd_binding.clone().unwrap();
@@ -117,7 +117,7 @@ fn edit_consistency_additional_hitstun_structural_changes() {
     app.additional_hitstun_edits.push(edit.clone());
     assert_eq!(app.additional_hitstun_wire_rules().len(), 1);
     app.begin_history_frame();
-    app.state.hitboxes[0].active_end += 1;
+    app.state.hitboxes[0].active_start += 1;
     app.commit_current_edits();
     app.finish_history_frame();
     assert!(app.additional_hitstun_wire_rules().is_empty());
@@ -125,6 +125,25 @@ fn edit_consistency_additional_hitstun_structural_changes() {
     assert_eq!(app.additional_hitstun_wire_rules().len(), 1);
     app.apply_history_action(HistoryAction::Redo);
     assert!(app.additional_hitstun_wire_rules().is_empty());
+    assert_eq!(app.additional_hitstun_edits, vec![edit]);
+}
+
+#[test]
+fn edit_consistency_additional_hitstun_duration_changes() {
+    let mut app = editor();
+    app.state.selected_move.as_mut().unwrap().name = format!("0x{MOTION:x}");
+    let owner = app.active_acmd_binding.clone().unwrap();
+    let edit = additional_hitstun(owner, MOTION);
+    app.additional_hitstun_edits.push(edit.clone());
+    app.begin_history_frame();
+    app.state.hitboxes[0].active_end += 2;
+    app.commit_current_edits();
+    app.finish_history_frame();
+    assert_eq!(app.additional_hitstun_wire_rules().len(), 1);
+    app.apply_history_action(HistoryAction::Undo);
+    assert_eq!(app.additional_hitstun_wire_rules().len(), 1);
+    app.apply_history_action(HistoryAction::Redo);
+    assert_eq!(app.additional_hitstun_wire_rules().len(), 1);
     assert_eq!(app.additional_hitstun_edits, vec![edit]);
 }
 
