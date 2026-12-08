@@ -422,7 +422,7 @@ unsafe fn handshake(client: i32, flags: i32) -> Option<u64> {
     let frames = vec![
         r#"{"header":"RemoveAll","body":"{}"}"#.to_owned(),
         format!(
-            r#"{{"header":"GiveClientId","body":"{{\"GiveClientId\":{{\"client_id\":{cid},\"scoped_cancels\":true,\"general_cancels\":{native_ranges},\"general_cancels_v2\":{native_ranges},\"general_cancels_v3\":{native_ranges},\"scoped_acmd\":true,\"scoped_aliases\":true,\"scoped_hurtbox_ranges\":{native_ranges},\"scoped_hurtbox_ranges_v2\":{native_ranges}}}}}"}}"#
+            r#"{{"header":"GiveClientId","body":"{{\"GiveClientId\":{{\"client_id\":{cid},\"scoped_cancels\":true,\"general_cancels\":{native_ranges},\"general_cancels_v2\":{native_ranges},\"general_cancels_v3\":{native_ranges},\"scoped_recovery_v1\":{native_ranges},\"observed_recovery_v1\":{native_ranges},\"observed_early_recovery_v1\":{native_ranges},\"forced_descent_v1\":{native_ranges},\"manual_recovery_v1\":{native_ranges},\"special_reuse_v1\":{native_ranges},\"scoped_acmd\":true,\"scoped_aliases\":true,\"scoped_hurtbox_ranges\":{native_ranges},\"scoped_hurtbox_ranges_v2\":{native_ranges}}}}}"}}"#
         ),
     ];
     let mut batch = TxBatch::new(frames);

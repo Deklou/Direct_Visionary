@@ -562,10 +562,20 @@ unsafe fn resolve_aerial(ctx: Context, fighter: &L2CFighterCommon, allowed: u64)
 
 // Use the active fighter callback, not the global frame dispatcher. The native
 // helper owns status initialization, input consumption and resource checks.
+pub(super) fn recovery_can_request() -> bool {
+    INSTALLED.load(Ordering::Acquire) && ACTIVE.with(|active| active.get().is_none())
+}
+
+pub(super) fn reuse_source_allowed(kind: i32, status: i32) -> bool {
+    sources::source_allowed(kind, status)
+}
+
 pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAccessor) {
     if ACTIVE.with(|active| active.get().is_some()) {
         return;
     }
+    // Arm before invoking a custom transition helper, even on the first frame.
+    crate::slight::recovery_trace::observe_special_reuse(boma);
     let rapid = RAPID_REQUEST.with(|request| request.take());
     let Some(ctx) = Context::read(boma) else { return; };
     let rapid = rapid.filter(|request| request.matches(ctx));
@@ -619,6 +629,17 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
         };
         if !requested { continue; }
         if !ctx.same_source() { return; }
+        // Native helper queries also pass through custom_transition. Explicitly
+        // reject a locked custom special before running fighter-specific callbacks.
+        let special_term = match target {
+            CancelTarget::SpecialN => Some(*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_N),
+            CancelTarget::SpecialS => Some(*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_S),
+            CancelTarget::SpecialHi => Some(*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_HI),
+            CancelTarget::SpecialLw => Some(*FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_SPECIAL_LW),
+            _ => None,
+        };
+        if ctx.air && special_term.is_some_and(|term|
+            crate::slight::recovery_trace::reuse_blocked(boma, term)) { return; }
         if ctx.air && target == CancelTarget::Jump
             && WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_JUMP_COUNT)
                 >= WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_JUMP_COUNT_MAX)
@@ -688,6 +709,9 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
 #[skyline::hook(replace = smash::app::lua_bind::WorkModule::is_enable_transition_term)]
 unsafe fn custom_transition(boma: *mut BattleObjectModuleAccessor, term: i32) -> bool {
     let vanilla = original!()(boma, term);
+    if crate::slight::recovery_trace::reuse_blocked(boma, term) {
+        return false;
+    }
     if !HAS_RULES.load(Ordering::Acquire) {
         return vanilla;
     }
@@ -721,7 +745,17 @@ unsafe fn visionary_cancel_observe_status_request(boma: *mut BattleObjectModuleA
     } else {
         None
     };
-    let result = original!()(boma, status, clear_buffer);
+    let native_observation = crate::slight::recovery_trace::before_native_observation(
+        boma, status, clear_buffer, ACTIVE.with(|active| active.get().is_some()));
+    let recovery = crate::slight::recovery_trace::before_request(boma, status);
+    let plan = crate::slight::recovery_trace::request_plan(
+        boma, recovery, status, clear_buffer, ACTIVE.with(|active| active.get().is_some()));
+    let applied = crate::slight::recovery_trace::applied_target(status, plan);
+    let result = original!()(boma, applied, clear_buffer);
+    crate::slight::recovery_trace::after_request(boma, recovery, status, applied, clear_buffer, result, plan);
+    if plan.is_none() {
+        crate::slight::recovery_trace::after_native_observation(boma, native_observation);
+    }
     if let Some(request) = candidate {
         if request.matches(request.context) {
             RAPID_REQUEST.with(|pending| pending.set(Some(request)));

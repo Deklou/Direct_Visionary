@@ -136,6 +136,11 @@ pub fn notify_effect(id: u64, name: &str, data: &EffectData) {
 }
 
 /// Stream one captured ACMD line to the editor (live-ACMD source).
+pub fn notify_recovery_source(observation: &impl serde::Serialize) {
+    if !crate::rust_extender::net::simple_server::has_client() { return; }
+    emit("RecoverySource", &serde_json::json!({ "RecoverySource": observation }));
+}
+
 pub fn notify_acmd_capture(line: &crate::slight::hitbox_viewer::CaptureLine) {
     // Capture history remains in the plugin for a later connection, but there is no reason to
     // allocate a JSON value for every ordinary move when neither a client nor debug fallback can
@@ -369,6 +374,11 @@ fn parse_tcp_payload(raw: &str) -> Option<ParsedEdit> {
             Ok(rules) => crate::slight::fighter_traits::set_rules(rules),
             Err(error) => crate::slight::diag::note(format!("trait_rules parse error: {error}")),
         }
+        return None;
+    }
+
+    if let Some(value) = v.get("recovery_rules_scoped") {
+        crate::slight::recovery_trace::receive(value, v.get("recovery_client").and_then(|id| id.as_u64()));
         return None;
     }
 

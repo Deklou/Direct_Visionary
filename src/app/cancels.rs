@@ -105,7 +105,7 @@ impl VisionaryApp {
             .filter(|rule| rule.binding.as_ref() == Some(&binding))
             .cloned().collect();
         let original = rules.clone();
-        ui.weak("Each rule has its own window and condition. Select several target actions in one rule.");
+        ui.label("Rules").on_hover_text("Each rule has its own window and condition. Select several target actions in one rule.");
         if rules.is_empty() {
             ui.weak("No custom cancels on this move. Vanilla transitions are unchanged.");
         }
@@ -152,30 +152,41 @@ impl VisionaryApp {
                             ui.weak("Any supported input in the current situation. Zair and Fast Fall require explicit targets.");
                         }
                         ui.add_enabled_ui(!contextual, |ui| {
-                            for (family, choices) in [
-                                ("Grabs", &CancelTarget::GRABS[..]),
-                                ("Basic Attacks", &CancelTarget::JABS[..]),
-                                ("Tilts", &CancelTarget::TILTS[..]),
-                                ("Smashes", &CancelTarget::SMASHES[..]),
-                                ("Aerials", &CancelTarget::AERIALS[..]),
-                                ("Specials", &CancelTarget::SPECIALS[..]),
-                                ("Movement", &CancelTarget::MOVEMENT[..]),
-                                ("Defense", &CancelTarget::DEFENSE[..]),
-                            ] {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(egui::RichText::new(family).strong());
-                                    for &target in choices {
-                                        let mut selected = rule.targets.contains(&target);
-                                        if ui.checkbox(&mut selected, target.label()).changed() {
-                                            if selected {
-                                                rule.targets.push(target);
-                                            } else {
-                                                rule.targets.retain(|entry| *entry != target);
-                                            }
+                            let response = ui.button("Choose actions…");
+                            egui::Popup::from_toggle_button_response(&response)
+                                .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+                                .show(|ui| {
+                                ui.set_min_width(260.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("cancel_actions")
+                                    .max_height(300.0)
+                                    .show(ui, |ui| {
+                                        for (family, choices) in [
+                                            ("Grabs", &CancelTarget::GRABS[..]),
+                                            ("Basic Attacks", &CancelTarget::JABS[..]),
+                                            ("Tilts", &CancelTarget::TILTS[..]),
+                                            ("Smashes", &CancelTarget::SMASHES[..]),
+                                            ("Aerials", &CancelTarget::AERIALS[..]),
+                                            ("Specials", &CancelTarget::SPECIALS[..]),
+                                            ("Movement", &CancelTarget::MOVEMENT[..]),
+                                            ("Defense", &CancelTarget::DEFENSE[..]),
+                                        ] {
+                                            ui.label(egui::RichText::new(family).strong());
+                                            ui.horizontal_wrapped(|ui| {
+                                                for &target in choices {
+                                                    let mut selected = rule.targets.contains(&target);
+                                                    if ui.checkbox(&mut selected, target.label()).changed() {
+                                                        if selected {
+                                                            rule.targets.push(target);
+                                                        } else {
+                                                            rule.targets.retain(|entry| *entry != target);
+                                                        }
+                                                    }
+                                                }
+                                            });
                                         }
-                                    }
-                                });
-                            }
+                                    });
+                            });
                         });
                         if rule.targets.contains(&CancelTarget::AirLasso) && !contextual {
                             ui.weak("Zair is only available for fighters with a native aerial grab.");
@@ -243,10 +254,13 @@ impl VisionaryApp {
             rules.push(CancelRule { binding: Some(binding.clone()), ..Default::default() });
         }
         ui.separator();
-        ui.weak("Actions are checked against the current ground/air situation. Jump and specials work in either.");
-        ui.weak("Dash Attack / Dash Grab: forward dash + attack / grab, or the input during dash/run. Pivot Grab: turn dash + grab. Platform Drop: down flick on a passable platform.");
-        ui.weak("Protected or unknown source statuses remain unavailable.");
-        ui.weak("Live plugin only; standalone Smashline export is not implemented.");
+        ui.weak("Live only · Cancel help").on_hover_text(
+            "Actions depend on the ground/air situation. Jump and specials work in either.\n\
+             Dash Attack / Dash Grab: forward dash + attack / grab, or input during dash/run.\n\
+             Pivot Grab: turn dash + grab. Platform Drop: down flick on a passable platform.\n\
+             Protected or unknown source statuses remain unavailable.\n\
+             Standalone Smashline export is not implemented."
+        );
 
         if rules != original || reassigned {
             // Do not overwrite other logical characters sharing this fighter and motion.
