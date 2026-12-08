@@ -108,3 +108,50 @@ mod tests {
         assert_eq!(matching_value(&[r], target, 123, 2, &different), None);
     }
 }
+
+// Temporary throw probe: only native Marth down throw, with no live edits.
+static THROW_PROBE_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(super) unsafe fn probe_throw(lua_state: u64, args: &[LuaArg]) {
+    use smash::app::lua_bind::MotionModule;
+    use smash::lib::lua_const::*;
+    if super::any_rules() || is_injecting()
+        || crate::slight::smash_utils::subsystem_disabled("additional_hitstun")
+        || args.first().and_then(numeric_arg_f32) != Some(*FIGHTER_ATTACK_ABSOLUTE_KIND_THROW as f32)
+        || args.get(1).and_then(numeric_arg_f32) != Some(0.0) { return; }
+    let boma = sv_system::battle_object_module_accessor(lua_state) as *mut BattleObjectModuleAccessor;
+    let Some(target) = rule_target(boma) else { return; };
+    if target.fighter_kind != *FIGHTER_KIND_MARTH || !(0..=1).contains(&target.costume)
+        || MotionModule::motion_kind(boma) != smash::phx::Hash40::new("throw_lw").hash { return; }
+    let boid = (*boma).battle_object_id;
+    if !sv_battle_object::is_active(boid) || sv_battle_object::module_accessor(boid) != boma { return; }
+    if THROW_PROBE_COUNT.fetch_add(1, Relaxed) >= 32 { return; }
+    let Some((text, _)) = verified_text() else { return; };
+    if !verified_fighter_setter(boma) { crate::slight::diag::note("THROW_HITSTUN unsupported setter"); return; }
+    let module = ((boma as usize + 0xa0) as *const usize).read();
+    let vtable = (module as *const usize).read();
+    if ((vtable + 0x78) as *const usize).read() != text + 0x3dc940
+        || ((vtable + 0x80) as *const usize).read() != text + 0x3dcab0
+        || ((vtable + 0x88) as *const usize).read() != text + 0x3dcd40 {
+        crate::slight::diag::note("THROW_HITSTUN unsupported absolute implementation");
+        return;
+    }
+    let kind = *FIGHTER_ATTACK_ABSOLUTE_KIND_THROW;
+    // The verified absolute setter indexes by kind, not the ACMD id.
+    if kind != 0 { return; }
+    let slots = ((module + 0x78) as *const usize).read();
+    if slots == 0 || slots % 8 != 0 { return; }
+    let slot = slots + kind as usize * 0x150;
+    if ((slot + 0x148) as *const u8).read() == 0 {
+        crate::slight::diag::note("THROW_HITSTUN inactive absolute slot");
+        return;
+    }
+    let field = (slot + 0xc0) as *const f32;
+    let before = field.read();
+    let frames = if target.costume == 1 { 40.0 } else { 0.0 };
+    if target.costume == 1 {
+        AttackModule::set_add_reaction_frame_revised(boma, kind, frames, true);
+    }
+    let after = field.read();
+    crate::slight::diag::note(format!("THROW_HITSTUN costume={} kind={kind} before={before} requested={frames} after={after}", target.costume));
+}
