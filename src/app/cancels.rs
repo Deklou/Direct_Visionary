@@ -152,7 +152,10 @@ impl VisionaryApp {
                             ui.weak("Any supported input in the current situation. Zair and Fast Fall require explicit targets.");
                         }
                         ui.add_enabled_ui(!contextual, |ui| {
-                            ui.menu_button("Choose actions…", |ui| {
+                            let response = ui.button("Choose actions…");
+                            egui::Popup::from_toggle_button_response(&response)
+                                .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+                                .show(|ui| {
                                 ui.set_min_width(260.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("cancel_actions")
