@@ -97,6 +97,7 @@ fn edit_consistency_animation_speed_history() {
 fn additional_hitstun(binding: CancelBinding, motion: u64) -> AdditionalHitstunEdit {
     let hb = Hitbox::default();
     AdditionalHitstunEdit {
+        absolute: false,
         binding, motion, hitbox_id: 0, active_start: 4, active_end: 7,
         source_attack: [hb.damage, hb.angle as f32, hb.kb_scaling as f32, hb.fkb as f32, hb.kb_base as f32],
         frames: 10.0,

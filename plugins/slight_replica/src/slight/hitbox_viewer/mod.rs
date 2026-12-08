@@ -38,7 +38,7 @@ mod sound_hooks;
 mod self_damage;
 mod attacker_hitlag;
 mod additional_hitstun;
-mod throw_hitstun_probe;
+mod throw_hitstun;
 mod rule_match;
 pub use rule_match::{CAT_ATTACK, HbOverrides, HitboxRule, InjectRule, LuaArg};
 use rule_match::{numeric_arg_f32, select_attack_rule};
@@ -1407,6 +1407,7 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
         self_damage::note_rules(&rules);
         attacker_hitlag::note_rules(&rules);
         additional_hitstun::note_rules(&rules);
+        throw_hitstun::note_rules(&rules);
         *guard = rules;
     }
     HAVE_NATIVE_HURT_RANGES.store(have_native_ranges, std::sync::atomic::Ordering::Release);
@@ -3501,6 +3502,7 @@ unsafe fn hook_attack_abs(lua_state: u64) {
                 };
                 if let Some((suppress, overrides)) = action_for(boma, CAT_ABS, motion, kind, frame) {
                     if suppress {
+                        throw_hitstun::on_definition(lua_state, &args, false);
                         return;
                     }
                     if let Some(ov) = overrides {
@@ -3540,11 +3542,11 @@ unsafe fn hook_attack_abs(lua_state: u64) {
         }
     }
     original!()(lua_state);
-    throw_hitstun_probe::after_spawn(lua_state, &args);
+    throw_hitstun::on_definition(lua_state, &args, true);
 }
 
-pub fn throw_hitstun_probe_tick() {
-    throw_hitstun_probe::tick();
+pub fn throw_hitstun_tick() {
+    throw_hitstun::prune();
 }
 
 // ── Hurtbox state hooks ──────────────────────────────────────────────────────

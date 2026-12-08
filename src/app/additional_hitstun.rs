@@ -57,8 +57,33 @@ fn native_phase(current: &[Hitbox], pristine: &[Hitbox], id: u32, start: u32) ->
     Some((source.active_end, value))
 }
 
+fn throw_row(hb: &Hitbox) -> bool {
+    hb.category == crate::data::CAT_ABS && hb.func == "ATTACK_ABS"
+        && hb.abs.as_ref().is_some_and(|abs| abs.kind == "FIGHTER_ATTACK_ABSOLUTE_KIND_THROW")
+}
+
+fn unique_throw(hitboxes: &[Hitbox]) -> Option<&Hitbox> {
+    let mut matching = hitboxes.iter().filter(|hb| throw_row(hb));
+    let hb = matching.next()?;
+    (matching.next().is_none() && hb.id == 0 && hb.active_start <= hb.active_end).then_some(hb)
+}
+
+fn absolute_phase(current: &[Hitbox], pristine: &[Hitbox], id: u32, start: u32) -> Option<(u32, [f32; 5])> {
+    let hit = unique_throw(current)?;
+    let source = unique_throw(pristine)?;
+    if id != 0 || hit.active_start != start || source.active_start != start
+        || hit.active_end != source.active_end { return None; }
+    let value = signature(source);
+    value.iter().all(|v| v.is_finite()).then_some((source.active_end, value))
+}
+
+fn phase_for(current: &[Hitbox], pristine: &[Hitbox], id: u32, start: u32, absolute: bool) -> Option<(u32, [f32; 5])> {
+    if absolute { absolute_phase(current, pristine, id, start) }
+    else { native_phase(current, pristine, id, start) }
+}
+
 fn phase_matches(current: &[Hitbox], pristine: &[Hitbox], edit: &AdditionalHitstunEdit) -> bool {
-    native_phase(current, pristine, edit.hitbox_id, edit.active_start)
+    phase_for(current, pristine, edit.hitbox_id, edit.active_start, edit.absolute)
         == Some((edit.active_end, edit.source_attack))
 }
 
@@ -111,18 +136,22 @@ impl VisionaryApp {
     }
 
     pub(super) fn additional_hitstun_controls(&self, index: usize) -> Option<AdditionalHitstunControls> {
-        let hb = self.state.hitboxes.get(index).filter(|hb| hb.category == 0)?;
+        let hb = self.state.hitboxes.get(index).filter(|hb| hb.category == 0 || throw_row(hb))?;
+        let absolute = throw_row(hb);
         let (id, start, end) = (hb.id, hb.active_start, hb.active_end);
-        let source = native_phase(&self.state.hitboxes, &self.state.hitboxes_pristine, id, start);
-        let unique_current = unique_phase(&self.state.hitboxes, id, start, end).is_some();
+        let source = phase_for(&self.state.hitboxes, &self.state.hitboxes_pristine, id, start, absolute);
+        let unique_current = if absolute { unique_throw(&self.state.hitboxes).is_some() }
+            else { unique_phase(&self.state.hitboxes, id, start, end).is_some() };
         let context = self.self_damage_context().map(|(binding, _, motion)| (binding, motion));
+        if absolute && !context.as_ref().is_some_and(|(binding, motion)|
+            AdditionalHitstunEdit::supports_absolute(binding, *motion)) { return None; }
         let original = context.as_ref().and_then(|(binding, motion)| {
             self.additional_hitstun_edits.iter().find(|edit| &edit.binding == binding
-                && edit.motion == *motion && edit.hitbox_id == id
+                && edit.absolute == absolute && edit.motion == *motion && edit.hitbox_id == id
                 && edit.active_start == start)
         });
         Some(AdditionalHitstunControls {
-            context, id, start, end, source, unique_current,
+            context, id, start, end, source, unique_current, absolute,
             enabled: original.is_some(), frames: original.map_or(0.0, |edit| edit.frames),
             changed: false,
         })
@@ -130,17 +159,19 @@ impl VisionaryApp {
 
     pub(super) fn apply_additional_hitstun(&mut self, index: usize, controls: AdditionalHitstunControls) {
         if !controls.changed { return; }
-        let AdditionalHitstunControls { context, id, start, end, source, enabled, frames, .. } = controls;
+        let AdditionalHitstunControls { context, id, start, end, source, enabled, frames, absolute, .. } = controls;
         let Some((binding, motion)) = context else { return; };
         let Some(hb) = self.state.hitboxes.get(index) else { return; };
-        if !same_phase(hb, id, start, end) { return; }
-        let same = |other: &AdditionalHitstunEdit| other.binding == binding
+        if absolute {
+            if !throw_row(hb) || hb.id != id || hb.active_start != start || hb.active_end != end { return; }
+        } else if !same_phase(hb, id, start, end) { return; }
+        let same = |other: &AdditionalHitstunEdit| other.absolute == absolute && other.binding == binding
             && other.motion == motion && other.hitbox_id == id
             && other.active_start == start;
         if enabled {
             let Some((native_end, source_attack)) = source else { return; };
             let edit = AdditionalHitstunEdit {
-                binding: binding.clone(), motion, hitbox_id: id, active_start: start, active_end: native_end,
+                absolute, binding: binding.clone(), motion, hitbox_id: id, active_start: start, active_end: native_end,
                 source_attack, frames: (frames * 2.0).round() / 2.0,
             };
             if !phase_matches(&self.state.hitboxes, &self.state.hitboxes_pristine, &edit)
@@ -163,6 +194,7 @@ impl VisionaryApp {
 }
 
 pub(super) struct AdditionalHitstunControls {
+    absolute: bool,
     context: Option<(CancelBinding, u64)>,
     id: u32,
     start: u32,
@@ -176,17 +208,22 @@ pub(super) struct AdditionalHitstunControls {
 
 impl AdditionalHitstunControls {
     pub(super) fn draw(&mut self, ui: &mut Ui, hb: &Hitbox) {
-        let available = supported(hb) && self.unique_current && self.source.is_some() && self.context.is_some();
+        let available = (if self.absolute { throw_row(hb) && hb.id == 0 } else { supported(hb) })
+            && self.unique_current && self.source.is_some() && self.context.is_some();
         self.changed |= ui.add_enabled(available || self.enabled,
             egui::Checkbox::new(&mut self.enabled, "Override additional hitstun"),
-        ).on_hover_text("Set native additional reaction frames at ATTACK creation. Unchecked preserves the game's behavior. Later native reaction commands can override this value. Live only.").changed();
+        ).on_hover_text("Set native additional reaction frames at attack creation. Unchecked preserves the game's behavior on the next replay. Later native reaction commands can override this value. Live only.").changed();
         if self.enabled {
             self.changed |= ui.add_enabled(available,
                 egui::Slider::new(&mut self.frames, -40.0..=60.0).step_by(0.5).text("Additional Hitstun"),
             ).on_hover_text("Added native reaction frames, not guaranteed extra actionable frames. Can alter launch speed, animation and knockdown.").changed();
         }
         if !available {
-            ui.weak("Additional hitstun requires a verified fighter and a native ATTACK spawn (ID 0–7, part 0) with an unchanged start, valid duration and unique source signature.");
+            if self.absolute {
+                ui.weak("Requires one native THROW absolute (ID 0) with unchanged timing.");
+            } else {
+                ui.weak("Additional hitstun requires a verified fighter and a native ATTACK spawn (ID 0–7, part 0) with an unchanged start, valid duration and unique source signature.");
+            }
         }
     }
 }
@@ -194,6 +231,24 @@ impl AdditionalHitstunControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_phase_excludes_catch_and_ordinary_hits() {
+        let throw = Hitbox { category: crate::data::CAT_ABS, func: "ATTACK_ABS".into(), id: 0,
+            active_start: 1, active_end: u32::MAX,
+            abs: Some(crate::data::AbsExtras { kind: "FIGHTER_ATTACK_ABSOLUTE_KIND_THROW".into(), unknowns: (1.0, 0.0, true) }),
+            ..Default::default() };
+        let mut catch = throw.clone();
+        catch.abs.as_mut().unwrap().kind = "FIGHTER_ATTACK_ABSOLUTE_KIND_CATCH".into();
+        let native = [throw.clone(), catch.clone(), Hitbox::default()];
+        let mut edited = native.clone();
+        edited[0].damage += 1.0;
+        assert_eq!(absolute_phase(&edited, &native, 0, 1), Some((u32::MAX, signature(&throw))));
+        edited[0].active_start = 2;
+        assert!(absolute_phase(&edited, &native, 0, 1).is_none());
+        assert!(absolute_phase(&[catch], &native, 0, 1).is_none());
+        assert!(absolute_phase(&[throw.clone(), throw], &native, 0, 1).is_none());
+    }
 
     #[test]
     fn source_signature_rejects_identical_reused_ids_and_structural_edits() {
