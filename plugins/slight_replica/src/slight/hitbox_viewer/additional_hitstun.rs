@@ -7,7 +7,8 @@ static HAVE_RULES: AtomicBool = AtomicBool::new(false);
 static UNSUPPORTED_REPORTED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
-    HAVE_RULES.store(rules.iter().any(|rule| rule.category == CAT_ADDITIONAL_HITSTUN), Release);
+    HAVE_RULES.store(rules.iter().any(|rule| rule.category == CAT_ADDITIONAL_HITSTUN
+        && rule.func.as_deref() == Some("ATTACK")), Release);
 }
 
 fn matching_value(rules: &[HitboxRule], target: RuntimeTarget, motion: u64, id: i32, args: &[LuaArg]) -> Option<f32> {
