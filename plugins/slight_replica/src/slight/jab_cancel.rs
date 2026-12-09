@@ -709,7 +709,8 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
 #[skyline::hook(replace = smash::app::lua_bind::WorkModule::is_enable_transition_term)]
 unsafe fn custom_transition(boma: *mut BattleObjectModuleAccessor, term: i32) -> bool {
     let vanilla = original!()(boma, term);
-    if crate::slight::recovery_trace::reuse_blocked(boma, term) {
+    if crate::slight::recovery_trace::reuse_blocked(boma, term)
+        || crate::slight::wavedash_edge::walk_blocked(boma, term) {
         return false;
     }
     if !HAS_RULES.load(Ordering::Acquire) {

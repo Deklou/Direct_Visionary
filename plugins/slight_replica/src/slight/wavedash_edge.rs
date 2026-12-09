@@ -8,6 +8,7 @@ static DIAG_SAMPLES: AtomicU32 = AtomicU32::new(0);
 static REPORTED_APPLIED: AtomicBool = AtomicBool::new(false);
 static REPORTED_SKIPPED: AtomicBool = AtomicBool::new(false);
 static REPORTED_INIT: AtomicBool = AtomicBool::new(false);
+static REPORTED_WALK: AtomicBool = AtomicBool::new(false);
 static REPORTED_INIT_SKIPPED: AtomicBool = AtomicBool::new(false);
 const MAX_DODGE_FRAMES: i32 = 14;
 const LANDING_TICKS: u32 = 6;
@@ -18,6 +19,7 @@ struct LandingCancel {
     id: u32,
     ticks: u32,
     reported: bool,
+    early_cancel: bool,
 }
 static ACTIVE: parking_lot::Mutex<Vec<LandingCancel>> = parking_lot::Mutex::new(Vec::new());
 
@@ -115,7 +117,7 @@ unsafe fn visionary_wavedash_landing_init(
     } else {
         let id = (*boma).battle_object_id;
         // Every new status init invalidates the previous landing, even a new LANDING.
-        ACTIVE.lock().retain(|entry| entry.address != boma as usize && entry.id != id);
+        ACTIVE.lock().retain(|entry| entry.address != boma as usize);
         let mut entries = PENDING.lock();
         entries.iter().position(|&(address, _, _)| address == boma as usize)
             .map(|index| entries.swap_remove(index))
@@ -147,6 +149,7 @@ unsafe fn visionary_wavedash_landing_init(
                 id: (*boma).battle_object_id,
                 ticks: 0,
                 reported: false,
+                early_cancel: false,
             });
         }
     }
@@ -183,6 +186,7 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
         return;
     }
     let entry = &mut active[index];
+    if entry.early_cancel { return; }
     entry.ticks = entry.ticks.saturating_add(1);
     if entry.ticks < LANDING_TICKS { return; }
     let ticks = entry.ticks;
@@ -204,8 +208,39 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
         ));
     }
     if enabled {
-        ACTIVE.lock().retain(|entry| entry.address != address || entry.id != id);
+        let mut active = ACTIVE.lock();
+        if let Some(index) = active.iter().position(|entry| entry.address == address && entry.id == id) {
+            if before {
+                // Vanilla already unlocked the landing; leave walking unchanged.
+                active.swap_remove(index);
+            } else {
+                // Keep the marker until the landing ends so only WALK is excluded.
+                active[index].early_cancel = true;
+            }
+        }
     }
+}
+
+pub unsafe fn walk_blocked(boma: *mut BattleObjectModuleAccessor, term: i32) -> bool {
+    if term != *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_WALK || boma.is_null() {
+        return false;
+    }
+    let address = boma as usize;
+    let id = (*boma).battle_object_id;
+    let early = ACTIVE.try_lock().is_some_and(|active| {
+        active.iter().any(|entry| entry.address == address && entry.id == id && entry.early_cancel)
+    });
+    if !early {
+        return false;
+    }
+    let blocked = StatusModule::status_kind(boma) == *FIGHTER_STATUS_KIND_LANDING
+        && is_dodge(StatusModule::prev_status_kind(boma, 0))
+        && StatusModule::situation_kind(boma) == *SITUATION_KIND_GROUND
+        && !MotionModule::is_end(boma);
+    if blocked && !REPORTED_WALK.swap(true, Ordering::Relaxed) {
+        crate::slight::diag::note("WAVEDASH_WALK blocked=true");
+    }
+    blocked
 }
 
 pub fn install() {
