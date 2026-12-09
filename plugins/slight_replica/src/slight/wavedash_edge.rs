@@ -1,6 +1,6 @@
 //! Edge cancel and experimental early actionability for wavedashes.
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use smash::app::lua_bind::{CancelModule, GroundModule, MotionModule, StatusModule, StopModule, WorkModule};
+use smash::app::lua_bind::{CancelModule, GroundModule, KineticEnergy, KineticModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule};
 use smash::app::{BattleObjectModuleAccessor, GroundCliffCheckKind, SituationKind};
 use smash::lib::lua_const::*;
 
@@ -20,8 +20,100 @@ struct LandingCancel {
     ticks: u32,
     reported: bool,
     early_cancel: bool,
+    last_speed: Option<SpeedSample>,
 }
 static ACTIVE: parking_lot::Mutex<Vec<LandingCancel>> = parking_lot::Mutex::new(Vec::new());
+
+// Temporary read-only trace of the first attack entered from an early wavedash cancel.
+const MOMENTUM_LIMIT: u32 = 64;
+const MOMENTUM_TICKS: u32 = 4;
+static MOMENTUM_SAMPLES: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug)]
+struct SpeedSample {
+    kinetic: i32,
+    motion_frame: f32,
+    pos_x: f32,
+    main_x: f32,
+    stop_x: Option<f32>,
+    motion_x: Option<f32>,
+    control_x: Option<f32>,
+}
+
+struct MomentumTrace {
+    address: usize,
+    id: u32,
+    status: i32,
+    sample: u32,
+    ticks: u32,
+}
+static MOMENTUM: parking_lot::Mutex<Vec<MomentumTrace>> = parking_lot::Mutex::new(Vec::new());
+
+unsafe fn basic_attack(status: i32) -> bool {
+    status == *FIGHTER_STATUS_KIND_ATTACK
+        || status == *FIGHTER_STATUS_KIND_ATTACK_S3
+        || status == *FIGHTER_STATUS_KIND_ATTACK_HI3
+        || status == *FIGHTER_STATUS_KIND_ATTACK_LW3
+}
+
+unsafe fn energy_x(boma: *mut BattleObjectModuleAccessor, id: i32) -> Option<f32> {
+    if !KineticModule::is_enable_energy(boma, id) {
+        return None;
+    }
+    let energy = KineticModule::get_energy(boma, id) as *mut smash::app::KineticEnergy;
+    if energy.is_null() {
+        return None;
+    }
+    Some(KineticEnergy::get_speed_x(energy))
+}
+
+unsafe fn speed_sample(boma: *mut BattleObjectModuleAccessor) -> SpeedSample {
+    SpeedSample {
+        kinetic: KineticModule::get_kinetic_type(boma),
+        motion_frame: MotionModule::frame(boma),
+        pos_x: PostureModule::pos_x(boma),
+        main_x: KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN),
+        stop_x: energy_x(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP),
+        motion_x: energy_x(boma, *FIGHTER_KINETIC_ENERGY_ID_MOTION),
+        control_x: energy_x(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL),
+    }
+}
+
+fn log_momentum(sample: u32, stage: &str, speed: SpeedSample) {
+    crate::slight::diag::note(format!(
+        "WAVEDASH_MOMENTUM n={sample} stage={stage} kinetic={:#x} motion_frame={:.2} pos_x={:.4} main_x={:.4} stop_x={:?} motion_x={:?} control_x={:?}",
+        speed.kinetic, speed.motion_frame, speed.pos_x, speed.main_x,
+        speed.stop_x, speed.motion_x, speed.control_x
+    ));
+}
+
+unsafe fn momentum_tick(boma: *mut BattleObjectModuleAccessor) {
+    let address = boma as usize;
+    let id = (*boma).battle_object_id;
+    let Some(mut traces) = MOMENTUM.try_lock() else { return; };
+    let Some(index) = traces.iter().position(|t| t.address == address) else { return; };
+    if traces[index].id != id
+        || StatusModule::status_kind(boma) != traces[index].status
+        || StatusModule::prev_status_kind(boma, 0) != *FIGHTER_STATUS_KIND_LANDING
+        || StatusModule::situation_kind(boma) != *SITUATION_KIND_GROUND
+    {
+        traces.swap_remove(index);
+        return;
+    }
+    if StopModule::is_stop(boma) || StatusModule::is_changing(boma) {
+        return;
+    }
+    let t = &mut traces[index];
+    t.ticks += 1;
+    let sample = t.sample;
+    let ticks = t.ticks;
+    if ticks >= MOMENTUM_TICKS {
+        traces.swap_remove(index);
+    }
+    drop(traces);
+    log_momentum(sample, &format!("attack_tick_{ticks}"), speed_sample(boma));
+}
+
 
 unsafe fn is_dodge(status: i32) -> bool {
     status == *FIGHTER_STATUS_KIND_ESCAPE_AIR || status == *FIGHTER_STATUS_KIND_ESCAPE_AIR_SLIDE
@@ -112,20 +204,59 @@ unsafe fn visionary_wavedash_landing_init(
     keep_float: i32,
     succeeds_bits: i32,
 ) -> u64 {
+    let mut previous_speed = None;
     let pending = if boma.is_null() {
         None
     } else {
         let id = (*boma).battle_object_id;
         // Every new status init invalidates the previous landing, even a new LANDING.
-        ACTIVE.lock().retain(|entry| entry.address != boma as usize);
+        {
+            let mut active = ACTIVE.lock();
+            if let Some(entry) = active.iter().find(|entry| {
+                entry.address == boma as usize && entry.id == id && entry.early_cancel
+            }) {
+                previous_speed = entry.last_speed;
+            }
+            active.retain(|entry| entry.address != boma as usize);
+        }
+        MOMENTUM.lock().retain(|trace| trace.address != boma as usize);
         let mut entries = PENDING.lock();
         entries.iter().position(|&(address, _, _)| address == boma as usize)
             .map(|index| entries.swap_remove(index))
             .filter(|&(_, object, _)| object == id)
     };
     let Some((_, _, eligible)) = pending else {
-        return original!()(boma, situation, kinetic, ground_correct, cliff_check, jostle,
+        let trace = if let Some(last) = previous_speed {
+            let status = StatusModule::status_kind(boma);
+            let prev = StatusModule::prev_status_kind(boma, 0);
+            let interrupt = StatusModule::status_kind_interrupt(boma) as i32;
+            let target = if basic_attack(interrupt) { interrupt } else { status };
+            if situation.0 == *SITUATION_KIND_GROUND && basic_attack(target)
+                && (status == *FIGHTER_STATUS_KIND_LANDING || prev == *FIGHTER_STATUS_KIND_LANDING)
+            {
+                let sample = MOMENTUM_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+                if sample <= MOMENTUM_LIMIT {
+                    let id = (*boma).battle_object_id;
+                    let fighter = smash::app::utility::get_kind(&mut *boma);
+                    crate::slight::diag::note(format!(
+                        "WAVEDASH_MOMENTUM n={sample} fighter={fighter} object={id:#x} target={target:#x} requested_kinetic={kinetic:#x} status={status:#x} prev={prev:#x} interrupt={interrupt:#x}"
+                    ));
+                    log_momentum(sample, "landing_last", last);
+                    log_momentum(sample, "attack_pre_init", speed_sample(boma));
+                    Some(MomentumTrace { address: boma as usize, id, status: target, sample, ticks: 0 })
+                } else { None }
+            } else { None }
+        } else { None };
+        let result = original!()(boma, situation, kinetic, ground_correct, cliff_check, jostle,
             keep_flag, keep_int, keep_float, succeeds_bits);
+        if let Some(trace) = trace {
+            log_momentum(trace.sample, "attack_post_init", speed_sample(boma));
+            let mut traces = MOMENTUM.lock();
+            if traces.len() < 32 {
+                traces.push(trace);
+            }
+        }
+        return result;
     };
 
     // Consume the marker once, and only for the landing reached from the recorded dodge.
@@ -150,6 +281,7 @@ unsafe fn visionary_wavedash_landing_init(
                 ticks: 0,
                 reported: false,
                 early_cancel: false,
+                last_speed: None,
             });
         }
     }
@@ -166,6 +298,7 @@ unsafe fn visionary_wavedash_landing_init(
 
 pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     if boma.is_null() { return; }
+    momentum_tick(boma);
     let id = (*boma).battle_object_id;
     let address = boma as usize;
     let Some(mut active) = ACTIVE.try_lock() else { return; };
@@ -186,6 +319,11 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
         return;
     }
     let entry = &mut active[index];
+    if MOMENTUM_SAMPLES.load(Ordering::Relaxed) < MOMENTUM_LIMIT
+        && (entry.early_cancel || entry.ticks.saturating_add(1) >= LANDING_TICKS)
+    {
+        entry.last_speed = Some(speed_sample(boma));
+    }
     if entry.early_cancel { return; }
     entry.ticks = entry.ticks.saturating_add(1);
     if entry.ticks < LANDING_TICKS { return; }
