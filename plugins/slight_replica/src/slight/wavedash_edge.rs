@@ -1,11 +1,18 @@
 //! Allow directional airdodge landings to slide off an edge.
 use std::sync::atomic::{AtomicBool, Ordering};
-use smash::app::lua_bind::{MotionModule, StatusModule, WorkModule};
-use smash::app::BattleObjectModuleAccessor;
+use smash::app::lua_bind::{GroundModule, MotionModule, StatusModule, WorkModule};
+use smash::app::{BattleObjectModuleAccessor, GroundCliffCheckKind, SituationKind};
 use smash::lib::lua_const::*;
 
 static REPORTED_APPLIED: AtomicBool = AtomicBool::new(false);
 static REPORTED_SKIPPED: AtomicBool = AtomicBool::new(false);
+static REPORTED_INIT: AtomicBool = AtomicBool::new(false);
+static REPORTED_INIT_SKIPPED: AtomicBool = AtomicBool::new(false);
+static PENDING: parking_lot::Mutex<Vec<(usize, u32)>> = parking_lot::Mutex::new(Vec::new());
+
+unsafe fn is_dodge(status: i32) -> bool {
+    status == *FIGHTER_STATUS_KIND_ESCAPE_AIR || status == *FIGHTER_STATUS_KIND_ESCAPE_AIR_SLIDE
+}
 
 #[skyline::hook(replace = smash::app::lua_bind::WorkModule::on_flag)]
 unsafe fn visionary_wavedash_landing_flag(boma: *mut BattleObjectModuleAccessor, flag: i32) {
@@ -21,20 +28,23 @@ unsafe fn visionary_wavedash_landing_flag(boma: *mut BattleObjectModuleAccessor,
     let next = StatusModule::status_kind_next(boma);
     let prev = StatusModule::prev_status_kind(boma, 0);
     let situation = StatusModule::situation_kind(boma);
-    let slide = WorkModule::is_flag(boma, *FIGHTER_STATUS_ESCAPE_AIR_FLAG_SLIDE);
+    let slide = is_dodge(status) && WorkModule::is_flag(boma, *FIGHTER_STATUS_ESCAPE_AIR_FLAG_SLIDE);
     let motion = MotionModule::motion_kind(boma);
-    let is_dodge = |kind| kind == *FIGHTER_STATUS_KIND_ESCAPE_AIR
-        || kind == *FIGHTER_STATUS_KIND_ESCAPE_AIR_SLIDE;
-    // The status accessor may already expose the destination during the native END callback.
     let landing = (is_dodge(status) && next == *FIGHTER_STATUS_KIND_LANDING)
         || (status == *FIGHTER_STATUS_KIND_LANDING && is_dodge(prev));
-    let directional = (is_dodge(status) && slide)
-        || motion == smash::hash40("escape_air_slide");
+    let directional = slide || motion == smash::hash40("escape_air_slide");
     let apply = landing && directional && situation == *SITUATION_KIND_GROUND;
 
+    {
+        let mut pending = PENDING.lock();
+        pending.retain(|&(address, _)| address != boma as usize);
+        if apply {
+            pending.push((boma as usize, (*boma).battle_object_id));
+        }
+    }
+
     if apply {
-        // common+0x23089c consumes this instance flag during landing init.
-        // Leave the native ground correction and all kinetic parameters untouched.
+        // Prevent the late landing init from restoring the cliff-stop correction.
         WorkModule::off_flag(boma, flag);
     }
 
@@ -48,10 +58,60 @@ unsafe fn visionary_wavedash_landing_flag(boma: *mut BattleObjectModuleAccessor,
     }
 }
 
+#[skyline::hook(replace = smash::app::lua_bind::StatusModule::init_settings)]
+unsafe fn visionary_wavedash_landing_init(
+    boma: *mut BattleObjectModuleAccessor,
+    situation: SituationKind,
+    kinetic: i32,
+    ground_correct: u32,
+    cliff_check: GroundCliffCheckKind,
+    jostle: bool,
+    keep_flag: i32,
+    keep_int: i32,
+    keep_float: i32,
+    succeeds_bits: i32,
+) -> u64 {
+    let pending = if boma.is_null() {
+        false
+    } else {
+        let mut entries = PENDING.lock();
+        entries.iter().position(|&(address, _)| address == boma as usize)
+            .map(|index| entries.swap_remove(index).1 == (*boma).battle_object_id)
+            .unwrap_or(false)
+    };
+    if !pending {
+        return original!()(boma, situation, kinetic, ground_correct, cliff_check, jostle,
+            keep_flag, keep_int, keep_float, succeeds_bits);
+    }
+
+    // Consume the marker once, and only for the landing reached from the recorded dodge.
+    let status = StatusModule::status_kind(boma);
+    let prev = StatusModule::prev_status_kind(boma, 0);
+    let next = StatusModule::status_kind_next(boma);
+    let interrupt = StatusModule::status_kind_interrupt(boma);
+    let apply = situation.0 == *SITUATION_KIND_GROUND
+        && ((status == *FIGHTER_STATUS_KIND_LANDING && is_dodge(prev))
+            || (is_dodge(status) && next == *FIGHTER_STATUS_KIND_LANDING)
+            || ((is_dodge(status) || is_dodge(prev))
+                && interrupt == *FIGHTER_STATUS_KIND_LANDING));
+    let correction = if apply { *GROUND_CORRECT_KIND_GROUND as u32 } else { ground_correct };
+    let result = original!()(boma, situation, kinetic, correction, cliff_check, jostle,
+        keep_flag, keep_int, keep_float, succeeds_bits);
+    let reported = if apply { &REPORTED_INIT } else { &REPORTED_INIT_SKIPPED };
+    if !reported.swap(true, Ordering::Relaxed) {
+        let actual = GroundModule::get_correct(boma);
+        crate::slight::diag::note(format!(
+            "WAVEDASH_EDGE_INIT applied={apply} status={status:#x} prev={prev:#x} next={next:#x} interrupt={interrupt:#x} situation={:#x} correction={ground_correct:#x}->{correction:#x} actual={actual:#x}",
+            situation.0
+        ));
+    }
+    result
+}
+
 pub fn install() {
     if crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("wavedash_edge")
     {
-        skyline::install_hooks!(visionary_wavedash_landing_flag);
+        skyline::install_hooks!(visionary_wavedash_landing_flag, visionary_wavedash_landing_init);
     }
 }
