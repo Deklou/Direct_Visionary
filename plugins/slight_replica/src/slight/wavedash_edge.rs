@@ -68,7 +68,7 @@ static DODGE_PROFILES: parking_lot::Mutex<Vec<DodgeProfile>> = parking_lot::Mute
 unsafe fn dodge_params(boma: *mut BattleObjectModuleAccessor) -> DodgeParams {
     // The native calculator writes these three runtime parameters.
     DodgeParams {
-        speed: WorkModule::get_param_float(boma, smash::hash40("param_motion"), smash::hash40("escape_air_slide_speed")),
+        speed: WorkModule::get_param_float(boma, 0x166ed053cc, 0),
         brake: WorkModule::get_param_float(boma, 0x163c0a9bdf, 0).abs(),
         duration: WorkModule::get_param_float(boma, 0x15f2c6719b, 0),
     }
