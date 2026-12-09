@@ -238,11 +238,85 @@ unsafe fn visionary_wavedash_motion_update(
 }
 
 
+unsafe fn smash_family(status: i32) -> Option<u8> {
+    if [*FIGHTER_STATUS_KIND_ATTACK_S4_START, *FIGHTER_STATUS_KIND_ATTACK_S4_HOLD, *FIGHTER_STATUS_KIND_ATTACK_S4].contains(&status) {
+        Some(0)
+    } else if [*FIGHTER_STATUS_KIND_ATTACK_HI4_START, *FIGHTER_STATUS_KIND_ATTACK_HI4_HOLD, *FIGHTER_STATUS_KIND_ATTACK_HI4].contains(&status) {
+        Some(1)
+    } else if [*FIGHTER_STATUS_KIND_ATTACK_LW4_START, *FIGHTER_STATUS_KIND_ATTACK_LW4_HOLD, *FIGHTER_STATUS_KIND_ATTACK_LW4].contains(&status) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 unsafe fn basic_attack(status: i32) -> bool {
     status == *FIGHTER_STATUS_KIND_ATTACK
         || status == *FIGHTER_STATUS_KIND_ATTACK_S3
         || status == *FIGHTER_STATUS_KIND_ATTACK_HI3
         || status == *FIGHTER_STATUS_KIND_ATTACK_LW3
+        || status == *FIGHTER_STATUS_KIND_CATCH
+        || status == *FIGHTER_STATUS_KIND_CATCH_DASH
+        || status == *FIGHTER_STATUS_KIND_CATCH_TURN
+        || smash_family(status).is_some()
+}
+
+fn residual_speed(speed: SpeedSample) -> bool {
+    speed.main_x.is_finite() && speed.main_x.abs() > 0.001
+        && speed.control_x.is_none()
+        && ((speed.stop_x.is_none()
+            && speed.motion_x.map_or(false, |x| (x - speed.main_x).abs() <= 0.001))
+            || (speed.motion_x.map_or(true, |x| x.abs() <= 0.001)
+                && speed.stop_x.map_or(false, |x| (x - speed.main_x).abs() <= 0.001)))
+}
+
+// Ground-stop statuses use STOP directly instead of the animated MOTION update.
+// Keep native movement if it survived the status init; only restore a complete loss.
+unsafe fn inherit_stop(
+    boma: *mut BattleObjectModuleAccessor,
+    incoming: SpeedSample,
+    trace: &mut MomentumTrace,
+) {
+    if !residual_speed(incoming) { return; }
+    let current = speed_sample(boma);
+    let ground_stop = current.kinetic == *FIGHTER_KINETIC_TYPE_GROUND_STOP;
+    let motion = current.kinetic == *FIGHTER_KINETIC_TYPE_MOTION;
+    if (!ground_stop && !(motion && incoming.stop_x.is_some()))
+        || current.control_x.is_some()
+        || current.motion_x.map_or(false, |x| x.abs() > 0.001)
+        || !current.main_x.is_finite()
+    {
+        return;
+    }
+    let stop = KineticModule::get_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP)
+        as *mut smash::app::KineticEnergy;
+    if stop.is_null() { return; }
+    if current.main_x.abs() <= 0.001 {
+        // Do not change the kinetic type or enable an additional movement source.
+        let speed = PaddedVector([incoming.main_x, 0.0, 0.0, 0.0]);
+        let zero = PaddedVector([0.0; 4]);
+        KineticEnergy::reset_energy(
+            stop, *ENERGY_STOP_RESET_TYPE_GROUND,
+            &speed as *const PaddedVector as *const Vector2f,
+            &zero as *const PaddedVector as *const Vector3f, boma
+        );
+        KineticEnergy::enable(stop);
+    } else if current.stop_x.map_or(true, |x| (x - current.main_x).abs() > 0.001)
+        || current.main_x * incoming.main_x <= 0.0
+        || current.main_x.abs() > incoming.main_x.abs() + 0.001
+    {
+        return;
+    }
+    trace.stop_brake = scale_brake(stop, trace.brake);
+    trace.transfer_checked = true;
+    if trace.sample <= MOMENTUM_LIMIT {
+        crate::slight::diag::note(format!(
+            "WAVEDASH_GROUND_STOP n={} status={:#x} incoming={:.4} native={:.4} actual={:.4} brake={:?}",
+            trace.sample, trace.status, incoming.main_x, current.main_x,
+            KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN),
+            trace.stop_brake.map(|saved| saved.scaled[0])
+        ));
+    }
 }
 
 unsafe fn energy_x(boma: *mut BattleObjectModuleAccessor, id: i32) -> Option<f32> {
@@ -457,6 +531,7 @@ unsafe fn visionary_wavedash_landing_init(
     succeeds_bits: i32,
 ) -> u64 {
     let mut previous_glide = None;
+    let mut previous_smash = None;
     let pending = if boma.is_null() {
         None
     } else {
@@ -477,6 +552,14 @@ unsafe fn visionary_wavedash_landing_init(
                 .map(|index| traces.swap_remove(index))
         };
         if let Some(trace) = old_trace {
+            if trace.id == id && smash_family(trace.status).is_some()
+                && StatusModule::prev_status_kind(boma, 0) == trace.status
+            {
+                let speed = speed_sample(boma);
+                if residual_speed(speed) {
+                    previous_smash = Some((trace.status, trace.brake, speed));
+                }
+            }
             clear_trace_brake(boma, &trace);
         }
         let mut entries = PENDING.lock();
@@ -486,6 +569,7 @@ unsafe fn visionary_wavedash_landing_init(
     };
     let Some((_, _, eligible)) = pending else {
         let mut carry_wait = None;
+        let mut incoming_for_stop = None;
         let trace = if let Some(entry) = previous_glide {
             let status = StatusModule::status_kind(boma);
             let prev = StatusModule::prev_status_kind(boma, 0);
@@ -525,7 +609,25 @@ unsafe fn visionary_wavedash_landing_init(
                     }
                     log_momentum(sample, "attack_pre_init", incoming);
                 }
+                incoming_for_stop = Some(incoming);
                 Some(MomentumTrace { address: boma as usize, id, status: target, source_status: source, brake: entry.brake, sample, ticks: 0, transfer_checked: false, stop_brake: None })
+            } else { None }
+        } else if let Some((source, brake, incoming)) = previous_smash {
+            let status = StatusModule::status_kind(boma);
+            let interrupt = StatusModule::status_kind_interrupt(boma) as i32;
+            let target = if smash_family(interrupt).is_some() { interrupt } else { status };
+            if situation.0 == *SITUATION_KIND_GROUND && target != source
+                && smash_family(target) == smash_family(source)
+            {
+                let sample = MOMENTUM_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+                if sample <= MOMENTUM_LIMIT {
+                    crate::slight::diag::note(format!(
+                        "WAVEDASH_SMASH_PHASE n={sample} source={source:#x} target={target:#x} requested_kinetic={kinetic:#x}"
+                    ));
+                    log_momentum(sample, "attack_pre_init", incoming);
+                }
+                incoming_for_stop = Some(incoming);
+                Some(MomentumTrace { address: boma as usize, id: (*boma).battle_object_id, status: target, source_status: source, brake, sample, ticks: 0, transfer_checked: false, stop_brake: None })
             } else { None }
         } else { None };
         let result = original!()(boma, situation, kinetic, ground_correct, cliff_check, jostle,
@@ -536,9 +638,20 @@ unsafe fn visionary_wavedash_landing_init(
                 active.push(entry);
             }
         }
-        if let Some(trace) = trace {
+        if let Some(mut trace) = trace {
             if trace.sample <= MOMENTUM_LIMIT {
                 log_momentum(trace.sample, "attack_post_init", speed_sample(boma));
+            }
+            if let Some(incoming) = incoming_for_stop {
+                // A smash may switch between GROUND_STOP and MOTION at charge/release.
+                // All other MOTION attacks still use the validated native update hook.
+                if smash_family(trace.status).is_some()
+                    || trace.status == *FIGHTER_STATUS_KIND_CATCH
+                    || trace.status == *FIGHTER_STATUS_KIND_CATCH_DASH
+                    || trace.status == *FIGHTER_STATUS_KIND_CATCH_TURN
+                {
+                    inherit_stop(boma, incoming, &mut trace);
+                }
             }
             let mut traces = MOMENTUM.lock();
             if traces.len() < 32 {
