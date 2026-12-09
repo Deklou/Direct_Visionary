@@ -3287,6 +3287,7 @@ pub struct VisionaryApp {
     pin_sync_prompt: Option<Vec<(u64, crate::game_link::LiveKind)>>,
     /// Last complete fighter-trait snapshot sent to the plugin; only weight and air speed.
     last_live_trait_rules: Vec<crate::game_link::TraitRuleWire>,
+    last_live_mechanics: Option<(u64, crate::mod_project::wavedash_config::Snapshot)>,
     /// Live hitbox rules per "fighter/move" (the plugin gets the flattened union).
     hitbox_rules_store: HashMap<String, Vec<crate::game_link::HitboxRuleWire>>,
     /// Live effect spawn rules per "fighter/move" (suppress + per-spawn transform); the
@@ -3902,6 +3903,7 @@ impl VisionaryApp {
             recovery_edits: Vec::new(),
             cancel_base_slots: BTreeMap::new(),
             last_live_trait_rules: Vec::new(),
+            last_live_mechanics: None,
             live_overrides: crate::game_link::LiveOverrides::default(),
             parked_legacy_tweaks: HashMap::new(),
             eff_mods: HashMap::new(),
@@ -9462,7 +9464,7 @@ impl VisionaryApp {
             window = window.default_pos([g.x, g.y]);
         }
         let edits_response = window.show(ctx, |ui| {
-            if fighters.is_empty() {
+            if fighters.is_empty() && !self.roster.has_edits() {
                 ui.label(egui::RichText::new("No edits recorded yet.").color(egui::Color32::GRAY));
                 return;
             }
@@ -9481,6 +9483,7 @@ impl VisionaryApp {
                 let images: usize =
                     roster.ui_images.values().map(|m| m.len()).sum();
                 let row_patches = roster.chara_overrides.len();
+                let mechanics = roster.mechanics.edit_count();
                 let authored = roster.authored.clone();
                 // Snapshots: the frame below mutates the roster (jumps and
                 // reverts), so nothing here may hold its borrow.
@@ -9493,6 +9496,7 @@ impl VisionaryApp {
                     + costume_names
                     + images
                     + row_patches
+                    + mechanics
                     + authored.len();
                 if total > 0 {
                     egui::Frame::new()
@@ -9530,6 +9534,7 @@ impl VisionaryApp {
                                 ("✎  per-costume names", costume_names, Some(crate::roster::window::RosterLogClear::CostumeNames)),
                                 ("🖼  portraits/stocks", images, Some(crate::roster::window::RosterLogClear::Images)),
                                 ("▦  roster row fields", row_patches, Some(crate::roster::window::RosterLogClear::RowPatches)),
+                                ("⚙  live mechanics profiles", mechanics, Some(crate::roster::window::RosterLogClear::Mechanics)),
                             ];
                             for (label, count, clear) in rows {
                                 if count == 0 {
@@ -9551,7 +9556,11 @@ impl VisionaryApp {
                                         .clicked()
                                     {
                                         self.roster.open = true;
-                                        self.roster.focus_character_select();
+                                        if clear == Some(crate::roster::window::RosterLogClear::Mechanics) {
+                                            self.roster.focus_mechanics();
+                                        } else {
+                                            self.roster.focus_character_select();
+                                        }
                                     }
                                 });
                             }
@@ -10126,6 +10135,10 @@ impl VisionaryApp {
                 Clear::CostumeNames => self.roster.project.per_costume_names.clear(),
                 Clear::Images => self.roster.project.ui_images.clear(),
                 Clear::RowPatches => self.roster.project.chara_overrides.clear(),
+                Clear::Mechanics => {
+                    self.roster.project.mechanics = Default::default();
+                    self.sync_live_mechanics();
+                }
             }
         }
         if let Some((fighter, move_name)) = export_move {
@@ -18941,6 +18954,19 @@ If you step every basis for a                          type and NONE of them mat
             .collect()
     }
 
+    fn sync_live_mechanics(&mut self) {
+        let Some(epoch) = self.game_link.connection_epoch() else {
+            self.last_live_mechanics = None;
+            return;
+        };
+        let snapshot = self.roster.project.mechanics.wire();
+        if self.last_live_mechanics.as_ref() != Some(&(epoch, snapshot.clone()))
+            && self.game_link.send_wavedash_mechanics(&snapshot)
+        {
+            self.last_live_mechanics = Some((epoch, snapshot));
+        }
+    }
+
     fn sync_live_traits(&mut self) {
         let rules = self.live_trait_rules();
         if self.last_live_trait_rules != rules {
@@ -18979,6 +19005,7 @@ If you step every basis for a                          type and NONE of them mat
     /// Project loading calls this only after its all-family send barrier is lifted; ordinary
     /// rebuilds use it after their narrower rule batch ends.
     fn publish_live_rule_union(&self) {
+        self.game_link.send_wavedash_mechanics(&self.roster.project.mechanics.wire());
         self.send_live_hitbox_rules();
         self.send_live_spawn_rules();
         self.send_live_effect_control_rules();
@@ -21323,6 +21350,10 @@ If you step every basis for a                          type and NONE of them mat
             warnings.push("Special fall settings are saved in modproject.json but require the live plugin; standalone mod export does not install them.".into());
         }
 
+        if !project.roster.mechanics.is_empty() {
+            warnings.push("Wavedash mechanics are saved in modproject.json but require the live plugin; standalone mod export does not install them.".into());
+        }
+
         // `run_export` has no generated source to create the destination for an overlay-only
         // project. Create it after verification succeeds, preserving the all-or-nothing refusal
         // behavior documented by `run_export`.
@@ -22159,6 +22190,9 @@ If you step every basis for a                          type and NONE of them mat
     }
 
     fn clear_all_game_edits(&mut self) {
+        self.roster.project.mechanics = Default::default();
+        self.last_live_mechanics = None;
+        self.game_link.send_wavedash_mechanics(&Default::default());
         self.game_link.send_reset_pins();
         self.effect_rules_store.clear();
         self.effect_control_rules_store.clear();
@@ -36715,6 +36749,7 @@ impl eframe::App for VisionaryApp {
         // panel does not need its own copy of it.
         self.roster.authored_moves = self.roster.replaced_moves(&self.state.edit_log);
         let cancel_roster_before = self.roster.project.authored.clone();
+        self.roster.mechanics_live = self.game_link.supports_wavedash_mechanics();
         self.roster.show(
             &ctx,
             &self.state.fighters,
@@ -36723,6 +36758,7 @@ impl eframe::App for VisionaryApp {
             current_fighter.as_deref(),
         );
         self.sync_live_traits();
+        self.sync_live_mechanics();
         // Deploy stages from in-memory state, so flush the project alongside
         // it — `build_project` carries the roster edits (order, names, new
         // characters, traits), keeping the file on disk level with the SD.

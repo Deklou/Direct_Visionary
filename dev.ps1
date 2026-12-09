@@ -58,7 +58,7 @@ Push-Location $repo
 try {
     $branch = (& git branch --show-current).Trim()
     Test-LastExit 'git branch'
-    if ($branch -notin @('dev', 'test/tcp-communication', 'test/visualisation-collisions', 'test/cibles-edition', 'test/retiming-hurtboxes', 'test/self-damage-write', 'test/shieldstun', 'test/hitlag-split', 'test/animation-speed', 'test/edit-consistency', 'test/tcp-recovery', 'test/rumble', 'test/live-performance', 'test/general-cancels', 'test/hitstun', 'test/recovery-trace', 'test/throw-hitstun')) {
+    if ($branch -notin @('dev', 'test/tcp-communication', 'test/visualisation-collisions', 'test/cibles-edition', 'test/retiming-hurtboxes', 'test/self-damage-write', 'test/shieldstun', 'test/hitlag-split', 'test/animation-speed', 'test/edit-consistency', 'test/tcp-recovery', 'test/rumble', 'test/live-performance', 'test/general-cancels', 'test/hitstun', 'test/recovery-trace', 'test/throw-hitstun', 'test/wavedash-edge-cancel')) {
         throw "Branche '$branch' : compilation de test non autorisee."
     }
     if (Get-Process -Name visionary -ErrorAction SilentlyContinue) {

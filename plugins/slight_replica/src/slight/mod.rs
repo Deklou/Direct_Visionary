@@ -22,3 +22,4 @@ pub mod slight_consts;
 pub mod smash_utils;
 pub mod systems;
 pub mod ver;
+pub mod wavedash_edge;

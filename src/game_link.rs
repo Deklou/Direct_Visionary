@@ -1353,6 +1353,7 @@ struct Shared {
     scoped_cancels_supported: bool,
     general_cancels_supported: bool,
     scoped_recovery_supported: bool,
+    wavedash_mechanics_supported: bool,
     observed_recovery_supported: bool,
     observed_early_recovery_supported: bool,
     forced_descent_supported: bool,
@@ -1428,6 +1429,7 @@ struct Shared {
 const FULL_REPLACE_MARKERS: &[&str] = &[
     "\"collision_view\":",
     "\"trait_rules\":",
+    "\"wavedash_mechanics\":",
     "\"spawn_rules\":",
     "\"hitbox_rules\":",
     "\"hurtbox_geometry_rules\":",
@@ -1537,6 +1539,7 @@ impl Default for Shared {
             scoped_cancels_supported: false,
             general_cancels_supported: false,
             scoped_recovery_supported: false,
+            wavedash_mechanics_supported: false,
             observed_recovery_supported: false,
             observed_early_recovery_supported: false,
             forced_descent_supported: false,
@@ -1782,6 +1785,26 @@ impl GameLink {
         let frame = format!("{prefix}\"client_id\":{client_id},\"revision\":{revision},\"volumes\":{geometry}}}}}</TCP_MESSAGE>");
         s.outbox.retain(|message| !message.starts_with(&prefix));
         push_outbox_capped(&mut s.outbox, frame);
+        true
+    }
+
+    pub fn supports_wavedash_mechanics(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.wavedash_mechanics_supported)
+    }
+
+    pub fn send_wavedash_mechanics(&self, snapshot: &crate::mod_project::wavedash_config::Snapshot) -> bool {
+        if self.sends_suppressed() || !snapshot.valid() { return false; }
+        let Ok(mut shared) = self.shared.lock() else { return false; };
+        let Some(client) = shared.client_id else { return false; };
+        if shared.status != LinkStatus::Connected || !shared.wavedash_mechanics_supported {
+            return false;
+        }
+        let Ok(payload) = serde_json::to_string(&serde_json::json!({
+            "mechanics_client": client, "wavedash_mechanics": snapshot
+        })) else { return false; };
+        queue_latest_full_replace(&mut shared.outbox, format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"));
+        shared.edits_tx += 1;
         true
     }
 
@@ -2553,6 +2576,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             s.scoped_cancels_supported = false;
             s.general_cancels_supported = false;
             s.scoped_recovery_supported = false;
+            s.wavedash_mechanics_supported = false;
             s.observed_recovery_supported = false;
             s.observed_early_recovery_supported = false;
             s.forced_descent_supported = false;
@@ -2582,6 +2606,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.scoped_cancels_supported = false;
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
+            s.wavedash_mechanics_supported = false;
                 s.observed_recovery_supported = false;
                 s.observed_early_recovery_supported = false;
                 s.forced_descent_supported = false;
@@ -2601,6 +2626,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.scoped_cancels_supported = false;
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
+            s.wavedash_mechanics_supported = false;
                 s.observed_recovery_supported = false;
                 s.observed_early_recovery_supported = false;
                 s.forced_descent_supported = false;
@@ -2651,6 +2677,9 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
             // The editor republishes its current, revalidated state after GiveClientId.
             if !s.scoped_cancels_supported {
                 pending.retain(|frame| !frame.contains("\"cancel_rules_scoped\":"));
+            }
+            if !s.wavedash_mechanics_supported {
+                pending.retain(|frame| !frame.contains("\"wavedash_mechanics\":"));
             }
             if !s.scoped_recovery_supported {
                 pending.retain(|frame| !frame.contains("\"recovery_rules_scoped\":"));
@@ -3134,6 +3163,10 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 && body.get("GiveClientId")
                     .and_then(|data| data.get("general_cancels_v3"))
                     .and_then(|value| value.as_bool()) == Some(true);
+            s.wavedash_mechanics_supported = client_id.is_some()
+                && body.get("GiveClientId").and_then(|data| data.get("wavedash_mechanics_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            s.outbox.retain(|frame| !frame.contains("\"wavedash_mechanics\":"));
             s.scoped_recovery_supported = client_id.is_some()
                 && body.get("GiveClientId")
                     .and_then(|data| data.get("scoped_recovery_v1"))
@@ -3242,6 +3275,25 @@ mod tests {
         let body_str = serde_json::to_string(body).unwrap();
         let body_esc = serde_json::to_string(&body_str).unwrap();
         format!("<TCP_MESSAGE>{{\"header\":\"{header}\",\"body\":{body_esc}}}</TCP_MESSAGE>")
+    }
+
+    #[test]
+    fn wavedash_mechanics_requires_capability_and_coalesces() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let mut snapshot = crate::mod_project::wavedash_config::Snapshot::default();
+        assert!(!link.send_wavedash_mechanics(&snapshot));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4, "wavedash_mechanics_v1": true}
+        }))]);
+        assert!(link.supports_wavedash_mechanics());
+        snapshot.global.traction_percent = 50;
+        assert!(link.send_wavedash_mechanics(&snapshot));
+        assert!(link.send_wavedash_mechanics(&Default::default()));
+        let shared = link.shared.lock().unwrap();
+        assert_eq!(shared.outbox.len(), 1);
+        assert!(shared.outbox[0].contains(r#""traction_percent":100"#));
+        assert!(shared.outbox[0].contains(r#""mechanics_client":4"#));
     }
 
     #[test]

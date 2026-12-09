@@ -377,6 +377,11 @@ fn parse_tcp_payload(raw: &str) -> Option<ParsedEdit> {
         return None;
     }
 
+    if let Some(value) = v.get("wavedash_mechanics") {
+        crate::slight::wavedash_edge::receive(value, v.get("mechanics_client").and_then(|id| id.as_u64()));
+        return None;
+    }
+
     if let Some(value) = v.get("recovery_rules_scoped") {
         crate::slight::recovery_trace::receive(value, v.get("recovery_client").and_then(|id| id.as_u64()));
         return None;
