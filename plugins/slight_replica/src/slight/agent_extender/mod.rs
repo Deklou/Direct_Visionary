@@ -96,6 +96,7 @@ unsafe extern "C" fn fighter_line_main(agent: &mut L2CFighterBase) {
     handle_frame(lua_state);
     if let Some(boma) = boma_from_lua(lua_state) {
         crate::slight::recovery_trace::tick(boma);
+        crate::slight::wavedash_edge::tick(boma);
         crate::slight::jab_cancel::tick(agent, boma);
         crate::slight::recovery_trace::early_tick(boma);
     }
