@@ -60,8 +60,6 @@ struct DodgeProfile {
     address: usize,
     id: u32,
     rate: f32,
-    used_at_calc: f32,
-    max_count: i32,
     fresh: DodgeParams,
     actual: DodgeParams,
 }
@@ -89,8 +87,6 @@ unsafe fn visionary_wavedash_dodge_params(boma: *mut BattleObjectModuleAccessor,
     {
         return original!()(boma, rate);
     }
-    let used_at_calc = WorkModule::get_float(boma, *FIGHTER_INSTANCE_WORK_ID_FLOAT_USED_ESCAPE_AIR);
-    let max_count = WorkModule::get_param_int(boma, smash::hash40("common"), smash::hash40("escape_penalty_max_count"));
     let fresh = if rate > 0.0 {
         original!()(boma, 0.0);
         Some(dodge_params(boma))
@@ -104,7 +100,6 @@ unsafe fn visionary_wavedash_dodge_params(boma: *mut BattleObjectModuleAccessor,
     if profiles.len() < 32 {
         profiles.push(DodgeProfile {
             address: boma as usize, id: (*boma).battle_object_id, rate,
-            used_at_calc, max_count,
             fresh: fresh.unwrap_or(actual), actual,
         });
     }
@@ -115,26 +110,6 @@ fn valid_dodge_params(p: DodgeParams) -> bool {
     p.speed.is_finite() && p.speed > 0.0
         && p.brake.is_finite() && p.brake > 0.0
         && p.duration.is_finite() && p.duration > 0.0
-}
-
-// Remove only a confirmed single dodge contribution. A saturated input rate
-// does not identify the previous count, so leave it untouched.
-fn previous_air_dodge_count(rate: f32, max_count: i32, at_calc: f32, at_landing: f32) -> Option<f32> {
-    if max_count <= 0 || !rate.is_finite() || !(0.0..1.0).contains(&rate)
-        || !at_calc.is_finite() || !at_landing.is_finite()
-    {
-        return None;
-    }
-    let previous = rate * max_count as f32;
-    let incremented = previous + 1.0;
-    let near = |a: f32, b: f32| (a - b).abs() <= 0.001;
-    if near(at_landing, incremented)
-        && (near(at_calc, previous) || near(at_calc, incremented))
-    {
-        Some(previous)
-    } else {
-        None
-    }
 }
 
 // Called after the native dodge end has multiplied horizontal speed, and
@@ -151,20 +126,6 @@ unsafe fn unstall_wavedash(boma: *mut BattleObjectModuleAccessor, frame: i32) {
         if report { crate::slight::diag::note("WAVEDASH_UNSTALE applied=false reason=no_profile"); }
         return;
     };
-    // The landing classifier has already confirmed a short downward slide.
-    // Preserve usage from earlier ordinary air dodges and all recovery timers.
-    let used = WorkModule::get_float(boma, *FIGHTER_INSTANCE_WORK_ID_FLOAT_USED_ESCAPE_AIR);
-    let previous = previous_air_dodge_count(p.rate, p.max_count, p.used_at_calc, used);
-    if let Some(previous) = previous {
-        WorkModule::set_float(boma, previous, *FIGHTER_INSTANCE_WORK_ID_FLOAT_USED_ESCAPE_AIR);
-    }
-    if report {
-        crate::slight::diag::note(format!(
-            "WAVEDASH_STALE_COUNT applied={} rate={:.4} max={} at_calc={:.4} landing={:.4} after={:.4}",
-            previous.is_some(), p.rate, p.max_count, p.used_at_calc, used,
-            WorkModule::get_float(boma, *FIGHTER_INSTANCE_WORK_ID_FLOAT_USED_ESCAPE_AIR)
-        ));
-    }
     if p.rate <= 0.0 {
         if report { crate::slight::diag::note("WAVEDASH_UNSTALE applied=false reason=fresh rate=0"); }
         return;
