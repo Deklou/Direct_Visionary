@@ -3287,6 +3287,7 @@ pub struct VisionaryApp {
     pin_sync_prompt: Option<Vec<(u64, crate::game_link::LiveKind)>>,
     /// Last complete fighter-trait snapshot sent to the plugin; only weight and air speed.
     last_live_trait_rules: Vec<crate::game_link::TraitRuleWire>,
+    last_live_mechanics: Option<(u64, crate::mod_project::wavedash_config::Snapshot)>,
     /// Live hitbox rules per "fighter/move" (the plugin gets the flattened union).
     hitbox_rules_store: HashMap<String, Vec<crate::game_link::HitboxRuleWire>>,
     /// Live effect spawn rules per "fighter/move" (suppress + per-spawn transform); the
@@ -3902,6 +3903,7 @@ impl VisionaryApp {
             recovery_edits: Vec::new(),
             cancel_base_slots: BTreeMap::new(),
             last_live_trait_rules: Vec::new(),
+            last_live_mechanics: None,
             live_overrides: crate::game_link::LiveOverrides::default(),
             parked_legacy_tweaks: HashMap::new(),
             eff_mods: HashMap::new(),
@@ -18941,6 +18943,19 @@ If you step every basis for a                          type and NONE of them mat
             .collect()
     }
 
+    fn sync_live_mechanics(&mut self) {
+        let Some(epoch) = self.game_link.connection_epoch() else {
+            self.last_live_mechanics = None;
+            return;
+        };
+        let snapshot = self.roster.project.mechanics.wire();
+        if self.last_live_mechanics.as_ref() != Some(&(epoch, snapshot.clone()))
+            && self.game_link.send_wavedash_mechanics(&snapshot)
+        {
+            self.last_live_mechanics = Some((epoch, snapshot));
+        }
+    }
+
     fn sync_live_traits(&mut self) {
         let rules = self.live_trait_rules();
         if self.last_live_trait_rules != rules {
@@ -18979,6 +18994,7 @@ If you step every basis for a                          type and NONE of them mat
     /// Project loading calls this only after its all-family send barrier is lifted; ordinary
     /// rebuilds use it after their narrower rule batch ends.
     fn publish_live_rule_union(&self) {
+        self.game_link.send_wavedash_mechanics(&self.roster.project.mechanics.wire());
         self.send_live_hitbox_rules();
         self.send_live_spawn_rules();
         self.send_live_effect_control_rules();
@@ -21321,6 +21337,10 @@ If you step every basis for a                          type and NONE of them mat
         }
         if project.fighters.values().any(|f| !f.recovery_rules.is_empty()) {
             warnings.push("Special fall settings are saved in modproject.json but require the live plugin; standalone mod export does not install them.".into());
+        }
+
+        if !project.roster.mechanics.is_empty() {
+            warnings.push("Wavedash mechanics are saved in modproject.json but require the live plugin; standalone mod export does not install them.".into());
         }
 
         // `run_export` has no generated source to create the destination for an overlay-only
@@ -36715,6 +36735,7 @@ impl eframe::App for VisionaryApp {
         // panel does not need its own copy of it.
         self.roster.authored_moves = self.roster.replaced_moves(&self.state.edit_log);
         let cancel_roster_before = self.roster.project.authored.clone();
+        self.roster.mechanics_live = self.game_link.supports_wavedash_mechanics();
         self.roster.show(
             &ctx,
             &self.state.fighters,
@@ -36723,6 +36744,7 @@ impl eframe::App for VisionaryApp {
             current_fighter.as_deref(),
         );
         self.sync_live_traits();
+        self.sync_live_mechanics();
         // Deploy stages from in-memory state, so flush the project alongside
         // it — `build_project` carries the roster edits (order, names, new
         // characters, traits), keeping the file on disk level with the SD.

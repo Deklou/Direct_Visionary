@@ -28,7 +28,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 11: scoped per-hitbox attacker hitlag overrides.
 /// 12: saved, scoped animation playback ranges.
 /// 13: scoped native additional reaction frames per source ATTACK.
-pub const PROJECT_VERSION: u32 = 13;
+/// 14: optional live wavedash mechanics, global and per engine fighter.
+pub const PROJECT_VERSION: u32 = 14;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -322,6 +323,8 @@ impl ModProjectFile {
 /// every rescan and a positional key would silently retarget after installing a mod.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RosterMod {
+    #[serde(default, skip_serializing_if = "MechanicsConfig::is_empty")]
+    pub mechanics: MechanicsConfig,
     /// Desired character select position, for entries the user moved.
     ///
     /// `i8` because that is the width of the `disp_order` field it is written into; a wider
@@ -368,7 +371,8 @@ pub struct RosterMod {
 
 impl RosterMod {
     pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.mechanics.is_empty()
+            && self.order.is_empty()
             && self.names.is_empty()
             && self.name_variants.is_empty()
             && self.per_costume_names.is_empty()
@@ -376,6 +380,50 @@ impl RosterMod {
             && self.hidden.is_empty()
             && self.ui_images.is_empty()
             && self.chara_overrides.is_empty()
+    }
+}
+
+#[path = "../plugins/slight_replica/src/slight/wavedash_config.rs"]
+pub mod wavedash_config;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MechanicsConfig {
+    pub global: wavedash_config::Settings,
+    pub fighters: std::collections::BTreeMap<String, wavedash_config::Settings>,
+}
+
+impl MechanicsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.global == Default::default() && self.fighters.is_empty()
+    }
+
+    pub fn wire(&self) -> wavedash_config::Snapshot {
+        wavedash_config::Snapshot {
+            global: self.global,
+            fighters: self.fighters.iter().filter_map(|(name, settings)| {
+                crate::app::fighter_kind_id(name).map(|kind| (kind, *settings))
+            }).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod mechanics_tests {
+    use super::*;
+
+    #[test]
+    fn mechanics_persist_and_old_rosters_are_vanilla() {
+        let mut roster: RosterMod = serde_json::from_str("{}").unwrap();
+        assert!(roster.is_empty());
+        roster.mechanics.global.traction_percent = 50;
+        roster.mechanics.fighters.insert("buddy".into(), Default::default());
+        assert!(!roster.is_empty());
+        let saved = serde_json::to_string(&roster).unwrap();
+        let loaded: RosterMod = serde_json::from_str(&saved).unwrap();
+        assert_eq!(roster, loaded);
+        assert_eq!(loaded.mechanics.wire().for_kind(84).traction_percent, 100);
+        assert_eq!(loaded.mechanics.wire().for_kind(0).traction_percent, 50);
     }
 }
 

@@ -25,14 +25,16 @@ pub enum RosterTab {
     CharacterSelect,
     NewCharacter,
     Traits,
+    Mechanics,
 }
 
 impl RosterTab {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Library,
         Self::CharacterSelect,
         Self::NewCharacter,
         Self::Traits,
+        Self::Mechanics,
     ];
 
     fn icon(self) -> &'static str {
@@ -41,6 +43,7 @@ impl RosterTab {
             Self::CharacterSelect => "⧉",
             Self::NewCharacter => "＋",
             Self::Traits => "◈",
+            Self::Mechanics => "⚙",
         }
     }
 
@@ -50,6 +53,7 @@ impl RosterTab {
             Self::CharacterSelect => "Character select",
             Self::NewCharacter => "New character",
             Self::Traits => "Traits",
+            Self::Mechanics => "Mechanics",
         }
     }
 
@@ -67,6 +71,7 @@ impl RosterTab {
                 "Add a character to the roster as a costume slot on a donor fighter, and get a \
                  place to put your own model, animations, and moveset."
             }
+            Self::Mechanics => "Optional gameplay mechanics, globally or per engine fighter.",
             Self::Traits => {
                 "Fighter-wide values stored in the character's parameter files — weight, \
                  gravity, run speed, air acceleration, jumps, shield, and the rest."
@@ -109,6 +114,10 @@ impl RosterTab {
             }
             Self::NewCharacter => {
                 let n = window.project.authored.len();
+                (n > 0).then_some(n)
+            }
+            Self::Mechanics => {
+                let n = usize::from(window.project.mechanics.global != Default::default()) + window.project.mechanics.fighters.len();
                 (n > 0).then_some(n)
             }
             Self::Traits => {
@@ -166,6 +175,8 @@ pub struct RosterWindow {
     css: CssView,
     /// The trait tab.
     traits: TraitsView,
+    mechanics_fighter: Option<String>,
+    pub mechanics_live: bool,
     /// Previous main-editor selection, to avoid overriding a manual Traits choice every frame.
     last_main_fighter: Option<String>,
     was_open_last_frame: bool,
@@ -215,6 +226,8 @@ impl Default for RosterWindow {
             index: RosterIndex::default(),
             css: CssView::default(),
             traits: TraitsView::default(),
+            mechanics_fighter: None,
+            mechanics_live: false,
             last_main_fighter: None,
             was_open_last_frame: false,
             new_character: NewCharacterView::default(),
@@ -479,6 +492,7 @@ impl RosterWindow {
     pub fn has_edits(&self) -> bool {
         let summary = self.export_summary();
         summary.order + summary.hidden + summary.names + summary.authored + summary.params > 0
+            || !self.project.mechanics.is_empty()
     }
 
     pub fn show(
@@ -613,6 +627,7 @@ impl RosterWindow {
                                 };
                                 self.handle_new_character(action);
                             }
+                            RosterTab::Mechanics => self.draw_mechanics(ui, fighters),
                             RosterTab::Traits => {
                                 let roots = self.roots.clone();
                                 let labels = std::mem::take(&mut self.labels);
@@ -713,6 +728,81 @@ impl RosterWindow {
         self.status = format!(
             "Staged {count} file(s) to visionary_dev.{warn_note} Reboot the emulator to see them."
         );
+    }
+
+    fn draw_mechanics(&mut self, ui: &mut Ui, fighters: &[FighterEntry]) {
+        ui.heading("Wavedash / Waveland");
+        ui.label("Optional settings. All defaults preserve vanilla gameplay.");
+        ui.weak("Live plugin only. Changes apply to the next wavedash; all costumes of an engine fighter share settings.");
+        if !self.mechanics_live {
+            ui.label("Connect the updated 13.0.5 plugin to apply changes.");
+        }
+        let mut choices: Vec<_> = fighters.iter()
+            .filter(|f| crate::app::fighter_kind_id(&f.name).is_some())
+            .collect();
+        choices.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+        choices.dedup_by(|a, b| a.name == b.name);
+        let selected = self.mechanics_fighter.as_ref()
+            .map(|name| choices.iter().find(|f| &f.name == name)
+                .map(|f| f.display_name.as_str()).unwrap_or(name.as_str()).to_owned())
+            .unwrap_or_else(|| "Global".into());
+        egui::ComboBox::from_id_salt("mechanics_fighter")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.mechanics_fighter, None, "Global");
+                for f in choices {
+                    ui.selectable_value(&mut self.mechanics_fighter, Some(f.name.clone()), &f.display_name);
+                }
+            });
+        ui.separator();
+        let config = &mut self.project.mechanics;
+        if let Some(name) = self.mechanics_fighter.as_ref() {
+            let mut custom = config.fighters.contains_key(name);
+            if ui.checkbox(&mut custom, "Override global settings").changed() {
+                if custom {
+                    config.fighters.insert(name.clone(), config.global);
+                } else {
+                    config.fighters.remove(name);
+                }
+            }
+            if custom {
+                if let Some(settings) = config.fighters.get_mut(name) {
+                    Self::wavedash_settings(ui, settings);
+                }
+            } else {
+                let mut inherited = config.global;
+                ui.add_enabled_ui(false, |ui| Self::wavedash_settings(ui, &mut inherited));
+            }
+        } else {
+            Self::wavedash_settings(ui, &mut config.global);
+        }
+        ui.separator();
+        if ui.button("Reset all mechanics to vanilla").clicked() {
+            // Keep the action scoped to this tab, never reset other roster data.
+            *config = Default::default();
+        }
+    }
+
+    fn wavedash_settings(ui: &mut Ui, settings: &mut crate::mod_project::wavedash_config::Settings) {
+        ui.checkbox(&mut settings.edge_cancel, "Edge cancel")
+            .on_hover_text("Allow directional air-dodge landings to slide off an edge.");
+        ui.checkbox(&mut settings.early_cancel, "Early ground actions")
+            .on_hover_text("Enable native ground action transitions after the selected delay.");
+        ui.add_enabled_ui(settings.early_cancel, |ui| {
+            ui.add(egui::Slider::new(&mut settings.cancel_frames, 0..=20).text("Cancel delay (frames)"))
+                .on_hover_text("0 enables cancel at the first eligible fighter callback.");
+            ui.checkbox(&mut settings.allow_walk, "Allow walk during early cancel");
+            ui.checkbox(&mut settings.allow_turn, "Allow turn during early cancel");
+        });
+        ui.checkbox(&mut settings.preserve_momentum, "Preserve attack momentum")
+            .on_hover_text("Carry residual glide into jabs, tilts, grabs and smashes.");
+        ui.add(egui::Slider::new(&mut settings.traction_percent, 10..=200).text("Traction (%)"))
+            .on_hover_text("100% is native landing traction; lower values slide longer. Applies to eligible wavedashes and inherited attack momentum.");
+        ui.checkbox(&mut settings.ignore_staling, "Ignore wavedash staling (experimental)")
+            .on_hover_text("Attempts to compensate horizontal speed loss on recognized landings only; unrecognized curves retain vanilla speed.");
+        if ui.button("Reset to vanilla").clicked() {
+            *settings = Default::default();
+        }
     }
 
     fn draw_top_bar(
