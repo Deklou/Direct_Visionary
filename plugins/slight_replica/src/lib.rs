@@ -34,6 +34,7 @@ pub fn smashline_install() {
         slight::main_smash::install_all();
         slight::jab_cancel::install();
         slight::wavedash_edge::install();
+        slight::ledge_hogging::install();
         if !slight::smash_utils::subsystem_disabled("traits") {
             slight::fighter_traits::install();
         }
