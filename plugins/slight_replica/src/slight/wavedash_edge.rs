@@ -88,7 +88,7 @@ unsafe fn visionary_wavedash_landing_init(
     let status = StatusModule::status_kind(boma);
     let prev = StatusModule::prev_status_kind(boma, 0);
     let next = StatusModule::status_kind_next(boma);
-    let interrupt = StatusModule::status_kind_interrupt(boma);
+    let interrupt = StatusModule::status_kind_interrupt(boma) as i32;
     let apply = situation.0 == *SITUATION_KIND_GROUND
         && ((status == *FIGHTER_STATUS_KIND_LANDING && is_dodge(prev))
             || (is_dodge(status) && next == *FIGHTER_STATUS_KIND_LANDING)
