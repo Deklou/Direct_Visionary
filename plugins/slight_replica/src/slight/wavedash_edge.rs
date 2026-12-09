@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use smash::app::lua_bind::{CancelModule, GroundModule, KineticEnergy, KineticModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule};
 use smash::app::{BattleObjectModuleAccessor, GroundCliffCheckKind, SituationKind};
 use smash::lib::lua_const::*;
+use smash::phx::{Vector2f, Vector3f};
 
 static DIAG_SAMPLES: AtomicU32 = AtomicU32::new(0);
 static REPORTED_APPLIED: AtomicBool = AtomicBool::new(false);
@@ -24,7 +25,7 @@ struct LandingCancel {
 }
 static ACTIVE: parking_lot::Mutex<Vec<LandingCancel>> = parking_lot::Mutex::new(Vec::new());
 
-// Temporary read-only trace of the first attack entered from an early wavedash cancel.
+// Trace and one-shot momentum transfer for attacks entered from a wavedash.
 const MOMENTUM_LIMIT: u32 = 64;
 const MOMENTUM_TICKS: u32 = 4;
 static MOMENTUM_SAMPLES: AtomicU32 = AtomicU32::new(0);
@@ -46,6 +47,7 @@ struct MomentumTrace {
     status: i32,
     sample: u32,
     ticks: u32,
+    incoming: SpeedSample,
 }
 static MOMENTUM: parking_lot::Mutex<Vec<MomentumTrace>> = parking_lot::Mutex::new(Vec::new());
 
@@ -107,13 +109,62 @@ unsafe fn momentum_tick(boma: *mut BattleObjectModuleAccessor) {
     t.ticks += 1;
     let sample = t.sample;
     let ticks = t.ticks;
+    let incoming = t.incoming;
     if ticks >= MOMENTUM_TICKS {
         traces.swap_remove(index);
     }
     drop(traces);
-    log_momentum(sample, &format!("attack_tick_{ticks}"), speed_sample(boma));
+    let current = speed_sample(boma);
+    if ticks == 1 {
+        preserve_momentum(boma, incoming, current, sample);
+    }
+    if sample <= MOMENTUM_LIMIT {
+        log_momentum(sample, &format!("attack_tick_{ticks}"), speed_sample(boma));
+    }
 }
 
+
+unsafe fn preserve_momentum(
+    boma: *mut BattleObjectModuleAccessor,
+    incoming: SpeedSample,
+    current: SpeedSample,
+    sample: u32,
+) {
+    // Only compensate a complete loss of the incoming motion velocity.
+    // Attacks that already carry momentum (such as an up tilt) are left alone.
+    if incoming.kinetic != *FIGHTER_KINETIC_TYPE_MOTION
+        || current.kinetic != *FIGHTER_KINETIC_TYPE_MOTION
+        || !incoming.main_x.is_finite()
+        || incoming.main_x.abs() <= 0.001
+        || incoming.motion_x.map_or(true, |x| (x - incoming.main_x).abs() > 0.001)
+        || incoming.stop_x.is_some()
+        || incoming.control_x.is_some()
+        || current.main_x.abs() > 0.001
+        || current.motion_x.map_or(true, |x| x.abs() > 0.001)
+        || current.stop_x.is_some()
+        || current.control_x.is_some()
+    {
+        return;
+    }
+    // STOP's native ground reset applies traction without replacing the attack's motion.
+    let stop = KineticModule::get_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP)
+        as *mut smash::app::KineticEnergy;
+    if stop.is_null() {
+        return;
+    }
+    let speed = Vector2f { x: incoming.main_x, y: 0.0 };
+    let zero = Vector3f { x: 0.0, y: 0.0, z: 0.0 };
+    KineticEnergy::reset_energy(stop, *ENERGY_STOP_RESET_TYPE_GROUND, &speed, &zero, boma);
+    KineticEnergy::enable(stop);
+    if sample <= MOMENTUM_LIMIT {
+        crate::slight::diag::note(format!(
+            "WAVEDASH_MOMENTUM_RESTORE n={sample} incoming={:.4} actual={:.4} stop={:?}",
+            incoming.main_x,
+            KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN),
+            energy_x(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP)
+        ));
+    }
+}
 
 unsafe fn is_dodge(status: i32) -> bool {
     status == *FIGHTER_STATUS_KIND_ESCAPE_AIR || status == *FIGHTER_STATUS_KIND_ESCAPE_AIR_SLIDE
@@ -235,22 +286,25 @@ unsafe fn visionary_wavedash_landing_init(
                 && (status == *FIGHTER_STATUS_KIND_LANDING || prev == *FIGHTER_STATUS_KIND_LANDING)
             {
                 let sample = MOMENTUM_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+                let id = (*boma).battle_object_id;
+                let incoming = speed_sample(boma);
                 if sample <= MOMENTUM_LIMIT {
-                    let id = (*boma).battle_object_id;
                     let fighter = smash::app::utility::get_kind(&mut *boma);
                     crate::slight::diag::note(format!(
                         "WAVEDASH_MOMENTUM n={sample} fighter={fighter} object={id:#x} target={target:#x} requested_kinetic={kinetic:#x} status={status:#x} prev={prev:#x} interrupt={interrupt:#x}"
                     ));
                     log_momentum(sample, "landing_last", last);
-                    log_momentum(sample, "attack_pre_init", speed_sample(boma));
-                    Some(MomentumTrace { address: boma as usize, id, status: target, sample, ticks: 0 })
-                } else { None }
+                    log_momentum(sample, "attack_pre_init", incoming);
+                }
+                Some(MomentumTrace { address: boma as usize, id, status: target, sample, ticks: 0, incoming })
             } else { None }
         } else { None };
         let result = original!()(boma, situation, kinetic, ground_correct, cliff_check, jostle,
             keep_flag, keep_int, keep_float, succeeds_bits);
         if let Some(trace) = trace {
-            log_momentum(trace.sample, "attack_post_init", speed_sample(boma));
+            if trace.sample <= MOMENTUM_LIMIT {
+                log_momentum(trace.sample, "attack_post_init", speed_sample(boma));
+            }
             let mut traces = MOMENTUM.lock();
             if traces.len() < 32 {
                 traces.push(trace);
@@ -319,9 +373,7 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
         return;
     }
     let entry = &mut active[index];
-    if MOMENTUM_SAMPLES.load(Ordering::Relaxed) < MOMENTUM_LIMIT
-        && (entry.early_cancel || entry.ticks.saturating_add(1) >= LANDING_TICKS)
-    {
+    if entry.early_cancel || entry.ticks.saturating_add(1) >= LANDING_TICKS {
         entry.last_speed = Some(speed_sample(boma));
     }
     if entry.early_cancel { return; }
