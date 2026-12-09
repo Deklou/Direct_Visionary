@@ -60,6 +60,8 @@ struct DodgeProfile {
     address: usize,
     id: u32,
     rate: f32,
+    start_x: f32,
+    start_y: f32,
     fresh: DodgeParams,
     actual: DodgeParams,
 }
@@ -87,6 +89,8 @@ unsafe fn visionary_wavedash_dodge_params(boma: *mut BattleObjectModuleAccessor,
     {
         return original!()(boma, rate);
     }
+    let start_x = PostureModule::pos_x(boma);
+    let start_y = PostureModule::pos_y(boma);
     let fresh = if rate > 0.0 {
         original!()(boma, 0.0);
         Some(dodge_params(boma))
@@ -100,6 +104,7 @@ unsafe fn visionary_wavedash_dodge_params(boma: *mut BattleObjectModuleAccessor,
     if profiles.len() < 32 {
         profiles.push(DodgeProfile {
             address: boma as usize, id: (*boma).battle_object_id, rate,
+            start_x, start_y,
             fresh: fresh.unwrap_or(actual), actual,
         });
     }
@@ -126,6 +131,16 @@ unsafe fn unstall_wavedash(boma: *mut BattleObjectModuleAccessor, frame: i32) {
         if report { crate::slight::diag::note("WAVEDASH_UNSTALE applied=false reason=no_profile"); }
         return;
     };
+    if report {
+        let x = PostureModule::pos_x(boma);
+        let y = PostureModule::pos_y(boma);
+        let dx = x - p.start_x;
+        let dy = y - p.start_y;
+        crate::slight::diag::note(format!(
+            "WAVEDASH_DISTANCE object={id:#x} rate={:.4} frame={frame} start_x={:.4} start_y={:.4} land_x={x:.4} land_y={y:.4} dx={dx:.4} dy={dy:.4}",
+            p.rate, p.start_x, p.start_y
+        ));
+    }
     if p.rate <= 0.0 {
         if report { crate::slight::diag::note("WAVEDASH_UNSTALE applied=false reason=fresh rate=0"); }
         return;
@@ -142,9 +157,14 @@ unsafe fn unstall_wavedash(boma: *mut BattleObjectModuleAccessor, frame: i32) {
         || *((stop as *const u8).add(0xa0) as *const u32) != *ENERGY_STOP_RESET_TYPE_ESCAPE_AIR_SLIDE as u32
     {
         if report {
+            let reset_type = if stop.is_null() { None } else {
+                Some(*((stop as *const u8).add(0xa0) as *const u32))
+            };
+            let stop_enabled = KineticModule::is_enable_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP);
             crate::slight::diag::note(format!(
-                "WAVEDASH_UNSTALE applied=false reason=parameters rate={:.4} fresh={:.4}/{:.4}/{:.1} actual={:.4}/{:.4}/{:.1} dir={dir:.4} mul={mul:.4}",
-                p.rate, p.fresh.speed, p.fresh.brake, p.fresh.duration, p.actual.speed, p.actual.brake, p.actual.duration
+                "WAVEDASH_UNSTALE applied=false reason=parameters rate={:.4} fresh={:.4}/{:.4}/{:.1} actual={:.4}/{:.4}/{:.1} dir={dir:.4} mul={mul:.4} reset_type={reset_type:?} stop_enabled={stop_enabled} speed_x={:.4}",
+                p.rate, p.fresh.speed, p.fresh.brake, p.fresh.duration, p.actual.speed, p.actual.brake, p.actual.duration,
+                KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN)
             ));
         }
         return;
@@ -909,8 +929,10 @@ unsafe fn visionary_wavedash_landing_init(
             let target = if basic_attack(interrupt) { interrupt } else { status };
             if EXIT_SAMPLES.fetch_add(1, Ordering::Relaxed) < 256 {
                 crate::slight::diag::note(format!(
-                    "WAVEDASH_EXIT status={status:#x} prev={prev:#x} interrupt={interrupt:#x} kinetic={kinetic:#x} speed={:.4}",
-                    KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN)
+                    "WAVEDASH_EXIT object={:#x} status={status:#x} prev={prev:#x} interrupt={interrupt:#x} kinetic={kinetic:#x} speed={:.4} pos_x={:.4}",
+                    (*boma).battle_object_id,
+                    KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN),
+                    PostureModule::pos_x(boma)
                 ));
             }
             let source = if entry.in_wait { *FIGHTER_STATUS_KIND_WAIT } else { *FIGHTER_STATUS_KIND_LANDING };
