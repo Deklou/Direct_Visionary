@@ -1,6 +1,6 @@
 //! Edge cancel and experimental early actionability for wavedashes.
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use smash::app::lua_bind::{CancelModule, FighterWorkModuleImpl, GroundModule, KineticEnergy, KineticEnergyNormal, KineticModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule};
+use smash::app::lua_bind::{CancelModule, ControlModule, FighterWorkModuleImpl, GroundModule, KineticEnergy, KineticEnergyNormal, KineticModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule};
 use smash::app::{BattleObjectModuleAccessor, GroundCliffCheckKind, SituationKind};
 use smash::lib::lua_const::*;
 use smash::phx::{Vector2f, Vector3f};
@@ -47,37 +47,37 @@ unsafe fn settings_for(boma: *mut BattleObjectModuleAccessor) -> Settings {
     CONFIG.try_lock().and_then(|s| s.as_ref().map(|s| s.for_kind(kind))).unwrap_or_default()
 }
 static STALING_SAMPLES: AtomicU32 = AtomicU32::new(0);
-
-#[derive(Clone, Copy)]
-struct DodgeParams {
-    speed: f32,
-    brake: f32,
-    duration: f32,
-}
+const WAVEDASH_MAX_GROUND_GAP: f32 = 4.0;
 
 #[derive(Clone, Copy)]
 struct DodgeProfile {
     address: usize,
     id: u32,
     rate: f32,
+    effective_rate: f32,
+    predicted: bool,
     start_x: f32,
     start_y: f32,
-    fresh: DodgeParams,
-    actual: DodgeParams,
 }
 static DODGE_PROFILES: parking_lot::Mutex<Vec<DodgeProfile>> = parking_lot::Mutex::new(Vec::new());
 
-unsafe fn dodge_params(boma: *mut BattleObjectModuleAccessor) -> DodgeParams {
-    // The native calculator writes these three runtime parameters.
-    DodgeParams {
-        speed: WorkModule::get_param_float(boma, 0x166ed053cc, 0),
-        brake: WorkModule::get_param_float(boma, 0x163c0a9bdf, 0).abs(),
-        duration: WorkModule::get_param_float(boma, 0x15f2c6719b, 0),
-    }
+unsafe fn nearby_floor(boma: *mut BattleObjectModuleAccessor, x: f32, y: f32) -> bool {
+    if !x.is_finite() || !y.is_finite() { return false; }
+    let from = PaddedVector([x, y + 0.125, 0.0, 0.0]);
+    let delta = PaddedVector([0.0, -(WAVEDASH_MAX_GROUND_GAP + 0.125), 0.0, 0.0]);
+    let mut hit = PaddedVector([0.0; 4]);
+    GroundModule::ray_check_hit_pos(
+        boma,
+        &from as *const PaddedVector as *const Vector2f,
+        &delta as *const PaddedVector as *const Vector2f,
+        &mut hit as *mut PaddedVector as *mut Vector2f,
+        true,
+    ) && hit.0[1].is_finite()
+        && (0.0..=WAVEDASH_MAX_GROUND_GAP).contains(&(y - hit.0[1]))
 }
 
-// Read the fresh curve, then restore the exact native staled parameters.
-// No dodge penalty counter, flags, or aerial velocity are changed here.
+// Predict a short downward air dodge from a ground jump. The native
+// calculator runs before the slide direction and actual landing are known.
 #[skyline::hook(replace = smash::app::lua_bind::FighterWorkModuleImpl::calc_escape_air_slide_param)]
 unsafe fn visionary_wavedash_dodge_params(boma: *mut BattleObjectModuleAccessor, rate: f32) -> u64 {
     if !settings_for(boma).ignore_staling || boma.is_null()
@@ -89,126 +89,59 @@ unsafe fn visionary_wavedash_dodge_params(boma: *mut BattleObjectModuleAccessor,
     {
         return original!()(boma, rate);
     }
+    let status = StatusModule::status_kind(boma);
+    let source = if is_dodge(status) { StatusModule::prev_status_kind(boma, 0) } else { status };
     let start_x = PostureModule::pos_x(boma);
     let start_y = PostureModule::pos_y(boma);
-    let fresh = if rate > 0.0 {
-        original!()(boma, 0.0);
-        Some(dodge_params(boma))
-    } else {
-        None
-    };
-    let result = original!()(boma, rate);
-    let actual = dodge_params(boma);
-    let mut profiles = DODGE_PROFILES.lock();
-    profiles.retain(|p| p.address != boma as usize);
-    if profiles.len() < 32 {
-        profiles.push(DodgeProfile {
-            address: boma as usize, id: (*boma).battle_object_id, rate,
-            start_x, start_y,
-            fresh: fresh.unwrap_or(actual), actual,
-        });
+    let stick_x = ControlModule::get_stick_x(boma);
+    let stick_y = ControlModule::get_stick_y(boma);
+    let from_jump = source == *FIGHTER_STATUS_KIND_JUMP || source == *FIGHTER_STATUS_KIND_JUMP_SQUAT;
+    let downward = stick_x.is_finite() && stick_y.is_finite()
+        && stick_x.abs() > 0.05 && stick_y < -0.05;
+    let predicted = from_jump && downward
+        && nearby_floor(boma, start_x, start_y)
+        && nearby_floor(boma, start_x + 2.0 * stick_x.signum(), start_y);
+    let effective_rate = if predicted { 0.0 } else { rate };
+    let result = original!()(boma, effective_rate);
+    let id = (*boma).battle_object_id;
+    {
+        let mut profiles = DODGE_PROFILES.lock();
+        profiles.retain(|p| p.address != boma as usize);
+        if profiles.len() < 32 {
+            profiles.push(DodgeProfile {
+                address: boma as usize, id, rate, effective_rate, predicted, start_x, start_y,
+            });
+        }
+    }
+    if STALING_SAMPLES.fetch_add(1, Ordering::Relaxed) < 256 {
+        let speed = WorkModule::get_param_float(boma, 0x166ed053cc, 0);
+        crate::slight::diag::note(format!(
+            "WAVEDASH_STALING object={id:#x} predicted={predicted} source={source:#x} rate={rate:.4}->{effective_rate:.4} stick=({stick_x:.4},{stick_y:.4}) pos=({start_x:.4},{start_y:.4}) speed={speed:.4}"
+        ));
     }
     result
 }
 
-fn valid_dodge_params(p: DodgeParams) -> bool {
-    p.speed.is_finite() && p.speed > 0.0
-        && p.brake.is_finite() && p.brake > 0.0
-        && p.duration.is_finite() && p.duration > 0.0
+fn take_dodge_profile(boma: *mut BattleObjectModuleAccessor, id: u32) -> Option<DodgeProfile> {
+    let mut profiles = DODGE_PROFILES.lock();
+    profiles.iter().position(|p| p.address == boma as usize && p.id == id)
+        .map(|index| profiles.swap_remove(index))
 }
 
-// Called after the native dodge end has multiplied horizontal speed, and
-// before LANDING consumes it. Only correct a matching, unimpeded slide curve.
-unsafe fn unstall_wavedash(boma: *mut BattleObjectModuleAccessor, frame: i32) {
+unsafe fn report_dodge_landing(boma: *mut BattleObjectModuleAccessor, frame: i32, eligible: bool) {
     let id = (*boma).battle_object_id;
-    let profile = {
-        let mut profiles = DODGE_PROFILES.lock();
-        profiles.iter().position(|p| p.address == boma as usize && p.id == id)
-            .map(|index| profiles.swap_remove(index))
-    };
-    let report = STALING_SAMPLES.fetch_add(1, Ordering::Relaxed) < 256;
-    let Some(p) = profile else {
-        if report { crate::slight::diag::note("WAVEDASH_UNSTALE applied=false reason=no_profile"); }
-        return;
-    };
-    if report {
+    if let Some(p) = take_dodge_profile(boma, id) {
         let x = PostureModule::pos_x(boma);
         let y = PostureModule::pos_y(boma);
         let dx = x - p.start_x;
         let dy = y - p.start_y;
-        crate::slight::diag::note(format!(
-            "WAVEDASH_DISTANCE object={id:#x} rate={:.4} frame={frame} start_x={:.4} start_y={:.4} land_x={x:.4} land_y={y:.4} dx={dx:.4} dy={dy:.4}",
-            p.rate, p.start_x, p.start_y
-        ));
-    }
-    if p.rate <= 0.0 {
-        if report { crate::slight::diag::note("WAVEDASH_UNSTALE applied=false reason=fresh rate=0"); }
-        return;
-    }
-    let dir = WorkModule::get_float(boma, *FIGHTER_STATUS_ESCAPE_AIR_SLIDE_WORK_FLOAT_DIR_X);
-    let mul = WorkModule::get_param_float(boma, smash::hash40("param_motion"), smash::hash40("landing_speed_mul_escape_air_slide"));
-    let stop = KineticModule::get_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP)
-        as *mut smash::app::KineticEnergy;
-    if !valid_dodge_params(p.fresh) || !valid_dodge_params(p.actual)
-        || !dir.is_finite() || dir.abs() < 0.05 || dir.abs() > 1.001
-        || !mul.is_finite() || mul <= 0.0
-        || stop.is_null() || !KineticModule::is_enable_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP)
-        // STOP reset type at +0xa0 is read by native STOP update in 13.0.5.
-        || *((stop as *const u8).add(0xa0) as *const u32) != *ENERGY_STOP_RESET_TYPE_ESCAPE_AIR_SLIDE as u32
-    {
-        if report {
-            let reset_type = if stop.is_null() { None } else {
-                Some(*((stop as *const u8).add(0xa0) as *const u32))
-            };
-            let stop_enabled = KineticModule::is_enable_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP);
+        let speed = KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN);
+        if STALING_SAMPLES.load(Ordering::Relaxed) <= 256 {
             crate::slight::diag::note(format!(
-                "WAVEDASH_UNSTALE applied=false reason=parameters rate={:.4} fresh={:.4}/{:.4}/{:.1} actual={:.4}/{:.4}/{:.1} dir={dir:.4} mul={mul:.4} reset_type={reset_type:?} stop_enabled={stop_enabled} speed_x={:.4}",
-                p.rate, p.fresh.speed, p.fresh.brake, p.fresh.duration, p.actual.speed, p.actual.brake, p.actual.duration,
-                KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN)
+                "WAVEDASH_DISTANCE object={id:#x} predicted={} eligible={eligible} rate={:.4} effective={:.4} frame={frame} start_x={:.4} start_y={:.4} land_x={x:.4} land_y={y:.4} dx={dx:.4} dy={dy:.4} speed={speed:.4}",
+                p.predicted, p.rate, p.effective_rate, p.start_x, p.start_y
             ));
         }
-        return;
-    }
-    let before = KineticEnergy::get_speed_x(stop);
-    let normalized = before / (dir * mul);
-    let elapsed = (p.actual.speed - normalized) / p.actual.brake;
-    let ticks = elapsed.round();
-    let back_end = WorkModule::get_int(boma, *FIGHTER_STATUS_ESCAPE_AIR_SLIDE_WORK_INT_SLIDE_BACK_END_FRAME);
-    let expected_ticks = (frame - back_end) as f32;
-    // Refuse to replace speed after a collision, direction change, or a curve
-    // we cannot identify. Use the same elapsed forward-motion ticks.
-    if !normalized.is_finite() || normalized <= 0.0
-        || !elapsed.is_finite() || ticks < 0.0
-        || ticks > p.actual.duration || ticks > p.fresh.duration
-        || (elapsed - ticks).abs() > 0.2
-        || (ticks - expected_ticks).abs() > 2.0
-    {
-        if report {
-            crate::slight::diag::note(format!(
-                "WAVEDASH_UNSTALE applied=false reason=curve rate={:.4} speed={before:.4} fresh={:.4}/{:.4}/{:.1} actual={:.4}/{:.4}/{:.1} dir={dir:.4} mul={mul:.4} elapsed={elapsed:.3} expected={expected_ticks:.1}",
-                p.rate, p.fresh.speed, p.fresh.brake, p.fresh.duration, p.actual.speed, p.actual.brake, p.actual.duration
-            ));
-        }
-        return;
-    }
-    let fresh_speed = (p.fresh.speed - p.fresh.brake * ticks).max(0.0);
-    let correction = (fresh_speed - normalized).max(0.0);
-    let after = before + correction * dir * mul;
-    if !after.is_finite() || correction <= 0.001 {
-        if report { crate::slight::diag::note(format!("WAVEDASH_UNSTALE applied=false reason=no_loss rate={:.4}", p.rate)); }
-        return;
-    }
-    let speed = PaddedVector([after, KineticEnergy::get_speed_y(stop), 0.0, 0.0]);
-    KineticEnergyNormal::set_speed(
-        stop as *mut smash::app::KineticEnergyNormal,
-        &speed as *const PaddedVector as *const Vector2f,
-    );
-    if report {
-        crate::slight::diag::note(format!(
-            "WAVEDASH_UNSTALE applied=true rate={:.4} frame={frame} ticks={ticks:.0} speed={before:.4}->{:.4} fresh={:.4}/{:.4} actual={:.4}/{:.4}",
-            p.rate, KineticEnergy::get_speed_x(stop),
-            p.fresh.speed, p.fresh.brake, p.actual.speed, p.actual.brake
-        ));
     }
 }
 static REPORTED_LANDING_TRACTION: AtomicBool = AtomicBool::new(false);
@@ -813,8 +746,8 @@ unsafe fn visionary_wavedash_landing_flag(boma: *mut BattleObjectModuleAccessor,
         let frame = WorkModule::get_int(boma, *FIGHTER_STATUS_ESCAPE_WORK_INT_FRAME);
         let downward = slide && WorkModule::get_float(boma, *FIGHTER_STATUS_ESCAPE_AIR_SLIDE_WORK_FLOAT_DIR_Y) < 0.0;
         eligible = apply && downward && (1..=MAX_DODGE_FRAMES).contains(&frame);
-        if settings.ignore_staling && eligible && next == *FIGHTER_STATUS_KIND_LANDING {
-            unstall_wavedash(boma, frame);
+        if directional && next == *FIGHTER_STATUS_KIND_LANDING {
+            report_dodge_landing(boma, frame, eligible);
         }
         let sample = DIAG_SAMPLES.fetch_add(1, Ordering::Relaxed);
         if sample < 256 {
@@ -881,6 +814,14 @@ unsafe fn visionary_wavedash_landing_init(
         None
     } else {
         let id = (*boma).battle_object_id;
+        if let Some(p) = take_dodge_profile(boma, id) {
+            if p.predicted && STALING_SAMPLES.load(Ordering::Relaxed) <= 256 {
+                crate::slight::diag::note(format!(
+                    "WAVEDASH_STALING_EXIT object={id:#x} rate={:.4} effective={:.4} status={:#x} interrupt={:#x}",
+                    p.rate, p.effective_rate, StatusModule::status_kind(boma), StatusModule::status_kind_interrupt(boma) as i32
+                ));
+            }
+        }
         DODGE_PROFILES.lock().retain(|p| p.address != boma as usize);
         // Every new status init invalidates the previous landing, even a new LANDING.
         {
