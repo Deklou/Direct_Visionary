@@ -45,6 +45,11 @@ unsafe fn in_scope(boma: *mut BattleObjectModuleAccessor) -> bool {
     if boma.is_null() || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER {
         return false;
     }
+    let id = (*boma).battle_object_id;
+    if sv_battle_object::is_null(id) || !sv_battle_object::is_active(id)
+        || sv_battle_object::module_accessor(id) != boma {
+        return false;
+    }
     let kind = smash::app::utility::get_kind(&mut *boma);
     kind == *FIGHTER_KIND_MARIO || kind == *FIGHTER_KIND_SAMUS
 }
@@ -160,7 +165,7 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
         "kind={} status={status:#x} prev={prev:#x} situation={} id={:#x} attach={} cliff={} hang_timer_bucket={:?} enabled={}",
         smash::app::utility::get_kind(&mut *boma), StatusModule::situation_kind(boma),
         GroundModule::get_cliff_id_uint32(boma), GroundModule::is_attach_cliff(boma),
-        GroundModule::is_status_cliff(boma), timer.map(|n| if n <= 0 { n } else { (n + 14) / 15 * 15 }),
+        GroundModule::is_status_cliff(boma), timer.map(|n| if n <= 0 { n } else { n.saturating_add(14) / 15 * 15 }),
         ENABLED.load(Ordering::Acquire)
     ));
 }
