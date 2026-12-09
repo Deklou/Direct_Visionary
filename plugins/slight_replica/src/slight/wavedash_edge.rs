@@ -10,6 +10,7 @@ static REPORTED_APPLIED: AtomicBool = AtomicBool::new(false);
 static REPORTED_SKIPPED: AtomicBool = AtomicBool::new(false);
 static REPORTED_INIT: AtomicBool = AtomicBool::new(false);
 static REPORTED_WALK: AtomicBool = AtomicBool::new(false);
+static REPORTED_TURN: AtomicBool = AtomicBool::new(false);
 static REPORTED_INIT_SKIPPED: AtomicBool = AtomicBool::new(false);
 const MAX_DODGE_FRAMES: i32 = 14;
 const LANDING_TICKS: u32 = 6;
@@ -769,15 +770,17 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
                 // Vanilla already unlocked the landing; leave walking unchanged.
                 active[index].native_cancel = true;
             } else {
-                // Keep the marker until the landing ends so only WALK is excluded.
+                // Keep the marker until the landing ends to preserve the glide.
                 active[index].early_cancel = true;
             }
         }
     }
 }
 
-pub unsafe fn walk_blocked(boma: *mut BattleObjectModuleAccessor, term: i32) -> bool {
-    if term != *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_WALK || boma.is_null() {
+pub unsafe fn movement_blocked(boma: *mut BattleObjectModuleAccessor, term: i32) -> bool {
+    let walk = term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_WALK;
+    let turn = term == *FIGHTER_STATUS_TRANSITION_TERM_ID_CONT_TURN;
+    if (!walk && !turn) || boma.is_null() {
         return false;
     }
     let address = boma as usize;
@@ -791,9 +794,13 @@ pub unsafe fn walk_blocked(boma: *mut BattleObjectModuleAccessor, term: i32) -> 
     let blocked = StatusModule::status_kind(boma) == *FIGHTER_STATUS_KIND_LANDING
         && is_dodge(StatusModule::prev_status_kind(boma, 0))
         && StatusModule::situation_kind(boma) == *SITUATION_KIND_GROUND
-        && !MotionModule::is_end(boma);
-    if blocked && !REPORTED_WALK.swap(true, Ordering::Relaxed) {
-        crate::slight::diag::note("WAVEDASH_WALK blocked=true");
+        && !MotionModule::is_end(boma)
+        && (!turn || KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN).abs() > 0.001);
+    if blocked {
+        let reported = if turn { &REPORTED_TURN } else { &REPORTED_WALK };
+        if !reported.swap(true, Ordering::Relaxed) {
+            crate::slight::diag::note(if turn { "WAVEDASH_TURN blocked=true" } else { "WAVEDASH_WALK blocked=true" });
+        }
     }
     blocked
 }
