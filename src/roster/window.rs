@@ -117,7 +117,7 @@ impl RosterTab {
                 (n > 0).then_some(n)
             }
             Self::Mechanics => {
-                let n = usize::from(window.project.mechanics.global != Default::default()) + window.project.mechanics.fighters.len();
+                let n = window.project.mechanics.edit_count();
                 (n > 0).then_some(n)
             }
             Self::Traits => {
@@ -296,7 +296,7 @@ impl RosterWindow {
         fighters: &[FighterEntry],
         data_root: Option<&PathBuf>,
     ) -> anyhow::Result<super::export::RosterExport> {
-        if roster.is_empty()
+        if roster.file_edits_empty()
             && self
                 .params
                 .values()
@@ -409,6 +409,10 @@ impl RosterWindow {
     }
 
     /// Show the trait tab next time the window draws.
+    pub fn focus_mechanics(&mut self) {
+        self.tab = RosterTab::Mechanics;
+    }
+
     pub fn focus_traits(&mut self) {
         self.tab = RosterTab::Traits;
     }
@@ -814,6 +818,8 @@ impl RosterWindow {
         let summary = self.export_summary();
         let total_edits =
             summary.order + summary.hidden + summary.names + summary.params + summary.authored;
+        let mechanics_edits = self.project.mechanics.edit_count();
+        let displayed_edits = total_edits + mechanics_edits;
         let lib_mods = self.library.mods.len();
         let enabled = self.library.mods.iter().filter(|m| m.enabled).count();
 
@@ -850,17 +856,17 @@ impl RosterWindow {
                             self.deploy_to_emulator(&owned, root.as_ref());
                         }
                         ui.label(
-                            RichText::new(if total_edits == 0 {
+                            RichText::new(if displayed_edits == 0 {
                                 "No edits".to_string()
                             } else {
                                 format!(
-                                    "{total_edits} edit{}",
-                                    if total_edits == 1 { "" } else { "s" }
+                                    "{displayed_edits} edit{}",
+                                    if displayed_edits == 1 { "" } else { "s" }
                                 )
                             })
                             .small()
                             .strong()
-                            .color(if total_edits == 0 {
+                            .color(if displayed_edits == 0 {
                                 ui.visuals().weak_text_color()
                             } else {
                                 Color32::from_rgb(240, 210, 130)
@@ -894,6 +900,9 @@ impl RosterWindow {
                         parts.push(format!("{} traits", summary.params));
                     }
                     context.push_str(&format!(" · will export {}", parts.join(" · ")));
+                }
+                if mechanics_edits > 0 {
+                    context.push_str(&format!(" · {mechanics_edits} live mechanics profile(s)"));
                 }
                 ui.label(RichText::new(context).small().weak());
             });
@@ -1663,6 +1672,7 @@ pub enum RosterLogClear {
     CostumeNames,
     Images,
     RowPatches,
+    Mechanics,
 }
 
 /// Prepare each import on a worker thread.

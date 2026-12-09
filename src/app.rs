@@ -9464,7 +9464,7 @@ impl VisionaryApp {
             window = window.default_pos([g.x, g.y]);
         }
         let edits_response = window.show(ctx, |ui| {
-            if fighters.is_empty() {
+            if fighters.is_empty() && !self.roster.has_edits() {
                 ui.label(egui::RichText::new("No edits recorded yet.").color(egui::Color32::GRAY));
                 return;
             }
@@ -9483,6 +9483,7 @@ impl VisionaryApp {
                 let images: usize =
                     roster.ui_images.values().map(|m| m.len()).sum();
                 let row_patches = roster.chara_overrides.len();
+                let mechanics = roster.mechanics.edit_count();
                 let authored = roster.authored.clone();
                 // Snapshots: the frame below mutates the roster (jumps and
                 // reverts), so nothing here may hold its borrow.
@@ -9495,6 +9496,7 @@ impl VisionaryApp {
                     + costume_names
                     + images
                     + row_patches
+                    + mechanics
                     + authored.len();
                 if total > 0 {
                     egui::Frame::new()
@@ -9532,6 +9534,7 @@ impl VisionaryApp {
                                 ("✎  per-costume names", costume_names, Some(crate::roster::window::RosterLogClear::CostumeNames)),
                                 ("🖼  portraits/stocks", images, Some(crate::roster::window::RosterLogClear::Images)),
                                 ("▦  roster row fields", row_patches, Some(crate::roster::window::RosterLogClear::RowPatches)),
+                                ("⚙  live mechanics profiles", mechanics, Some(crate::roster::window::RosterLogClear::Mechanics)),
                             ];
                             for (label, count, clear) in rows {
                                 if count == 0 {
@@ -9553,7 +9556,11 @@ impl VisionaryApp {
                                         .clicked()
                                     {
                                         self.roster.open = true;
-                                        self.roster.focus_character_select();
+                                        if clear == Some(crate::roster::window::RosterLogClear::Mechanics) {
+                                            self.roster.focus_mechanics();
+                                        } else {
+                                            self.roster.focus_character_select();
+                                        }
                                     }
                                 });
                             }
@@ -10128,6 +10135,10 @@ impl VisionaryApp {
                 Clear::CostumeNames => self.roster.project.per_costume_names.clear(),
                 Clear::Images => self.roster.project.ui_images.clear(),
                 Clear::RowPatches => self.roster.project.chara_overrides.clear(),
+                Clear::Mechanics => {
+                    self.roster.project.mechanics = Default::default();
+                    self.sync_live_mechanics();
+                }
             }
         }
         if let Some((fighter, move_name)) = export_move {
@@ -22179,6 +22190,9 @@ If you step every basis for a                          type and NONE of them mat
     }
 
     fn clear_all_game_edits(&mut self) {
+        self.roster.project.mechanics = Default::default();
+        self.last_live_mechanics = None;
+        self.game_link.send_wavedash_mechanics(&Default::default());
         self.game_link.send_reset_pins();
         self.effect_rules_store.clear();
         self.effect_control_rules_store.clear();

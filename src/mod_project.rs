@@ -371,8 +371,11 @@ pub struct RosterMod {
 
 impl RosterMod {
     pub fn is_empty(&self) -> bool {
-        self.mechanics.is_empty()
-            && self.order.is_empty()
+        self.mechanics.is_empty() && self.file_edits_empty()
+    }
+
+    pub fn file_edits_empty(&self) -> bool {
+        self.order.is_empty()
             && self.names.is_empty()
             && self.name_variants.is_empty()
             && self.per_costume_names.is_empty()
@@ -398,6 +401,10 @@ impl MechanicsConfig {
         self.global == Default::default() && self.fighters.is_empty()
     }
 
+    pub fn edit_count(&self) -> usize {
+        usize::from(self.global != Default::default()) + self.fighters.len()
+    }
+
     pub fn wire(&self) -> wavedash_config::Snapshot {
         wavedash_config::Snapshot {
             global: self.global,
@@ -419,6 +426,8 @@ mod mechanics_tests {
         roster.mechanics.global.traction_percent = 50;
         roster.mechanics.fighters.insert("buddy".into(), Default::default());
         assert!(!roster.is_empty());
+        assert!(roster.file_edits_empty());
+        assert_eq!(roster.mechanics.edit_count(), 2);
         let saved = serde_json::to_string(&roster).unwrap();
         let loaded: RosterMod = serde_json::from_str(&saved).unwrap();
         assert_eq!(roster, loaded);

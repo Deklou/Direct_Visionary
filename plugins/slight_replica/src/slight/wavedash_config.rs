@@ -83,6 +83,23 @@ mod tests {
     }
 
     #[test]
+    fn options_are_independent() {
+        let mut settings = Settings::default();
+        settings.edge_cancel = true;
+        assert!(settings.active());
+        assert!(!settings.track_glide());
+        settings.edge_cancel = false;
+        settings.ignore_staling = true;
+        assert!(settings.active());
+        assert!(!settings.track_glide());
+        settings.ignore_staling = false;
+        settings.traction_percent = 50;
+        assert!(settings.track_glide());
+        assert!(!settings.early_cancel && !settings.preserve_momentum);
+        assert_eq!(settings.multiplier(), 0.5);
+    }
+
+    #[test]
     fn explicit_vanilla_override_wins_over_global() {
         let mut s = Snapshot::default();
         s.global.early_cancel = true;
