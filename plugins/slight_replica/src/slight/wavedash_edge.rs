@@ -17,9 +17,11 @@ const LANDING_TICKS: u32 = 6;
 const TRACTION_MULTIPLIER: f32 = 0.5;
 static REPORTED_LANDING_TRACTION: AtomicBool = AtomicBool::new(false);
 static REPORTED_ATTACK_TRACTION: AtomicBool = AtomicBool::new(false);
+static REPORTED_WAIT_TRACTION: AtomicBool = AtomicBool::new(false);
 static EXIT_SAMPLES: AtomicU32 = AtomicU32::new(0);
 static PENDING: parking_lot::Mutex<Vec<(usize, u32, bool)>> = parking_lot::Mutex::new(Vec::new());
 
+#[derive(Clone, Copy)]
 struct LandingCancel {
     address: usize,
     id: u32,
@@ -27,6 +29,8 @@ struct LandingCancel {
     reported: bool,
     early_cancel: bool,
     native_cancel: bool,
+    in_wait: bool,
+    brake: Option<f32>,
     last_speed: Option<SpeedSample>,
 }
 static ACTIVE: parking_lot::Mutex<Vec<LandingCancel>> = parking_lot::Mutex::new(Vec::new());
@@ -51,6 +55,8 @@ struct MomentumTrace {
     address: usize,
     id: u32,
     status: i32,
+    source_status: i32,
+    brake: Option<f32>,
     sample: u32,
     ticks: u32,
     transfer_checked: bool,
@@ -81,13 +87,13 @@ unsafe fn set_brake(energy: *mut smash::app::KineticEnergy, values: [f32; 4]) {
     );
 }
 
-unsafe fn scale_brake(energy: *mut smash::app::KineticEnergy) -> Option<BrakeOverride> {
+unsafe fn scale_brake(energy: *mut smash::app::KineticEnergy, inherited: Option<f32>) -> Option<BrakeOverride> {
     let original = brake_values(energy);
     if !original[0].is_finite() || original[0] <= 0.0 {
         return None;
     }
     let mut scaled = original;
-    scaled[0] *= TRACTION_MULTIPLIER;
+    scaled[0] = inherited.unwrap_or(original[0] * TRACTION_MULTIPLIER);
     set_brake(energy, scaled);
     Some(BrakeOverride { energy: energy as usize, original, scaled })
 }
@@ -143,22 +149,25 @@ unsafe fn visionary_wavedash_motion_update(
     }
     let address = boma as usize;
     let id = (*boma).battle_object_id;
-    let landing = ACTIVE.try_lock().map_or(false, |entries| {
-        entries.iter().any(|entry| entry.address == address && entry.id == id)
+    let glide = ACTIVE.try_lock().and_then(|entries| {
+        entries.iter().find(|entry| entry.address == address && entry.id == id).copied()
     });
     let attack = MOMENTUM.try_lock().and_then(|traces| {
         traces.iter().find(|t| t.address == address && t.id == id)
-            .map(|t| (t.status, t.sample, t.transfer_checked))
+            .map(|t| (t.status, t.source_status, t.sample, t.transfer_checked, t.brake))
     });
-    if !landing && attack.is_none() {
+    if glide.is_none() && attack.is_none() {
         original!()(energy, boma);
         return;
     }
     let status = StatusModule::status_kind(boma);
     let prev = StatusModule::prev_status_kind(boma, 0);
-    let landing = landing && status == *FIGHTER_STATUS_KIND_LANDING && is_dodge(prev);
-    let attack = attack.filter(|&(target, _, _)| target == status && prev == *FIGHTER_STATUS_KIND_LANDING);
-    if (!landing && attack.is_none())
+    let landing = glide.map_or(false, |entry| !entry.in_wait)
+        && status == *FIGHTER_STATUS_KIND_LANDING && is_dodge(prev);
+    let waiting = glide.map_or(false, |entry| entry.in_wait)
+        && status == *FIGHTER_STATUS_KIND_WAIT && prev == *FIGHTER_STATUS_KIND_LANDING;
+    let attack = attack.filter(|&(target, source, _, _, _)| target == status && prev == source);
+    if (!landing && !waiting && attack.is_none())
         || StatusModule::situation_kind(boma) != *SITUATION_KIND_GROUND
         || KineticModule::get_kinetic_type(boma) != *FIGHTER_KINETIC_TYPE_MOTION
         || KineticModule::get_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_MOTION) as usize != energy as usize
@@ -168,14 +177,28 @@ unsafe fn visionary_wavedash_motion_update(
     }
 
     let animated = animation_drives_motion(energy, boma);
-    let transfer = attack.filter(|&(_, _, checked)| animated && !checked);
+    let transfer = attack.filter(|&(_, _, _, checked, _)| animated && !checked);
     let incoming = transfer.map(|_| speed_sample(boma));
     let before = KineticEnergy::get_speed_x(energy);
-    let saved = if animated { None } else { scale_brake(energy) };
+    let inherited = if waiting {
+        glide.and_then(|entry| entry.brake)
+    } else {
+        attack.and_then(|(_, _, _, _, brake)| brake)
+    };
+    let saved = if animated { None } else { scale_brake(energy, inherited) };
     original!()(energy, boma);
     if let Some(saved) = saved {
         let after = KineticEnergy::get_speed_x(energy);
-        let report = if landing { &REPORTED_LANDING_TRACTION } else { &REPORTED_ATTACK_TRACTION };
+        if landing {
+            if let Some(mut entries) = ACTIVE.try_lock() {
+                if let Some(entry) = entries.iter_mut().find(|entry| entry.address == address && entry.id == id) {
+                    entry.brake = Some(saved.scaled[0]);
+                }
+            }
+        }
+        let report = if landing { &REPORTED_LANDING_TRACTION }
+            else if waiting { &REPORTED_WAIT_TRACTION }
+            else { &REPORTED_ATTACK_TRACTION };
         if !report.swap(true, Ordering::Relaxed) {
             crate::slight::diag::note(format!(
                 "WAVEDASH_TRACTION status={status:#x} multiplier={TRACTION_MULTIPLIER:.2} brake={:.4}->{:.4} speed={before:.4}->{after:.4}",
@@ -185,7 +208,7 @@ unsafe fn visionary_wavedash_motion_update(
         restore_brake(saved, energy);
     }
 
-    if let (Some((_, sample, _)), Some(incoming)) = (transfer, incoming) {
+    if let (Some((_, _, sample, _, brake)), Some(incoming)) = (transfer, incoming) {
         {
             let mut traces = MOMENTUM.lock();
             let Some(trace) = traces.iter_mut().find(|t| t.address == address && t.id == id && t.sample == sample) else { return; };
@@ -194,7 +217,7 @@ unsafe fn visionary_wavedash_motion_update(
         }
         // The native motion update has run, but the fighter's position has not been integrated yet.
         let current = speed_sample(boma);
-        let saved = preserve_momentum(boma, incoming, current, sample);
+        let saved = preserve_momentum(boma, incoming, current, sample, brake);
         if let Some(saved) = saved {
             let mut traces = MOMENTUM.lock();
             if let Some(trace) = traces.iter_mut().find(|t| t.address == address && t.id == id && t.sample == sample) {
@@ -260,7 +283,7 @@ unsafe fn momentum_tick(boma: *mut BattleObjectModuleAccessor) {
     let Some(index) = traces.iter().position(|t| t.address == address) else { return; };
     if traces[index].id != id
         || StatusModule::status_kind(boma) != traces[index].status
-        || StatusModule::prev_status_kind(boma, 0) != *FIGHTER_STATUS_KIND_LANDING
+        || StatusModule::prev_status_kind(boma, 0) != traces[index].source_status
         || StatusModule::situation_kind(boma) != *SITUATION_KIND_GROUND
     {
         let trace = traces.swap_remove(index);
@@ -292,6 +315,7 @@ unsafe fn preserve_momentum(
     incoming: SpeedSample,
     current: SpeedSample,
     sample: u32,
+    brake: Option<f32>,
 ) -> Option<BrakeOverride> {
     // Only compensate a complete loss of the incoming motion velocity.
     // Attacks that already carry momentum (such as an up tilt) are left alone.
@@ -322,7 +346,7 @@ unsafe fn preserve_momentum(
         &speed as *const PaddedVector as *const Vector2f,
         &zero as *const PaddedVector as *const Vector3f, boma
     );
-    let saved = scale_brake(stop);
+    let saved = scale_brake(stop, brake);
     KineticEnergy::enable(stop);
     if sample <= MOMENTUM_LIMIT {
         if let Some(brake) = saved {
@@ -432,8 +456,7 @@ unsafe fn visionary_wavedash_landing_init(
     keep_float: i32,
     succeeds_bits: i32,
 ) -> u64 {
-    let mut previous_speed = None;
-    let mut from_wavedash = false;
+    let mut previous_glide = None;
     let pending = if boma.is_null() {
         None
     } else {
@@ -444,8 +467,7 @@ unsafe fn visionary_wavedash_landing_init(
             if let Some(entry) = active.iter().find(|entry| {
                 entry.address == boma as usize && entry.id == id
             }) {
-                from_wavedash = true;
-                previous_speed = entry.last_speed;
+                previous_glide = Some(*entry);
             }
             active.retain(|entry| entry.address != boma as usize);
         }
@@ -463,7 +485,8 @@ unsafe fn visionary_wavedash_landing_init(
             .filter(|&(_, object, _)| object == id)
     };
     let Some((_, _, eligible)) = pending else {
-        let trace = if from_wavedash {
+        let mut carry_wait = None;
+        let trace = if let Some(entry) = previous_glide {
             let status = StatusModule::status_kind(boma);
             let prev = StatusModule::prev_status_kind(boma, 0);
             let interrupt = StatusModule::status_kind_interrupt(boma) as i32;
@@ -474,27 +497,45 @@ unsafe fn visionary_wavedash_landing_init(
                     KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN)
                 ));
             }
-            if situation.0 == *SITUATION_KIND_GROUND && basic_attack(target)
-                && (status == *FIGHTER_STATUS_KIND_LANDING || prev == *FIGHTER_STATUS_KIND_LANDING)
+            let source = if entry.in_wait { *FIGHTER_STATUS_KIND_WAIT } else { *FIGHTER_STATUS_KIND_LANDING };
+            let grounded = situation.0 == *SITUATION_KIND_GROUND;
+            let incoming = speed_sample(boma);
+            let sliding = incoming.kinetic == *FIGHTER_KINETIC_TYPE_MOTION
+                && incoming.main_x.is_finite() && incoming.main_x.abs() > 0.001
+                && incoming.motion_x.map_or(false, |x| (x - incoming.main_x).abs() <= 0.001)
+                && incoming.stop_x.is_none() && incoming.control_x.is_none();
+            if grounded && !entry.in_wait && sliding
+                && (status == *FIGHTER_STATUS_KIND_WAIT || interrupt == *FIGHTER_STATUS_KIND_WAIT)
+                && (status == source || prev == source)
+            {
+                carry_wait = Some(LandingCancel { in_wait: true, early_cancel: false, native_cancel: true, ..entry });
+            }
+            if grounded && basic_attack(target) && (status == source || prev == source)
+                && (!entry.in_wait || sliding)
             {
                 let sample = MOMENTUM_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
                 let id = (*boma).battle_object_id;
-                let incoming = speed_sample(boma);
                 if sample <= MOMENTUM_LIMIT {
                     let fighter = smash::app::utility::get_kind(&mut *boma);
                     crate::slight::diag::note(format!(
                         "WAVEDASH_MOMENTUM n={sample} fighter={fighter} object={id:#x} target={target:#x} requested_kinetic={kinetic:#x} status={status:#x} prev={prev:#x} interrupt={interrupt:#x}"
                     ));
-                    if let Some(last) = previous_speed {
+                    if let Some(last) = entry.last_speed {
                         log_momentum(sample, "landing_last", last);
                     }
                     log_momentum(sample, "attack_pre_init", incoming);
                 }
-                Some(MomentumTrace { address: boma as usize, id, status: target, sample, ticks: 0, transfer_checked: false, stop_brake: None })
+                Some(MomentumTrace { address: boma as usize, id, status: target, source_status: source, brake: entry.brake, sample, ticks: 0, transfer_checked: false, stop_brake: None })
             } else { None }
         } else { None };
         let result = original!()(boma, situation, kinetic, ground_correct, cliff_check, jostle,
             keep_flag, keep_int, keep_float, succeeds_bits);
+        if let Some(entry) = carry_wait {
+            let mut active = ACTIVE.lock();
+            if active.len() < 32 {
+                active.push(entry);
+            }
+        }
         if let Some(trace) = trace {
             if trace.sample <= MOMENTUM_LIMIT {
                 log_momentum(trace.sample, "attack_post_init", speed_sample(boma));
@@ -530,6 +571,8 @@ unsafe fn visionary_wavedash_landing_init(
                 reported: false,
                 early_cancel: false,
                 native_cancel: false,
+                in_wait: false,
+                brake: None,
                 last_speed: None,
             });
         }
@@ -554,9 +597,15 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     let Some(index) = active.iter().position(|entry| entry.address == address || entry.id == id) else {
         return;
     };
+    let status = StatusModule::status_kind(boma);
+    let prev = StatusModule::prev_status_kind(boma, 0);
+    let valid_phase = if active[index].in_wait {
+        status == *FIGHTER_STATUS_KIND_WAIT && prev == *FIGHTER_STATUS_KIND_LANDING
+    } else {
+        status == *FIGHTER_STATUS_KIND_LANDING && is_dodge(prev)
+    };
     if active[index].id != id || active[index].address != address
-        || StatusModule::status_kind(boma) != *FIGHTER_STATUS_KIND_LANDING
-        || !is_dodge(StatusModule::prev_status_kind(boma, 0))
+        || !valid_phase
         || StatusModule::situation_kind(boma) != *SITUATION_KIND_GROUND
     {
         active.swap_remove(index);
@@ -567,8 +616,18 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     {
         return;
     }
+    let speed = speed_sample(boma);
+    if active[index].in_wait
+        && (speed.kinetic != *FIGHTER_KINETIC_TYPE_MOTION
+            || !speed.main_x.is_finite() || speed.main_x.abs() <= 0.001
+            || speed.motion_x.map_or(true, |x| (x - speed.main_x).abs() > 0.001)
+            || speed.stop_x.is_some() || speed.control_x.is_some())
+    {
+        active.swap_remove(index);
+        return;
+    }
     let entry = &mut active[index];
-    entry.last_speed = Some(speed_sample(boma));
+    entry.last_speed = Some(speed);
     if entry.early_cancel || entry.native_cancel { return; }
     entry.ticks = entry.ticks.saturating_add(1);
     if entry.ticks < LANDING_TICKS { return; }
