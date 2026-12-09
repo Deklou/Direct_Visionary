@@ -25,6 +25,7 @@
 /// per-frame paths, and it keeps the observable behaviour identical.
 pub fn tick() {
     crate::slight::smash_utils::refresh_debug_logging();
+    crate::slight::ledge_hogging::poll_sd();
     crate::slight::frame_context::poll_after_win_triggers();
     crate::slight::systems::win_screen::poll_sd();
     crate::slight::systems::excommand::poll_sd();
