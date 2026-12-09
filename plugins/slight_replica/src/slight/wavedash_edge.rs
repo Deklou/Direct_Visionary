@@ -1,9 +1,10 @@
 //! Allow directional airdodge landings to slide off an edge.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use smash::app::lua_bind::{GroundModule, MotionModule, StatusModule, WorkModule};
 use smash::app::{BattleObjectModuleAccessor, GroundCliffCheckKind, SituationKind};
 use smash::lib::lua_const::*;
 
+static DIAG_SAMPLES: AtomicU32 = AtomicU32::new(0);
 static REPORTED_APPLIED: AtomicBool = AtomicBool::new(false);
 static REPORTED_SKIPPED: AtomicBool = AtomicBool::new(false);
 static REPORTED_INIT: AtomicBool = AtomicBool::new(false);
@@ -34,6 +35,31 @@ unsafe fn visionary_wavedash_landing_flag(boma: *mut BattleObjectModuleAccessor,
         || (status == *FIGHTER_STATUS_KIND_LANDING && is_dodge(prev));
     let directional = slide || motion == smash::hash40("escape_air_slide");
     let apply = landing && directional && situation == *SITUATION_KIND_GROUND;
+
+    // Temporary measurement at the native dodge END, before status work is reset.
+    if landing && is_dodge(status) && situation == *SITUATION_KIND_GROUND {
+        let sample = DIAG_SAMPLES.fetch_add(1, Ordering::Relaxed);
+        if sample < 256 {
+            let frame = WorkModule::get_int(boma, *FIGHTER_STATUS_ESCAPE_WORK_INT_FRAME);
+            let motion_frame = MotionModule::frame(boma);
+            let lag = WorkModule::get_float(boma, *FIGHTER_INSTANCE_WORK_ID_FLOAT_LANDING_FRAME);
+            let (slide_frame, dir_x, dir_y) = if directional {
+                (
+                    Some(WorkModule::get_int(boma, *FIGHTER_STATUS_ESCAPE_AIR_SLIDE_WORK_INT_SLIDE_FRAME)),
+                    Some(WorkModule::get_float(boma, *FIGHTER_STATUS_ESCAPE_AIR_SLIDE_WORK_FLOAT_DIR_X)),
+                    Some(WorkModule::get_float(boma, *FIGHTER_STATUS_ESCAPE_AIR_SLIDE_WORK_FLOAT_DIR_Y)),
+                )
+            } else {
+                (None, None, None)
+            };
+            let kind = smash::app::utility::get_kind(&mut *boma);
+            let object = (*boma).battle_object_id;
+            crate::slight::diag::note(format!(
+                "WAVEDASH_SAMPLE n={} fighter={kind} object={object:#x} directional={directional} frame={frame} slide_frame={slide_frame:?} motion_frame={motion_frame:.2} dir_x={dir_x:?} dir_y={dir_y:?} landing_lag={lag:.2}",
+                sample + 1
+            ));
+        }
+    }
 
     {
         let mut pending = PENDING.lock();
