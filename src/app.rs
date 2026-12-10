@@ -21351,7 +21351,7 @@ If you step every basis for a                          type and NONE of them mat
         }
 
         if !project.roster.mechanics.is_empty() {
-            warnings.push("Wavedash mechanics are saved in modproject.json but require the live plugin; standalone mod export does not install them.".into());
+            warnings.push("Gameplay mechanics are saved in modproject.json but require the live plugin; standalone mod export does not install them.".into());
         }
 
         // `run_export` has no generated source to create the destination for an overlay-only
@@ -36750,6 +36750,7 @@ impl eframe::App for VisionaryApp {
         self.roster.authored_moves = self.roster.replaced_moves(&self.state.edit_log);
         let cancel_roster_before = self.roster.project.authored.clone();
         self.roster.mechanics_live = self.game_link.supports_wavedash_mechanics();
+        self.roster.ledge_hogging_live = self.game_link.supports_ledge_hogging();
         self.roster.show(
             &ctx,
             &self.state.fighters,
