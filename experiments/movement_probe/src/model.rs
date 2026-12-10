@@ -1,0 +1,101 @@
+pub const EVENT_FRAME: f32 = 12.0;
+pub const LAST_SAMPLE_FRAME: f32 = 24.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Baseline,
+    SetGravityY,
+    AddXY,
+    ClearAll,
+    InvertControlGravity,
+    Invalid,
+}
+
+impl Mode {
+    pub fn from_mask(mask: u8) -> Self {
+        match mask {
+            0 => Self::Baseline,
+            1 => Self::SetGravityY,
+            2 => Self::AddXY,
+            4 => Self::ClearAll,
+            8 => Self::InvertControlGravity,
+            _ => Self::Invalid,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Progress {
+    pub previous: Option<f32>,
+    pub mask: u8,
+    pub mode: Option<Mode>,
+}
+
+impl Progress {
+    pub fn observe(&mut self, frame: f32, held: u8, stopped: bool) -> Option<Mode> {
+        if stopped || !frame.is_finite() || frame < 0.0 {
+            return None;
+        }
+        let previous = self.previous.replace(frame);
+        if self.mode.is_some() {
+            return None;
+        }
+        self.mask |= held;
+        if previous.is_some_and(|p| p < EVENT_FRAME && frame >= EVENT_FRAME) {
+            let mode = Mode::from_mask(self.mask);
+            self.mode = Some(mode);
+            return Some(mode);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_operation_per_visit() {
+        let mut p = Progress::default();
+        assert_eq!(p.observe(0.0, 0, false), None);
+        assert_eq!(p.observe(7.0, 2, false), None);
+        assert_eq!(p.observe(12.5, 0, false), Some(Mode::AddXY));
+        assert_eq!(p.observe(14.0, 4, false), None);
+        assert_eq!(p.observe(1.0, 8, false), None);
+        assert_eq!(p.observe(12.0, 8, false), None);
+    }
+
+    #[test]
+    fn stop_does_not_consume_crossing_or_buttons() {
+        let mut p = Progress::default();
+        p.observe(10.0, 1, false);
+        assert_eq!(p.observe(12.0, 4, true), None);
+        assert_eq!(p.observe(12.0, 0, false), Some(Mode::SetGravityY));
+    }
+
+    #[test]
+    fn baseline_and_invalid_combinations_are_non_mutating_modes() {
+        let mut baseline = Progress::default();
+        baseline.observe(0.0, 0, false);
+        assert_eq!(baseline.observe(12.0, 0, false), Some(Mode::Baseline));
+        let mut invalid = Progress::default();
+        invalid.observe(1.0, 1, false);
+        invalid.observe(8.0, 2, false);
+        assert_eq!(invalid.observe(12.0, 0, false), Some(Mode::Invalid));
+    }
+
+    #[test]
+    fn missed_threshold_is_not_replayed() {
+        let mut p = Progress::default();
+        assert_eq!(p.observe(13.0, 2, false), None);
+        assert_eq!(p.observe(14.0, 2, false), None);
+    }
+
+    #[test]
+    fn directions_have_distinct_operations() {
+        assert_eq!(Mode::from_mask(1), Mode::SetGravityY);
+        assert_eq!(Mode::from_mask(2), Mode::AddXY);
+        assert_eq!(Mode::from_mask(4), Mode::ClearAll);
+        assert_eq!(Mode::from_mask(8), Mode::InvertControlGravity);
+    }
+}

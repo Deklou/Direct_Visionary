@@ -1,0 +1,28 @@
+[package]
+name = "movement_probe"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata.skyline]
+titleid = "01006A800016E000"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+skyline = { version = "0.6", features = ["std"] }
+skyline_smash = { git = "https://github.com/ultimate-research/skyline-smash.git" }
+smashline = { git = "https://github.com/HDR-Development/smashline" }
+parking_lot = "0.12"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+
+[patch.crates-io]
+libc-nnsdk = { git = "https://github.com/ultimate-research/libc-nnsdk", package = "libc-nnsdk" }
+nnsdk = { git = "https://github.com/ultimate-research/nnsdk-rs" }
