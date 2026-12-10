@@ -4,6 +4,7 @@ use egui::{Color32, RichText, ScrollArea, Ui};
 mod recovery_rate;
 mod recovery;
 mod self_damage;
+mod movement_trial;
 mod shieldstun;
 mod attacker_hitlag;
 mod additional_hitstun;
@@ -3222,6 +3223,8 @@ pub struct VisionaryApp {
     hurtbox_original_volumes: Vec<crate::data::HurtboxVolume>,
     // Project-owned rules retain the exact verified logical owner that created them.
     hurtbox_geometry_rules: Vec<(crate::cancel_rules::CancelBinding, crate::game_link::HurtboxGeometryWire)>,
+    movement_trial: Option<movement_trial::Trial>,
+    movement_trial_draft: movement_trial::Point,
     self_damage_edits: Vec<crate::self_damage::Edit>,
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
     shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
@@ -3805,6 +3808,8 @@ impl VisionaryApp {
             hurtbox_volumes: Vec::new(),
             hurtbox_original_volumes: Vec::new(),
             hurtbox_geometry_rules: Vec::new(),
+            movement_trial: None,
+            movement_trial_draft: Default::default(),
             self_damage_edits: Vec::new(),
             shieldstun_edits: Vec::new(),
             shield_pushback_edits: Vec::new(),
@@ -4221,6 +4226,9 @@ impl VisionaryApp {
         self.hurtbox_geometry_rules.retain(|(binding, _)| {
             !binding.scope.fighter.eq_ignore_ascii_case(&fighter)
         });
+        if self.movement_trial.as_ref().is_some_and(|trial| trial.binding.scope.fighter.eq_ignore_ascii_case(&fighter)) {
+            self.movement_trial = None;
+        }
         self.self_damage_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shieldstun_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shield_pushback_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
@@ -11743,6 +11751,7 @@ impl VisionaryApp {
                     "game_ script",
                 );
             }
+            self.draw_movement_trial(ui);
             self.draw_reverse_lr_section(ui);
             self.draw_speed_section(ui);
             self.draw_speed_ex_section(ui);
@@ -18989,6 +18998,7 @@ If you step every basis for a                          type and NONE of them mat
 
     fn send_live_hitbox_rules(&self) {
         let mut extra = self.self_damage_wire_rules();
+        extra.extend(self.movement_trial_wire_rules());
         extra.extend(self.shieldstun_wire_rules());
         extra.extend(self.shield_pushback_wire_rules());
         extra.extend(self.attacker_hitlag_wire_rules());
@@ -19287,6 +19297,9 @@ If you step every basis for a                          type and NONE of them mat
             return;
         };
         if let Some((binding, motion)) = self.history_live_target() {
+            if self.movement_trial.as_ref().is_some_and(|trial| trial.binding == binding && trial.motion == motion) {
+                self.movement_trial = None;
+            }
             self.replace_move_live_edits(&binding, motion, &MoveLiveEdits::default());
         }
         let previous_rates = self.state.script.motion_rate_sites();
@@ -22198,6 +22211,8 @@ If you step every basis for a                          type and NONE of them mat
         self.effect_control_rules_store.clear();
         self.hitbox_rules_store.clear();
         self.hurtbox_geometry_rules.clear();
+        self.movement_trial = None;
+        self.movement_trial_draft = Default::default();
         self.self_damage_edits.clear();
         self.shieldstun_edits.clear();
         self.shield_pushback_edits.clear();

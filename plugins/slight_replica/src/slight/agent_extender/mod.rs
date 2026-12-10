@@ -89,6 +89,7 @@ unsafe extern "C" fn fighter_line_main(agent: &mut L2CFighterBase) {
         crate::slight::hurtbox_geometry::tick(boma);
         crate::slight::collision_view::tick(boma);
         crate::slight::hitbox_viewer::self_damage_tick(boma);
+        crate::slight::hitbox_viewer::movement_trial_tick(boma);
     }
     // End-of-motion watch: tells the editor when a captured move's script has finished, so
     // its auto "live fetch" adopts the WHOLE script instead of the first few frames.
