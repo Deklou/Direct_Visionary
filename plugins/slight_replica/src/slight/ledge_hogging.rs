@@ -50,8 +50,7 @@ unsafe fn in_scope(boma: *mut BattleObjectModuleAccessor) -> bool {
         || sv_battle_object::module_accessor(id) != boma {
         return false;
     }
-    let kind = smash::app::utility::get_kind(&mut *boma);
-    kind == *FIGHTER_KIND_MARIO || kind == *FIGHTER_KIND_SAMUS
+    true
 }
 
 unsafe fn tether_status(status: i32) -> bool {
@@ -240,5 +239,5 @@ pub fn install() {
     skyline::install_hooks!(visionary_ledgehog_can_entry, visionary_ledgehog_can_entry_same, visionary_ledgehog_hang_data, visionary_ledgehog_native_request);
     INSTALLED.store(true, Ordering::Release);
     poll_sd();
-    crate::slight::diag::note(format!("LEDGEHOG installed scope=Mario,Samus enabled={}", ENABLED.load(Ordering::Acquire)));
+    crate::slight::diag::note(format!("LEDGEHOG installed scope=all_fighters enabled={}", ENABLED.load(Ordering::Acquire)));
 }
