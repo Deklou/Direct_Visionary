@@ -1354,6 +1354,7 @@ struct Shared {
     general_cancels_supported: bool,
     scoped_recovery_supported: bool,
     wavedash_mechanics_supported: bool,
+    ledge_hogging_supported: bool,
     observed_recovery_supported: bool,
     observed_early_recovery_supported: bool,
     forced_descent_supported: bool,
@@ -1540,6 +1541,7 @@ impl Default for Shared {
             general_cancels_supported: false,
             scoped_recovery_supported: false,
             wavedash_mechanics_supported: false,
+            ledge_hogging_supported: false,
             observed_recovery_supported: false,
             observed_early_recovery_supported: false,
             forced_descent_supported: false,
@@ -1793,13 +1795,22 @@ impl GameLink {
             && s.client_id.is_some() && s.wavedash_mechanics_supported)
     }
 
+    pub fn supports_ledge_hogging(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.ledge_hogging_supported)
+    }
+
     pub fn send_wavedash_mechanics(&self, snapshot: &crate::mod_project::wavedash_config::Snapshot) -> bool {
         if self.sends_suppressed() || !snapshot.valid() { return false; }
         let Ok(mut shared) = self.shared.lock() else { return false; };
         let Some(client) = shared.client_id else { return false; };
-        if shared.status != LinkStatus::Connected || !shared.wavedash_mechanics_supported {
+        if shared.status != LinkStatus::Connected
+            || !(shared.wavedash_mechanics_supported || shared.ledge_hogging_supported) {
             return false;
         }
+        // Older plugins deny unknown snapshot fields; send only their supported settings.
+        let mut snapshot = snapshot.clone();
+        if !shared.ledge_hogging_supported { snapshot.ledge_hogging = false; }
         let Ok(payload) = serde_json::to_string(&serde_json::json!({
             "mechanics_client": client, "wavedash_mechanics": snapshot
         })) else { return false; };
@@ -2577,6 +2588,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             s.general_cancels_supported = false;
             s.scoped_recovery_supported = false;
             s.wavedash_mechanics_supported = false;
+            s.ledge_hogging_supported = false;
             s.observed_recovery_supported = false;
             s.observed_early_recovery_supported = false;
             s.forced_descent_supported = false;
@@ -2607,6 +2619,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
             s.wavedash_mechanics_supported = false;
+            s.ledge_hogging_supported = false;
                 s.observed_recovery_supported = false;
                 s.observed_early_recovery_supported = false;
                 s.forced_descent_supported = false;
@@ -2627,6 +2640,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
             s.wavedash_mechanics_supported = false;
+            s.ledge_hogging_supported = false;
                 s.observed_recovery_supported = false;
                 s.observed_early_recovery_supported = false;
                 s.forced_descent_supported = false;
@@ -2678,7 +2692,7 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
             if !s.scoped_cancels_supported {
                 pending.retain(|frame| !frame.contains("\"cancel_rules_scoped\":"));
             }
-            if !s.wavedash_mechanics_supported {
+            if !(s.wavedash_mechanics_supported || s.ledge_hogging_supported) {
                 pending.retain(|frame| !frame.contains("\"wavedash_mechanics\":"));
             }
             if !s.scoped_recovery_supported {
@@ -3166,6 +3180,9 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             s.wavedash_mechanics_supported = client_id.is_some()
                 && body.get("GiveClientId").and_then(|data| data.get("wavedash_mechanics_v1"))
                     .and_then(|value| value.as_bool()) == Some(true);
+            s.ledge_hogging_supported = client_id.is_some()
+                && body.get("GiveClientId").and_then(|data| data.get("ledge_hogging_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
             s.outbox.retain(|frame| !frame.contains("\"wavedash_mechanics\":"));
             s.scoped_recovery_supported = client_id.is_some()
                 && body.get("GiveClientId")
@@ -3275,6 +3292,32 @@ mod tests {
         let body_str = serde_json::to_string(body).unwrap();
         let body_esc = serde_json::to_string(&body_str).unwrap();
         format!("<TCP_MESSAGE>{{\"header\":\"{header}\",\"body\":{body_esc}}}</TCP_MESSAGE>")
+    }
+
+    #[test]
+    fn ledge_hogging_capability_and_legacy_snapshot() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let mut snapshot = crate::mod_project::wavedash_config::Snapshot::default();
+        snapshot.ledge_hogging = true;
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4, "wavedash_mechanics_v1": true}
+        }))]);
+        assert!(!link.supports_ledge_hogging());
+        assert!(link.send_wavedash_mechanics(&snapshot));
+        assert!(!link.shared.lock().unwrap().outbox[0].contains("ledge_hogging"));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 5, "ledge_hogging_v1": true}
+        }))]);
+        assert!(link.supports_ledge_hogging());
+        assert!(link.send_wavedash_mechanics(&snapshot));
+        assert!(link.shared.lock().unwrap().outbox[0].contains(r#""ledge_hogging":true"#));
+        snapshot.ledge_hogging = false;
+        assert!(link.send_wavedash_mechanics(&snapshot));
+        let shared = link.shared.lock().unwrap();
+        assert_eq!(shared.outbox.len(), 1);
+        assert!(!shared.outbox[0].contains("ledge_hogging"));
+        assert!(shared.outbox[0].contains(r#""mechanics_client":5"#));
     }
 
     #[test]
