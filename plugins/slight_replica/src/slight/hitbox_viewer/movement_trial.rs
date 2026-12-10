@@ -119,7 +119,9 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
 
     let _guard = InjectGuard::new();
     let reserve = *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN;
+    let all = *KINETIC_ENERGY_RESERVE_ATTRIBUTE_ALL;
     let before = (KineticModule::get_sum_speed_x(boma, reserve), KineticModule::get_sum_speed_y(boma, reserve));
+    let total_before = (KineticModule::get_sum_speed_x(boma, all), KineticModule::get_sum_speed_y(boma, all));
     let vector = smash::phx::Vector3f { x: event.x, y: event.y, z: 0.0 };
     match event.operation {
         Operation::Add => { KineticModule::add_speed(boma, &vector); }
@@ -134,8 +136,9 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
         }
     }
     let after = (KineticModule::get_sum_speed_x(boma, reserve), KineticModule::get_sum_speed_y(boma, reserve));
+    let total_after = (KineticModule::get_sum_speed_x(boma, all), KineticModule::get_sum_speed_y(boma, all));
     if TRACE_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 64).then_some(n + 1)).is_ok() {
-        crate::slight::diag::note(format!("MOVEMENT_TRIAL kind={} costume={} motion={motion:#x} frame={frame} operation={:?} x={} y={} MAIN_before={before:?} MAIN_after={after:?}",
+        crate::slight::diag::note(format!("MOVEMENT_TRIAL kind={} costume={} motion={motion:#x} frame={frame} operation={:?} x={} y={} MAIN_before={before:?} MAIN_after={after:?} ALL_before={total_before:?} ALL_after={total_after:?}",
             target.fighter_kind, target.costume, event.operation, event.x, event.y));
     }
 }
