@@ -149,6 +149,69 @@ unsafe fn visionary_ledgehog_hang_data(
     checked(boma, "hang_data", before, native, false)
 }
 
+/// Arbitrate status requests before the lasso's native rewind starts.
+#[derive(Clone, Copy)]
+pub enum TetherRequest {
+    Native,
+    Hold,
+    Fall,
+}
+
+pub unsafe fn tether_request(
+    boma: *mut BattleObjectModuleAccessor, target: i32, source: &'static str,
+) -> TetherRequest {
+    let capture = target == *FIGHTER_STATUS_KIND_CLIFF_CATCH_MOVE
+        || target == *FIGHTER_STATUS_KIND_CLIFF_CATCH
+        || target == *FIGHTER_STATUS_KIND_CLIFF_WAIT;
+    let rewind = target == *FIGHTER_STATUS_KIND_AIR_LASSO_REWIND;
+    if !(capture || rewind) || !INSTALLED.load(Ordering::Acquire) || !in_scope(boma) {
+        return TetherRequest::Native;
+    }
+    let status = StatusModule::status_kind(boma);
+    let hang = status == *FIGHTER_STATUS_KIND_AIR_LASSO_HANG;
+    if !tether_status(status) || (rewind && !hang) {
+        return TetherRequest::Native;
+    }
+    let cliff_id = GroundModule::get_cliff_id_uint32(boma);
+    let (owner, scanned) = owner_for(boma, cliff_id);
+    let timer = if hang {
+        Some(WorkModule::get_int(boma, *FIGHTER_STATUS_AIR_LASSO_HANG_WORK_INT_FRAME))
+    } else { None };
+    let enabled = ENABLED.load(Ordering::Acquire);
+    let decision = if enabled && owner.is_some() {
+        if timer.is_some_and(|frames| frames > 0) {
+            TetherRequest::Hold
+        } else {
+            // At expiry, or if a late capture races with a new occupant, use the
+            // normal FALL exit rather than entering a ledge state or resetting a timer.
+            TetherRequest::Fall
+        }
+    } else {
+        TetherRequest::Native
+    };
+    let label = match decision {
+        TetherRequest::Native => "native",
+        TetherRequest::Hold => "hold",
+        TetherRequest::Fall => "fall",
+    };
+    note_changed((*boma).battle_object_id, source, format!(
+        "status={status:#x} target={target:#x} id={cliff_id:#x} scanned={scanned} owner={:?} timer_bucket={:?} enabled={enabled} action={label}",
+        owner.map(|o| o.id), timer.map(|n| if n <= 0 { n } else { n.saturating_add(14) / 15 * 15 })
+    ));
+    decision
+}
+
+#[skyline::hook(replace = StatusModule::change_status_request)]
+unsafe fn visionary_ledgehog_native_request(
+    boma: *mut BattleObjectModuleAccessor, status: i32, clear_buffer: bool,
+) -> u64 {
+    match tether_request(boma, status, "request_native") {
+        TetherRequest::Native => original!()(boma, status, clear_buffer),
+        TetherRequest::Hold => 0,
+        TetherRequest::Fall => original!()(boma, *FIGHTER_STATUS_KIND_FALL, false),
+    }
+}
+
 pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     if !INSTALLED.load(Ordering::Acquire) || !in_scope(boma) { return; }
     let status = StatusModule::status_kind(boma);
@@ -174,7 +237,7 @@ pub fn install() {
     if !crate::slight::ver::is_13_0_5() || crate::slight::smash_utils::subsystem_disabled("ledgehog") {
         return;
     }
-    skyline::install_hooks!(visionary_ledgehog_can_entry, visionary_ledgehog_can_entry_same, visionary_ledgehog_hang_data);
+    skyline::install_hooks!(visionary_ledgehog_can_entry, visionary_ledgehog_can_entry_same, visionary_ledgehog_hang_data, visionary_ledgehog_native_request);
     INSTALLED.store(true, Ordering::Release);
     poll_sd();
     crate::slight::diag::note(format!("LEDGEHOG installed scope=Mario,Samus enabled={}", ENABLED.load(Ordering::Acquire)));
