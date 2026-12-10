@@ -57,6 +57,20 @@ unsafe fn tether_status(status: i32) -> bool {
     status >= *FIGHTER_STATUS_KIND_AIR_LASSO && status <= *FIGHTER_STATUS_KIND_AIR_LASSO_LANDING
 }
 
+// The lasso check flag shares a status-local slot with unrelated specials.
+// Only interpret it as a lasso flag in known tether recovery statuses.
+unsafe fn special_tether_status(boma: *mut BattleObjectModuleAccessor, status: i32) -> bool {
+    let kind = smash::app::utility::get_kind(&mut *boma);
+    if status == *FIGHTER_STATUS_KIND_SPECIAL_HI {
+        kind == *FIGHTER_KIND_JACK || kind == *FIGHTER_KIND_MASTER
+            || kind == *FIGHTER_KIND_PFUSHIGISOU || kind == *FIGHTER_KIND_TANTAN
+    } else if status == *FIGHTER_STATUS_KIND_SPECIAL_S {
+        kind == *FIGHTER_KIND_SZEROSUIT || kind == *FIGHTER_KIND_SHIZUE
+    } else {
+        kind == *FIGHTER_KIND_TANTAN && status == *FIGHTER_TANTAN_STATUS_KIND_SPECIAL_HI_AIR
+    }
+}
+
 unsafe fn ledge_status(status: i32) -> bool {
     status >= *FIGHTER_STATUS_KIND_CLIFF_CATCH_MOVE && status <= *FIGHTER_STATUS_KIND_CLIFF_JUMP3
 }
@@ -105,8 +119,11 @@ unsafe fn checked(
 ) -> u64 {
     let status = StatusModule::status_kind(boma);
     let allowed = native & 1 != 0;
+    let special = special_tether_status(boma, status);
     // The usual transition checker runs frequently far from any ledge.
-    if !allowed && !tether_status(status) { return native; }
+    if !allowed && !tether_status(status) && !special { return native; }
+    let lasso_check = special && WorkModule::is_flag(boma, *FIGHTER_STATUS_AIR_LASSO_FLAG_CHECK);
+    let kind = smash::app::utility::get_kind(&mut *boma);
     let target = GroundModule::get_cliff_id_uint32(boma);
     let (owner, scanned) = if allowed { owner_for(boma, target) } else { (None, false) };
     let enabled = ENABLED.load(Ordering::Acquire);
@@ -114,7 +131,7 @@ unsafe fn checked(
     let owner_text = owner.map(|o| format!("{:#x}/{:#x}/{}/{}", o.id, o.status, o.attach, o.cliff))
         .unwrap_or_else(|| "-".into());
     note_changed((*boma).battle_object_id, path, format!(
-        "status={status:#x} id_before={before:#x} id_after={target:#x} native={allowed} scanned={scanned} owner={owner_text} enabled={enabled} blocked={blocked} attach={} cliff={}",
+        "kind={kind} status={status:#x} special_tether={special} lasso_check={lasso_check} id_before={before:#x} id_after={target:#x} native={allowed} scanned={scanned} owner={owner_text} enabled={enabled} blocked={blocked} attach={} cliff={}",
         GroundModule::is_attach_cliff(boma), GroundModule::is_status_cliff(boma)
     ));
     if blocked { 0 } else { native }
@@ -125,7 +142,10 @@ unsafe fn visionary_ledgehog_can_entry(boma: *mut BattleObjectModuleAccessor) ->
     if !in_scope(boma) { return original!()(boma); }
     let before = GroundModule::get_cliff_id_uint32(boma);
     let native = original!()(boma);
-    let may_block = !tether_status(StatusModule::status_kind(boma));
+    let status = StatusModule::status_kind(boma);
+    let special_check = special_tether_status(boma, status)
+        && WorkModule::is_flag(boma, *FIGHTER_STATUS_AIR_LASSO_FLAG_CHECK);
+    let may_block = !tether_status(status) && !special_check;
     checked(boma, "normal", before, native, may_block)
 }
 
@@ -163,12 +183,16 @@ pub unsafe fn tether_request(
         || target == *FIGHTER_STATUS_KIND_CLIFF_CATCH
         || target == *FIGHTER_STATUS_KIND_CLIFF_WAIT;
     let rewind = target == *FIGHTER_STATUS_KIND_AIR_LASSO_REWIND;
-    if !(capture || rewind) || !INSTALLED.load(Ordering::Acquire) || !in_scope(boma) {
+    let lasso_entry = target == *FIGHTER_STATUS_KIND_AIR_LASSO_REACH
+        || target == *FIGHTER_STATUS_KIND_AIR_LASSO_HANG;
+    if !(capture || rewind || lasso_entry) || !INSTALLED.load(Ordering::Acquire) || !in_scope(boma) {
         return TetherRequest::Native;
     }
     let status = StatusModule::status_kind(boma);
     let hang = status == *FIGHTER_STATUS_KIND_AIR_LASSO_HANG;
-    if !tether_status(status) || (rewind && !hang) {
+    let special = special_tether_status(boma, status);
+    if (!tether_status(status) && !special) || (rewind && !hang && !special)
+        || (lasso_entry && !special) {
         return TetherRequest::Native;
     }
     let cliff_id = GroundModule::get_cliff_id_uint32(boma);
@@ -177,8 +201,12 @@ pub unsafe fn tether_request(
         Some(WorkModule::get_int(boma, *FIGHTER_STATUS_AIR_LASSO_HANG_WORK_INT_FRAME))
     } else { None };
     let enabled = ENABLED.load(Ordering::Acquire);
-    let decision = if enabled && owner.is_some() {
-        if timer.is_some_and(|frames| frames > 0) {
+    let decision = if enabled && owner.is_some() && !lasso_entry {
+        if special {
+            // A special may start the lasso, but must not take an occupied ledge
+            // directly. Do not apply a HANG timer or force a FALL in a special.
+            TetherRequest::Hold
+        } else if timer.is_some_and(|frames| frames > 0) {
             TetherRequest::Hold
         } else {
             // At expiry, or if a late capture races with a new occupant, use the
@@ -193,8 +221,9 @@ pub unsafe fn tether_request(
         TetherRequest::Hold => "hold",
         TetherRequest::Fall => "fall",
     };
+    let kind = smash::app::utility::get_kind(&mut *boma);
     note_changed((*boma).battle_object_id, source, format!(
-        "status={status:#x} target={target:#x} id={cliff_id:#x} scanned={scanned} owner={:?} timer_bucket={:?} enabled={enabled} action={label}",
+        "kind={kind} status={status:#x} target={target:#x} special_tether={special} id={cliff_id:#x} scanned={scanned} owner={:?} timer_bucket={:?} enabled={enabled} action={label}",
         owner.map(|o| o.id), timer.map(|n| if n <= 0 { n } else { n.saturating_add(14) / 15 * 15 })
     ));
     decision
@@ -216,15 +245,18 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     let status = StatusModule::status_kind(boma);
     let prev = StatusModule::prev_status_kind(boma, 0);
     if !ledge_status(status) && !tether_status(status) && status != *FIGHTER_STATUS_KIND_CLIFF_ROBBED
-        && !ledge_status(prev) && !tether_status(prev) && prev != *FIGHTER_STATUS_KIND_CLIFF_ROBBED {
+        && !ledge_status(prev) && !tether_status(prev) && prev != *FIGHTER_STATUS_KIND_CLIFF_ROBBED
+        && !special_tether_status(boma, status) && !special_tether_status(boma, prev) {
         return;
     }
     let timer = if status == *FIGHTER_STATUS_KIND_AIR_LASSO_HANG {
         Some(WorkModule::get_int(boma, *FIGHTER_STATUS_AIR_LASSO_HANG_WORK_INT_FRAME))
     } else { None };
+    let special = special_tether_status(boma, status);
+    let lasso_check = special && WorkModule::is_flag(boma, *FIGHTER_STATUS_AIR_LASSO_FLAG_CHECK);
     // Report status/attachment changes and coarse timer progress, not every frame.
     note_changed((*boma).battle_object_id, "state", format!(
-        "kind={} status={status:#x} prev={prev:#x} situation={} id={:#x} attach={} cliff={} hang_timer_bucket={:?} enabled={}",
+        "kind={} status={status:#x} prev={prev:#x} special_tether={special} lasso_check={lasso_check} situation={} id={:#x} attach={} cliff={} hang_timer_bucket={:?} enabled={}",
         smash::app::utility::get_kind(&mut *boma), StatusModule::situation_kind(boma),
         GroundModule::get_cliff_id_uint32(boma), GroundModule::is_attach_cliff(boma),
         GroundModule::is_status_cliff(boma), timer.map(|n| if n <= 0 { n } else { n.saturating_add(14) / 15 * 15 }),
