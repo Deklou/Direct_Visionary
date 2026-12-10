@@ -29,7 +29,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 12: saved, scoped animation playback ranges.
 /// 13: scoped native additional reaction frames per source ATTACK.
 /// 14: optional live wavedash mechanics, global and per engine fighter.
-pub const PROJECT_VERSION: u32 = 14;
+/// 15: optional global ledge hogging mechanic.
+pub const PROJECT_VERSION: u32 = 15;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -392,21 +393,23 @@ pub mod wavedash_config;
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MechanicsConfig {
+    pub ledge_hogging: bool,
     pub global: wavedash_config::Settings,
     pub fighters: std::collections::BTreeMap<String, wavedash_config::Settings>,
 }
 
 impl MechanicsConfig {
     pub fn is_empty(&self) -> bool {
-        self.global == Default::default() && self.fighters.is_empty()
+        !self.ledge_hogging && self.global == Default::default() && self.fighters.is_empty()
     }
 
     pub fn edit_count(&self) -> usize {
-        usize::from(self.global != Default::default()) + self.fighters.len()
+        usize::from(self.ledge_hogging) + usize::from(self.global != Default::default()) + self.fighters.len()
     }
 
     pub fn wire(&self) -> wavedash_config::Snapshot {
         wavedash_config::Snapshot {
+            ledge_hogging: self.ledge_hogging,
             global: self.global,
             fighters: self.fighters.iter().filter_map(|(name, settings)| {
                 crate::app::fighter_kind_id(name).map(|kind| (kind, *settings))
@@ -418,6 +421,20 @@ impl MechanicsConfig {
 #[cfg(test)]
 mod mechanics_tests {
     use super::*;
+
+    #[test]
+    fn global_ledge_hogging_persists_without_file_edits() {
+        let mut roster: RosterMod = serde_json::from_str("{}").unwrap();
+        assert!(!roster.mechanics.ledge_hogging);
+        roster.mechanics.ledge_hogging = true;
+        assert!(!roster.is_empty());
+        assert!(roster.file_edits_empty());
+        assert_eq!(roster.mechanics.edit_count(), 1);
+        let loaded: RosterMod = serde_json::from_str(&serde_json::to_string(&roster).unwrap()).unwrap();
+        assert_eq!(roster, loaded);
+        assert!(loaded.mechanics.wire().ledge_hogging);
+        assert!(!loaded.mechanics.wire().active());
+    }
 
     #[test]
     fn mechanics_persist_and_old_rosters_are_vanilla() {
