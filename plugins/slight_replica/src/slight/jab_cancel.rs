@@ -738,7 +738,7 @@ unsafe fn custom_transition(boma: *mut BattleObjectModuleAccessor, term: i32) ->
 #[skyline::hook(replace = smash::app::lua_bind::StatusModule::change_status_request_from_script)]
 unsafe fn visionary_cancel_observe_status_request(boma: *mut BattleObjectModuleAccessor, status: i32, clear_buffer: bool) -> u64 {
     use crate::slight::ledge_hogging::{tether_request, TetherRequest};
-    match tether_request(boma, status, "request_script") {
+    match tether_request(boma, status) {
         TetherRequest::Hold => return 0,
         TetherRequest::Fall => return original!()(boma, *FIGHTER_STATUS_KIND_FALL, false),
         TetherRequest::Native => {}
