@@ -10,6 +10,7 @@ pub mod hitbox_viewer;
 pub mod hurtbox_geometry;
 pub mod collision_view;
 pub mod jab_cancel;
+pub mod ledge_hogging;
 pub mod main_smash;
 pub mod math;
 pub mod pending;

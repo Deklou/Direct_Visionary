@@ -177,6 +177,7 @@ pub struct RosterWindow {
     traits: TraitsView,
     mechanics_fighter: Option<String>,
     pub mechanics_live: bool,
+    pub ledge_hogging_live: bool,
     /// Previous main-editor selection, to avoid overriding a manual Traits choice every frame.
     last_main_fighter: Option<String>,
     was_open_last_frame: bool,
@@ -228,6 +229,7 @@ impl Default for RosterWindow {
             traits: TraitsView::default(),
             mechanics_fighter: None,
             mechanics_live: false,
+            ledge_hogging_live: false,
             last_main_fighter: None,
             was_open_last_frame: false,
             new_character: NewCharacterView::default(),
@@ -735,6 +737,14 @@ impl RosterWindow {
     }
 
     fn draw_mechanics(&mut self, ui: &mut Ui, fighters: &[FighterEntry]) {
+        ui.heading("Ledges");
+        ui.checkbox(&mut self.project.mechanics.ledge_hogging, "Ledge Hogging")
+            .on_hover_text("Prevent taking an occupied ledge. Tethers can attach and wait until it is free.");
+        ui.weak("Global setting for all fighters. Native ledge intangibility is unchanged.");
+        if !self.ledge_hogging_live {
+            ui.label("Connect the updated plugin to apply ledge hogging live.");
+        }
+        ui.separator();
         ui.heading("Wavedash / Waveland");
         ui.label("Optional settings. All defaults preserve vanilla gameplay.");
         ui.weak("Live plugin only. Changes apply to the next wavedash; all costumes of an engine fighter share settings.");

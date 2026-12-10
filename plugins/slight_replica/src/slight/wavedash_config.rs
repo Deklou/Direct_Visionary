@@ -51,9 +51,13 @@ impl Settings {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Snapshot {
+    #[serde(skip_serializing_if = "is_false")]
+    pub ledge_hogging: bool,
     pub global: Settings,
     pub fighters: BTreeMap<i32, Settings>,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 impl Snapshot {
     pub fn valid(&self) -> bool {
@@ -65,6 +69,7 @@ impl Snapshot {
         self.fighters.get(&kind).copied().unwrap_or(self.global)
     }
 
+    // This gate is for wavedash hooks only.
     pub fn active(&self) -> bool {
         self.global.active() || self.fighters.values().any(|s| s.active())
     }
@@ -78,8 +83,20 @@ mod tests {
     fn default_snapshot_is_vanilla() {
         let s: Snapshot = serde_json::from_str("{}").unwrap();
         assert!(!s.active());
+        assert!(!s.ledge_hogging);
         assert!(!s.global.track_glide());
         assert_eq!(s.global.multiplier(), 1.0);
+    }
+
+    #[test]
+    fn ledge_hogging_is_global_and_independent() {
+        let mut s = Snapshot::default();
+        assert!(serde_json::to_value(&s).unwrap().get("ledge_hogging").is_none());
+        s.ledge_hogging = true;
+        assert!(s.valid());
+        assert!(!s.active());
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), s);
     }
 
     #[test]

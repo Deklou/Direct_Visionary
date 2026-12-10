@@ -26,11 +26,14 @@ pub fn supported() -> bool {
 }
 
 pub fn receive(value: &serde_json::Value, client: Option<u64>) {
-    if !supported() || client.is_none() || client != Some(crate::rust_extender::net::simple_server::client_id()) {
+    if !(supported() || crate::slight::ledge_hogging::supported())
+        || client.is_none() || client != Some(crate::rust_extender::net::simple_server::client_id()) {
         return;
     }
     let Ok(snapshot) = serde_json::from_value::<Snapshot>(value.clone()) else { return; };
     if !snapshot.valid() { return; }
+    crate::slight::ledge_hogging::set_enabled(snapshot.ledge_hogging);
+    if !supported() { return; }
     let active = snapshot.active();
     *CONFIG.lock() = Some(snapshot);
     CONFIG_ACTIVE.store(active, Ordering::Release);
