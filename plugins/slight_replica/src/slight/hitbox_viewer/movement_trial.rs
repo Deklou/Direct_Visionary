@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 mod model {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/movement_trial_model.rs"));
 }
-use model::{Crossing, Direction, Operation, Point};
+use model::{Action, Direction, Operation, Point, Schedule};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -33,7 +33,7 @@ struct Visit {
     status: i32,
     motion: u64,
     events: Vec<Point>,
-    crossings: Vec<(Crossing, Crossing)>,
+    schedule: Schedule,
     stall: Option<Stall>,
     cancelled: bool,
     impulse_sample: Option<f32>,
@@ -208,8 +208,12 @@ impl Visit {
             original, applied, suspended, reapply_native: cape_context && !suspended, end_frame: point.stall_end, start_y, samples: 0 });
         trace(format!("MOVEMENT_STALL phase=begin boid={} kind={} costume={} motion={:#x} frame={} method={} percent={} initial_y={} accel_before={original} accel_after={} y_before={speed} y_after={} pos_y={start_y}",
             self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma),
-            if suspended { "suspend" } else { "accel" }, point.gravity_percent, point.initial_y,
+            if suspended { "suspend" } else if cape_context { "accel_retry" } else { "accel" }, point.gravity_percent, point.initial_y,
             FighterKineticEnergyGravity::get_accel(p.cast()), KineticEnergy::get_speed_y(p)));
+        if KineticEnergy::get_speed_y(p) != point.initial_y {
+            self.restore(boma, "initial_speed_unconfirmed");
+            return false;
+        }
         true
     }
 
@@ -311,13 +315,14 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     let frame = MotionModule::frame(boma);
     let situation = StatusModule::situation_kind(boma);
     let airborne = situation == *SITUATION_KIND_AIR;
+    let reset_airtime = [*FIGHTER_STATUS_KIND_ENTRY, *FIGHTER_STATUS_KIND_DEAD,
+        *FIGHTER_STATUS_KIND_REBIRTH].contains(&status)
+        || crate::slight::frame_context::is_after_win();
     let eligible = model::valid_motion(motion)
-        && (airborne || situation == *SITUATION_KIND_GROUND)
-        && ![*FIGHTER_STATUS_KIND_ENTRY, *FIGHTER_STATUS_KIND_DEAD,
-            *FIGHTER_STATUS_KIND_REBIRTH].contains(&status)
-        && !crate::slight::frame_context::is_after_win();
+        && (airborne || situation == *SITUATION_KIND_GROUND) && !reset_airtime;
     let stopped = StopModule::is_stop(boma) || StatusModule::is_changing(boma);
-    update_air_use(boid, target, boma as usize, !airborne || !eligible);
+    update_air_use(boid, target, boma as usize, reset_airtime
+        || situation == *SITUATION_KIND_GROUND || situation == *SITUATION_KIND_CLIFF);
     let events = if active && eligible { events_for(target, motion).ok() } else { None };
     let Some(mut visits) = VISITS.try_lock() else { return; };
 
@@ -343,9 +348,9 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
                 && app::sv_battle_object::module_accessor(*id) as usize == v.accessor);
             if visits.len() >= 32 { return; }
         }
-        let crossings = (0..events.len()).map(|_| (Crossing::default(), Crossing::default())).collect();
+        let schedule = Schedule::new(events.len());
         visits.insert(boid, Visit { target, accessor: boma as usize, boid, status, motion, events,
-            crossings, stall: None, cancelled: false, impulse_sample: None });
+            schedule, stall: None, cancelled: false, impulse_sample: None });
     }
     TRACKING.store(true, Ordering::Release);
     let visit = visits.get_mut(&boid).unwrap();
@@ -365,23 +370,10 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     }
     visit.sample(boma);
 
-    // Chronological order even if animation retiming crosses several thresholds
-    // in one tick. Gravity starts before impulses at the same script frame.
-    let mut due = Vec::new();
-    for (i, (point, (impulse, stall))) in visit.events.iter().zip(visit.crossings.iter_mut()).enumerate() {
-        if point.stall && stall.observe(frame, Some((point.stall_start - 1) as f32), false)
-            && airborne && frame < point.stall_end as f32 {
-            due.push((point.stall_start, 0u8, i));
-        }
-        if impulse.observe(frame, Some((point.frame - 1) as f32), false)
-            && point.operation != Operation::None {
-            due.push((point.frame, 1u8, i));
-        }
-    }
-    due.sort_unstable();
+    let due = visit.schedule.observe(&visit.events, frame, airborne);
     for (_, action, i) in due {
         let point = visit.events[i];
-        if action == 0 {
+        if action == Action::Gravity {
             if air_use_available(boid, target, boma as usize, motion, point.once_per_airtime) {
                 if visit.start_stall(boma, point) {
                     record_air_use(boid, motion);
@@ -401,6 +393,10 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget, mo
     let _guard = InjectGuard::new();
     let lr = PostureModule::lr(boma);
     let Some(x) = model::effective_x(event.operation, event.direction, event.x, lr) else { return; };
+    let native_x = if event.operation == Operation::Add {
+        let Some(native_x) = model::native_add_x(event.direction, event.x, lr) else { return; };
+        native_x
+    } else { x };
     let reserve = *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN;
     let all = *KINETIC_ENERGY_RESERVE_ATTRIBUTE_ALL;
     let before = (KineticModule::get_sum_speed_x(boma, reserve), KineticModule::get_sum_speed_y(boma, reserve));
@@ -423,7 +419,6 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget, mo
     let motion_before = energy_xy(motion_energy);
     let result = match event.operation {
         Operation::Add => {
-            let Some(native_x) = model::native_add_x(event.direction, event.x, lr) else { return; };
             KineticModule::add_speed(boma, &smash::phx::Vector3f { x: native_x, y: event.y, z: 0.0 });
             "called"
         }
@@ -461,6 +456,6 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget, mo
     let after = (KineticModule::get_sum_speed_x(boma, reserve), KineticModule::get_sum_speed_y(boma, reserve));
     let total_after = (KineticModule::get_sum_speed_x(boma, all), KineticModule::get_sum_speed_y(boma, all));
     let boid = (*boma).battle_object_id;
-    trace(format!("MOVEMENT_TRIAL boid={boid} kind={} costume={} motion={motion:#x} frame={frame} operation={:?} result={result} lr={lr} x={x} y={} MAIN_before={before:?} MAIN_after={after:?} ALL_before={total_before:?} ALL_after={total_after:?} CONTROL_before={control_before:?} CONTROL_after={control_after:?} GRAVITY_before={gravity_before:?} GRAVITY_after={gravity_after:?} STOP_before={stop_before:?} STOP_after={stop_after:?} MOTION_before={motion_before:?} MOTION_after={motion_after:?} pos_x={pos_x}",
+    trace(format!("MOVEMENT_TRIAL boid={boid} kind={} costume={} motion={motion:#x} frame={frame} operation={:?} result={result} lr={lr} x={x} native_x={native_x} y={} MAIN_before={before:?} MAIN_after={after:?} ALL_before={total_before:?} ALL_after={total_after:?} CONTROL_before={control_before:?} CONTROL_after={control_after:?} GRAVITY_before={gravity_before:?} GRAVITY_after={gravity_after:?} STOP_before={stop_before:?} STOP_after={stop_after:?} MOTION_before={motion_before:?} MOTION_after={motion_after:?} pos_x={pos_x}",
         target.fighter_kind, target.costume, event.operation, event.y));
 }

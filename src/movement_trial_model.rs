@@ -99,12 +99,12 @@ impl Default for Point {
 impl Point {
     pub fn valid(self) -> bool {
         (2..=10000).contains(&self.frame) && self.operation.valid_values(self.x, self.y)
+            && self.gravity_percent <= 100
+            && self.initial_y.is_finite() && self.initial_y.abs() <= 5.0
             && if self.stall {
                 (2..=9999).contains(&self.stall_start)
                     && self.stall_end >= self.stall_start && self.stall_end <= 9999
                     && self.stall_end - self.stall_start < 60
-                    && self.gravity_percent <= 100
-                    && self.initial_y.is_finite() && self.initial_y.abs() <= 5.0
             } else { self.operation != Operation::None }
     }
 }
@@ -155,9 +155,62 @@ impl Crossing {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Action { Gravity, Impulse }
+
+pub struct Schedule {
+    crossings: Vec<(Crossing, Crossing)>,
+}
+
+impl Schedule {
+    pub fn new(len: usize) -> Self {
+        Self { crossings: (0..len).map(|_| (Crossing::default(), Crossing::default())).collect() }
+    }
+
+    pub fn observe(&mut self, points: &[Point], frame: f32, airborne: bool) -> Vec<(u32, Action, usize)> {
+        let mut due = Vec::new();
+        for (i, (point, (impulse, gravity))) in points.iter().zip(self.crossings.iter_mut()).enumerate() {
+            if point.stall && gravity.observe(frame, Some((point.stall_start - 1) as f32), false)
+                && airborne && frame < point.stall_end as f32 {
+                due.push((point.stall_start, Action::Gravity, i));
+            }
+            if impulse.observe(frame, Some((point.frame - 1) as f32), false)
+                && point.operation != Operation::None {
+                due.push((point.frame, Action::Impulse, i));
+            }
+        }
+        // When retiming crosses several thresholds, use chronological order,
+        // starting gravity before same-frame impulses and preserving list order.
+        due.sort_unstable();
+        due
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiple_events_follow_frames_then_list_order() {
+        let gravity = Point { stall: true, operation: Operation::None, x: 0.0, y: 0.0,
+            stall_start: 7, stall_end: 12, ..Point::default() };
+        let points = [Point { frame: 9, ..Point::default() }, gravity,
+            Point { frame: 7, ..Point::default() }, Point { frame: 7, ..Point::default() }];
+        let mut a = Schedule::new(points.len());
+        let mut b = Schedule::new(points.len());
+        assert!(a.observe(&points, 1.0, true).is_empty());
+        assert!(b.observe(&points, 1.0, true).is_empty());
+        assert_eq!(a.observe(&points, 8.0, true), vec![
+            (7, Action::Gravity, 1), (7, Action::Impulse, 2), (7, Action::Impulse, 3),
+            (9, Action::Impulse, 0)]);
+        assert!(a.observe(&points, 10.0, true).is_empty());
+        assert_eq!(b.observe(&points, 6.0, true), vec![
+            (7, Action::Gravity, 1), (7, Action::Impulse, 2), (7, Action::Impulse, 3)]);
+        assert_eq!(b.observe(&points, 8.0, true), vec![(9, Action::Impulse, 0)]);
+        let mut missed = Schedule::new(points.len());
+        missed.observe(&points, 1.0, true);
+        assert!(missed.observe(&points, 13.0, true).iter().all(|(_, action, _)| *action != Action::Gravity));
+    }
 
     #[test]
     fn only_fires_once_even_after_rule_changes_or_rewind() {

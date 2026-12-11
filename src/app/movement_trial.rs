@@ -24,10 +24,10 @@ fn summary(p: Point) -> String {
     let impulse = match p.operation {
         Operation::None => String::new(),
         Operation::Clear => format!("F{} · Clear speeds", p.frame),
-        Operation::SetControlX => format!("F{} · CONTROL X {:+.2}", p.frame, p.x),
+        Operation::SetControlX => format!("F{} · CONTROL X {:+.2} · {:?}", p.frame, p.x, p.direction),
         Operation::SetGravityY => format!("F{} · GRAVITY Y {:+.2}", p.frame, p.y),
         Operation::MultiplyEnergies => format!("F{} · ×({:.2}, {:.2})", p.frame, p.x, p.y),
-        Operation::Add => format!("F{} · Add ({:+.2}, {:+.2})", p.frame, p.x, p.y),
+        Operation::Add => format!("F{} · Add ({:+.2}, {:+.2}) · {:?}", p.frame, p.x, p.y, p.direction),
     };
     if !p.stall { return impulse; }
     let gravity = format!("F{}–{} · Gravity {}%", p.stall_start, p.stall_end, p.gravity_percent);
@@ -122,15 +122,28 @@ impl VisionaryApp {
                 });
                 let selected = draft.selected;
                 let mut remove = false;
-                ui.horizontal(|ui| {
+                let mut move_to = selected;
+                ui.horizontal_wrapped(|ui| {
                     ui.strong(format!("Event {}", selected + 1));
+                    if draft.points.len() > 1 {
+                        if ui.add_enabled(selected > 0, egui::Button::new("↑").small()).on_hover_text("Move earlier in same-frame order").clicked() {
+                            move_to = selected - 1;
+                        }
+                        if ui.add_enabled(selected + 1 < draft.points.len(), egui::Button::new("↓").small()).on_hover_text("Move later in same-frame order").clicked() {
+                            move_to = selected + 1;
+                        }
+                    }
                     remove = ui.small_button("Remove").clicked();
                 });
                 if remove {
                     draft.points.remove(selected);
                     draft.selected = selected.saturating_sub(1);
                 } else {
-                    draw_point(ui, &mut draft.points[selected]);
+                    if move_to != selected {
+                        draft.points.swap(selected, move_to);
+                        draft.selected = move_to;
+                    }
+                    draw_point(ui, &mut draft.points[draft.selected]);
                 }
             }
 
@@ -148,7 +161,8 @@ impl VisionaryApp {
                     draft.points.clear();
                     draft.selected = 0;
                 }
-                ui.weak(if dirty { "Unapplied" } else { "Saved" });
+                ui.weak(if dirty { "Unapplied" } else { "Saved" })
+                    .on_hover_text("Apply before switching character or move; unapplied changes are not saved.");
             });
             if apply {
                 let points = draft.points.clone();
@@ -213,8 +227,12 @@ fn draw_point(ui: &mut egui::Ui, p: &mut Point) {
             }
         });
     }
-    ui.checkbox(&mut p.stall, "Gravity range").on_hover_text("Air only. Temporarily scale native gravity, with optional initial vertical speed. New partial-gravity contexts require testing.");
-    if p.operation == Operation::None { p.stall = true; }
+    if p.operation == Operation::None {
+        p.stall = true;
+        ui.label("Gravity range").on_hover_text("Air only. Temporarily scale native gravity.");
+    } else {
+        ui.checkbox(&mut p.stall, "Gravity range").on_hover_text("Air only. Temporarily scale native gravity. New partial-gravity contexts require testing.");
+    }
     if p.stall {
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::DragValue::new(&mut p.stall_start).range(2..=9999).prefix("From "));
