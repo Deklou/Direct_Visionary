@@ -31,7 +31,8 @@ fn summary(p: Point) -> String {
         Operation::Add => format!("F{} · Add ({:+.2}, {:+.2}) · {:?}", p.frame, p.x, p.y, p.direction),
     };
     if !p.stall { return impulse; }
-    let gravity = format!("F{}–{} · Gravity {}%", p.stall_start, p.stall_end, p.gravity_percent);
+    let mut gravity = format!("F{}–{} · Gravity {}%", p.stall_start, p.stall_end, p.gravity_percent);
+    if let Some(cap) = p.fall_speed_cap { gravity.push_str(&format!(" · Cap {cap:.2}")); }
     if impulse.is_empty() { gravity } else { format!("{gravity} / {impulse}") }
 }
 
@@ -52,7 +53,8 @@ impl MovementEdit {
             overrides: None,
             inject: Some(InjectRuleWire {
                 frame: crate::data::script_to_motion_frame(p.frame),
-                args: vec![
+                args: {
+                    let mut args = vec![
                     LuaArgWire::Int(p.operation.code()), LuaArgWire::Num(p.x), LuaArgWire::Num(p.y),
                     LuaArgWire::Int(if p.direction == Direction::Facing { 1 } else { 0 }),
                     LuaArgWire::Int(if p.stall { i64::from(p.stall_start) } else { 0 }),
@@ -60,8 +62,11 @@ impl MovementEdit {
                     LuaArgWire::Int(i64::from(p.gravity_percent)),
                     LuaArgWire::Num(p.initial_y),
                     LuaArgWire::Int(if p.once_per_airtime { 1 } else { 0 }),
-                ],
-                command: Some("MOVEMENT_TRIAL_V3".into()),
+                    ];
+                    if let Some(cap) = p.fall_speed_cap { args.push(LuaArgWire::Num(cap)); }
+                    args
+                },
+                command: Some(if p.fall_speed_cap.is_some() { "MOVEMENT_TRIAL_V4" } else { "MOVEMENT_TRIAL_V3" }.into()),
             }),
             func: None,
         }).collect();
@@ -420,12 +425,13 @@ impl VisionaryApp {
                         draft.points.swap(selected, move_to);
                         draft.selected = move_to;
                     }
-                    draw_point(ui, &mut draft.points[draft.selected]);
+                    draw_point(ui, &mut draft.points[draft.selected], model::fall_cap_supported(kind, motion));
                 }
             }
 
             let dirty = draft.points != saved;
-            let valid = draft.points.is_empty() || model::valid_points(&draft.points);
+            let valid = draft.points.is_empty() || (model::valid_points(&draft.points)
+                && (model::fall_cap_supported(kind, motion) || draft.points.iter().all(|p| p.fall_speed_cap.is_none())));
             if !valid { ui.weak("Invalid values or overlapping gravity ranges."); }
             let mut apply = false;
             ui.horizontal(|ui| {
@@ -464,7 +470,7 @@ impl VisionaryApp {
     }
 }
 
-fn draw_point(ui: &mut egui::Ui, p: &mut Point) {
+fn draw_point(ui: &mut egui::Ui, p: &mut Point, cap_supported: bool) {
     let old = p.operation;
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("movement_operation").selected_text(operation_name(p.operation))
@@ -524,5 +530,19 @@ fn draw_point(ui: &mut egui::Ui, p: &mut Point) {
                 .on_hover_text("Vertical GRAVITY speed at the beginning of the range, independent of the impulse.");
             ui.checkbox(&mut p.once_per_airtime, "Once / air").on_hover_text("Only one successful gravity range for this move per airtime; reset on landing or ledge.");
         });
+        if cap_supported || p.fall_speed_cap.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                let mut enabled = p.fall_speed_cap.is_some();
+                if ui.checkbox(&mut enabled, "Fall speed cap").on_hover_text("Temporarily lower the GRAVITY energy stable and limit speeds. Does not limit other energies.").changed() {
+                    p.fall_speed_cap = enabled.then_some(0.5);
+                }
+                if let Some(cap) = &mut p.fall_speed_cap {
+                    ui.add(egui::DragValue::new(cap).range(0.05..=5.0).speed(0.05).max_decimals(3));
+                }
+            });
+        }
+        if !cap_supported { ui.weak("Custom fall cap unavailable on this cape status."); }
+    } else {
+        p.fall_speed_cap = None;
     }
 }
