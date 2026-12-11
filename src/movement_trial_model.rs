@@ -87,12 +87,14 @@ pub struct Point {
     pub initial_y: f32,
     #[serde(default)]
     pub once_per_airtime: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fall_speed_cap: Option<f32>,
 }
 
 impl Default for Point {
     fn default() -> Self {
         Self { frame: 10, operation: Operation::Add, x: 0.0, y: 2.0, direction: Direction::World, stall: false, stall_start: 5, stall_end: 14,
-            gravity_percent: 0, initial_y: 0.0, once_per_airtime: false }
+            gravity_percent: 0, initial_y: 0.0, once_per_airtime: false, fall_speed_cap: None }
     }
 }
 
@@ -101,6 +103,7 @@ impl Point {
         (2..=10000).contains(&self.frame) && self.operation.valid_values(self.x, self.y)
             && self.gravity_percent <= 100
             && self.initial_y.is_finite() && self.initial_y.abs() <= 5.0
+            && self.fall_speed_cap.is_none_or(|cap| self.stall && valid_fall_cap(cap))
             && if self.stall {
                 (2..=9999).contains(&self.stall_start)
                     && self.stall_end >= self.stall_start && self.stall_end <= 9999
@@ -124,9 +127,37 @@ impl Point {
     }
 
     pub fn can_suspend(self, points: &[Point]) -> bool {
-        self.stall && self.gravity_percent == 0 && self.initial_y == 0.0
+        self.stall && self.gravity_percent == 0 && self.initial_y == 0.0 && self.fall_speed_cap.is_none()
             && !points.iter().any(|p| p.affects_vertical()
                 && (self.stall_start..=self.stall_end).contains(&p.frame))
+    }
+}
+
+pub fn valid_fall_cap(cap: f32) -> bool {
+    cap.is_finite() && (0.05..=5.0).contains(&cap)
+}
+
+// Cape statuses rewrite gravity settings; their custom cap needs a verified getter route.
+pub fn fall_cap_supported(kind: i32, motion: u64) -> bool {
+    !(matches!(kind, 0 | 18) && motion == 0xd2b3a620b)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FallSpeeds {
+    pub stable: f32,
+    pub limit: f32,
+}
+
+impl FallSpeeds {
+    pub fn capped(self, cap: f32) -> Option<Self> {
+        (valid_fall_cap(cap) && self.stable.is_finite() && self.limit.is_finite()
+            && self.stable > 0.0 && self.limit > 0.0).then_some(Self {
+            stable: self.stable.min(cap), limit: self.limit.min(cap),
+        })
+    }
+
+    pub fn matches(self, other: Self) -> bool {
+        self.stable.to_bits() == other.stable.to_bits() && self.limit.to_bits() == other.limit.to_bits()
     }
 }
 
@@ -199,6 +230,26 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fall_cap_only_lowers_valid_native_speeds() {
+        let original = FallSpeeds { stable: 1.5, limit: 10.0 };
+        assert_eq!(original.capped(0.2), Some(FallSpeeds { stable: 0.2, limit: 0.2 }));
+        assert_eq!(original.capped(2.0), Some(FallSpeeds { stable: 1.5, limit: 2.0 }));
+        assert!(original.capped(f32::NAN).is_none());
+        assert!(original.capped(0.0).is_none());
+        assert!(FallSpeeds { stable: -1.0, limit: 10.0 }.capped(0.2).is_none());
+        let point = Point { stall: true, fall_speed_cap: Some(0.2), ..Point::default() };
+        assert!(point.valid());
+        assert!(!Point { stall: false, ..point }.valid());
+        assert!(!point.can_suspend(&[point]));
+        assert!(!fall_cap_supported(18, 0xd2b3a620b));
+        assert!(!fall_cap_supported(0, 0xd2b3a620b));
+        assert!(fall_cap_supported(0, 0xdde67d935));
+        let mut legacy = serde_json::to_value(Point::default()).unwrap();
+        assert!(legacy.get("fall_speed_cap").is_none());
+        assert_eq!(serde_json::from_value::<Point>(legacy.take()).unwrap().fall_speed_cap, None);
+    }
 
     #[test]
     fn cape_gravity_getter_uses_only_the_owned_baseline_and_active_range() {
