@@ -36,7 +36,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 19: native movement parameter overrides, independent of custom events.
 /// 20: optional custom gravity speed cap.
 /// 21: optional custom horizontal CONTROL brake.
-pub const PROJECT_VERSION: u32 = 21;
+/// 22: preserve initial vertical speed and targeted additive impulses.
+pub const PROJECT_VERSION: u32 = 22;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
