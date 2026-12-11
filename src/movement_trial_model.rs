@@ -182,6 +182,14 @@ impl FallSpeeds {
     }
 }
 
+// Clamp only the downward result of an active, explicitly capped fast fall.
+pub fn fast_fall_cap_value(speed: f32, limit: f32, frame: f32,
+    start: f32, end: u32) -> Option<f32> {
+    (speed.is_finite() && limit.is_finite() && limit > 0.0
+        && frame.is_finite() && frame >= start && frame <= end as f32
+        && speed < -limit).then_some(-limit)
+}
+
 // The cape reads its positive gravity parameter again before integration.
 // An active event may only replace the baseline it owns, through its last tick.
 pub fn gravity_getter_value(base: f32, original: f32, applied: f32, frame: f32,
@@ -251,6 +259,20 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_fall_cap_is_downward_and_scoped() {
+        assert_eq!(fast_fall_cap_value(-2.4, 0.2, 4.0, 4.0, 14), Some(-0.2));
+        assert_eq!(fast_fall_cap_value(-2.4, 0.2, 14.0, 4.0, 14), Some(-0.2));
+        assert_eq!(fast_fall_cap_value(-2.4, 0.2, 3.9, 4.0, 14), None);
+        assert_eq!(fast_fall_cap_value(-2.4, 0.2, 14.1, 4.0, 14), None);
+        for y in [-0.2, -0.1, 0.0, 2.0, f32::NAN] {
+            assert_eq!(fast_fall_cap_value(y, 0.2, 8.0, 4.0, 14), None);
+        }
+        assert_eq!(fast_fall_cap_value(-2.4, 2.0, 8.0, 4.0, 14), Some(-2.0));
+        assert_eq!(fast_fall_cap_value(-2.4, 0.0, 8.0, 4.0, 14), None);
+        assert_eq!(fast_fall_cap_value(-2.4, f32::NAN, 8.0, 4.0, 14), None);
+    }
 
     #[test]
     fn targeted_impulses_and_keep_y() {
