@@ -68,6 +68,7 @@ enum Field {
     MotionAngleWhole,
     StopBrake,
     GroundCorrection,
+    IgnoreGroundFriction,
 }
 
 impl Field {
@@ -77,6 +78,7 @@ impl Field {
             Self::MotionSpeed | Self::MotionAngle | Self::MotionAngleWhole => *FIGHTER_KINETIC_ENERGY_ID_MOTION,
             Self::StopBrake => *FIGHTER_KINETIC_ENERGY_ID_STOP,
             Self::GroundCorrection => return boma.cast(),
+            Self::IgnoreGroundFriction => return crate::verified_friction_module(boma).cast(),
             _ => *FIGHTER_KINETIC_ENERGY_ID_CONTROL,
         };
         energy(boma, id)
@@ -103,6 +105,7 @@ impl Field {
             }
             Self::StopBrake => brake_x(p),
             Self::GroundCorrection => GroundModule::get_correct(boma) as f32,
+            Self::IgnoreGroundFriction => crate::friction_flag(p.cast()),
         }
     }
 
@@ -127,6 +130,7 @@ impl Field {
             }
             Self::StopBrake => set_brake_x(p, v),
             Self::GroundCorrection => { GroundModule::correct(boma, app::GroundCorrectKind(v as i32)); }
+            Self::IgnoreGroundFriction => GroundModule::set_ignore_friction(boma, v == 1.0),
             Self::ControlEnabled => {
                 if v == 0.0 { KineticModule::unable_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
                 else { KineticModule::enable_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
@@ -181,16 +185,22 @@ impl Change {
             Mode::MotionAngleWhole => &[Field::MotionAngleWhole],
             Mode::GroundBrake => &[Field::StopBrake],
             Mode::GroundCorrection => &[Field::GroundCorrection],
+            Mode::IgnoreGroundFriction => &[Field::IgnoreGroundFriction],
             _ => return Err("not_persistent"),
         };
         let mut edits = Vec::new();
         // Validate every field before the first write.
         for &field in fields {
             let p = field.pointer(boma);
-            if matches!(field, Field::GroundCorrection) {
+            if matches!(field, Field::GroundCorrection | Field::IgnoreGroundFriction) {
+                if p.is_null() { return Err("ground_module_unverified"); }
                 if StatusModule::situation_kind(boma) != *SITUATION_KIND_GROUND {
                     return Err("not_grounded");
                 }
+                if matches!(field, Field::IgnoreGroundFriction)
+                    && (StatusModule::status_kind(boma) != *FIGHTER_STATUS_KIND_RUN_BRAKE
+                        || !enabled(energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP)))
+                { return Err("unexpected_friction_context"); }
             } else if !enabled(p) { return Err("energy_disabled_or_missing"); }
             if matches!(field, Field::ControlSuspended | Field::ControlEnabled)
                 && KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL)
@@ -221,6 +231,8 @@ impl Change {
                     || original == *GROUND_CORRECT_KIND_GROUND_CLIFF_STOP_ATTACK as f32 =>
                     *GROUND_CORRECT_KIND_GROUND as f32,
                 Field::GroundCorrection => return Err("unexpected_ground_correction"),
+                Field::IgnoreGroundFriction if original == 0.0 => 1.0,
+                Field::IgnoreGroundFriction => return Err("friction_already_ignored"),
                 // Preserve the sign convention of the actual vanilla value.
                 Field::GravityStable if original.abs() > 0.4 => 0.4_f32.copysign(original),
                 Field::GravityStable => return Err("unexpected_stable_speed"),
@@ -278,7 +290,10 @@ impl Change {
         for edit in &self.edits {
             let p = edit.field.pointer(boma);
             let flag = matches!(edit.field, Field::ControlEnabled | Field::ControlSuspended);
-            let can_write = if matches!(edit.field, Field::GroundCorrection) {
+            let can_write = if matches!(edit.field, Field::IgnoreGroundFriction) {
+                // A verified module flag, not a kinetic energy. Never dereference a cached address.
+                !p.is_null()
+            } else if matches!(edit.field, Field::GroundCorrection) {
                 StatusModule::situation_kind(boma) == *SITUATION_KIND_GROUND
             } else { flag || enabled(p) };
             if p as usize == edit.address && !p.is_null() && can_write

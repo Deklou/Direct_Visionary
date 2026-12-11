@@ -26,6 +26,7 @@ pub enum Mode {
     MotionAngleWhole,
     GroundBrake,
     GroundBrakeBaseline,
+    IgnoreGroundFriction,
     GroundCorrection,
     AddPosition,
     InterruptGravity,
@@ -44,8 +45,11 @@ impl Mode {
     }
 
     pub fn run_brake_case(index: u32) -> Self {
-        if index % 2 == 0 { Self::GroundBrakeBaseline }
-        else { Self::GroundBrake }
+        match index % 3 {
+            0 => Self::GroundBrakeBaseline,
+            1 => Self::IgnoreGroundFriction,
+            _ => Self::GroundBrake,
+        }
     }
 
     pub fn for_down_air(self) -> Self {
@@ -91,7 +95,7 @@ impl Mode {
         matches!(self, Self::HalfGravity | Self::SlowFall | Self::DoubleControlAccel
             | Self::Stall | Self::SuspendControl | Self::LimitGravity
             | Self::ControlBrake | Self::DisableControl | Self::MotionSpeed | Self::MotionAngle | Self::GroundBrake
-            | Self::GroundCorrection | Self::InterruptGravity | Self::MotionAngleWhole)
+            | Self::GroundCorrection | Self::InterruptGravity | Self::MotionAngleWhole | Self::IgnoreGroundFriction)
     }
 
     pub fn for_up_air(self) -> Self {
@@ -235,9 +239,10 @@ mod tests {
         assert_eq!(Mode::from_mask(4).for_dash_attack(), Mode::GroundCorrection);
         assert_eq!(Mode::from_mask(8).for_dash_attack(), Mode::AddPosition);
         assert_eq!(Mode::run_brake_case(0), Mode::GroundBrakeBaseline);
-        assert_eq!(Mode::run_brake_case(1), Mode::GroundBrake);
-        assert_eq!(Mode::run_brake_case(2), Mode::GroundBrakeBaseline);
-        assert_eq!(Mode::run_brake_case(3), Mode::GroundBrake);
+        assert_eq!(Mode::run_brake_case(1), Mode::IgnoreGroundFriction);
+        assert_eq!(Mode::run_brake_case(2), Mode::GroundBrake);
+        assert_eq!(Mode::run_brake_case(3), Mode::GroundBrakeBaseline);
+        assert!(Mode::IgnoreGroundFriction.persistent());
         assert!(Mode::MotionAngleWhole.persistent());
         assert!(Mode::InterruptGravity.persistent());
         assert!(!Mode::GroundBrakeBaseline.persistent());

@@ -13,9 +13,9 @@ use smashline::{api, StatusLine};
 use std::io::Write;
 
 const LOG_DIR: &str = "sd:/movement_probe";
-const LOG_PATH: &str = "sd:/movement_probe/movement_v6.csv";
+const LOG_PATH: &str = "sd:/movement_probe/movement_v6_1.csv";
 const BOOT_PATH: &str = "sd:/movement_probe/boot.txt";
-const BUILD: &str = "movement-probe-v6";
+const BUILD: &str = "movement-probe-v6.1";
 
 #[repr(C)]
 struct DisplayVersion {
@@ -63,7 +63,7 @@ pub fn movement_probe_main() {
     if std::fs::create_dir_all(LOG_DIR).is_err()
         || std::fs::write(BOOT_PATH, format!("{BUILD}\n13.0.5\n")).is_err()
         || std::fs::write(LOG_PATH,
-            "trial,mode,mask,phase,frame,status,kinetic,lr,pos_x,pos_y,main_x,main_y,all_x,all_y,gravity_enabled,gravity_x,gravity_y,control_enabled,control_x,control_y,result,motion,gravity_accel,gravity_stable,gravity_limit,control_accel_mul,control_accel_add,control_brake_x,control_suspended,stick_x,situation,next_status,motion_enabled,motion_x,motion_y,motion_mul,motion_angle,stop_enabled,stop_x,stop_y,fighter,stop_brake_x,ground_correct,motion_angle_whole,motion_angle_target,motion_angle_ticks,friction_setter_offset\n").is_err()
+            "trial,mode,mask,phase,frame,status,kinetic,lr,pos_x,pos_y,main_x,main_y,all_x,all_y,gravity_enabled,gravity_x,gravity_y,control_enabled,control_x,control_y,result,motion,gravity_accel,gravity_stable,gravity_limit,control_accel_mul,control_accel_add,control_brake_x,control_suspended,stick_x,situation,next_status,motion_enabled,motion_x,motion_y,motion_mul,motion_angle,stop_enabled,stop_x,stop_y,fighter,stop_brake_x,ground_correct,motion_angle_whole,motion_angle_target,motion_angle_ticks,friction_setter_offset,ignore_ground_friction,down_friction\n").is_err()
     {
         skyline::println!("[movement_probe] Cannot initialize SD logs; not installed");
         return;
@@ -110,18 +110,39 @@ unsafe fn buttons(boma: *mut BattleObjectModuleAccessor) -> u8 {
         | (u8::from(ControlModule::check_button_on(boma, *CONTROL_PAD_BUTTON_APPEAL_S_L)) << 3)
 }
 
-// Resolve the virtual target of GroundModule::set_ignore_friction in read-only mode.
-// Native wrapper main+0x202a330 loads boma+0x58, then vtable slot +0x6c0.
-// The offset is needed for a separate Ghidra inspection; no friction flag is written.
-unsafe fn friction_setter_offset(boma: *mut BattleObjectModuleAccessor) -> usize {
-    let module = boma.cast::<u8>().add(0x58).cast::<*const usize>().read_unaligned();
-    if module.is_null() { return 0; }
+// 13.0.5 wrapper main+0x202a330: module boma+0x58, vtable slot +0x6c0.
+// V6 measured main+0x466140. Ghidra bytes decode to:
+// and w8,w1,#1; strb w8,[x0,#0x11b]; ret.
+unsafe fn friction_target(boma: *mut BattleObjectModuleAccessor) -> (*mut u8, usize) {
+    let module = boma.cast::<u8>().add(0x58).cast::<*mut u8>().read_unaligned();
+    if module.is_null() { return (std::ptr::null_mut(), 0); }
     let table = module.cast::<*const usize>().read_unaligned();
-    if table.is_null() { return 0; }
+    if table.is_null() { return (std::ptr::null_mut(), 0); }
     let target = table.add(0x6c0 / std::mem::size_of::<usize>()).read();
     let base = skyline::hooks::getRegionAddress(skyline::hooks::Region::Text) as usize;
     let rodata = skyline::hooks::getRegionAddress(skyline::hooks::Region::Rodata) as usize;
-    if base != 0 && target >= base && target < rodata { target - base } else { 0 }
+    if base != 0 && target >= base && target < rodata { (module, target - base) }
+    else { (std::ptr::null_mut(), 0) }
+}
+
+unsafe fn verified_friction_module(boma: *mut BattleObjectModuleAccessor) -> *mut u8 {
+    let (module, offset) = friction_target(boma);
+    if offset != 0x466140 { return std::ptr::null_mut(); }
+    let base = skyline::hooks::getRegionAddress(skyline::hooks::Region::Text) as *const u8;
+    let code = base.add(offset);
+    if std::slice::from_raw_parts(code, 12) !=
+        &[0x28, 0x00, 0x00, 0x12, 0x08, 0x6c, 0x04, 0x39, 0xc0, 0x03, 0x5f, 0xd6]
+    { return std::ptr::null_mut(); }
+    module
+}
+
+unsafe fn friction_flag(module: *mut u8) -> f32 {
+    if module.is_null() { return f32::NAN; }
+    match module.add(0x11b).read() {
+        0 => 0.0,
+        1 => 1.0,
+        _ => f32::NAN,
+    }
 }
 
 unsafe fn snapshot(trial: &Trial, boma: *mut BattleObjectModuleAccessor, phase: &str, result: &str) -> String {
@@ -135,11 +156,19 @@ unsafe fn snapshot(trial: &Trial, boma: *mut BattleObjectModuleAccessor, phase: 
     let motion_pointer = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_MOTION);
     let motion_energy = energy_sample(motion_pointer);
     let (whole, target_angle, angle_ticks) = persistent::whole_angle(motion_pointer);
-    let friction_offset = if StatusModule::status_kind(boma) == *FIGHTER_STATUS_KIND_RUN_BRAKE {
-        friction_setter_offset(boma)
-    } else { 0 };
+    // Also observe the flag after leaving RUN_BRAKE to detect a leaked value.
+    let brake_trial = trial.status == *FIGHTER_STATUS_KIND_RUN_BRAKE;
+    let (friction_offset, ignore_friction, down_friction) = if brake_trial {
+        let (_, offset) = friction_target(boma);
+        let module = verified_friction_module(boma);
+        let flag = friction_flag(module);
+        let coefficient = if !module.is_null()
+            && StatusModule::situation_kind(boma) == *SITUATION_KIND_GROUND
+        { GroundModule::get_down_friction(boma) } else { f32::NAN };
+        (offset, flag, coefficient)
+    } else { (0, f32::NAN, f32::NAN) };
     let stop = energy_sample(energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP));
-    format!("{},{:?},{},{},{:.3},{},{},{:.3},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5},{},{:.5},{:.5},{},{:#x},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{},{},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5},{},{:.5},{},{:.5},{:.5},{},{:#x}\n",
+    format!("{},{:?},{},{},{:.3},{},{},{:.3},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5},{},{:.5},{:.5},{},{:#x},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{},{},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5},{},{:.5},{},{:.5},{:.5},{},{:#x},{:.0},{:.5}\n",
         trial.id, trial.progress.mode.unwrap_or(Mode::Invalid), trial.progress.mask, phase,
         MotionModule::frame(boma), StatusModule::status_kind(boma), KineticModule::get_kinetic_type(boma),
         PostureModule::lr(boma), pos_x, pos_y,
@@ -150,7 +179,7 @@ unsafe fn snapshot(trial: &Trial, boma: *mut BattleObjectModuleAccessor, phase: 
         StatusModule::situation_kind(boma), StatusModule::status_kind_next(boma),
         motion_energy.0, motion_energy.1, motion_energy.2, params[7], params[8], stop.0, stop.1, stop.2,
         trial.fighter, params[9], GroundModule::get_correct(boma),
-        whole, target_angle, angle_ticks, friction_offset)
+        whole, target_angle, angle_ticks, friction_offset, ignore_friction, down_friction)
 }
 
 unsafe fn apply(boma: *mut BattleObjectModuleAccessor, mode: Mode) -> &'static str {
@@ -159,7 +188,8 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, mode: Mode) -> &'static s
         Mode::HalfGravity | Mode::SlowFall | Mode::DoubleControlAccel | Mode::Stall
         | Mode::SuspendControl | Mode::LimitGravity | Mode::ControlBrake
         | Mode::DisableControl | Mode::MotionSpeed | Mode::MotionAngle | Mode::GroundBrake
-        | Mode::GroundCorrection | Mode::InterruptGravity | Mode::MotionAngleWhole => return "not_one_shot",
+        | Mode::GroundCorrection | Mode::InterruptGravity | Mode::MotionAngleWhole
+        | Mode::IgnoreGroundFriction => return "not_one_shot",
         Mode::GroundBrakeBaseline => return "seeded_reference",
         Mode::AddPosition => return persistent::add_position(boma),
         Mode::AirStop | Mode::ResetGravity | Mode::MotionAir | Mode::FallKinetic => return persistent::reinitialize(boma, mode),
@@ -349,11 +379,14 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                         let _ = persistent::set_control_x(boma);
                     }
                     let mut seed_ok = true;
-                    if matches!(mode, Mode::GroundBrake | Mode::GroundBrakeBaseline) {
+                    if matches!(mode, Mode::GroundBrake | Mode::GroundBrakeBaseline | Mode::IgnoreGroundFriction) {
                         let seed = snapshot(trial, boma, "pre_seed", "");
                         trial.lines.push(seed);
                         let direction = PostureModule::lr(boma);
-                        let result = if direction.abs() == 1.0 {
+                        let original_flag = friction_flag(verified_friction_module(boma));
+                        let result = if original_flag != 0.0 {
+                            "friction_state_not_verified_normal"
+                        } else if direction.abs() == 1.0 {
                             persistent::set_energy_x(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP, direction * 1.2)
                         } else { "invalid_facing" };
                         seed_ok = result == "called";

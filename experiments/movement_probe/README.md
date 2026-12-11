@@ -18,7 +18,7 @@ Les initialisations de vitesse sont tracées par pre_seed. Fair/Bair : garder le
 
 Les paramètres persistants sont modifiés à la frame moteur 12 et restaurés à la frame 22. Un callback End Smashline tente la restauration avant l'appel natif de fin du statut, uniquement si le statut, le mouvement, l'objet, le type cinétique, l'énergie et la valeur modifiée correspondent encore. Ne jamais restaurer à l'aveugle dans un nouveau statut. Les phases before_end_restore/after_end_restore documentent le résultat ; une sortie sans restauration reste explicitement signalée. Réinitialiser l'entraînement avant de recommencer si un comportement persiste.
 
-Fichiers SD : `movement_probe/boot.txt`, `movement_probe/movement_v6.csv`. Les CSV v1 à v5.1 sont conservés. Les lignes sont écrites à la fin de chaque attaque. Tester sans Visionary ni autres plugins de gameplay, avec Skyline, NRO Hook et Smashline 2 installés.
+Fichiers SD : `movement_probe/boot.txt`, `movement_probe/movement_v6_1.csv`. Les CSV v1 à v6 sont conservés. Les lignes sont écrites à la fin de chaque attaque. Tester sans Visionary ni autres plugins de gameplay, avec Skyline, NRO Hook et Smashline 2 installés.
 
 V1 : 46 essais / 636 mesures. V2 : 80 essais / 1227 mesures ; vitesses X/Y, gravité, vitesse stable et accélération X confirmées sur Mario. 47 restaurations en cours d'attaque et 2 sorties par atterrissage avec valeur encore modifiée. V3 : 85 essais / 1352 mesures ; stall, suspension, désactivation, limite Y et frein aérien mesurés. 52/53 restaurations, essai 79 : situation sol mais statut/mouvement/type cinétique inchangés. Le frein aérien n'est pas la friction au sol.
 
@@ -76,4 +76,14 @@ Ghidra 13.0.5 : set_angle_whole main+0x2120f70 convertit les degrés en radians 
 
 Friction globale : le setter GroundModule::set_ignore_friction (main+0x202a330) est un dispatch virtuel, et aucun getter du drapeau n'a été identifié. V6 journalise, en lecture seule pendant RUN_BRAKE, l'offset de sa cible virtuelle dans main (friction_setter_offset). Cette adresse permettra de vérifier la mise en oeuvre native avant de tenter une modification/restauration. Aucun changement de friction globale dans V6.
 
-CSV : movement_v6.csv. V6 non compilée et non validée en jeu. Aucun changement de dépendance ni de code Visionary.
+CSV : movement_v6.csv. V6 : 36 essais / 684 mesures. Frein STOP 0,102 → 0,5 confirmé (10 essais et restaurations) ; angle global MOTION +20° confirmé sur Up B (8 essais et restaurations). Cible friction main+0x466140 mesurée. Aucun changement de dépendance ni de code Visionary.
+
+## V6.1
+
+Dernier test ciblé : Mario J1, terrain plat, mannequin éloigné. Courir puis relâcher le stick, sans D-pad, 12 à 15 fois. Laisser chaque freinage finir et éviter les bords. Trois cas alternent automatiquement : référence (GroundBrakeBaseline), friction du terrain ignorée (IgnoreGroundFriction), frein STOP renforcé (GroundBrake, contrôle positif V6). Initialisation STOP X identique à 1,2 dans le sens du personnage. Déclenchement frame moteur 3 et restauration à 9 ou avant sortie si le contexte d'origine est encore observable.
+
+13.0.5 : le setter GroundModule::set_ignore_friction dispatch sur boma+0x58, vtable+0x6c0. La V6 a mesuré main+0x466140 ; les 12 octets lus dans Ghidra décodent and w8,w1,#1; strb w8,[x0,#0x11b]; ret. V6.1 vérifie l'offset et les 12 octets avant de lire le drapeau (0 ou 1). Aucun accès direct en écriture : utilisation exclusive du setter natif. L'adresse du module, le type cinétique et la valeur appliquée doivent encore correspondre pour restaurer. Le test exige une friction initiale normale et ne force pas l'activation d'une énergie. Un état inattendu bloque l'essai.
+
+Le CSV movement_v6_1.csv ajoute ignore_ground_friction et down_friction (getter natif de la friction sous le personnage) ; le drapeau est aussi observé après sortie de RUN_BRAKE. Mesurer séparément la valeur du drapeau, le coefficient retourné, la vitesse STOP et le déplacement. Une valeur modifiée/restaurée ne suffit pas à démontrer un effet physique. Si le drapeau n'est pas restauré ou si un comportement persiste, arrêter les essais et relancer l'entraînement avant toute suite.
+
+V6.1 non compilée et non validée en jeu. Aucun changement de dépendance ni de code Visionary.
