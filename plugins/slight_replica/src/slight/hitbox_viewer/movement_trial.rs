@@ -20,8 +20,10 @@ struct Stall {
     original: f32,
     applied: f32,
     suspended: bool,
-    reapply_native: bool,
+    scale_native: bool,
+    start_frame: f32,
     end_frame: u32,
+    getter_reads: u32,
     start_y: f32,
     samples: u8,
 }
@@ -79,7 +81,7 @@ pub(super) fn install() {
     let enabled = crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("movementtrial");
     ENABLED.store(enabled, Ordering::Release);
-    crate::slight::diag::note(format!("MOVEMENT_DIAG version=5 enabled={enabled}"));
+    crate::slight::diag::note(format!("MOVEMENT_DIAG version=6 enabled={enabled}"));
 }
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
@@ -205,10 +207,11 @@ impl Visit {
         FighterKineticEnergyGravity::set_speed(p.cast(), point.initial_y);
         let start_y = PostureModule::pos(boma).as_ref().map(|pos| pos.y).unwrap_or(f32::NAN);
         self.stall = Some(Stall { address: p as usize, kinetic: KineticModule::get_kinetic_type(boma),
-            original, applied, suspended, reapply_native: cape_context && !suspended, end_frame: point.stall_end, start_y, samples: 0 });
+            original, applied, suspended, scale_native: cape_context && !suspended,
+            start_frame: MotionModule::frame(boma), end_frame: point.stall_end, getter_reads: 0, start_y, samples: 0 });
         trace(format!("MOVEMENT_STALL phase=begin boid={} kind={} costume={} motion={:#x} frame={} method={} percent={} initial_y={} accel_before={original} accel_after={} y_before={speed} y_after={} pos_y={start_y}",
             self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma),
-            if suspended { "suspend" } else if cape_context { "accel_retry" } else { "accel" }, point.gravity_percent, point.initial_y,
+            if suspended { "suspend" } else if cape_context { "native_getter" } else { "accel" }, point.gravity_percent, point.initial_y,
             FighterKineticEnergyGravity::get_accel(p.cast()), KineticEnergy::get_speed_y(p)));
         if KineticEnergy::get_speed_y(p) != point.initial_y {
             self.restore(boma, "initial_speed_unconfirmed");
@@ -243,8 +246,8 @@ impl Visit {
             } else { "restore_unconfirmed" }
         };
         let pos_y = PostureModule::pos(boma).as_ref().map(|pos| pos.y).unwrap_or(f32::NAN);
-        trace(format!("MOVEMENT_STALL phase=end reason={reason} result={result} boid={} kind={} costume={} motion={:#x} frame={} original={} pos_y={pos_y} delta_y={}",
-            self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma), stall.original, pos_y - stall.start_y));
+        trace(format!("MOVEMENT_STALL phase=end reason={reason} result={result} boid={} kind={} costume={} motion={:#x} frame={} original={} pos_y={pos_y} delta_y={} getter_reads={}",
+            self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma), stall.original, pos_y - stall.start_y, stall.getter_reads));
     }
 
     unsafe fn sample(&mut self, boma: *mut BattleObjectModuleAccessor) {
@@ -256,17 +259,8 @@ impl Visit {
             && if stall.suspended {
                 KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY)
             } else {
-                active_gravity(boma, p) && {
-                    let current = FighterKineticEnergyGravity::get_accel(p.cast());
-                    // Cape status rewrites its native acceleration. Retry only
-                    // the observed original value, never an unrelated change.
-                    if stall.reapply_native && current.to_bits() == stall.original.to_bits()
-                        && current.to_bits() != stall.applied.to_bits() {
-                        let _guard = InjectGuard::new();
-                        FighterKineticEnergyGravity::set_accel(p.cast(), stall.applied);
-                    }
-                    FighterKineticEnergyGravity::get_accel(p.cast()).to_bits() == stall.applied.to_bits()
-                }
+                active_gravity(boma, p)
+                    && FighterKineticEnergyGravity::get_accel(p.cast()).to_bits() == stall.applied.to_bits()
             };
         if !intact {
             self.restore(boma, "engine_changed");
@@ -283,6 +277,36 @@ impl Visit {
                 FighterKineticEnergyGravity::get_accel(p.cast())));
         }
     }
+}
+
+// Only Dr. Mario's observed cape route needs the native getter override.
+// It is owned by a successfully started gravity range, not by a global trait.
+pub(super) unsafe fn gravity_param(boma: *mut BattleObjectModuleAccessor, parent: u64, child: u64, base: f32) -> f32 {
+    if parent != 0x0ba18057d9 || child != 0 || !TRACKING.load(Ordering::Acquire)
+        || !ACTIVE.load(Ordering::Acquire) || is_injecting() || boma.is_null() { return base; }
+    let Some(target) = rule_target(boma) else { return base; };
+    if target.fighter_kind != *FIGHTER_KIND_MARIOD { return base; }
+    let boid = (*boma).battle_object_id;
+    if !app::sv_battle_object::is_active(boid) || app::sv_battle_object::module_accessor(boid) != boma
+        || StatusModule::is_changing(boma) || StatusModule::situation_kind(boma) != *SITUATION_KIND_AIR
+        || StatusModule::status_kind(boma) != *FIGHTER_STATUS_KIND_SPECIAL_S
+        || MotionModule::motion_kind(boma) != 0xd2b3a620b { return base; }
+    let Some(mut visits) = VISITS.try_lock() else { return base; };
+    let Some(visit) = visits.get_mut(&boid) else { return base; };
+    if visit.cancelled || !visit.same(boma, target) { return base; }
+    let Some(stall) = visit.stall.as_mut() else { return base; };
+    if !stall.scale_native || stall.suspended
+        || KineticModule::get_kinetic_type(boma) != stall.kinetic { return base; }
+    let p = gravity(boma);
+    if p as usize != stall.address || !active_gravity(boma, p) { return base; }
+    let frame = MotionModule::frame(boma);
+    let Some(value) = model::gravity_getter_value(base, stall.original, stall.applied,
+        frame, stall.start_frame, stall.end_frame) else { return base; };
+    if stall.getter_reads == 0 {
+        trace(format!("MOVEMENT_STALL phase=getter boid={boid} frame={frame} base={base} value={value}"));
+    }
+    stall.getter_reads = stall.getter_reads.saturating_add(1);
+    value
 }
 
 pub(super) unsafe fn end(boma: *mut BattleObjectModuleAccessor) {
