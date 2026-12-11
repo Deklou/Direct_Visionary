@@ -37,6 +37,8 @@ mod rate_hooks;
 mod sound_hooks;
 mod self_damage;
 mod movement_trial;
+mod movement_native;
+pub use movement_native::Trace as MovementNativeTrace;
 mod attacker_hitlag;
 mod additional_hitstun;
 mod throw_hitstun;
@@ -978,6 +980,7 @@ fn clear_captures_if_requested() {
     clear_capture_debug();
     MOTION_WATCH_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
     capture_archive::clear();
+    movement_native::request_clear();
     // A fresh capture window is a fresh thing to debug. The archive is cleared in the same
     // game-thread transaction as the in-memory ownership state.
     CLAIM_DROPS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -4689,11 +4692,17 @@ pub unsafe fn self_damage_tick(boma: *mut smash::app::BattleObjectModuleAccessor
 }
 
 pub unsafe fn movement_trial_tick(boma: *mut smash::app::BattleObjectModuleAccessor) {
+    movement_native::tick(boma);
     movement_trial::tick(boma);
 }
 
 pub unsafe fn movement_trial_end(boma: *mut smash::app::BattleObjectModuleAccessor) {
+    movement_native::end(boma);
     movement_trial::end(boma);
+}
+
+pub fn take_movement_native(max: usize) -> Vec<MovementNativeTrace> {
+    movement_native::take_pending(max)
 }
 
 pub fn install() {
@@ -4765,6 +4774,7 @@ pub fn install() {
     rate_hooks::install();
     self_damage::install();
     movement_trial::install();
+    movement_native::install();
     attacker_hitlag::install();
     // **After the hooks, not before.** This used to be the first statement in the function, which
     // was harmless while it only reported a stage — and became a lie the moment it started

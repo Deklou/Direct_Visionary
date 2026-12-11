@@ -57,11 +57,13 @@ unsafe fn param_value(boma:*mut BattleObjectModuleAccessor,parent:u64,child:u64,
 #[skyline::hook(replace = WorkModule::get_param_float)]
 unsafe fn hook_param_float(boma:*mut BattleObjectModuleAccessor,parent:u64,child:u64)->f32 {
     let old=original!()(boma,parent,child);
+    super::movement_native::param_read(boma,parent,child,super::movement_native::Value::Float(old));
     param_value(boma,parent,child,false,old)
 }
 #[skyline::hook(replace = WorkModule::get_param_int)]
 unsafe fn hook_param_int(boma:*mut BattleObjectModuleAccessor,parent:u64,child:u64)->i32 {
     let old=original!()(boma,parent,child);
+    super::movement_native::param_read(boma,parent,child,super::movement_native::Value::Int(old));
     // Keep an unrelated integer intact, including values not representable as f32.
     if !catalog::PARAMS.iter().any(|p|p.parent==parent && p.child==child && p.integer) {return old;}
     let new=param_value(boma,parent,child,true,old as f32);

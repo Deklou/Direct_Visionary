@@ -63,7 +63,109 @@ impl MovementEdit {
     }
 }
 
+fn number(value: Option<f32>) -> String {
+    value.map(|v| format!("{v:.4}")).unwrap_or_else(|| "—".into())
+}
+
+fn observed_command(func: &str) -> bool {
+    matches!(func, "SET_SPEED" | "SET_SPEED_EX" | "ADD_SPEED_NO_LIMIT" | "CLR_SPEED"
+        | "CORRECT" | "SET_AIR" | "KineticModule::change_kinetic" | "KineticModule::add_speed"
+        | "KineticModule::clear_speed_all" | "KineticModule::suspend_energy"
+        | "KineticModule::resume_energy" | "KineticModule::enable_energy"
+        | "KineticModule::unable_energy" | "KineticModule::set_consider_ground_friction")
+}
+
 impl VisionaryApp {
+    pub(super) fn draw_native_movement(&mut self, ui: &mut egui::Ui) {
+        let Some((binding, kind, motion)) = self.self_damage_context() else {
+            ui.weak("Select a verified character and move.");
+            return;
+        };
+        let slot = self.selected_costume_slot;
+        ui.weak(format!("{} · c{slot:02}", binding.scope.key));
+        let trace = self.game_link.movement_native(kind, slot, motion);
+        if let Some(trace) = trace.as_ref() {
+            if ui.small_button("Copy native capture").on_hover_text("Copy the observed parameters and physics samples as JSON.").clicked() {
+                if let Ok(json) = serde_json::to_string_pretty(trace) {
+                    ui.ctx().copy_text(json);
+                }
+            }
+        }
+        egui::CollapsingHeader::new("Native parameters (observed reads)").default_open(true).show(ui, |ui| {
+            let Some(trace) = trace.as_ref() else {
+                ui.weak("Perform this move in the connected game, then let it finish.");
+                return;
+            };
+            ui.weak("Original getter values in the installed game. Some are not movement parameters. Read-only until their native route is verified.");
+            if trace.reads.is_empty() {
+                ui.weak("No matching parameter getter observed on this visit.");
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt("native_param_reads").max_height(155.0).show(ui, |ui| {
+                egui::Grid::new("native_param_grid").num_columns(3).striped(true).show(ui, |ui| {
+                    ui.strong("Parameter"); ui.strong("Value"); ui.strong("Frame"); ui.end_row();
+                    let name = |hash: u64| crate::movement_native::known_name(hash).map(str::to_owned)
+                        .or_else(|| self.state.labels.get(&hash).cloned()).unwrap_or_else(|| format!("{hash:#x}"));
+                    for read in &trace.reads {
+                        let label = if read.child == 0 { name(read.parent) }
+                            else { format!("{} / {}", name(read.parent), name(read.child)) };
+                        ui.label(label).on_hover_text(format!("status {:#x} · motion {:#x} · {} read(s){}",
+                            read.status, read.motion, read.count, if read.changing { " · during status change" } else { "" }));
+                        ui.label(match read.value {
+                            crate::movement_native::Value::Float(v) => format!("{v:.6}"),
+                            crate::movement_native::Value::Int(v) => v.to_string(),
+                        });
+                        ui.label(if read.motion == motion { format!("{:.1}", read.frame + 1.0) } else { "Entry".into() });
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        ui.collapsing("Physics during the move", |ui| {
+            let Some(trace) = trace.as_ref() else { ui.weak("No observation yet."); return; };
+            ui.weak(format!("{} samples · status {:#x}{}{}", trace.samples.len(), trace.status,
+                if trace.complete { "" } else { " · partial visit" },
+                if trace.truncated { " · capture limit reached" } else { "" }));
+            if trace.rules_active {
+                ui.weak("Movement rules active during this visit. Not a vanilla reference.");
+            } else {
+                ui.weak("Observed in the installed game. Other mods may affect this trace.");
+            }
+            let frame = crate::data::script_to_motion_frame(self.state.current_frame);
+            let Some(sample) = trace.sample_at(frame) else { ui.weak("No energy sample."); return; };
+            ui.weak(format!("Nearest observed frame {:.1} · kinetic {} · situation {}",
+                sample.frame + 1.0, sample.kinetic, sample.situation));
+            ui.label(format!("Total velocity: X {}  Y {}", number(sample.x), number(sample.y)));
+            ui.label(format!("Position: X {}  Y {}", number(sample.pos_x), number(sample.pos_y)));
+            egui::Grid::new("native_energy_grid").num_columns(4).striped(true).show(ui, |ui| {
+                ui.strong("Energy"); ui.strong("State"); ui.strong("X"); ui.strong("Y"); ui.end_row();
+                for (name, energy) in ["MOTION", "GRAVITY", "CONTROL", "STOP"].into_iter().zip(&sample.energies) {
+                    ui.label(name);
+                    if let Some(e) = energy {
+                        ui.label(if e.suspended { "Suspended" } else if e.enabled { "Active" } else { "Disabled" });
+                        ui.label(number(e.x)); ui.label(number(e.y));
+                    } else { ui.weak("Unavailable"); ui.label("—"); ui.label("—"); }
+                    ui.end_row();
+                }
+            });
+            ui.label(format!("Gravity: accel {} · stable {} · limit {}",
+                number(sample.gravity_accel), number(sample.gravity_stable), number(sample.gravity_limit)));
+            ui.weak("Move the playhead to inspect another sampled frame. These are measured states, not editable source values.");
+        });
+        ui.collapsing("Captured movement calls", |ui| {
+            let lines = self.captures_for_selected_fighter(motion);
+            let rows: Vec<_> = lines.iter().filter(|l| !l.common && observed_command(&l.func)).collect();
+            if rows.is_empty() { ui.weak("No native movement call captured. Status code can bypass these wrappers."); }
+            egui::ScrollArea::vertical().id_salt("native_movement_calls").max_height(125.0).show(ui, |ui| {
+                for line in rows {
+                    let args = line.args.iter().map(|arg| arg.to_source_arg().unwrap_or_else(|| format!("{arg:?}"))).collect::<Vec<_>>().join(", ");
+                    ui.label(format!("F{:.1} · {}({args})", line.frame + 1.0, line.func));
+                }
+            });
+            ui.weak("Captured Module calls may originate in status code. Only source-backed commands below are directly editable.");
+        });
+    }
+
     pub(super) fn movement_trial_wire_rules(&self) -> Vec<(i32, &[u8], HitboxRuleWire)> {
         let mut out = Vec::new();
         for edit in &self.movement_edits {
@@ -80,7 +182,7 @@ impl VisionaryApp {
     }
 
     pub(super) fn draw_movement_trial(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("Movement", |ui| {
+        ui.collapsing("Custom events", |ui| {
             let Some((binding, kind, motion)) = self.self_damage_context() else {
                 ui.weak("Select a verified character and move.");
                 return;

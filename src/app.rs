@@ -11738,6 +11738,23 @@ impl VisionaryApp {
             self.draw_attack_mod_section(ui);
         }
         if matches!(self.primary_tab, PrimaryEditorTab::MotionState) {
+            ui.collapsing("Movement", |ui| {
+                self.draw_native_movement(ui);
+                ui.collapsing("Source commands (editable)", |ui| {
+                    self.draw_speed_section(ui);
+                    self.draw_speed_ex_section(ui);
+                    self.draw_add_speed_no_limit_section(ui);
+                    self.draw_correct_section(ui);
+                    self.draw_clr_speed_section(ui);
+                    self.draw_change_kinetic_section(ui);
+                    self.draw_kinetic_energy_section(ui);
+                    self.draw_kinetic_add_speed_section(ui);
+                    self.draw_kinetic_clear_speed_all_section(ui);
+                    self.draw_kinetic_set_consider_ground_friction_section(ui);
+                    self.draw_set_air_section(ui);
+                });
+                self.draw_movement_trial(ui);
+            });
             // A few structural command editors stay visible on any loaded game script or move
             // with hitboxes so the user can add the first point. Include that add surface in the
             // group even when the current script has no typed movement command yet.
@@ -11753,25 +11770,13 @@ impl VisionaryApp {
                     "game_ script",
                 );
             }
-            self.draw_movement_trial(ui);
             self.draw_reverse_lr_section(ui);
-            self.draw_speed_section(ui);
-            self.draw_speed_ex_section(ui);
-            self.draw_add_speed_no_limit_section(ui);
-            self.draw_correct_section(ui);
             self.draw_ft_catch_stop_section(ui);
             self.draw_ft_start_adjust_motion_frame_section(ui);
             self.draw_motion_module_set_rate_section(ui);
             self.draw_motion_module_set_rate_partial_section(ui);
             self.draw_motion_module_set_frame_partial_section(ui);
             self.draw_motion_module_set_helper_calculation_section(ui);
-            self.draw_clr_speed_section(ui);
-            self.draw_change_kinetic_section(ui);
-            self.draw_kinetic_energy_section(ui);
-            self.draw_kinetic_add_speed_section(ui);
-            self.draw_kinetic_clear_speed_all_section(ui);
-            self.draw_kinetic_set_consider_ground_friction_section(ui);
-            self.draw_set_air_section(ui);
             self.draw_work_flag_section(ui);
             self.draw_work_transition_term_section(ui);
             self.draw_work_module_inc_int_section(ui);

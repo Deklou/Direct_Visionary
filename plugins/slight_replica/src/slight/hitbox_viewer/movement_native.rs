@@ -1,0 +1,226 @@
+//! Observes native reads and energy states without changing the engine or ACMD capture ownership.
+use super::{is_injecting, rule_target, RuntimeTarget, RULES, CAT_MOVEMENT_TRIAL,
+    CAT_SPEED, CAT_SPEED_EX, CAT_ADD_SPEED_NO_LIMIT, CAT_CLR_SPEED, CAT_CHANGE_KINETIC,
+    CAT_KINETIC_ADD_SPEED, CAT_KINETIC_CLEAR_SPEED_ALL, CAT_KINETIC_SUSPEND_ENERGY,
+    CAT_KINETIC_RESUME_ENERGY, CAT_KINETIC_ENABLE_ENERGY, CAT_KINETIC_UNABLE_ENERGY,
+    CAT_SET_AIR, CAT_KINETIC_SET_CONSIDER_GROUND_FRICTION};
+use smash::app::{self, BattleObjectModuleAccessor, lua_bind::{FighterKineticEnergyGravity,
+    KineticEnergy, KineticModule, MotionModule, PostureModule, StatusModule, StopModule}};
+use std::{collections::{HashMap, VecDeque}, sync::{LazyLock, atomic::{AtomicBool, Ordering}}};
+use parking_lot::Mutex;
+use crate::rust_extender::net::simple_server as net;
+
+#[allow(dead_code)]
+mod model { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/movement_native.rs")); }
+pub(super) use model::Value;
+pub use model::Trace;
+use model::{Read, Sample, Energy, MAX_SAMPLES};
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static CLEAR: AtomicBool = AtomicBool::new(false);
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+
+#[derive(Default)]
+struct State {
+    client: u64,
+    seq: u64,
+    visits: HashMap<u32, Visit>,
+    pending: VecDeque<Trace>,
+}
+struct Visit {
+    accessor: usize,
+    last_frame: f32,
+    prefix_sent: bool,
+    trace: Trace,
+}
+#[derive(Clone, Copy)]
+struct Context {
+    client: u64,
+    target: RuntimeTarget,
+    boid: u32,
+    accessor: usize,
+    motion: u64,
+    status: i32,
+    frame: f32,
+    changing: bool,
+    rules_active: bool,
+}
+
+pub(super) fn install() {
+    let enabled = crate::slight::ver::is_13_0_5()
+        && !crate::slight::smash_utils::subsystem_disabled("movementnative");
+    ENABLED.store(enabled, Ordering::Release);
+    crate::slight::diag::note(format!("MOVEMENT_NATIVE version=1 enabled={enabled}"));
+}
+
+fn listening() -> bool { ENABLED.load(Ordering::Acquire) && net::has_client() }
+fn finite(value: f32) -> Option<f32> { value.is_finite().then_some(value) }
+
+unsafe fn context(boma: *mut BattleObjectModuleAccessor) -> Option<Context> {
+    let target = rule_target(boma)?;
+    u8::try_from(target.costume).ok()?;
+    let boid = (*boma).battle_object_id;
+    if !app::sv_battle_object::is_active(boid)
+        || app::sv_battle_object::module_accessor(boid) != boma { return None; }
+    let motion = MotionModule::motion_kind(boma);
+    let frame = MotionModule::frame(boma);
+    if !(1..=0xff_ffff_ffff).contains(&motion)
+        || !frame.is_finite() || !(0.0..=10000.0).contains(&frame) { return None; }
+    let status = StatusModule::status_kind(boma);
+    // If contention prevents proof, label the observation as potentially modified.
+    let rules_active = RULES.try_lock().map_or(true, |rules| rules.iter().any(|r|
+        r.motion == motion && target.matches(r.fighter_kind, r.costume_slots.as_deref())
+        && matches!(r.category, CAT_MOVEMENT_TRIAL | CAT_SPEED | CAT_SPEED_EX
+            | CAT_ADD_SPEED_NO_LIMIT | CAT_CLR_SPEED | CAT_CHANGE_KINETIC
+            | CAT_KINETIC_ADD_SPEED | CAT_KINETIC_CLEAR_SPEED_ALL | CAT_KINETIC_SUSPEND_ENERGY
+            | CAT_KINETIC_RESUME_ENERGY | CAT_KINETIC_ENABLE_ENERGY | CAT_KINETIC_UNABLE_ENERGY
+            | CAT_SET_AIR | CAT_KINETIC_SET_CONSIDER_GROUND_FRICTION)));
+    Some(Context { client: net::client_id(), target, boid, accessor: boma as usize, motion,
+        status, frame, changing: StatusModule::is_changing(boma), rules_active })
+}
+
+impl State {
+    fn sync(&mut self, client: u64) {
+        let clear = CLEAR.swap(false, Ordering::AcqRel);
+        if self.client != client || clear {
+            self.client = client;
+            self.visits.clear();
+            self.pending.clear();
+        }
+    }
+
+    fn enqueue(&mut self, trace: Trace) {
+        if !trace.valid() { return; }
+        if let Some(index) = self.pending.iter().position(|old| old.key() == trace.key()) {
+            if self.pending[index].sequence > trace.sequence { return; }
+            self.pending.remove(index);
+        }
+        if self.pending.len() >= 32 { self.pending.pop_front(); }
+        self.pending.push_back(trace);
+    }
+
+    fn finish(&mut self, boid: u32) {
+        if let Some(mut visit) = self.visits.remove(&boid) {
+            visit.trace.complete = true;
+            self.enqueue(visit.trace);
+        }
+    }
+
+    fn visit(&mut self, c: Context) -> Option<&mut Visit> {
+        self.sync(c.client);
+        let changed = self.visits.get(&c.boid).is_some_and(|v|
+            v.accessor != c.accessor || v.trace.kind != c.target.fighter_kind
+            || i32::from(v.trace.costume) != c.target.costume || v.trace.status != c.status
+            || v.trace.motion != c.motion || c.frame + 0.5 < v.last_frame);
+        let mut entry_reads = Vec::new();
+        if changed {
+            // Status-entry reads may report the preceding motion. Preserve that identity.
+            let carry = self.visits.get(&c.boid).is_some_and(|v|
+                v.accessor == c.accessor && v.trace.status == c.status
+                && v.trace.kind == c.target.fighter_kind && i32::from(v.trace.costume) == c.target.costume
+                && v.trace.samples.is_empty() && c.frame <= 2.0
+                && v.trace.reads.iter().all(|r| r.changing));
+            if carry {
+                if let Some(v) = self.visits.remove(&c.boid) { entry_reads = v.trace.reads; }
+            } else { self.finish(c.boid); }
+        }
+        if !self.visits.contains_key(&c.boid) {
+            if self.visits.len() >= 32 {
+                if let Some(old) = self.visits.iter().min_by_key(|(_, v)| v.trace.sequence).map(|(id, _)| *id) {
+                    self.finish(old);
+                }
+            }
+            self.seq = self.seq.wrapping_add(1).max(1);
+            self.visits.insert(c.boid, Visit { accessor: c.accessor, last_frame: c.frame,
+                prefix_sent: false, trace: Trace { client: c.client, sequence: self.seq,
+                    kind: c.target.fighter_kind, costume: u8::try_from(c.target.costume).ok()?,
+                    motion: c.motion, status: c.status, samples: Vec::new(), reads: entry_reads,
+                    complete: false, truncated: false, rules_active: c.rules_active } });
+        }
+        let v = self.visits.get_mut(&c.boid)?;
+        v.last_frame = c.frame;
+        v.trace.rules_active |= c.rules_active;
+        Some(v)
+    }
+}
+
+pub(super) unsafe fn param_read(boma: *mut BattleObjectModuleAccessor, parent: u64, child: u64, value: Value) {
+    if !listening() || !model::candidate(parent, child) || is_injecting() { return; }
+    let Some(c) = context(boma) else { return; };
+    let Some(mut state) = STATE.try_lock() else { return; };
+    if let Some(visit) = state.visit(c) {
+        visit.trace.add_read(Read { motion: c.motion, status: c.status, frame: c.frame,
+            changing: c.changing, parent, child, value, count: 1 });
+    }
+}
+
+pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
+    if !listening() || is_injecting() { return; }
+    let Some(c) = context(boma) else { return; };
+    if c.changing || StopModule::is_stop(boma) { return; }
+    // Never hold the capture lock across native getters.
+    {
+        let Some(mut state) = STATE.try_lock() else { return; };
+        let Some(v) = state.visit(c) else { return; };
+        if v.trace.samples.len() >= MAX_SAMPLES {
+            v.trace.truncated = true;
+            return;
+        }
+        if v.trace.samples.last().is_some_and(|s| s.frame == c.frame) { return; }
+    }
+    let all = *smash::lib::lua_const::KINETIC_ENERGY_RESERVE_ATTRIBUTE_ALL;
+    let mut energies = [None; 4];
+    let (mut accel, mut stable, mut limit) = (None, None, None);
+    for id in 0..4 {
+        let p = KineticModule::get_energy(boma, id) as *mut app::KineticEnergy;
+        if p.is_null() { continue; }
+        let enabled = KineticEnergy::is_enable(p);
+        energies[id as usize] = Some(Energy {
+            enabled, suspended: KineticModule::is_suspend_energy(boma, id),
+            x: if enabled { finite(KineticEnergy::get_speed_x(p)) } else { None },
+            y: if enabled { finite(KineticEnergy::get_speed_y(p)) } else { None },
+        });
+        if id == 1 && enabled {
+            accel = finite(FighterKineticEnergyGravity::get_accel(p.cast()));
+            stable = finite(FighterKineticEnergyGravity::get_stable_speed(p.cast()));
+            limit = finite(FighterKineticEnergyGravity::get_limit_speed(p.cast()));
+        }
+    }
+    let pos = PostureModule::pos(boma).as_ref();
+    let sample = Sample { frame: c.frame, situation: StatusModule::situation_kind(boma),
+        kinetic: KineticModule::get_kinetic_type(boma), lr: finite(PostureModule::lr(boma)),
+        x: finite(KineticModule::get_sum_speed_x(boma, all)), y: finite(KineticModule::get_sum_speed_y(boma, all)),
+        pos_x: pos.and_then(|p| finite(p.x)), pos_y: pos.and_then(|p| finite(p.y)),
+        energies, gravity_accel: accel, gravity_stable: stable, gravity_limit: limit };
+    let Some(mut state) = STATE.try_lock() else { return; };
+    if state.client != c.client || CLEAR.load(Ordering::Acquire) { return; }
+    let Some(v) = state.visits.get_mut(&c.boid) else { return; };
+    if v.accessor != c.accessor || v.trace.status != c.status || v.trace.motion != c.motion
+        || v.last_frame != c.frame || v.trace.samples.len() >= MAX_SAMPLES { return; }
+    v.trace.samples.push(sample);
+    if v.trace.samples.len() == MAX_SAMPLES && !v.prefix_sent {
+        v.prefix_sent = true;
+        let prefix = v.trace.clone();
+        state.enqueue(prefix);
+    }
+}
+
+pub(super) unsafe fn end(boma: *mut BattleObjectModuleAccessor) {
+    if !listening() || boma.is_null() { return; }
+    let Some(mut state) = STATE.try_lock() else { return; };
+    state.sync(net::client_id());
+    let boid = (*boma).battle_object_id;
+    if state.visits.get(&boid).is_some_and(|v| v.accessor == boma as usize) {
+        state.finish(boid);
+    }
+}
+
+pub(super) fn request_clear() { CLEAR.store(true, Ordering::Release); }
+
+pub(super) fn take_pending(max: usize) -> Vec<Trace> {
+    if !listening() || max == 0 { return Vec::new(); }
+    let Some(mut state) = STATE.try_lock() else { return Vec::new(); };
+    state.sync(net::client_id());
+    let count = max.min(state.pending.len());
+    state.pending.drain(..count).collect()
+}

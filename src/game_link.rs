@@ -1379,6 +1379,7 @@ struct Shared {
     captures_seq: u64,
     /// Compact outcome rows keyed exactly like the plugin capture cache.
     capture_debug: BTreeMap<(i32, u64), CaptureDebugSnapshot>,
+    movement_native: BTreeMap<(i32, u8, u64), crate::movement_native::Trace>,
     /// Live-carrier readiness reported by the plugin: 0 = none, 1 = staged/building, 2 = live.
     carrier_state: u8,
     /// The carrier battle object exists and is active — the real "can spawn now" signal.
@@ -1561,6 +1562,7 @@ impl Default for Shared {
             capture_claimed_runs: BTreeMap::new(),
             captures_seq: 0,
             capture_debug: BTreeMap::new(),
+            movement_native: BTreeMap::new(),
             carrier_state: 0,
             carrier_spawned: false,
             carrier_kinds: 0,
@@ -2244,6 +2246,10 @@ impl GameLink {
         v
     }
 
+    pub fn movement_native(&self, kind: i32, costume: u8, motion: u64) -> Option<crate::movement_native::Trace> {
+        self.shared.lock().ok()?.movement_native.get(&(kind, costume, motion)).cloned()
+    }
+
     /// The exact captured costume, not a guess based on the newest run of the engine fighter.
     pub fn latest_run_for_costume(&self, motion: u64, kind: i32, costume: u8) -> Vec<CaptureLine> {
         let Ok(s) = self.shared.lock() else { return Vec::new(); };
@@ -2281,6 +2287,7 @@ impl GameLink {
     /// claims. A game-thread acknowledgement clears any old line already in flight.
     pub fn clear_captures(&self) {
         if let Ok(mut s) = self.shared.lock() {
+            s.movement_native.clear();
             s.captures.clear();
             s.capture_claimed_runs.clear();
             s.capture_debug.clear();
@@ -2301,6 +2308,7 @@ impl GameLink {
     pub fn forget_captures_for_kind(&self, kind: i32) {
         if let Ok(mut s) = self.shared.lock() {
             s.ignored_capture_kinds.insert(kind);
+            s.movement_native.retain(|(k, _, _), _| *k != kind);
             for lines in s.captures.values_mut() {
                 lines.retain(|line| line.kind != kind);
             }
@@ -2951,6 +2959,21 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 }
             }
         }
+        "MovementNative" => {
+            let Some(data) = body.get("MovementNative") else { return; };
+            let Ok(trace) = serde_json::from_value::<crate::movement_native::Trace>(data.clone()) else { return; };
+            if s.client_id != Some(trace.client) || !trace.valid()
+                || s.ignored_capture_kinds.contains(&trace.kind) { return; }
+            let key = trace.key();
+            if s.movement_native.get(&key).is_some_and(|old| old.sequence > trace.sequence
+                || (old.sequence == trace.sequence && old.complete && !trace.complete)) { return; }
+            if s.movement_native.len() >= crate::movement_native::MAX_TRACES && !s.movement_native.contains_key(&key) {
+                if let Some(old) = s.movement_native.iter().min_by_key(|(_, t)| t.sequence).map(|(key, _)| *key) {
+                    s.movement_native.remove(&old);
+                }
+            }
+            s.movement_native.insert(key, trace);
+        }
         "AcmdCapture" => {
             let Some(c) = body.get("AcmdCapture") else {
                 return;
@@ -3029,6 +3052,7 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             // The acknowledgement is emitted only after the game thread has discarded its
             // pending queue and ownership claims. Clear again here so no pre-command line that
             // was already in flight can repopulate the editor after the user requested reset.
+            s.movement_native.clear();
             s.captures.clear();
             s.capture_claimed_runs.clear();
             s.capture_debug.clear();
@@ -3160,6 +3184,7 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
         }
         "GiveClientId" => {
             s.collision_requests.clear();
+            s.movement_native.clear();
             let client_id = body
                 .get("GiveClientId")
                 .and_then(|g| g.get("client_id"))
@@ -4029,6 +4054,28 @@ mod tests {
 
     /// A plugin build without run ids sends no `run` field at all. Everything then shares run
     /// 0 and behaves exactly as it did before — one bucket, no crash, no empty load.
+    #[test]
+    fn movement_observations_are_client_and_costume_scoped_and_not_acmd_donors() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().client_id = Some(7);
+        let make = |client, costume, sequence| plugin_frame("MovementNative", &serde_json::json!({
+            "MovementNative": {
+                "client": client, "sequence": sequence, "kind": 0, "costume": costume,
+                "motion": 1234, "status": 477, "samples": [], "reads": [{
+                    "motion": 1234, "status": 477, "frame": 0.0, "changing": false,
+                    "parent": 0xfea97fe73u64, "child": 1, "value": {"type":"Int","value":12}, "count":1
+                }], "complete": true, "truncated":false, "rules_active":false
+            }
+        }));
+        feed(&link, &[make(7, 0, 3), make(7, 4, 5), make(7, 4, 2), make(6, 4, 99)]);
+        assert_eq!(link.movement_native(0, 0, 1234).unwrap().sequence, 3);
+        assert_eq!(link.movement_native(0, 4, 1234).unwrap().sequence, 5);
+        assert!(link.movement_native(0, 1, 1234).is_none());
+        assert!(link.latest_run_for_costume(1234, 0, 4).is_empty());
+        link.clear_captures();
+        assert!(link.movement_native(0, 4, 1234).is_none());
+    }
+
     #[test]
     fn scoped_acmd_captures_keep_costume_runs_separate() {
         let link = GameLink::default();
