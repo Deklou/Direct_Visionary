@@ -196,6 +196,13 @@ mod timing_tests {
     }
 
     #[test]
+    fn observed_calls_include_native_flag_transitions() {
+        assert!(observed_command("WorkModule::on_flag"));
+        assert!(observed_command("WorkModule::off_flag"));
+        assert!(!observed_command("WorkModule::is_flag"));
+    }
+
+    #[test]
     fn gravity_phases_do_not_invent_frames_or_merge_separate_phases() {
         let sample = |frame, accel, limit| native::Sample { frame, situation: 2, kinetic: 53,
             lr: None, x: None, y: None, pos_x: None, pos_y: None, energies: [None; 4],
@@ -215,7 +222,8 @@ fn observed_command(func: &str) -> bool {
         | "CORRECT" | "SET_AIR" | "KineticModule::change_kinetic" | "KineticModule::add_speed"
         | "KineticModule::clear_speed_all" | "KineticModule::suspend_energy"
         | "KineticModule::resume_energy" | "KineticModule::enable_energy"
-        | "KineticModule::unable_energy" | "KineticModule::set_consider_ground_friction")
+        | "KineticModule::unable_energy" | "KineticModule::set_consider_ground_friction"
+        | "WorkModule::on_flag" | "WorkModule::off_flag")
 }
 
 impl VisionaryApp {
@@ -383,6 +391,14 @@ impl VisionaryApp {
             let lines = self.captures_for_selected_fighter(motion);
             let rows: Vec<_> = lines.iter().filter(|l| !l.common && observed_command(&l.func)).collect();
             if rows.is_empty() { ui.weak("No native movement call captured. Status code can bypass these wrappers."); }
+            if !rows.is_empty() && ui.small_button("Copy movement calls").on_hover_text(
+                "Copy observed module calls with raw animation frames and numeric arguments.").clicked() {
+                let report = rows.iter().map(|line| format!(
+                    "raw {:.4} / F{:.4} · {} · {:?}",
+                    line.frame, line.frame + 1.0, line.func, line.args
+                )).collect::<Vec<_>>().join("\n");
+                ui.ctx().copy_text(report);
+            }
             egui::ScrollArea::vertical().id_salt("native_movement_calls").max_height(125.0).show(ui, |ui| {
                 for line in rows {
                     let args = line.args.iter().map(|arg| arg.to_source_arg().unwrap_or_else(|| format!("{arg:?}"))).collect::<Vec<_>>().join(", ");
