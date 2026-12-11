@@ -130,6 +130,37 @@ fn gravity_phases(samples: &[native::Sample]) -> Vec<GravityPhase> {
 mod timing_tests {
     use super::*;
     #[test]
+    fn optional_fall_cap_preserves_old_wire_and_round_trips() {
+        let binding = crate::cancel_rules::CancelBinding {
+            scope: crate::roster::edit_scope::EditScope {
+                key: crate::roster::RosterKey::fighter("mario"),
+                fighter: "mario".into(), slots: vec![0],
+            }, authored_name_id: None,
+        };
+        let mut edit = MovementEdit {
+            binding, motion: 0xdde67d935, native: Vec::new(),
+            points: vec![Point { operation: Operation::None, x: 0.0, y: 0.0,
+                stall: true, gravity_percent: 50, ..Point::default() }],
+        };
+        assert!(edit.valid());
+        let rules = edit.wire();
+        let injection = rules[0].inject.as_ref().unwrap();
+        assert_eq!(injection.command.as_deref(), Some("MOVEMENT_TRIAL_V3"));
+        assert_eq!(injection.args.len(), 9);
+        edit.points[0].fall_speed_cap = Some(0.2);
+        let restored: MovementEdit = serde_json::from_str(&serde_json::to_string(&edit).unwrap()).unwrap();
+        assert_eq!(restored, edit);
+        let rules = restored.wire();
+        let injection = rules[0].inject.as_ref().unwrap();
+        assert_eq!(injection.command.as_deref(), Some("MOVEMENT_TRIAL_V4"));
+        assert_eq!(injection.args.len(), 10);
+        assert!(matches!(injection.args.last(), Some(LuaArgWire::Num(v)) if *v == 0.2));
+        edit.motion = 0xd2b3a620b;
+        assert!(!edit.valid());
+        assert!(edit.wire().is_empty());
+    }
+
+    #[test]
     fn gravity_phases_do_not_invent_frames_or_merge_separate_phases() {
         let sample = |frame, accel, limit| native::Sample { frame, situation: 2, kinetic: 53,
             lr: None, x: None, y: None, pos_x: None, pos_y: None, energies: [None; 4],
