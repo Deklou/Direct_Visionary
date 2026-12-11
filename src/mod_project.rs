@@ -37,7 +37,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 20: optional custom gravity speed cap.
 /// 21: optional custom horizontal CONTROL brake.
 /// 22: preserve initial vertical speed and targeted additive impulses.
-pub const PROJECT_VERSION: u32 = 22;
+/// 23: scoped native Mario Cape stall timing.
+pub const PROJECT_VERSION: u32 = 23;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -329,7 +330,8 @@ impl ModProjectFile {
                     if let Some(previous) = merged.iter().find(|e|
                         e.binding == edit.binding && e.motion == edit.motion)
                     {
-                        if previous.points != edit.points || previous.native != edit.native {
+                        if previous.points != edit.points || previous.native != edit.native
+                            || previous.cape_timing != edit.cape_timing {
                             anyhow::bail!("conflicting V16 movement edits for {fighter}, motion {:#x}; resolve in V16 before upgrading", edit.motion);
                         }
                     } else {
@@ -1126,6 +1128,8 @@ pub struct MovementEdit {
     pub points: Vec<crate::movement_trial_model::Point>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native: Vec<crate::movement_native::ParamEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cape_timing: Option<crate::movement_native::CapeTiming>,
 }
 
 // V16/V17 serialized a single point. Preserve its settings as the first event.
@@ -1145,7 +1149,9 @@ fn deserialize_movement_points<'de, D: serde::Deserializer<'de>>(d: D)
 impl MovementEdit {
     pub fn valid(&self) -> bool {
         let Some(kind) = crate::app::fighter_kind_id(&self.binding.scope.fighter) else { return false; };
-        (!self.points.is_empty() || !self.native.is_empty())
+        (!self.points.is_empty() || !self.native.is_empty() || self.cape_timing.is_some())
+            && self.cape_timing.is_none_or(|t| t.valid(kind, self.motion)
+                && t != crate::movement_native::CapeTiming::STOCK && self.points.is_empty())
             && (self.points.is_empty() || crate::movement_trial_model::valid_points(&self.points))
             && (crate::movement_trial_model::fall_cap_supported(kind, self.motion)
                 || self.points.iter().all(|p| p.fall_speed_cap.is_none()))
@@ -2527,7 +2533,7 @@ mod movement_project_tests {
         };
         let param = ParamEdit { route: Route { status: 477, parent: 0xfea97fe73, child: 0x1632aee85c, entry: false },
             original: Value::Float(0.031), value: Value::Float(0.01) };
-        let edit = MovementEdit { binding, motion: MARIO_CAPE, points: vec![], native: vec![param] };
+        let edit = MovementEdit { binding, motion: MARIO_CAPE, points: vec![], native: vec![param], cape_timing: None };
         let mut p = ModProjectFile::default();
         p.fighters.entry("mario".into()).or_default().movement.push(edit.clone());
         assert!(!p.is_empty());
@@ -2549,7 +2555,7 @@ mod movement_project_tests {
         };
         let edit = MovementEdit {
             binding, motion: hash40::hash40("attack_air_n").0,
-            native: Vec::new(),
+            native: Vec::new(), cape_timing: None,
             points: vec![Point { x: 0.5, y: 0.0, operation: Operation::Add, direction: Direction::Facing,
                 stall: true, stall_start: 5, stall_end: 14, ..Point::default() }],
         };
