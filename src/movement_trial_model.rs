@@ -130,6 +130,16 @@ impl Point {
     }
 }
 
+// The cape reads its positive gravity parameter again before integration.
+// An active event may only replace the baseline it owns, through its last tick.
+pub fn gravity_getter_value(base: f32, original: f32, applied: f32, frame: f32,
+    start: f32, end: u32) -> Option<f32> {
+    (original.is_finite() && original < 0.0 && applied.is_finite()
+        && applied >= original && applied <= 0.0
+        && frame.is_finite() && frame >= start && frame <= end as f32
+        && base.to_bits() == (-original).to_bits()).then_some(-applied)
+}
+
 #[derive(Default)]
 pub struct Crossing {
     previous: Option<f32>,
@@ -189,6 +199,18 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cape_gravity_getter_uses_only_the_owned_baseline_and_active_range() {
+        let scale = |base, frame| gravity_getter_value(base, -0.087, -0.0435, frame, 4.0, 14);
+        assert_eq!(scale(0.087, 4.0), Some(0.0435));
+        assert_eq!(scale(0.087, 14.0), Some(0.0435));
+        assert_eq!(scale(0.087, 3.99), None);
+        assert_eq!(scale(0.087, 14.01), None);
+        assert_eq!(scale(0.031, 8.0), None);
+        assert_eq!(scale(0.087, f32::NAN), None);
+        assert_eq!(gravity_getter_value(0.087, -0.087, 0.0, 5.0, 4.0, 14), Some(0.0));
+    }
 
     #[test]
     fn multiple_events_follow_frames_then_list_order() {
