@@ -4692,6 +4692,10 @@ pub unsafe fn movement_trial_tick(boma: *mut smash::app::BattleObjectModuleAcces
     movement_trial::tick(boma);
 }
 
+pub unsafe fn movement_trial_end(boma: *mut smash::app::BattleObjectModuleAccessor) {
+    movement_trial::end(boma);
+}
+
 pub fn install() {
     capture_archive::init();
     skyline::install_hooks!(

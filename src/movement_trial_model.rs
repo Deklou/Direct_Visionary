@@ -6,6 +6,7 @@ pub enum Operation {
     Clear,
     SetGravityY,
     SetControlX,
+    None,
 }
 
 impl Operation {
@@ -16,6 +17,7 @@ impl Operation {
             Self::Clear => 2,
             Self::SetGravityY => 4,
             Self::SetControlX => 5,
+            Self::None => 8,
         }
     }
 
@@ -26,6 +28,7 @@ impl Operation {
             2 => Some(Self::Clear),
             4 => Some(Self::SetGravityY),
             5 => Some(Self::SetControlX),
+            8 => Some(Self::None),
             _ => None,
         }
     }
@@ -38,7 +41,7 @@ impl Operation {
         match self {
             Self::SetControlX => y == 0.0,
             Self::SetGravityY => x == 0.0,
-            Self::Clear => x == 0.0 && y == 0.0,
+            Self::Clear | Self::None => x == 0.0 && y == 0.0,
             _ => true,
         }
     }
@@ -55,23 +58,50 @@ pub fn supports_aerial(kind: i32, motion: &str) -> bool {
     }
 }
 
+pub const MOVES: [&str; 6] = ["attack_air_n", "attack_air_f", "attack_air_b", "attack_air_hi", "attack_air_lw", "special_air_s"];
+
+pub fn supports_move(kind: i32, motion: &str) -> bool {
+    supports_aerial(kind, motion) || (kind == 0x12 && motion == "special_air_s")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction { World, Facing }
+
+pub fn effective_x(operation: Operation, direction: Direction, x: f32, lr: f32) -> Option<f32> {
+    if direction == Direction::Facing && matches!(operation, Operation::Add | Operation::SetControlX) {
+        if lr != 1.0 && lr != -1.0 { return None; }
+        Some(x * lr)
+    } else { Some(x) }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {
     pub frame: u32,
     pub operation: Operation,
     pub x: f32,
     pub y: f32,
+    pub direction: Direction,
+    pub stall: bool,
+    pub stall_start: u32,
+    pub stall_end: u32,
 }
 
 impl Default for Point {
     fn default() -> Self {
-        Self { frame: 10, operation: Operation::Add, x: 0.0, y: 2.0 }
+        Self { frame: 10, operation: Operation::Add, x: 0.0, y: 2.0, direction: Direction::World, stall: false, stall_start: 5, stall_end: 14 }
     }
 }
 
 impl Point {
     pub fn valid(self) -> bool {
         (2..=10000).contains(&self.frame) && self.operation.valid_values(self.x, self.y)
+            && if self.stall {
+                (2..=9999).contains(&self.stall_start)
+                    && self.stall_end >= self.stall_start && self.stall_end <= 9999
+                    && self.stall_end - self.stall_start < 60
+                    && matches!(self.operation, Operation::None | Operation::Add | Operation::SetControlX)
+                    && self.y == 0.0
+            } else { self.operation != Operation::None }
     }
 }
 
@@ -128,6 +158,21 @@ mod tests {
         assert!(!unarmed.observe(8.0, None, false));
         assert!(!unarmed.observe(10.0, None, false));
         assert!(!unarmed.observe(11.0, Some(9.0), false));
+    }
+
+    #[test]
+    fn facing_and_stall_validation() {
+        assert_eq!(effective_x(Operation::Add, Direction::Facing, 0.5, -1.0), Some(-0.5));
+        assert_eq!(effective_x(Operation::Add, Direction::World, 0.5, -1.0), Some(0.5));
+        assert_eq!(effective_x(Operation::MultiplyEnergies, Direction::Facing, -1.0, -1.0), Some(-1.0));
+        assert_eq!(effective_x(Operation::SetControlX, Direction::Facing, 0.5, 0.0), None);
+        let point = Point { stall: true, x: 0.5, y: 0.0, ..Point::default() };
+        assert!(point.valid());
+        assert!(!Point { stall_end: 65, ..point }.valid());
+        assert!(!Point { y: 1.0, ..point }.valid());
+        assert!(Point { operation: Operation::None, x: 0.0, ..point }.valid());
+        assert!(supports_move(0x12, "special_air_s"));
+        assert!(!supports_move(0x12, "attack_air_n"));
     }
 
     #[test]
