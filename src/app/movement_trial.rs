@@ -94,21 +94,29 @@ struct GravityPhase {
     last: f32,
     accel: Option<f32>,
     limit: Option<f32>,
+    suspended: Option<bool>,
 }
 
 fn gravity_phases(samples: &[native::Sample]) -> Vec<GravityPhase> {
     let mut phases: Vec<GravityPhase> = Vec::new();
+    let mut previous_observed = false;
     for sample in samples {
-        if sample.gravity_accel.is_none() && sample.gravity_limit.is_none() { continue; }
+        if sample.gravity_accel.is_none() && sample.gravity_limit.is_none() {
+            previous_observed = false;
+            continue;
+        }
+        let suspended = sample.energies[1].map(|energy| energy.suspended);
         if let Some(last) = phases.last_mut() {
-            if sample.frame > last.last && sample.frame - last.last <= 1.01
-                && last.accel == sample.gravity_accel && last.limit == sample.gravity_limit {
+            if previous_observed && sample.frame > last.last && sample.frame - last.last <= 1.01
+                && last.accel == sample.gravity_accel && last.limit == sample.gravity_limit
+                && last.suspended == suspended {
                 last.last = sample.frame;
                 continue;
             }
         }
         phases.push(GravityPhase { first: sample.frame, last: sample.frame,
-            accel: sample.gravity_accel, limit: sample.gravity_limit });
+            accel: sample.gravity_accel, limit: sample.gravity_limit, suspended });
+        previous_observed = true;
     }
     phases
 }
@@ -172,7 +180,8 @@ impl VisionaryApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(spec.label).on_hover_text(format!("Original: {} · {}", original.display(),
                                 if route.entry { "status entry" } else { "native getter" }));
-                            let different = baseline != original;
+                            let different = baseline != original || trace.as_ref().is_some_and(|t|
+                                t.reads.iter().any(|r| Route::from_read(r) == route && r.value != baseline));
                             let changed = match &mut value {
                                 Value::Float(v) => ui.add_enabled(!different, egui::DragValue::new(v)
                                     .range(spec.min..=spec.max).speed(spec.step).max_decimals(4)).changed(),
@@ -223,7 +232,8 @@ impl VisionaryApp {
                     for phase in phases {
                         let frames = if phase.first == phase.last { format!("F{}", frame_label(phase.first)) }
                             else { format!("F{}–{}", frame_label(phase.first), frame_label(phase.last)) };
-                        ui.label(format!("{frames} · Gravity {} · Fall limit {}", number(phase.accel.map(f32::abs)), number(phase.limit)));
+                        ui.label(format!("{frames} · Gravity accel {} · Fall limit {}{}", number(phase.accel), number(phase.limit),
+                            if phase.suspended == Some(true) { " · suspended" } else { "" }));
                     }
                     ui.weak("Measured animation frames, not editable trigger timings.");
                 });
