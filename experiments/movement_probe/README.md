@@ -18,7 +18,7 @@ Les initialisations de vitesse sont tracées par pre_seed. Fair/Bair : garder le
 
 Les paramètres persistants sont modifiés à la frame moteur 12 et restaurés à la frame 22. Un callback End Smashline tente la restauration avant l'appel natif de fin du statut, uniquement si le statut, le mouvement, l'objet, le type cinétique, l'énergie et la valeur modifiée correspondent encore. Ne jamais restaurer à l'aveugle dans un nouveau statut. Les phases before_end_restore/after_end_restore documentent le résultat ; une sortie sans restauration reste explicitement signalée. Réinitialiser l'entraînement avant de recommencer si un comportement persiste.
 
-Fichiers SD : `movement_probe/boot.txt`, `movement_probe/movement_v5.csv`. Les CSV v1 à v4 sont conservés. Les lignes sont écrites à la fin de chaque attaque. Tester sans Visionary ni autres plugins de gameplay, avec Skyline, NRO Hook et Smashline 2 installés.
+Fichiers SD : `movement_probe/boot.txt`, `movement_probe/movement_v5_1.csv`. Les CSV v1 à v5 sont conservés. Les lignes sont écrites à la fin de chaque attaque. Tester sans Visionary ni autres plugins de gameplay, avec Skyline, NRO Hook et Smashline 2 installés.
 
 V1 : 46 essais / 636 mesures. V2 : 80 essais / 1227 mesures ; vitesses X/Y, gravité, vitesse stable et accélération X confirmées sur Mario. 47 restaurations en cours d'attaque et 2 sorties par atterrissage avec valeur encore modifiée. V3 : 85 essais / 1352 mesures ; stall, suspension, désactivation, limite Y et frein aérien mesurés. 52/53 restaurations, essai 79 : situation sol mais statut/mouvement/type cinétique inchangés. Le frein aérien n'est pas la friction au sol.
 
@@ -55,4 +55,12 @@ L'angle est recalculé seulement quand le moteur a changé la valeur ; le dernie
 
 L'interruption demande FALL hors du verrou, après une modification persistante. Le journal trace la demande, le callback End si appelé et l'état de sortie. La demande peut être refusée par le moteur ; pas de restauration aveugle dans un statut différent.
 
-V5 : compilation et validation en jeu à faire. CSV supplémentaire : identifiant du combattant, frein STOP et correction du terrain. Les essais Nair/Uair de Luigi et Fox ne constituent pas une validation universelle.
+V5 : 72 essais / 1214 mesures ; correction du terrain et 45 restaurations validées, dont 7 interruptions forcées. Position bloquée par la limite X arbitraire ; frein STOP inactif en atterrissage ; un essai Fox, aucun Luigi. CSV supplémentaire : identifiant du combattant, frein STOP et correction du terrain. Les essais Nair/Uair de Luigi et Fox ne constituent pas une validation universelle.
+
+## V5.1 (correctif)
+
+- Mario : Dash Attack, D-pad gauche, position X +3. Retrait du seuil X absolu ; coordonnées finies et contact sol requis. Utiliser un terrain plat et rester loin des bords.
+- Mario : courir puis relâcher le stick. Dans RUN_BRAKE, aucun D-pad = référence, Haut = frein STOP X à 0,5. Même vitesse initiale (1,2 dans le sens du personnage) dans les deux cas. Déclenchement frame 3, restauration frame 9 ou avant sortie si le contexte le permet. Si STOP n'est pas actif, aucune activation forcée ni modification du frein ; le CSV indique seed_failed_no_write. Ne plus utiliser l'atterrissage après esquive pour ce test. Il s'agit du frein de STOP, pas du drapeau global ignore_friction.
+- Luigi et Fox : uniquement Nair/Uair pour les modifications. Déclenchement à 6, restauration à 16, entraînement ralenti conseillé. Grand saut, lancer l'attaque en montée puis tenir une seule direction. Pour les deux personnages : Nair Haut/Droite (vitesse Y / ajout X,Y), Uair Haut/Gauche (demi-gravité / vitesse X), références sans direction. Les autres attaques aériennes sont journalisées sans écriture. Les phases entry/exit expliquent les essais tardifs, trop courts et les mouvements non pris en charge. La sélection exige J1, comme avant.
+- Les autres essais Mario et les restaurations V5 sont conservés. Aucun changement de dépendance. Le CSV est réinitialisé à chaque lancement du jeu : changer de personnage sans quitter le jeu ou récupérer le CSV avant de relancer.
+- V5.1 non compilée et non testée en jeu.

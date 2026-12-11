@@ -13,9 +13,9 @@ use smashline::{api, StatusLine};
 use std::io::Write;
 
 const LOG_DIR: &str = "sd:/movement_probe";
-const LOG_PATH: &str = "sd:/movement_probe/movement_v5.csv";
+const LOG_PATH: &str = "sd:/movement_probe/movement_v5_1.csv";
 const BOOT_PATH: &str = "sd:/movement_probe/boot.txt";
-const BUILD: &str = "movement-probe-v5";
+const BUILD: &str = "movement-probe-v5.1";
 
 #[repr(C)]
 struct DisplayVersion {
@@ -41,6 +41,8 @@ struct Trial {
     status: i32,
     fighter: i32,
     interrupt_requested: bool,
+    diagnostic: bool,
+    eligible: bool,
     change: Option<persistent::Change>,
     progress: Progress,
     last_sample: Option<u32>,
@@ -203,15 +205,17 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
         && situation == *SITUATION_KIND_GROUND;
     let up_special = mario && status == *FIGHTER_STATUS_KIND_SPECIAL_HI
         && (motion == Hash40::new("special_hi").hash || motion == Hash40::new("special_air_hi").hash);
-    let landing = mario && status == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL
-        && motion == Hash40::new("landing_fall_special").hash
+    let run_brake = mario && status == *FIGHTER_STATUS_KIND_RUN_BRAKE
         && situation == *SITUATION_KIND_GROUND;
-    let active = training && (dash_attack || up_special || landing
-        || (status == *FIGHTER_STATUS_KIND_ATTACK_AIR && situation == *SITUATION_KIND_AIR
-            && (up_air || (mario && (forward_air || back_air || down_air))
-                || motion == Hash40::new("attack_air_n").hash)));
-    let trigger = if landing { 4.0 } else { model::EVENT_FRAME };
-    let restore_frame = if landing { 10.0 } else { persistent::RESTORE_FRAME };
+    let aerial = status == *FIGHTER_STATUS_KIND_ATTACK_AIR && situation == *SITUATION_KIND_AIR;
+    let nair = motion == Hash40::new("attack_air_n").hash;
+    let eligible = dash_attack || up_special || run_brake
+        || (aerial && (nair || up_air || (mario && (forward_air || back_air || down_air))));
+    // Observe other aerial motions for Luigi/Fox without applying any edits.
+    let diagnostic = !mario || run_brake;
+    let active = training && (eligible || (!mario && aerial));
+    let trigger = if run_brake { 3.0 } else if !mario { 6.0 } else { model::EVENT_FRAME };
+    let restore_frame = if run_brake { 9.0 } else if !mario { 16.0 } else { persistent::RESTORE_FRAME };
     let stopped = StopModule::is_stop(boma) || StatusModule::is_changing(boma);
 
     let mut request_fall = false;
@@ -227,7 +231,7 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                 && t.progress.previous.is_some_and(|p| p > frame + 1.0)));
         let completed = if stale {
             state.trial.take().map(|mut t| {
-                if same_identity && training && !stopped && t.progress.mode.is_some() {
+                if same_identity && training && !stopped && (t.progress.mode.is_some() || t.diagnostic) {
                     // V3 trial 79 landed while status/motion/kinetic were unchanged.
                     // Restore before discarding the trial, only in that original context.
                     if t.status == status && t.motion == motion
@@ -241,6 +245,10 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                     }
                     let result = if t.change.is_some() {
                         "interrupted_no_cross_status_restore"
+                    } else if !t.eligible {
+                        "unsupported_motion_no_write"
+                    } else if t.progress.mode.is_none() {
+                        "left_before_trigger"
                     } else { "exit_observed" };
                     let exit = snapshot(&t, boma, "exit", result);
                     t.lines.push(exit);
@@ -251,9 +259,9 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
         } else { None };
 
         if active && !stopped && frame.is_finite() && frame >= 0.0 {
-            if state.trial.is_none() && frame <= 4.0 && frame < trigger {
+            if state.trial.is_none() && (diagnostic || (frame <= 4.0 && frame < trigger)) {
                 state.next_id = state.next_id.saturating_add(1);
-                state.trial = Some(Trial {
+                let mut trial = Trial {
                     id: state.next_id,
                     boid,
                     accessor: boma as usize,
@@ -261,11 +269,24 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                     status,
                     fighter,
                     interrupt_requested: false,
+                    diagnostic,
+                    eligible,
                     change: None,
                     progress: Progress::default(),
                     last_sample: None,
                     lines: Vec::new(),
-                });
+                };
+                if diagnostic {
+                    let result = if !eligible { "unsupported_motion_no_write" }
+                        else if frame >= trigger { "late_entry_no_write" }
+                        else { "tracking_started" };
+                    trial.lines.push(snapshot(&trial, boma, "entry", result));
+                    // A late visit cannot replay the operation. Record it until exit.
+                    if !eligible || frame >= trigger {
+                        trial.progress.mode = Some(Mode::Invalid);
+                    }
+                }
+                state.trial = Some(trial);
             }
             if let Some(trial) = state.trial.as_mut() {
                 let mode = trial.progress.observe_at(frame, buttons(boma), false, trigger);
@@ -276,7 +297,7 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                         else if down_air { mode.for_down_air() }
                         else if dash_attack { mode.for_dash_attack() }
                         else if up_special { mode.for_motion_attack() }
-                        else if landing { mode.for_landing() } else { mode };
+                        else if run_brake { mode.for_run_brake() } else { mode };
                     trial.progress.mode = Some(mode);
                     // Seed only the two previously inconclusive Nair cases. The native
                     // add_speed call was already measured successfully in v1.
@@ -303,16 +324,23 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                         trial.lines.push(seed);
                         let _ = persistent::set_control_x(boma);
                     }
+                    let mut seed_ok = true;
                     if matches!(mode, Mode::GroundBrake | Mode::GroundBrakeBaseline) {
                         let seed = snapshot(trial, boma, "pre_seed", "");
                         trial.lines.push(seed);
-                        let result = persistent::set_energy_x(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP, 1.2);
+                        let direction = PostureModule::lr(boma);
+                        let result = if direction.abs() == 1.0 {
+                            persistent::set_energy_x(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP, direction * 1.2)
+                        } else { "invalid_facing" };
+                        seed_ok = result == "called";
                         let seeded = snapshot(trial, boma, "seed", result);
                         trial.lines.push(seeded);
                     }
                     let before = snapshot(trial, boma, "before", "");
                     trial.lines.push(before);
-                    let result = if mode.persistent() {
+                    let result = if !seed_ok {
+                        "seed_failed_no_write"
+                    } else if mode.persistent() {
                         match persistent::Change::begin(boma, mode) {
                             Ok(change) => { trial.change = Some(change); "called" }
                             Err(reason) => reason,
@@ -344,7 +372,7 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                     let after = snapshot(trial, boma, "after_refresh", result);
                     trial.lines.push(after);
                     trial.last_sample = Some(frame.floor() as u32);
-                } else if trial.progress.mode.is_some() && frame <= LAST_SAMPLE_FRAME {
+                } else if trial.progress.mode.is_some() && frame <= LAST_SAMPLE_FRAME && trial.eligible {
                     let whole = frame.floor() as u32;
                     if trial.last_sample.is_some_and(|last| whole > last) {
                         let sample = snapshot(trial, boma, "sample", "");

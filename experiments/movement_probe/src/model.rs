@@ -42,7 +42,7 @@ impl Mode {
         }
     }
 
-    pub fn for_landing(self) -> Self {
+    pub fn for_run_brake(self) -> Self {
         match self {
             Self::Baseline => Self::GroundBrakeBaseline,
             Self::SetGravityY => Self::GroundBrake,
@@ -236,15 +236,27 @@ mod tests {
     fn v5_selection_and_early_landing_event() {
         assert_eq!(Mode::from_mask(4).for_dash_attack(), Mode::GroundCorrection);
         assert_eq!(Mode::from_mask(8).for_dash_attack(), Mode::AddPosition);
-        assert_eq!(Mode::from_mask(0).for_landing(), Mode::GroundBrakeBaseline);
-        assert_eq!(Mode::from_mask(1).for_landing(), Mode::GroundBrake);
-        assert_eq!(Mode::from_mask(2).for_landing(), Mode::Invalid);
+        assert_eq!(Mode::from_mask(0).for_run_brake(), Mode::GroundBrakeBaseline);
+        assert_eq!(Mode::from_mask(1).for_run_brake(), Mode::GroundBrake);
+        assert_eq!(Mode::from_mask(2).for_run_brake(), Mode::Invalid);
         assert!(Mode::InterruptGravity.persistent());
         assert!(!Mode::GroundBrakeBaseline.persistent());
         let mut p = Progress::default();
         assert_eq!(p.observe_at(1.0, 0, false, 4.0), None);
         assert_eq!(p.observe_at(3.0, 1, false, 4.0), None);
         assert_eq!(p.observe_at(4.0, 1, false, 4.0), Some(Mode::SetGravityY));
+    }
+
+    #[test]
+    fn v51_early_aerial_event_is_not_replayed() {
+        let mut p = Progress::default();
+        p.observe_at(1.0, 0, false, 6.0);
+        p.observe_at(4.0, 1, false, 6.0);
+        assert_eq!(p.observe_at(6.0, 1, false, 6.0), Some(Mode::SetGravityY));
+        assert_eq!(p.observe_at(7.0, 1, false, 6.0), None);
+        let mut late = Progress::default();
+        assert_eq!(late.observe_at(7.0, 1, false, 6.0), None);
+        assert_eq!(late.observe_at(8.0, 1, false, 6.0), None);
     }
 
     #[test]

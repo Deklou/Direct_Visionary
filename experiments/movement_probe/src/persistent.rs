@@ -319,9 +319,13 @@ pub unsafe fn add_position(boma: *mut BattleObjectModuleAccessor) -> &'static st
         return "not_grounded";
     }
     let Some(pos) = PostureModule::pos(boma).as_ref() else { return "missing_position"; };
-    // Small world-X displacement; stay near the centre of a flat training stage.
-    if !pos.x.is_finite() || !pos.y.is_finite() || pos.x.abs() > 25.0 {
-        return "outside_test_area";
+    // Stage world origins vary. Do not equate x=0 with the stage centre.
+    // Test only on a flat stage, away from edges; require actual ground contact.
+    if !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
+        return "invalid_position";
+    }
+    if !GroundModule::is_touch(boma, *GROUND_TOUCH_FLAG_DOWN as u32) {
+        return "no_ground_contact";
     }
     #[repr(C, align(16))]
     struct PaddedPosition(Vector3f, f32);
