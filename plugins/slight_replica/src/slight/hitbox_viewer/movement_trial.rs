@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 mod model {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/movement_trial_model.rs"));
 }
-use model::{Action, Direction, Operation, Point, Schedule};
+use model::{Action, Direction, FallSpeeds, Operation, Point, Schedule};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -24,6 +24,7 @@ struct Stall {
     start_frame: f32,
     end_frame: u32,
     getter_reads: u32,
+    fall_cap: Option<(FallSpeeds, FallSpeeds)>,
     start_y: f32,
     samples: u8,
 }
@@ -81,7 +82,7 @@ pub(super) fn install() {
     let enabled = crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("movementtrial");
     ENABLED.store(enabled, Ordering::Release);
-    crate::slight::diag::note(format!("MOVEMENT_DIAG version=6 enabled={enabled}"));
+    crate::slight::diag::note(format!("MOVEMENT_DIAG version=7 enabled={enabled}"));
 }
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
@@ -115,12 +116,17 @@ fn events_for(target: RuntimeTarget, motion: u64) -> Result<Vec<Point>, &'static
             || events.iter().any(|(old, _)| *old == id) { return Err("duplicate_or_invalid_scope"); }
         scope = Some(slots);
         let injection = rule.inject.as_ref().ok_or("missing_injection")?;
-        if injection.command.as_deref() != Some("MOVEMENT_TRIAL_V3")
-            || !injection.frame.is_finite() || !(1.0..=9999.0).contains(&injection.frame)
+        let (args, fall_speed_cap) = match (injection.command.as_deref(), injection.args.as_slice()) {
+            (Some("MOVEMENT_TRIAL_V3"), args) if args.len() == 9 => (args, None),
+            (Some("MOVEMENT_TRIAL_V4"), [args @ .., LuaArg::Num(cap)]) if args.len() == 9
+                && model::valid_fall_cap(*cap) && model::fall_cap_supported(target.fighter_kind, motion) => (args, Some(*cap)),
+            _ => return Err("invalid_command_or_cap"),
+        };
+        if !injection.frame.is_finite() || !(1.0..=9999.0).contains(&injection.frame)
             || injection.frame.fract() != 0.0 { return Err("invalid_command_or_frame"); }
         let [LuaArg::Int(code), LuaArg::Num(x), LuaArg::Num(y), LuaArg::Int(dir),
             LuaArg::Int(start), LuaArg::Int(end), LuaArg::Int(percent), LuaArg::Num(initial_y),
-            LuaArg::Int(once)] = injection.args.as_slice() else { return Err("invalid_args"); };
+            LuaArg::Int(once)] = args else { return Err("invalid_args"); };
         let direction = match *dir { 0 => Direction::World, 1 => Direction::Facing, _ => return Err("invalid_direction") };
         let once_per_airtime = match *once { 0 => false, 1 => true, _ => return Err("invalid_once") };
         let point = Point {
@@ -131,7 +137,7 @@ fn events_for(target: RuntimeTarget, motion: u64) -> Result<Vec<Point>, &'static
             stall_start: u32::try_from(*start).map_err(|_| "invalid_start")?,
             stall_end: u32::try_from(*end).map_err(|_| "invalid_end")?,
             gravity_percent: u32::try_from(*percent).map_err(|_| "invalid_gravity")?,
-            initial_y: *initial_y, once_per_airtime,
+            initial_y: *initial_y, once_per_airtime, fall_speed_cap,
         };
         events.push((id, point));
     }
@@ -148,6 +154,23 @@ unsafe fn gravity(boma: *mut BattleObjectModuleAccessor) -> *mut app::KineticEne
 unsafe fn active_gravity(boma: *mut BattleObjectModuleAccessor, p: *mut app::KineticEnergy) -> bool {
     !p.is_null() && KineticEnergy::is_enable(p)
         && !KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY)
+}
+
+unsafe fn fall_speeds(p: *mut app::KineticEnergy) -> FallSpeeds {
+    FallSpeeds {
+        stable: FighterKineticEnergyGravity::get_stable_speed(p.cast()),
+        limit: FighterKineticEnergyGravity::get_limit_speed(p.cast()),
+    }
+}
+
+unsafe fn restore_fall_speeds(p: *mut app::KineticEnergy, original: FallSpeeds, applied: FallSpeeds) {
+    let current = fall_speeds(p);
+    if current.stable.to_bits() == applied.stable.to_bits() {
+        FighterKineticEnergyGravity::set_stable_speed(p.cast(), original.stable);
+    }
+    if current.limit.to_bits() == applied.limit.to_bits() {
+        FighterKineticEnergyGravity::set_limit_speed(p.cast(), original.limit);
+    }
 }
 
 fn trace(message: String) {
@@ -178,6 +201,14 @@ impl Visit {
         }
         let speed = KineticEnergy::get_speed_y(p);
         if !speed.is_finite() { return false; }
+        let fall_cap = if let Some(cap) = point.fall_speed_cap {
+            let original = fall_speeds(p);
+            let Some(applied) = original.capped(cap) else {
+                trace("MOVEMENT_STALL result=unexpected_fall_speeds".into());
+                return false;
+            };
+            Some((original, applied))
+        } else { None };
         let _guard = InjectGuard::new();
         let cape = self.target.fighter_kind == *FIGHTER_KIND_MARIOD
             && self.motion == smash::phx::Hash40::new("special_air_s").hash;
@@ -204,11 +235,24 @@ impl Visit {
                 return false;
             }
         }
+        if let Some((before, after)) = fall_cap {
+            FighterKineticEnergyGravity::set_stable_speed(p.cast(), after.stable);
+            FighterKineticEnergyGravity::set_limit_speed(p.cast(), after.limit);
+            if !fall_speeds(p).matches(after) {
+                restore_fall_speeds(p, before, after);
+                if FighterKineticEnergyGravity::get_accel(p.cast()).to_bits() == applied.to_bits() {
+                    FighterKineticEnergyGravity::set_accel(p.cast(), original);
+                }
+                trace("MOVEMENT_STALL result=fall_cap_write_unconfirmed".into());
+                return false;
+            }
+            trace(format!("MOVEMENT_FALL_CAP phase=begin boid={} original={before:?} applied={after:?}", self.boid));
+        }
         FighterKineticEnergyGravity::set_speed(p.cast(), point.initial_y);
         let start_y = PostureModule::pos(boma).as_ref().map(|pos| pos.y).unwrap_or(f32::NAN);
         self.stall = Some(Stall { address: p as usize, kinetic: KineticModule::get_kinetic_type(boma),
             original, applied, suspended, scale_native: cape_context && !suspended,
-            start_frame: MotionModule::frame(boma), end_frame: point.stall_end, getter_reads: 0, start_y, samples: 0 });
+            start_frame: MotionModule::frame(boma), end_frame: point.stall_end, getter_reads: 0, fall_cap, start_y, samples: 0 });
         trace(format!("MOVEMENT_STALL phase=begin boid={} kind={} costume={} motion={:#x} frame={} method={} percent={} initial_y={} accel_before={original} accel_after={} y_before={speed} y_after={} pos_y={start_y}",
             self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma),
             if suspended { "suspend" } else if cape_context { "native_getter" } else { "accel" }, point.gravity_percent, point.initial_y,
@@ -223,6 +267,18 @@ impl Visit {
     unsafe fn restore(&mut self, boma: *mut BattleObjectModuleAccessor, reason: &str) {
         let Some(stall) = self.stall.take() else { return; };
         let p = gravity(boma);
+        if let Some((original, applied)) = stall.fall_cap {
+            if !p.is_null() && p as usize == stall.address
+                && KineticModule::get_kinetic_type(boma) == stall.kinetic {
+                let _guard = InjectGuard::new();
+                restore_fall_speeds(p, original, applied);
+                let current = fall_speeds(p);
+                trace(format!("MOVEMENT_FALL_CAP phase=end boid={} reason={reason} restored={} current={current:?}",
+                    self.boid, current.matches(original)));
+            } else {
+                trace(format!("MOVEMENT_FALL_CAP phase=end boid={} reason={reason} result=context_changed_no_restore", self.boid));
+            }
+        }
         let result = if p as usize != stall.address || p.is_null()
             || KineticModule::get_kinetic_type(boma) != stall.kinetic {
             "context_changed_no_restore"
@@ -256,6 +312,7 @@ impl Visit {
         let intact = !p.is_null() && p as usize == stall.address
             && KineticEnergy::is_enable(p)
             && KineticModule::get_kinetic_type(boma) == stall.kinetic
+            && stall.fall_cap.is_none_or(|(_, applied)| fall_speeds(p).matches(applied))
             && if stall.suspended {
                 KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY)
             } else {
