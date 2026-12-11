@@ -15,6 +15,8 @@ fn operation_name(op: Operation) -> &'static str {
         Operation::Add => "Add velocity",
         Operation::SetControlX => "Set CONTROL X",
         Operation::SetGravityY => "Set GRAVITY Y",
+        Operation::AddControlX => "Add CONTROL X",
+        Operation::AddGravityY => "Add GRAVITY Y",
         Operation::MultiplyEnergies => "Multiply CONTROL / GRAVITY",
         Operation::Clear => "Clear all speeds",
         Operation::None => "No impulse",
@@ -27,11 +29,14 @@ fn summary(p: Point) -> String {
         Operation::Clear => format!("F{} · Clear speeds", p.frame),
         Operation::SetControlX => format!("F{} · CONTROL X {:+.2} · {:?}", p.frame, p.x, p.direction),
         Operation::SetGravityY => format!("F{} · GRAVITY Y {:+.2}", p.frame, p.y),
+        Operation::AddControlX => format!("F{} · Add CONTROL X {:+.2} · {:?}", p.frame, p.x, p.direction),
+        Operation::AddGravityY => format!("F{} · Add GRAVITY Y {:+.2}", p.frame, p.y),
         Operation::MultiplyEnergies => format!("F{} · ×({:.2}, {:.2})", p.frame, p.x, p.y),
         Operation::Add => format!("F{} · Add ({:+.2}, {:+.2}) · {:?}", p.frame, p.x, p.y, p.direction),
     };
     if !p.stall { return impulse; }
     let mut gravity = format!("F{}–{} · Gravity {}%", p.stall_start, p.stall_end, p.gravity_percent);
+    if p.keep_initial_y { gravity.push_str(" · Keep Y"); }
     if let Some(cap) = p.fall_speed_cap { gravity.push_str(&format!(" · Cap {cap:.2}")); }
     if let Some(brake) = p.horizontal_brake { gravity.push_str(&format!(" · Brake X {brake:.3}")); }
     if impulse.is_empty() { gravity } else { format!("{gravity} / {impulse}") }
@@ -64,13 +69,17 @@ impl MovementEdit {
                     LuaArgWire::Num(p.initial_y),
                     LuaArgWire::Int(if p.once_per_airtime { 1 } else { 0 }),
                     ];
-                    if let Some(brake) = p.horizontal_brake {
+                    if p.keep_initial_y || matches!(p.operation, Operation::AddControlX | Operation::AddGravityY) {
+                        args.push(LuaArgWire::Num(p.fall_speed_cap.unwrap_or(0.0)));
+                        args.push(LuaArgWire::Num(p.horizontal_brake.unwrap_or(-1.0)));
+                        args.push(LuaArgWire::Int(i64::from(p.keep_initial_y)));
+                    } else if let Some(brake) = p.horizontal_brake {
                         args.push(LuaArgWire::Num(p.fall_speed_cap.unwrap_or(0.0)));
                         args.push(LuaArgWire::Num(brake));
                     } else if let Some(cap) = p.fall_speed_cap { args.push(LuaArgWire::Num(cap)); }
                     args
                 },
-                command: Some(if p.horizontal_brake.is_some() { "MOVEMENT_TRIAL_V5" } else if p.fall_speed_cap.is_some() { "MOVEMENT_TRIAL_V4" } else { "MOVEMENT_TRIAL_V3" }.into()),
+                command: Some(if p.keep_initial_y || matches!(p.operation, Operation::AddControlX | Operation::AddGravityY) { "MOVEMENT_TRIAL_V6" } else if p.horizontal_brake.is_some() { "MOVEMENT_TRIAL_V5" } else if p.fall_speed_cap.is_some() { "MOVEMENT_TRIAL_V4" } else { "MOVEMENT_TRIAL_V3" }.into()),
             }),
             func: None,
         }).collect();
@@ -168,6 +177,19 @@ mod timing_tests {
         edit.points[0].fall_speed_cap = None;
         let rules = edit.wire();
         assert!(matches!(rules[0].inject.as_ref().unwrap().args.get(9), Some(LuaArgWire::Num(v)) if *v == 0.0));
+        edit.points[0].keep_initial_y = true;
+        let rules = edit.wire();
+        let injection = rules[0].inject.as_ref().unwrap();
+        assert_eq!(injection.command.as_deref(), Some("MOVEMENT_TRIAL_V6"));
+        assert_eq!(injection.args.len(), 12);
+        assert!(matches!(injection.args.last(), Some(LuaArgWire::Int(1))));
+        edit.points[0].keep_initial_y = false;
+        edit.points[0].horizontal_brake = None;
+        edit.points[0].operation = Operation::AddGravityY;
+        let rules = edit.wire();
+        assert_eq!(rules[0].inject.as_ref().unwrap().command.as_deref(), Some("MOVEMENT_TRIAL_V6"));
+        assert!(matches!(rules[0].inject.as_ref().unwrap().args.get(10), Some(LuaArgWire::Num(v)) if *v == -1.0));
+        edit.points[0].horizontal_brake = Some(0.1);
         edit.motion = 0xd2b3a620b;
         assert!(!edit.valid());
         assert!(edit.wire().is_empty());
@@ -521,7 +543,7 @@ fn draw_point(ui: &mut egui::Ui, p: &mut Point, cap_supported: bool, brake_suppo
         egui::ComboBox::from_id_salt("movement_operation").selected_text(operation_name(p.operation))
             .show_ui(ui, |ui| {
                 for op in [Operation::Add, Operation::SetControlX, Operation::SetGravityY,
-                    Operation::MultiplyEnergies, Operation::Clear, Operation::None] {
+                    Operation::AddControlX, Operation::AddGravityY, Operation::MultiplyEnergies, Operation::Clear, Operation::None] {
                     ui.selectable_value(&mut p.operation, op, operation_name(op));
                 }
             });
@@ -533,7 +555,7 @@ fn draw_point(ui: &mut egui::Ui, p: &mut Point, cap_supported: bool, brake_suppo
         (p.x, p.y) = match p.operation {
             Operation::MultiplyEnergies => (1.0, 1.0),
             Operation::None | Operation::Clear => (0.0, 0.0),
-            Operation::SetControlX => (1.0, 0.0),
+            Operation::SetControlX | Operation::AddControlX => (1.0, 0.0),
             _ => (0.0, 2.0),
         };
         if p.operation == Operation::None { p.stall = true; }
@@ -541,13 +563,13 @@ fn draw_point(ui: &mut egui::Ui, p: &mut Point, cap_supported: bool, brake_suppo
     if !matches!(p.operation, Operation::None | Operation::Clear) {
         let limit = if p.operation == Operation::MultiplyEnergies { 3.0 } else { 5.0 };
         ui.horizontal_wrapped(|ui| {
-            if p.operation != Operation::SetGravityY {
+            if !matches!(p.operation, Operation::SetGravityY | Operation::AddGravityY) {
                 ui.add(egui::DragValue::new(&mut p.x).range(-limit..=limit).speed(0.1).prefix("X "));
             }
-            if p.operation != Operation::SetControlX {
+            if !matches!(p.operation, Operation::SetControlX | Operation::AddControlX) {
                 ui.add(egui::DragValue::new(&mut p.y).range(-limit..=limit).speed(0.1).prefix("Y "));
             }
-            if matches!(p.operation, Operation::Add | Operation::SetControlX) {
+            if matches!(p.operation, Operation::Add | Operation::SetControlX | Operation::AddControlX) {
                 egui::ComboBox::from_id_salt("movement_axis").selected_text(match p.direction {
                     Direction::Facing => "Facing", Direction::World => "World",
                 }).show_ui(ui, |ui| {
@@ -571,7 +593,8 @@ fn draw_point(ui: &mut egui::Ui, p: &mut Point, cap_supported: bool, brake_suppo
                 .on_hover_text("Gravity remaining: 0% = no gravity, 100% = original acceleration. Maximum range: 60 frames.");
         });
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::DragValue::new(&mut p.initial_y).range(-5.0..=5.0).speed(0.1).prefix("Initial Y "))
+            ui.checkbox(&mut p.keep_initial_y, "Keep current Y").on_hover_text("Do not reset GRAVITY speed when the range starts.");
+            ui.add_enabled(!p.keep_initial_y, egui::DragValue::new(&mut p.initial_y).range(-5.0..=5.0).speed(0.1).prefix("Initial Y "))
                 .on_hover_text("Vertical GRAVITY speed at the beginning of the range, independent of the impulse.");
             ui.checkbox(&mut p.once_per_airtime, "Once / air").on_hover_text("Only one successful gravity range for this move per airtime; reset on landing or ledge.");
         });
@@ -601,5 +624,6 @@ fn draw_point(ui: &mut egui::Ui, p: &mut Point, cap_supported: bool, brake_suppo
     } else {
         p.fall_speed_cap = None;
         p.horizontal_brake = None;
+        p.keep_initial_y = false;
     }
 }
