@@ -18,6 +18,20 @@ Les initialisations de vitesse sont tracées par pre_seed. Fair/Bair : garder le
 
 Les paramètres persistants sont modifiés à la frame moteur 12 et restaurés à la frame 22. Un callback End Smashline tente la restauration avant l'appel natif de fin du statut, uniquement si le statut, le mouvement, l'objet, le type cinétique, l'énergie et la valeur modifiée correspondent encore. Ne jamais restaurer à l'aveugle dans un nouveau statut. Les phases before_end_restore/after_end_restore documentent le résultat ; une sortie sans restauration reste explicitement signalée. Réinitialiser l'entraînement avant de recommencer si un comportement persiste.
 
-Fichiers SD : `movement_probe/boot.txt`, `movement_probe/movement_v3.csv`. Les CSV v1/v2 sont conservés. Les lignes sont écrites à la fin de chaque attaque. Tester sans Visionary ni autres plugins de gameplay, avec Skyline, NRO Hook et Smashline 2 installés.
+Fichiers SD : `movement_probe/boot.txt`, `movement_probe/movement_v4.csv`. Les CSV v1/v2/v3 sont conservés. Les lignes sont écrites à la fin de chaque attaque. Tester sans Visionary ni autres plugins de gameplay, avec Skyline, NRO Hook et Smashline 2 installés.
 
-V1 : 46 essais / 636 mesures. V2 : 80 essais / 1227 mesures ; vitesses X/Y, gravité, vitesse stable et accélération X confirmées sur Mario. 47 restaurations en cours d'attaque et 2 sorties par atterrissage avec valeur encore modifiée. V3 : compilation et validation en jeu à faire. Le frein aérien n'est pas la friction au sol.
+V1 : 46 essais / 636 mesures. V2 : 80 essais / 1227 mesures ; vitesses X/Y, gravité, vitesse stable et accélération X confirmées sur Mario. 47 restaurations en cours d'attaque et 2 sorties par atterrissage avec valeur encore modifiée. V3 : 85 essais / 1352 mesures ; stall, suspension, désactivation, limite Y et frein aérien mesurés. 52/53 restaurations, essai 79 : situation sol mais statut/mouvement/type cinétique inchangés. Le frein aérien n'est pas la friction au sol.
+
+## V4
+
+| D-pad | Dair (réinitialisations) | Dash attack ou Up B (MOTION) |
+|---|---|---|
+| Aucune | Référence | Référence |
+| Haut | Type AIR_STOP | Multiplicateur de vitesse MOTION ×2 |
+| Droite | Reset GRAVITY, vitesse Y +1 | Angle MOTION +0,35 (unité native) |
+| Bas | Type MOTION_AIR | Invalide |
+| Gauche | Type FALL | Invalide |
+
+Les changements de type et le reset sont ponctuels, uniquement depuis MOTION_FALL en ATTACK_AIR. Le moteur peut réinitialiser plusieurs paramètres ; aucun retour forcé au type précédent. Comparer les énergies et le retour au comportement normal au prochain statut. Pour les deux essais MOTION, l'énergie doit être active ; si sa contribution est nulle, la modification du champ seule ne valide pas le déplacement. Up B : commencer assez tôt pour que le callback observe la frame 12 ; le mouvement peut changer avant la restauration.
+
+V4 ajoute la restauration sur sortie de situation tant que statut, mouvement, identité, type cinétique, adresse et valeur correspondent encore. Tester aussi Bair gauche avec atterrissage entre les frames 12 et 22 (cas V3). Pas de restauration dans un nouveau statut, pas de réutilisation de pointeur. V4 non compilée et non validée en jeu.

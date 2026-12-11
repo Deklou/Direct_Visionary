@@ -1,7 +1,7 @@
 use crate::{enabled, energy, Mode};
 use smash::app::{self, lua_bind::*, BattleObjectModuleAccessor};
 use smash::lib::lua_const::*;
-use smash::phx::Vector2f;
+use smash::phx::{Vector2f, Vector3f};
 
 pub const RESTORE_FRAME: f32 = 22.0;
 
@@ -15,6 +15,9 @@ extern "C" {
     // 13.0.5: returns x0 + 0x60 in x0, not a float in s0.
     #[link_name = "\u{1}_ZN3app8lua_bind35KineticEnergyNormal__get_brake_implEPNS_19KineticEnergyNormalE"]
     fn get_normal_brake(p: *mut app::KineticEnergyNormal) -> *const u32;
+    // Native 13.0.5 returns s0; pinned binding incorrectly declares u64.
+    #[link_name = "\u{1}_ZN3app8lua_bind46FighterKineticEnergyMotion__get_speed_mul_implEPNS_26FighterKineticEnergyMotionE"]
+    fn get_motion_speed_mul(p: *mut app::FighterKineticEnergyMotion) -> f32;
 }
 
 #[repr(C, align(16))]
@@ -46,12 +49,15 @@ enum Field {
     ControlBrake,
     ControlSuspended,
     ControlEnabled,
+    MotionSpeed,
+    MotionAngle,
 }
 
 impl Field {
     unsafe fn pointer(self, boma: *mut BattleObjectModuleAccessor) -> *mut app::KineticEnergy {
         let id = match self {
             Self::GravityAccel | Self::GravityStable | Self::GravityLimit => *FIGHTER_KINETIC_ENERGY_ID_GRAVITY,
+            Self::MotionSpeed | Self::MotionAngle => *FIGHTER_KINETIC_ENERGY_ID_MOTION,
             _ => *FIGHTER_KINETIC_ENERGY_ID_CONTROL,
         };
         energy(boma, id)
@@ -68,6 +74,8 @@ impl Field {
             Self::ControlBrake => brake_x(p),
             Self::ControlSuspended => u8::from(KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL)) as f32,
             Self::ControlEnabled => u8::from(enabled(p)) as f32,
+            Self::MotionSpeed => get_motion_speed_mul(p.cast()),
+            Self::MotionAngle => FighterKineticEnergyMotion::get_angle(p.cast()),
         }
     }
 
@@ -83,6 +91,8 @@ impl Field {
                 if v == 0.0 { KineticModule::resume_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
                 else { KineticModule::suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
             }
+            Self::MotionSpeed => FighterKineticEnergyMotion::set_speed_mul(p.cast(), v),
+            Self::MotionAngle => FighterKineticEnergyMotion::set_angle(p.cast(), v),
             Self::ControlEnabled => {
                 if v == 0.0 { KineticModule::unable_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
                 else { KineticModule::enable_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
@@ -104,9 +114,10 @@ pub struct Change {
     edits: Vec<Edit>,
 }
 
-pub unsafe fn parameters(boma: *mut BattleObjectModuleAccessor) -> [f32; 7] {
+pub unsafe fn parameters(boma: *mut BattleObjectModuleAccessor) -> [f32; 9] {
     let g = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY);
     let c = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL);
+    let motion = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_MOTION);
     [
         Field::GravityAccel.read(boma, g),
         Field::GravityStable.read(boma, g),
@@ -115,6 +126,8 @@ pub unsafe fn parameters(boma: *mut BattleObjectModuleAccessor) -> [f32; 7] {
         Field::ControlAdd.read(boma, c),
         Field::ControlBrake.read(boma, c),
         Field::ControlSuspended.read(boma, c),
+        Field::MotionSpeed.read(boma, motion),
+        Field::MotionAngle.read(boma, motion),
     ]
 }
 
@@ -128,6 +141,8 @@ impl Change {
             Mode::DisableControl => &[Field::ControlEnabled],
             Mode::SlowFall => &[Field::GravityStable],
             Mode::DoubleControlAccel => &[Field::ControlMul, Field::ControlAdd],
+            Mode::MotionSpeed => &[Field::MotionSpeed],
+            Mode::MotionAngle => &[Field::MotionAngle],
             _ => return Err("not_persistent"),
         };
         let mut edits = Vec::new();
@@ -149,6 +164,10 @@ impl Change {
                 Field::ControlBrake => return Err("unexpected_control_brake"),
                 Field::ControlSuspended => 1.0,
                 Field::ControlEnabled => 0.0,
+                Field::MotionSpeed if original.abs() > 0.01 && original.abs() <= 2.0 => original * 2.0,
+                Field::MotionSpeed => return Err("unexpected_motion_multiplier"),
+                Field::MotionAngle if original.abs() < 3.0 => original + 0.35,
+                Field::MotionAngle => return Err("unexpected_motion_angle"),
                 // Preserve the sign convention of the actual vanilla value.
                 Field::GravityStable if original.abs() > 0.4 => 0.4_f32.copysign(original),
                 Field::GravityStable => return Err("unexpected_stable_speed"),
@@ -178,7 +197,9 @@ impl Change {
                 && edit.field.read(boma, p).to_bits() == edit.applied.to_bits()
             {
                 edit.field.write(boma, p, edit.original);
-                restored += 1;
+                if edit.field.read(boma, p).to_bits() == edit.original.to_bits() {
+                    restored += 1;
+                }
             }
         }
         if restored == self.edits.len() { "restored" }
@@ -201,4 +222,40 @@ pub unsafe fn set_control_x(boma: *mut BattleObjectModuleAccessor) -> &'static s
     let speed = PaddedSpeed { value: Vector2f { x: 1.2, y }, padding: [0.0; 2] };
     KineticEnergyNormal::set_speed(p.cast(), &speed.value);
     "called"
+}
+
+// These operations intentionally let the engine reinitialize energies.
+// Do not treat switching back to the original kinetic type as a restoration.
+pub unsafe fn reinitialize(boma: *mut BattleObjectModuleAccessor, mode: Mode) -> &'static str {
+    if StatusModule::status_kind(boma) != *FIGHTER_STATUS_KIND_ATTACK_AIR
+        || StatusModule::situation_kind(boma) != *SITUATION_KIND_AIR
+        || KineticModule::get_kinetic_type(boma) != *FIGHTER_KINETIC_TYPE_MOTION_FALL
+    { return "unexpected_source_kinetic"; }
+    match mode {
+        Mode::ResetGravity => {
+            let g = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY);
+            if !enabled(g) { return "gravity_disabled_or_missing"; }
+            // sv_kinetic_energy::reset_energy uses padded 16-byte vectors.
+            #[repr(C, align(16))]
+            struct Speed(Vector2f, [f32; 2]);
+            #[repr(C, align(16))]
+            struct Extra(Vector3f, f32);
+            let speed = Speed(Vector2f { x: 0.0, y: 1.0 }, [0.0; 2]);
+            let extra = Extra(Vector3f { x: 0.0, y: 0.0, z: 0.0 }, 0.0);
+            KineticEnergy::reset_energy(g, *ENERGY_GRAVITY_RESET_TYPE_GRAVITY,
+                &speed.0, &extra.0, boma);
+            "reset_called"
+        }
+        Mode::AirStop | Mode::MotionAir | Mode::FallKinetic => {
+            let target = match mode {
+                Mode::AirStop => *FIGHTER_KINETIC_TYPE_AIR_STOP,
+                Mode::MotionAir => *FIGHTER_KINETIC_TYPE_MOTION_AIR,
+                _ => *FIGHTER_KINETIC_TYPE_FALL,
+            };
+            KineticModule::change_kinetic(boma, target);
+            if KineticModule::get_kinetic_type(boma) == target { "kinetic_changed" }
+            else { "kinetic_not_confirmed" }
+        }
+        _ => "invalid_reinitialize_mode",
+    }
 }

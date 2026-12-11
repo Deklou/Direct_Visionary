@@ -17,10 +17,35 @@ pub enum Mode {
     LimitGravity,
     ControlBrake,
     DisableControl,
+    AirStop,
+    ResetGravity,
+    MotionAir,
+    FallKinetic,
+    MotionSpeed,
+    MotionAngle,
     Invalid,
 }
 
 impl Mode {
+    pub fn for_down_air(self) -> Self {
+        match self {
+            Self::SetGravityY => Self::AirStop,
+            Self::AddXY => Self::ResetGravity,
+            Self::ClearAll => Self::MotionAir,
+            Self::InvertControlGravity => Self::FallKinetic,
+            other => other,
+        }
+    }
+
+    pub fn for_motion_attack(self) -> Self {
+        match self {
+            Self::SetGravityY => Self::MotionSpeed,
+            Self::AddXY => Self::MotionAngle,
+            Self::Baseline => Self::Baseline,
+            _ => Self::Invalid,
+        }
+    }
+
     pub fn for_forward_air(self) -> Self {
         match self {
             Self::SetGravityY => Self::Stall,
@@ -44,7 +69,7 @@ impl Mode {
     pub fn persistent(self) -> bool {
         matches!(self, Self::HalfGravity | Self::SlowFall | Self::DoubleControlAccel
             | Self::Stall | Self::SuspendControl | Self::LimitGravity
-            | Self::ControlBrake | Self::DisableControl)
+            | Self::ControlBrake | Self::DisableControl | Self::MotionSpeed | Self::MotionAngle)
     }
 
     pub fn for_up_air(self) -> Self {
@@ -162,6 +187,21 @@ mod tests {
         }
         assert!(!Mode::Baseline.persistent());
         assert!(!Mode::SetControlX.persistent());
+    }
+
+    #[test]
+    fn v4_banks_distinguish_resets_and_persistent_edits() {
+        assert_eq!(Mode::from_mask(1).for_down_air(), Mode::AirStop);
+        assert_eq!(Mode::from_mask(2).for_down_air(), Mode::ResetGravity);
+        assert_eq!(Mode::from_mask(4).for_down_air(), Mode::MotionAir);
+        assert_eq!(Mode::from_mask(8).for_down_air(), Mode::FallKinetic);
+        assert_eq!(Mode::from_mask(1).for_motion_attack(), Mode::MotionSpeed);
+        assert_eq!(Mode::from_mask(2).for_motion_attack(), Mode::MotionAngle);
+        assert_eq!(Mode::from_mask(4).for_motion_attack(), Mode::Invalid);
+        assert!(Mode::MotionSpeed.persistent());
+        assert!(Mode::MotionAngle.persistent());
+        assert!(!Mode::AirStop.persistent());
+        assert!(!Mode::ResetGravity.persistent());
     }
 
     #[test]
