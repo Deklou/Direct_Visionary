@@ -11738,51 +11738,57 @@ impl VisionaryApp {
             self.draw_attack_mod_section(ui);
         }
         if matches!(self.primary_tab, PrimaryEditorTab::MotionState) {
-            ui.collapsing("Movement", |ui| {
-                self.draw_native_movement(ui);
-                ui.collapsing("Source commands (editable)", |ui| {
-                    self.draw_speed_section(ui);
-                    self.draw_speed_ex_section(ui);
-                    self.draw_add_speed_no_limit_section(ui);
-                    self.draw_correct_section(ui);
-                    self.draw_clr_speed_section(ui);
-                    self.draw_change_kinetic_section(ui);
-                    self.draw_kinetic_energy_section(ui);
-                    self.draw_kinetic_add_speed_section(ui);
-                    self.draw_kinetic_clear_speed_all_section(ui);
-                    self.draw_kinetic_set_consider_ground_friction_section(ui);
-                    self.draw_set_air_section(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("motion_state_panel")
+                .auto_shrink([false, false])
+                .max_height(ui.available_height().max(1.0))
+                .show(ui, |ui| {
+                    ui.collapsing("Movement", |ui| {
+                        self.draw_native_movement(ui);
+                        ui.collapsing("Source commands (editable)", |ui| {
+                            self.draw_speed_section(ui);
+                            self.draw_speed_ex_section(ui);
+                            self.draw_add_speed_no_limit_section(ui);
+                            self.draw_correct_section(ui);
+                            self.draw_clr_speed_section(ui);
+                            self.draw_change_kinetic_section(ui);
+                            self.draw_kinetic_energy_section(ui);
+                            self.draw_kinetic_add_speed_section(ui);
+                            self.draw_kinetic_clear_speed_all_section(ui);
+                            self.draw_kinetic_set_consider_ground_friction_section(ui);
+                            self.draw_set_air_section(ui);
+                        });
+                        self.draw_movement_trial(ui);
+                    });
+                    // A few structural command editors stay visible on any loaded game script or move
+                    // with hitboxes so the user can add the first point. Include that add surface in the
+                    // group even when the current script has no typed movement command yet.
+                    let has_movement_edit_surface =
+                        !self.state.script.stmts.is_empty() || !self.state.hitboxes.is_empty();
+                    if has_movement_edit_surface {
+                        ui.separator();
+                        editor_section_heading_with_badge(
+                            ui,
+                            "Motion & state commands",
+                            "Facing, velocity, kinetic, animation-timing, ground/air, and stored script-state commands from the game_ script. Each command family below keeps its exact native name beside the plain-language section name.",
+                            egui::Color32::from_rgb(175, 195, 225),
+                            "game_ script",
+                        );
+                    }
+                    self.draw_reverse_lr_section(ui);
+                    self.draw_ft_catch_stop_section(ui);
+                    self.draw_ft_start_adjust_motion_frame_section(ui);
+                    self.draw_motion_module_set_rate_section(ui);
+                    self.draw_motion_module_set_rate_partial_section(ui);
+                    self.draw_motion_module_set_frame_partial_section(ui);
+                    self.draw_motion_module_set_helper_calculation_section(ui);
+                    self.draw_work_flag_section(ui);
+                    self.draw_work_transition_term_section(ui);
+                    self.draw_work_module_inc_int_section(ui);
+                    self.draw_work_module_set_section(ui);
+                    self.draw_recovery_rate_section(ui);
+                    self.draw_motion_rate_section(ui);
                 });
-                self.draw_movement_trial(ui);
-            });
-            // A few structural command editors stay visible on any loaded game script or move
-            // with hitboxes so the user can add the first point. Include that add surface in the
-            // group even when the current script has no typed movement command yet.
-            let has_movement_edit_surface =
-                !self.state.script.stmts.is_empty() || !self.state.hitboxes.is_empty();
-            if has_movement_edit_surface {
-                ui.separator();
-                editor_section_heading_with_badge(
-                    ui,
-                    "Motion & state commands",
-                    "Facing, velocity, kinetic, animation-timing, ground/air, and stored script-state commands from the game_ script. Each command family below keeps its exact native name beside the plain-language section name.",
-                    egui::Color32::from_rgb(175, 195, 225),
-                    "game_ script",
-                );
-            }
-            self.draw_reverse_lr_section(ui);
-            self.draw_ft_catch_stop_section(ui);
-            self.draw_ft_start_adjust_motion_frame_section(ui);
-            self.draw_motion_module_set_rate_section(ui);
-            self.draw_motion_module_set_rate_partial_section(ui);
-            self.draw_motion_module_set_frame_partial_section(ui);
-            self.draw_motion_module_set_helper_calculation_section(ui);
-            self.draw_work_flag_section(ui);
-            self.draw_work_transition_term_section(ui);
-            self.draw_work_module_inc_int_section(ui);
-            self.draw_work_module_set_section(ui);
-            self.draw_recovery_rate_section(ui);
-            self.draw_motion_rate_section(ui);
         }
         if matches!(self.primary_tab, PrimaryEditorTab::Cancels) {
             egui::ScrollArea::vertical()
