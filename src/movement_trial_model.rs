@@ -89,12 +89,14 @@ pub struct Point {
     pub once_per_airtime: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fall_speed_cap: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizontal_brake: Option<f32>,
 }
 
 impl Default for Point {
     fn default() -> Self {
         Self { frame: 10, operation: Operation::Add, x: 0.0, y: 2.0, direction: Direction::World, stall: false, stall_start: 5, stall_end: 14,
-            gravity_percent: 0, initial_y: 0.0, once_per_airtime: false, fall_speed_cap: None }
+            gravity_percent: 0, initial_y: 0.0, once_per_airtime: false, fall_speed_cap: None, horizontal_brake: None }
     }
 }
 
@@ -104,6 +106,7 @@ impl Point {
             && self.gravity_percent <= 100
             && self.initial_y.is_finite() && self.initial_y.abs() <= 5.0
             && self.fall_speed_cap.is_none_or(|cap| self.stall && valid_fall_cap(cap))
+            && self.horizontal_brake.is_none_or(|brake| self.stall && valid_horizontal_brake(brake))
             && if self.stall {
                 (2..=9999).contains(&self.stall_start)
                     && self.stall_end >= self.stall_start && self.stall_end <= 9999
@@ -131,6 +134,15 @@ impl Point {
             && !points.iter().any(|p| p.affects_vertical()
                 && (self.stall_start..=self.stall_end).contains(&p.frame))
     }
+}
+
+pub fn valid_horizontal_brake(brake: f32) -> bool {
+    brake.is_finite() && (0.0..=1.0).contains(&brake)
+}
+
+// First supported context: common aerial attacks with active CONTROL.
+pub fn horizontal_brake_supported(motion: u64) -> bool {
+    matches!(motion, 0xc3a4e2597 | 0xc3495ada5 | 0xc33f869bc | 0xdde67d935 | 0xd40042152)
 }
 
 pub fn valid_fall_cap(cap: f32) -> bool {
@@ -230,6 +242,21 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizontal_brake_is_optional_and_bounded() {
+        let p = Point { stall: true, horizontal_brake: Some(0.1), ..Point::default() };
+        assert!(p.valid());
+        assert!(!Point { stall: false, ..p }.valid());
+        assert!(Point { horizontal_brake: Some(0.0), ..p }.valid());
+        assert!(!Point { horizontal_brake: Some(-0.1), ..p }.valid());
+        assert!(!Point { horizontal_brake: Some(f32::NAN), ..p }.valid());
+        assert!(!Point { horizontal_brake: Some(1.1), ..p }.valid());
+        assert!(horizontal_brake_supported(0xdde67d935));
+        assert!(!horizontal_brake_supported(0xd2b3a620b));
+        let old = serde_json::to_value(Point::default()).unwrap();
+        assert_eq!(serde_json::from_value::<Point>(old).unwrap().horizontal_brake, None);
+    }
 
     #[test]
     fn fall_cap_only_lowers_valid_native_speeds() {
