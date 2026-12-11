@@ -13,9 +13,9 @@ use smashline::{api, StatusLine};
 use std::io::Write;
 
 const LOG_DIR: &str = "sd:/movement_probe";
-const LOG_PATH: &str = "sd:/movement_probe/movement_v5_1.csv";
+const LOG_PATH: &str = "sd:/movement_probe/movement_v6.csv";
 const BOOT_PATH: &str = "sd:/movement_probe/boot.txt";
-const BUILD: &str = "movement-probe-v5.1";
+const BUILD: &str = "movement-probe-v6";
 
 #[repr(C)]
 struct DisplayVersion {
@@ -30,6 +30,7 @@ extern "C" {
 #[derive(Default)]
 struct State {
     next_id: u32,
+    next_brake_case: u32,
     trial: Option<Trial>,
 }
 
@@ -49,7 +50,7 @@ struct Trial {
     lines: Vec<String>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { next_id: 0, trial: None });
+static STATE: Mutex<State> = Mutex::new(State { next_id: 0, next_brake_case: 0, trial: None });
 
 #[skyline::main(name = "movement_probe")]
 pub fn movement_probe_main() {
@@ -62,7 +63,7 @@ pub fn movement_probe_main() {
     if std::fs::create_dir_all(LOG_DIR).is_err()
         || std::fs::write(BOOT_PATH, format!("{BUILD}\n13.0.5\n")).is_err()
         || std::fs::write(LOG_PATH,
-            "trial,mode,mask,phase,frame,status,kinetic,lr,pos_x,pos_y,main_x,main_y,all_x,all_y,gravity_enabled,gravity_x,gravity_y,control_enabled,control_x,control_y,result,motion,gravity_accel,gravity_stable,gravity_limit,control_accel_mul,control_accel_add,control_brake_x,control_suspended,stick_x,situation,next_status,motion_enabled,motion_x,motion_y,motion_mul,motion_angle,stop_enabled,stop_x,stop_y,fighter,stop_brake_x,ground_correct\n").is_err()
+            "trial,mode,mask,phase,frame,status,kinetic,lr,pos_x,pos_y,main_x,main_y,all_x,all_y,gravity_enabled,gravity_x,gravity_y,control_enabled,control_x,control_y,result,motion,gravity_accel,gravity_stable,gravity_limit,control_accel_mul,control_accel_add,control_brake_x,control_suspended,stick_x,situation,next_status,motion_enabled,motion_x,motion_y,motion_mul,motion_angle,stop_enabled,stop_x,stop_y,fighter,stop_brake_x,ground_correct,motion_angle_whole,motion_angle_target,motion_angle_ticks,friction_setter_offset\n").is_err()
     {
         skyline::println!("[movement_probe] Cannot initialize SD logs; not installed");
         return;
@@ -109,6 +110,20 @@ unsafe fn buttons(boma: *mut BattleObjectModuleAccessor) -> u8 {
         | (u8::from(ControlModule::check_button_on(boma, *CONTROL_PAD_BUTTON_APPEAL_S_L)) << 3)
 }
 
+// Resolve the virtual target of GroundModule::set_ignore_friction in read-only mode.
+// Native wrapper main+0x202a330 loads boma+0x58, then vtable slot +0x6c0.
+// The offset is needed for a separate Ghidra inspection; no friction flag is written.
+unsafe fn friction_setter_offset(boma: *mut BattleObjectModuleAccessor) -> usize {
+    let module = boma.cast::<u8>().add(0x58).cast::<*const usize>().read_unaligned();
+    if module.is_null() { return 0; }
+    let table = module.cast::<*const usize>().read_unaligned();
+    if table.is_null() { return 0; }
+    let target = table.add(0x6c0 / std::mem::size_of::<usize>()).read();
+    let base = skyline::hooks::getRegionAddress(skyline::hooks::Region::Text) as usize;
+    let rodata = skyline::hooks::getRegionAddress(skyline::hooks::Region::Rodata) as usize;
+    if base != 0 && target >= base && target < rodata { target - base } else { 0 }
+}
+
 unsafe fn snapshot(trial: &Trial, boma: *mut BattleObjectModuleAccessor, phase: &str, result: &str) -> String {
     let main = *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN;
     let all = *KINETIC_ENERGY_RESERVE_ATTRIBUTE_ALL;
@@ -117,9 +132,14 @@ unsafe fn snapshot(trial: &Trial, boma: *mut BattleObjectModuleAccessor, phase: 
     let (pos_x, pos_y) = PostureModule::pos(boma).as_ref()
         .map(|p| (p.x, p.y)).unwrap_or((f32::NAN, f32::NAN));
     let params = persistent::parameters(boma);
-    let motion_energy = energy_sample(energy(boma, *FIGHTER_KINETIC_ENERGY_ID_MOTION));
+    let motion_pointer = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_MOTION);
+    let motion_energy = energy_sample(motion_pointer);
+    let (whole, target_angle, angle_ticks) = persistent::whole_angle(motion_pointer);
+    let friction_offset = if StatusModule::status_kind(boma) == *FIGHTER_STATUS_KIND_RUN_BRAKE {
+        friction_setter_offset(boma)
+    } else { 0 };
     let stop = energy_sample(energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP));
-    format!("{},{:?},{},{},{:.3},{},{},{:.3},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5},{},{:.5},{:.5},{},{:#x},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{},{},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5},{},{:.5},{}\n",
+    format!("{},{:?},{},{},{:.3},{},{},{:.3},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5},{},{:.5},{:.5},{},{:#x},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{},{},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5},{},{:.5},{},{:.5},{:.5},{},{:#x}\n",
         trial.id, trial.progress.mode.unwrap_or(Mode::Invalid), trial.progress.mask, phase,
         MotionModule::frame(boma), StatusModule::status_kind(boma), KineticModule::get_kinetic_type(boma),
         PostureModule::lr(boma), pos_x, pos_y,
@@ -129,7 +149,8 @@ unsafe fn snapshot(trial: &Trial, boma: *mut BattleObjectModuleAccessor, phase: 
         MotionModule::motion_kind(boma), params[0], params[1], params[2], params[3], params[4], params[5], params[6], ControlModule::get_stick_x(boma),
         StatusModule::situation_kind(boma), StatusModule::status_kind_next(boma),
         motion_energy.0, motion_energy.1, motion_energy.2, params[7], params[8], stop.0, stop.1, stop.2,
-        trial.fighter, params[9], GroundModule::get_correct(boma))
+        trial.fighter, params[9], GroundModule::get_correct(boma),
+        whole, target_angle, angle_ticks, friction_offset)
 }
 
 unsafe fn apply(boma: *mut BattleObjectModuleAccessor, mode: Mode) -> &'static str {
@@ -138,7 +159,7 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, mode: Mode) -> &'static s
         Mode::HalfGravity | Mode::SlowFall | Mode::DoubleControlAccel | Mode::Stall
         | Mode::SuspendControl | Mode::LimitGravity | Mode::ControlBrake
         | Mode::DisableControl | Mode::MotionSpeed | Mode::MotionAngle | Mode::GroundBrake
-        | Mode::GroundCorrection | Mode::InterruptGravity => return "not_one_shot",
+        | Mode::GroundCorrection | Mode::InterruptGravity | Mode::MotionAngleWhole => return "not_one_shot",
         Mode::GroundBrakeBaseline => return "seeded_reference",
         Mode::AddPosition => return persistent::add_position(boma),
         Mode::AirStop | Mode::ResetGravity | Mode::MotionAir | Mode::FallKinetic => return persistent::reinitialize(boma, mode),
@@ -288,8 +309,11 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                 }
                 state.trial = Some(trial);
             }
+            let brake_case = state.next_brake_case;
+            let mut brake_seeded = false;
             if let Some(trial) = state.trial.as_mut() {
-                let mode = trial.progress.observe_at(frame, buttons(boma), false, trigger);
+                let held = if run_brake { 0 } else { buttons(boma) };
+                let mode = trial.progress.observe_at(frame, held, false, trigger);
                 if let Some(mode) = mode {
                     let mode = if up_air { mode.for_up_air() }
                         else if forward_air { mode.for_forward_air() }
@@ -297,7 +321,7 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                         else if down_air { mode.for_down_air() }
                         else if dash_attack { mode.for_dash_attack() }
                         else if up_special { mode.for_motion_attack() }
-                        else if run_brake { mode.for_run_brake() } else { mode };
+                        else if run_brake { Mode::run_brake_case(brake_case) } else { mode };
                     trial.progress.mode = Some(mode);
                     // Seed only the two previously inconclusive Nair cases. The native
                     // add_speed call was already measured successfully in v1.
@@ -333,6 +357,7 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                             persistent::set_energy_x(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP, direction * 1.2)
                         } else { "invalid_facing" };
                         seed_ok = result == "called";
+                        brake_seeded = seed_ok;
                         let seeded = snapshot(trial, boma, "seed", result);
                         trial.lines.push(seeded);
                     }
@@ -363,7 +388,7 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                     request_fall = true;
                     let line = snapshot(trial, boma, "interrupt_request", "request_fall");
                     trial.lines.push(line);
-                } else if trial.change.is_some() && trial.progress.mode == Some(Mode::MotionAngle)
+                } else if trial.change.is_some() && matches!(trial.progress.mode, Some(Mode::MotionAngle | Mode::MotionAngleWhole))
                     && frame < restore_frame
                 {
                     let before = snapshot(trial, boma, "before_refresh", "");
@@ -381,6 +406,7 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                     }
                 }
             }
+            if brake_seeded { state.next_brake_case = state.next_brake_case.wrapping_add(1); }
         }
         completed
     };

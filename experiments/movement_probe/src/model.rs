@@ -23,6 +23,7 @@ pub enum Mode {
     FallKinetic,
     MotionSpeed,
     MotionAngle,
+    MotionAngleWhole,
     GroundBrake,
     GroundBrakeBaseline,
     GroundCorrection,
@@ -42,12 +43,9 @@ impl Mode {
         }
     }
 
-    pub fn for_run_brake(self) -> Self {
-        match self {
-            Self::Baseline => Self::GroundBrakeBaseline,
-            Self::SetGravityY => Self::GroundBrake,
-            _ => Self::Invalid,
-        }
+    pub fn run_brake_case(index: u32) -> Self {
+        if index % 2 == 0 { Self::GroundBrakeBaseline }
+        else { Self::GroundBrake }
     }
 
     pub fn for_down_air(self) -> Self {
@@ -63,7 +61,7 @@ impl Mode {
     pub fn for_motion_attack(self) -> Self {
         match self {
             Self::SetGravityY => Self::MotionSpeed,
-            Self::AddXY => Self::MotionAngle,
+            Self::AddXY => Self::MotionAngleWhole,
             Self::Baseline => Self::Baseline,
             _ => Self::Invalid,
         }
@@ -93,7 +91,7 @@ impl Mode {
         matches!(self, Self::HalfGravity | Self::SlowFall | Self::DoubleControlAccel
             | Self::Stall | Self::SuspendControl | Self::LimitGravity
             | Self::ControlBrake | Self::DisableControl | Self::MotionSpeed | Self::MotionAngle | Self::GroundBrake
-            | Self::GroundCorrection | Self::InterruptGravity)
+            | Self::GroundCorrection | Self::InterruptGravity | Self::MotionAngleWhole)
     }
 
     pub fn for_up_air(self) -> Self {
@@ -224,7 +222,7 @@ mod tests {
         assert_eq!(Mode::from_mask(4).for_down_air(), Mode::MotionAir);
         assert_eq!(Mode::from_mask(8).for_down_air(), Mode::FallKinetic);
         assert_eq!(Mode::from_mask(1).for_motion_attack(), Mode::MotionSpeed);
-        assert_eq!(Mode::from_mask(2).for_motion_attack(), Mode::MotionAngle);
+        assert_eq!(Mode::from_mask(2).for_motion_attack(), Mode::MotionAngleWhole);
         assert_eq!(Mode::from_mask(4).for_motion_attack(), Mode::Invalid);
         assert!(Mode::MotionSpeed.persistent());
         assert!(Mode::MotionAngle.persistent());
@@ -236,9 +234,11 @@ mod tests {
     fn v5_selection_and_early_landing_event() {
         assert_eq!(Mode::from_mask(4).for_dash_attack(), Mode::GroundCorrection);
         assert_eq!(Mode::from_mask(8).for_dash_attack(), Mode::AddPosition);
-        assert_eq!(Mode::from_mask(0).for_run_brake(), Mode::GroundBrakeBaseline);
-        assert_eq!(Mode::from_mask(1).for_run_brake(), Mode::GroundBrake);
-        assert_eq!(Mode::from_mask(2).for_run_brake(), Mode::Invalid);
+        assert_eq!(Mode::run_brake_case(0), Mode::GroundBrakeBaseline);
+        assert_eq!(Mode::run_brake_case(1), Mode::GroundBrake);
+        assert_eq!(Mode::run_brake_case(2), Mode::GroundBrakeBaseline);
+        assert_eq!(Mode::run_brake_case(3), Mode::GroundBrake);
+        assert!(Mode::MotionAngleWhole.persistent());
         assert!(Mode::InterruptGravity.persistent());
         assert!(!Mode::GroundBrakeBaseline.persistent());
         let mut p = Progress::default();

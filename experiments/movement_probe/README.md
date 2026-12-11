@@ -18,7 +18,7 @@ Les initialisations de vitesse sont tracées par pre_seed. Fair/Bair : garder le
 
 Les paramètres persistants sont modifiés à la frame moteur 12 et restaurés à la frame 22. Un callback End Smashline tente la restauration avant l'appel natif de fin du statut, uniquement si le statut, le mouvement, l'objet, le type cinétique, l'énergie et la valeur modifiée correspondent encore. Ne jamais restaurer à l'aveugle dans un nouveau statut. Les phases before_end_restore/after_end_restore documentent le résultat ; une sortie sans restauration reste explicitement signalée. Réinitialiser l'entraînement avant de recommencer si un comportement persiste.
 
-Fichiers SD : `movement_probe/boot.txt`, `movement_probe/movement_v5_1.csv`. Les CSV v1 à v5 sont conservés. Les lignes sont écrites à la fin de chaque attaque. Tester sans Visionary ni autres plugins de gameplay, avec Skyline, NRO Hook et Smashline 2 installés.
+Fichiers SD : `movement_probe/boot.txt`, `movement_probe/movement_v6.csv`. Les CSV v1 à v5.1 sont conservés. Les lignes sont écrites à la fin de chaque attaque. Tester sans Visionary ni autres plugins de gameplay, avec Skyline, NRO Hook et Smashline 2 installés.
 
 V1 : 46 essais / 636 mesures. V2 : 80 essais / 1227 mesures ; vitesses X/Y, gravité, vitesse stable et accélération X confirmées sur Mario. 47 restaurations en cours d'attaque et 2 sorties par atterrissage avec valeur encore modifiée. V3 : 85 essais / 1352 mesures ; stall, suspension, désactivation, limite Y et frein aérien mesurés. 52/53 restaurations, essai 79 : situation sol mais statut/mouvement/type cinétique inchangés. Le frein aérien n'est pas la friction au sol.
 
@@ -63,4 +63,17 @@ V5 : 72 essais / 1214 mesures ; correction du terrain et 45 restaurations valid�
 - Mario : courir puis relâcher le stick. Dans RUN_BRAKE, aucun D-pad = référence, Haut = frein STOP X à 0,5. Même vitesse initiale (1,2 dans le sens du personnage) dans les deux cas. Déclenchement frame 3, restauration frame 9 ou avant sortie si le contexte le permet. Si STOP n'est pas actif, aucune activation forcée ni modification du frein ; le CSV indique seed_failed_no_write. Ne plus utiliser l'atterrissage après esquive pour ce test. Il s'agit du frein de STOP, pas du drapeau global ignore_friction.
 - Luigi et Fox : uniquement Nair/Uair pour les modifications. Déclenchement à 6, restauration à 16, entraînement ralenti conseillé. Grand saut, lancer l'attaque en montée puis tenir une seule direction. Pour les deux personnages : Nair Haut/Droite (vitesse Y / ajout X,Y), Uair Haut/Gauche (demi-gravité / vitesse X), références sans direction. Les autres attaques aériennes sont journalisées sans écriture. Les phases entry/exit expliquent les essais tardifs, trop courts et les mouvements non pris en charge. La sélection exige J1, comme avant.
 - Les autres essais Mario et les restaurations V5 sont conservés. Aucun changement de dépendance. Le CSV est réinitialisé à chaque lancement du jeu : changer de personnage sans quitter le jeu ou récupérer le CSV avant de relancer.
-- V5.1 non compilée et non testée en jeu.
+- V5.1 : 130 essais / 2397 mesures. Position X +3 validée (3/3), STOP actif en RUN_BRAKE (9/9), frein natif 0,102 par tick. Aucun D-pad haut capturé au freinage. Luigi/Fox : plusieurs modifications confirmées, valeurs natives propres aux combattants conservées.
+
+## V6
+
+Mario J1, entraînement sur terrain plat, mannequin éloigné. Deux tests uniquement nécessaires :
+
+- Courir puis relâcher le stick (sans D-pad). RUN_BRAKE alterne automatiquement référence / frein renforcé à 0,5 pour chaque essai dont l'initialisation STOP réussit. Vitesse initiale identique de 1,2 dans le sens du personnage. Déclenchement à la frame moteur 3, restauration à 9 comme en V5.1. Faire 6 à 10 freinages complets. Le CSV identifie le mode ; aucune sélection manuelle.
+- Up B : sans direction puis D-pad droite (3 à 5 de chaque). Angle global de MOTION de 20 degrés, via set_angle_whole avec interpolation nulle, entre 12 et 22. Le Dash Attack droite conserve l'ancien test d'angle local. Le nouvel angle n'est appliqué que si l'angle global courant, sa cible et son compteur d'interpolation sont initialement à zéro. Réapplication seulement après un retour natif complet à zéro ; ne pas écraser une interpolation ou un angle natif différent. Le déplacement et la restauration doivent être confirmés en jeu.
+
+Ghidra 13.0.5 : set_angle_whole main+0x2120f70 convertit les degrés en radians (constante 0x3c8efa35), écrit la cible à +0x94 et le compteur à +0x98 ; pour un compteur nul écrit aussi l'angle courant à +0x90 (getter main+0x2121040).
+
+Friction globale : le setter GroundModule::set_ignore_friction (main+0x202a330) est un dispatch virtuel, et aucun getter du drapeau n'a été identifié. V6 journalise, en lecture seule pendant RUN_BRAKE, l'offset de sa cible virtuelle dans main (friction_setter_offset). Cette adresse permettra de vérifier la mise en oeuvre native avant de tenter une modification/restauration. Aucun changement de friction globale dans V6.
+
+CSV : movement_v6.csv. V6 non compilée et non validée en jeu. Aucun changement de dépendance ni de code Visionary.

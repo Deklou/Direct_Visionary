@@ -4,6 +4,20 @@ use smash::lib::lua_const::*;
 use smash::phx::{Vector2f, Vector3f};
 
 pub const RESTORE_FRAME: f32 = 22.0;
+const WHOLE_ANGLE_DEGREES: f32 = 20.0;
+// 13.0.5 setter at main+0x2120f70 multiplies by this native constant.
+const DEG_TO_RAD: f32 = f32::from_bits(0x3c8efa35);
+
+pub unsafe fn whole_angle(p: *mut app::KineticEnergy) -> (f32, f32, i32) {
+    if p.is_null() { return (f32::NAN, f32::NAN, -1); }
+    // Getter: s0 = [x0 + 0x90]. Setter: target +0x94, interpolation count +0x98.
+    (
+        FighterKineticEnergyMotion::get_angle_whole(p.cast()),
+        p.cast::<u8>().add(0x94).cast::<f32>().read_unaligned(),
+        p.cast::<u8>().add(0x98).cast::<i32>().read_unaligned(),
+    )
+}
+
 
 // The pinned skyline-smash bindings declare these getters as u64.
 // In 13.0.5 both return the float in s0, not x0.
@@ -51,6 +65,7 @@ enum Field {
     ControlEnabled,
     MotionSpeed,
     MotionAngle,
+    MotionAngleWhole,
     StopBrake,
     GroundCorrection,
 }
@@ -59,7 +74,7 @@ impl Field {
     unsafe fn pointer(self, boma: *mut BattleObjectModuleAccessor) -> *mut app::KineticEnergy {
         let id = match self {
             Self::GravityAccel | Self::GravityStable | Self::GravityLimit => *FIGHTER_KINETIC_ENERGY_ID_GRAVITY,
-            Self::MotionSpeed | Self::MotionAngle => *FIGHTER_KINETIC_ENERGY_ID_MOTION,
+            Self::MotionSpeed | Self::MotionAngle | Self::MotionAngleWhole => *FIGHTER_KINETIC_ENERGY_ID_MOTION,
             Self::StopBrake => *FIGHTER_KINETIC_ENERGY_ID_STOP,
             Self::GroundCorrection => return boma.cast(),
             _ => *FIGHTER_KINETIC_ENERGY_ID_CONTROL,
@@ -80,6 +95,12 @@ impl Field {
             Self::ControlEnabled => u8::from(enabled(p)) as f32,
             Self::MotionSpeed => get_motion_speed_mul(p.cast()),
             Self::MotionAngle => FighterKineticEnergyMotion::get_angle(p.cast()),
+            Self::MotionAngleWhole => {
+                let (current, target, ticks) = whole_angle(p);
+                // Only an immediate, settled angle may be safely restored by the setter.
+                if ticks == 0 && current.to_bits() == target.to_bits() { current }
+                else { f32::NAN }
+            }
             Self::StopBrake => brake_x(p),
             Self::GroundCorrection => GroundModule::get_correct(boma) as f32,
         }
@@ -99,6 +120,11 @@ impl Field {
             }
             Self::MotionSpeed => FighterKineticEnergyMotion::set_speed_mul(p.cast(), v),
             Self::MotionAngle => FighterKineticEnergyMotion::set_angle(p.cast(), v),
+            Self::MotionAngleWhole => {
+                // begin accepts only the native zero state. The setter takes degrees.
+                let degrees = if v == 0.0 { 0.0 } else { WHOLE_ANGLE_DEGREES };
+                FighterKineticEnergyMotion::set_angle_whole(p.cast(), degrees, 0);
+            }
             Self::StopBrake => set_brake_x(p, v),
             Self::GroundCorrection => { GroundModule::correct(boma, app::GroundCorrectKind(v as i32)); }
             Self::ControlEnabled => {
@@ -152,6 +178,7 @@ impl Change {
             Mode::DoubleControlAccel => &[Field::ControlMul, Field::ControlAdd],
             Mode::MotionSpeed => &[Field::MotionSpeed],
             Mode::MotionAngle => &[Field::MotionAngle],
+            Mode::MotionAngleWhole => &[Field::MotionAngleWhole],
             Mode::GroundBrake => &[Field::StopBrake],
             Mode::GroundCorrection => &[Field::GroundCorrection],
             _ => return Err("not_persistent"),
@@ -183,6 +210,9 @@ impl Change {
                 Field::MotionSpeed => return Err("unexpected_motion_multiplier"),
                 Field::MotionAngle if original.abs() < 3.0 => original + 0.35,
                 Field::MotionAngle => return Err("unexpected_motion_angle"),
+                Field::MotionAngleWhole if original.to_bits() == 0 =>
+                    WHOLE_ANGLE_DEGREES * DEG_TO_RAD,
+                Field::MotionAngleWhole => return Err("whole_angle_not_zero"),
                 Field::StopBrake if original >= 0.0 && original < 0.5 => 0.5,
                 Field::StopBrake => return Err("unexpected_stop_brake"),
                 Field::GroundCorrection if original == *GROUND_CORRECT_KIND_GROUND as f32 =>
@@ -212,7 +242,7 @@ impl Change {
         if KineticModule::get_kinetic_type(boma) != self.kinetic {
             return "kinetic_changed_no_refresh";
         }
-        let Some(edit) = self.edits.iter_mut().find(|e| matches!(e.field, Field::MotionAngle)) else {
+        let Some(edit) = self.edits.iter_mut().find(|e| matches!(e.field, Field::MotionAngle | Field::MotionAngleWhole)) else {
             return "not_angle";
         };
         let p = edit.field.pointer(boma);
@@ -221,6 +251,14 @@ impl Change {
         }
         let current = edit.field.read(boma, p);
         if current.to_bits() == edit.applied.to_bits() { return "angle_retained"; }
+        if matches!(edit.field, Field::MotionAngleWhole) {
+            // Do not overwrite native nonzero angles or interpolation.
+            if current.to_bits() != 0 { return "whole_angle_engine_changed_no_refresh"; }
+            edit.field.write(boma, p, edit.applied);
+            return if edit.field.read(boma, p).to_bits() == edit.applied.to_bits() {
+                "whole_angle_reapplied"
+            } else { "whole_angle_write_unconfirmed" };
+        }
         if !current.is_finite() || current.abs() >= 3.0 { return "invalid_native_angle"; }
         edit.original = current;
         edit.applied = current + 0.35;
