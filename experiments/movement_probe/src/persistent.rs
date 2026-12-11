@@ -12,6 +12,28 @@ extern "C" {
     fn get_control_accel_x_mul(p: *mut app::FighterKineticEnergyController) -> f32;
     #[link_name = "\u{1}_ZN3app8lua_bind52FighterKineticEnergyController__get_accel_x_add_implEPNS_30FighterKineticEnergyControllerE"]
     fn get_control_accel_x_add(p: *mut app::FighterKineticEnergyController) -> f32;
+    // 13.0.5: returns x0 + 0x60 in x0, not a float in s0.
+    #[link_name = "\u{1}_ZN3app8lua_bind35KineticEnergyNormal__get_brake_implEPNS_19KineticEnergyNormalE"]
+    fn get_normal_brake(p: *mut app::KineticEnergyNormal) -> *const u32;
+}
+
+#[repr(C, align(16))]
+struct BrakeVector([u32; 4]);
+
+unsafe fn brake_x(p: *mut app::KineticEnergy) -> f32 {
+    if p.is_null() { return f32::NAN; }
+    let brake = get_normal_brake(p.cast());
+    if brake.is_null() { return f32::NAN; }
+    f32::from_bits(brake.read_unaligned())
+}
+
+unsafe fn set_brake_x(p: *mut app::KineticEnergy, x: f32) {
+    // Native setter copies 16 bytes. Preserve the other three words verbatim.
+    let brake = get_normal_brake(p.cast());
+    if brake.is_null() { return; }
+    let mut value = BrakeVector(brake.cast::<[u32; 4]>().read_unaligned());
+    value.0[0] = x.to_bits();
+    KineticEnergyNormal::set_brake(p.cast(), value.0.as_ptr().cast::<Vector2f>());
 }
 
 #[derive(Clone, Copy)]
@@ -20,33 +42,51 @@ enum Field {
     GravityStable,
     ControlMul,
     ControlAdd,
+    GravityLimit,
+    ControlBrake,
+    ControlSuspended,
+    ControlEnabled,
 }
 
 impl Field {
     unsafe fn pointer(self, boma: *mut BattleObjectModuleAccessor) -> *mut app::KineticEnergy {
         let id = match self {
-            Self::GravityAccel | Self::GravityStable => *FIGHTER_KINETIC_ENERGY_ID_GRAVITY,
-            Self::ControlMul | Self::ControlAdd => *FIGHTER_KINETIC_ENERGY_ID_CONTROL,
+            Self::GravityAccel | Self::GravityStable | Self::GravityLimit => *FIGHTER_KINETIC_ENERGY_ID_GRAVITY,
+            _ => *FIGHTER_KINETIC_ENERGY_ID_CONTROL,
         };
         energy(boma, id)
     }
 
-    unsafe fn read(self, p: *mut app::KineticEnergy) -> f32 {
+    unsafe fn read(self, boma: *mut BattleObjectModuleAccessor, p: *mut app::KineticEnergy) -> f32 {
         if p.is_null() { return f32::NAN; }
         match self {
             Self::GravityAccel => FighterKineticEnergyGravity::get_accel(p.cast()),
             Self::GravityStable => FighterKineticEnergyGravity::get_stable_speed(p.cast()),
             Self::ControlMul => get_control_accel_x_mul(p.cast()),
             Self::ControlAdd => get_control_accel_x_add(p.cast()),
+            Self::GravityLimit => FighterKineticEnergyGravity::get_limit_speed(p.cast()),
+            Self::ControlBrake => brake_x(p),
+            Self::ControlSuspended => u8::from(KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL)) as f32,
+            Self::ControlEnabled => u8::from(enabled(p)) as f32,
         }
     }
 
-    unsafe fn write(self, p: *mut app::KineticEnergy, v: f32) {
+    unsafe fn write(self, boma: *mut BattleObjectModuleAccessor, p: *mut app::KineticEnergy, v: f32) {
         match self {
             Self::GravityAccel => FighterKineticEnergyGravity::set_accel(p.cast(), v),
             Self::GravityStable => FighterKineticEnergyGravity::set_stable_speed(p.cast(), v),
             Self::ControlMul => FighterKineticEnergyController::set_accel_x_mul(p.cast(), v),
             Self::ControlAdd => FighterKineticEnergyController::set_accel_x_add(p.cast(), v),
+            Self::GravityLimit => FighterKineticEnergyGravity::set_limit_speed(p.cast(), v),
+            Self::ControlBrake => set_brake_x(p, v),
+            Self::ControlSuspended => {
+                if v == 0.0 { KineticModule::resume_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
+                else { KineticModule::suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
+            }
+            Self::ControlEnabled => {
+                if v == 0.0 { KineticModule::unable_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
+                else { KineticModule::enable_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
+            }
         }
     }
 }
@@ -64,22 +104,28 @@ pub struct Change {
     edits: Vec<Edit>,
 }
 
-pub unsafe fn parameters(boma: *mut BattleObjectModuleAccessor) -> [f32; 5] {
+pub unsafe fn parameters(boma: *mut BattleObjectModuleAccessor) -> [f32; 7] {
     let g = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY);
     let c = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL);
     [
-        Field::GravityAccel.read(g),
-        Field::GravityStable.read(g),
-        if g.is_null() { f32::NAN } else { FighterKineticEnergyGravity::get_limit_speed(g.cast()) },
-        Field::ControlMul.read(c),
-        Field::ControlAdd.read(c),
+        Field::GravityAccel.read(boma, g),
+        Field::GravityStable.read(boma, g),
+        Field::GravityLimit.read(boma, g),
+        Field::ControlMul.read(boma, c),
+        Field::ControlAdd.read(boma, c),
+        Field::ControlBrake.read(boma, c),
+        Field::ControlSuspended.read(boma, c),
     ]
 }
 
 impl Change {
     pub unsafe fn begin(boma: *mut BattleObjectModuleAccessor, mode: Mode) -> Result<Self, &'static str> {
         let fields: &[Field] = match mode {
-            Mode::HalfGravity => &[Field::GravityAccel],
+            Mode::HalfGravity | Mode::Stall => &[Field::GravityAccel],
+            Mode::LimitGravity => &[Field::GravityLimit],
+            Mode::ControlBrake => &[Field::ControlBrake],
+            Mode::SuspendControl => &[Field::ControlSuspended],
+            Mode::DisableControl => &[Field::ControlEnabled],
             Mode::SlowFall => &[Field::GravityStable],
             Mode::DoubleControlAccel => &[Field::ControlMul, Field::ControlAdd],
             _ => return Err("not_persistent"),
@@ -89,10 +135,20 @@ impl Change {
         for &field in fields {
             let p = field.pointer(boma);
             if !enabled(p) { return Err("energy_disabled_or_missing"); }
-            let original = field.read(p);
+            if matches!(field, Field::ControlSuspended | Field::ControlEnabled)
+                && KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL)
+            { return Err("already_suspended"); }
+            let original = field.read(boma, p);
             if !original.is_finite() { return Err("invalid_original"); }
             let applied = match field {
+                Field::GravityAccel if mode == Mode::Stall => 0.0,
                 Field::GravityAccel => original * 0.5,
+                Field::GravityLimit if original > 0.5 => 0.5,
+                Field::GravityLimit => return Err("unexpected_gravity_limit"),
+                Field::ControlBrake if original >= 0.0 && original < 0.2 => 0.2,
+                Field::ControlBrake => return Err("unexpected_control_brake"),
+                Field::ControlSuspended => 1.0,
+                Field::ControlEnabled => 0.0,
                 // Preserve the sign convention of the actual vanilla value.
                 Field::GravityStable if original.abs() > 0.4 => 0.4_f32.copysign(original),
                 Field::GravityStable => return Err("unexpected_stable_speed"),
@@ -103,7 +159,7 @@ impl Change {
         }
         let kinetic = KineticModule::get_kinetic_type(boma);
         for edit in &edits {
-            edit.field.write(edit.field.pointer(boma), edit.applied);
+            edit.field.write(boma, edit.field.pointer(boma), edit.applied);
         }
         Ok(Self { kinetic, edits })
     }
@@ -117,10 +173,11 @@ impl Change {
         let mut restored = 0;
         for edit in &self.edits {
             let p = edit.field.pointer(boma);
-            if p as usize == edit.address && enabled(p)
-                && edit.field.read(p).to_bits() == edit.applied.to_bits()
+            let flag = matches!(edit.field, Field::ControlEnabled | Field::ControlSuspended);
+            if p as usize == edit.address && !p.is_null() && (flag || enabled(p))
+                && edit.field.read(boma, p).to_bits() == edit.applied.to_bits()
             {
-                edit.field.write(p, edit.original);
+                edit.field.write(boma, p, edit.original);
                 restored += 1;
             }
         }

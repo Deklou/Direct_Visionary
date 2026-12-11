@@ -12,10 +12,41 @@ pub enum Mode {
     HalfGravity,
     SlowFall,
     DoubleControlAccel,
+    Stall,
+    SuspendControl,
+    LimitGravity,
+    ControlBrake,
+    DisableControl,
     Invalid,
 }
 
 impl Mode {
+    pub fn for_forward_air(self) -> Self {
+        match self {
+            Self::SetGravityY => Self::Stall,
+            Self::AddXY => Self::SuspendControl,
+            Self::ClearAll => Self::LimitGravity,
+            Self::InvertControlGravity => Self::ControlBrake,
+            other => other,
+        }
+    }
+
+    pub fn for_back_air(self) -> Self {
+        match self {
+            Self::SetGravityY => Self::DisableControl,
+            Self::AddXY => Self::DoubleControlAccel,
+            Self::ClearAll => Self::SlowFall,
+            Self::InvertControlGravity => Self::HalfGravity,
+            other => other,
+        }
+    }
+
+    pub fn persistent(self) -> bool {
+        matches!(self, Self::HalfGravity | Self::SlowFall | Self::DoubleControlAccel
+            | Self::Stall | Self::SuspendControl | Self::LimitGravity
+            | Self::ControlBrake | Self::DisableControl)
+    }
+
     pub fn for_up_air(self) -> Self {
         match self {
             Self::SetGravityY => Self::HalfGravity,
@@ -113,6 +144,24 @@ mod tests {
         assert_eq!(Mode::from_mask(8).for_up_air(), Mode::SetControlX);
         assert_eq!(Mode::Baseline.for_up_air(), Mode::Baseline);
         assert_eq!(Mode::Invalid.for_up_air(), Mode::Invalid);
+    }
+
+    #[test]
+    fn v3_banks_and_persistent_modes() {
+        assert_eq!(Mode::from_mask(1).for_forward_air(), Mode::Stall);
+        assert_eq!(Mode::from_mask(2).for_forward_air(), Mode::SuspendControl);
+        assert_eq!(Mode::from_mask(4).for_forward_air(), Mode::LimitGravity);
+        assert_eq!(Mode::from_mask(8).for_forward_air(), Mode::ControlBrake);
+        assert_eq!(Mode::from_mask(1).for_back_air(), Mode::DisableControl);
+        assert_eq!(Mode::from_mask(2).for_back_air(), Mode::DoubleControlAccel);
+        assert_eq!(Mode::from_mask(4).for_back_air(), Mode::SlowFall);
+        assert_eq!(Mode::from_mask(8).for_back_air(), Mode::HalfGravity);
+        for mode in [Mode::Stall, Mode::SuspendControl, Mode::LimitGravity,
+                     Mode::ControlBrake, Mode::DisableControl] {
+            assert!(mode.persistent());
+        }
+        assert!(!Mode::Baseline.persistent());
+        assert!(!Mode::SetControlX.persistent());
     }
 
     #[test]
