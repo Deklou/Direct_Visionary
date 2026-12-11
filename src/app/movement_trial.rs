@@ -100,7 +100,7 @@ impl VisionaryApp {
                     ui.add(egui::DragValue::new(&mut point.stall_start).range(2..=9999).prefix("Start "));
                     ui.add(egui::DragValue::new(&mut point.stall_end).range(2..=9999).prefix("End "));
                 });
-                ui.weak("Inclusive frames, maximum 60. Restores original acceleration, not old vertical speed.");
+                ui.weak("Inclusive frames, maximum 60. Cape: experimental GRAVITY suspension, resumed at the end. Aerials: restores acceleration. Old vertical speed is not restored.");
                 if !matches!(point.operation, Operation::None | Operation::Add | Operation::SetControlX) {
                     point.operation = Operation::None;
                     point.x = 0.0;
