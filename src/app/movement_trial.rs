@@ -700,7 +700,7 @@ fn draw_point(ui: &mut egui::Ui, p: &mut Point, cap_supported: bool, brake_suppo
         if cap_supported || p.fall_speed_cap.is_some() {
             ui.horizontal_wrapped(|ui| {
                 let mut enabled = p.fall_speed_cap.is_some();
-                if ui.checkbox(&mut enabled, "Fall speed cap").on_hover_text("Temporarily lower the GRAVITY energy stable and limit speeds. Does not limit other energies.").changed() {
+                if ui.checkbox(&mut enabled, "Fall speed cap").on_hover_text("Temporarily lower the GRAVITY energy stable and limit speeds. Also caps fast fall in common aerial attack contexts; fast fall remains active. Does not limit other energies.").changed() {
                     p.fall_speed_cap = enabled.then_some(0.5);
                 }
                 if let Some(cap) = &mut p.fall_speed_cap {
