@@ -13,9 +13,9 @@ use smashline::{api, StatusLine};
 use std::io::Write;
 
 const LOG_DIR: &str = "sd:/movement_probe";
-const LOG_PATH: &str = "sd:/movement_probe/movement_v4.csv";
+const LOG_PATH: &str = "sd:/movement_probe/movement_v5.csv";
 const BOOT_PATH: &str = "sd:/movement_probe/boot.txt";
-const BUILD: &str = "movement-probe-v4";
+const BUILD: &str = "movement-probe-v5";
 
 #[repr(C)]
 struct DisplayVersion {
@@ -39,6 +39,8 @@ struct Trial {
     accessor: usize,
     motion: u64,
     status: i32,
+    fighter: i32,
+    interrupt_requested: bool,
     change: Option<persistent::Change>,
     progress: Progress,
     last_sample: Option<u32>,
@@ -58,7 +60,7 @@ pub fn movement_probe_main() {
     if std::fs::create_dir_all(LOG_DIR).is_err()
         || std::fs::write(BOOT_PATH, format!("{BUILD}\n13.0.5\n")).is_err()
         || std::fs::write(LOG_PATH,
-            "trial,mode,mask,phase,frame,status,kinetic,lr,pos_x,pos_y,main_x,main_y,all_x,all_y,gravity_enabled,gravity_x,gravity_y,control_enabled,control_x,control_y,result,motion,gravity_accel,gravity_stable,gravity_limit,control_accel_mul,control_accel_add,control_brake_x,control_suspended,stick_x,situation,next_status,motion_enabled,motion_x,motion_y,motion_mul,motion_angle,stop_enabled,stop_x,stop_y\n").is_err()
+            "trial,mode,mask,phase,frame,status,kinetic,lr,pos_x,pos_y,main_x,main_y,all_x,all_y,gravity_enabled,gravity_x,gravity_y,control_enabled,control_x,control_y,result,motion,gravity_accel,gravity_stable,gravity_limit,control_accel_mul,control_accel_add,control_brake_x,control_suspended,stick_x,situation,next_status,motion_enabled,motion_x,motion_y,motion_mul,motion_angle,stop_enabled,stop_x,stop_y,fighter,stop_brake_x,ground_correct\n").is_err()
     {
         skyline::println!("[movement_probe] Cannot initialize SD logs; not installed");
         return;
@@ -115,7 +117,7 @@ unsafe fn snapshot(trial: &Trial, boma: *mut BattleObjectModuleAccessor, phase: 
     let params = persistent::parameters(boma);
     let motion_energy = energy_sample(energy(boma, *FIGHTER_KINETIC_ENERGY_ID_MOTION));
     let stop = energy_sample(energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP));
-    format!("{},{:?},{},{},{:.3},{},{},{:.3},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5},{},{:.5},{:.5},{},{:#x},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{},{},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5}\n",
+    format!("{},{:?},{},{},{:.3},{},{},{:.3},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5},{},{:.5},{:.5},{},{:#x},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{},{},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.5},{},{:.5},{}\n",
         trial.id, trial.progress.mode.unwrap_or(Mode::Invalid), trial.progress.mask, phase,
         MotionModule::frame(boma), StatusModule::status_kind(boma), KineticModule::get_kinetic_type(boma),
         PostureModule::lr(boma), pos_x, pos_y,
@@ -124,7 +126,8 @@ unsafe fn snapshot(trial: &Trial, boma: *mut BattleObjectModuleAccessor, phase: 
         gravity.0, gravity.1, gravity.2, control.0, control.1, control.2, result,
         MotionModule::motion_kind(boma), params[0], params[1], params[2], params[3], params[4], params[5], params[6], ControlModule::get_stick_x(boma),
         StatusModule::situation_kind(boma), StatusModule::status_kind_next(boma),
-        motion_energy.0, motion_energy.1, motion_energy.2, params[7], params[8], stop.0, stop.1, stop.2)
+        motion_energy.0, motion_energy.1, motion_energy.2, params[7], params[8], stop.0, stop.1, stop.2,
+        trial.fighter, params[9], GroundModule::get_correct(boma))
 }
 
 unsafe fn apply(boma: *mut BattleObjectModuleAccessor, mode: Mode) -> &'static str {
@@ -132,7 +135,10 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, mode: Mode) -> &'static s
         Mode::SetControlX => return persistent::set_control_x(boma),
         Mode::HalfGravity | Mode::SlowFall | Mode::DoubleControlAccel | Mode::Stall
         | Mode::SuspendControl | Mode::LimitGravity | Mode::ControlBrake
-        | Mode::DisableControl | Mode::MotionSpeed | Mode::MotionAngle => return "not_one_shot",
+        | Mode::DisableControl | Mode::MotionSpeed | Mode::MotionAngle | Mode::GroundBrake
+        | Mode::GroundCorrection | Mode::InterruptGravity => return "not_one_shot",
+        Mode::GroundBrakeBaseline => return "seeded_reference",
+        Mode::AddPosition => return persistent::add_position(boma),
         Mode::AirStop | Mode::ResetGravity | Mode::MotionAir | Mode::FallKinetic => return persistent::reinitialize(boma, mode),
         Mode::Baseline => return "no_write",
         Mode::Invalid => return "multiple_directions_no_write",
@@ -163,19 +169,26 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, mode: Mode) -> &'static s
     "called"
 }
 
+unsafe fn supported_fighter(boma: *mut BattleObjectModuleAccessor) -> bool {
+    let kind = app::utility::get_kind(&mut *boma);
+    kind == *FIGHTER_KIND_MARIO || kind == *FIGHTER_KIND_LUIGI || kind == *FIGHTER_KIND_FOX
+}
+
 unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
     let lua_state = agent.agent.lua_state_agent;
     if lua_state == 0 { return; }
     let boma = app::sv_system::battle_object_module_accessor(lua_state) as *mut BattleObjectModuleAccessor;
     if boma.is_null()
         || app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER
-        || app::utility::get_kind(&mut *boma) != *FIGHTER_KIND_MARIO
+        || !supported_fighter(boma)
         || WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_ENTRY_ID) != 0
     { return; }
 
     let boid = (*boma).battle_object_id;
     if app::sv_battle_object::module_accessor(boid) != boma { return; }
 
+    let fighter = app::utility::get_kind(&mut *boma);
+    let mario = fighter == *FIGHTER_KIND_MARIO;
     let status = StatusModule::status_kind(boma);
     let motion = MotionModule::motion_kind(boma);
     let frame = MotionModule::frame(boma);
@@ -185,20 +198,27 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
     let back_air = motion == Hash40::new("attack_air_b").hash;
     let down_air = motion == Hash40::new("attack_air_lw").hash;
     let situation = StatusModule::situation_kind(boma);
-    let dash_attack = status == *FIGHTER_STATUS_KIND_ATTACK_DASH
+    let dash_attack = mario && status == *FIGHTER_STATUS_KIND_ATTACK_DASH
         && motion == Hash40::new("attack_dash").hash
         && situation == *SITUATION_KIND_GROUND;
-    let up_special = status == *FIGHTER_STATUS_KIND_SPECIAL_HI
+    let up_special = mario && status == *FIGHTER_STATUS_KIND_SPECIAL_HI
         && (motion == Hash40::new("special_hi").hash || motion == Hash40::new("special_air_hi").hash);
-    let active = training && (dash_attack || up_special
+    let landing = mario && status == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL
+        && motion == Hash40::new("landing_fall_special").hash
+        && situation == *SITUATION_KIND_GROUND;
+    let active = training && (dash_attack || up_special || landing
         || (status == *FIGHTER_STATUS_KIND_ATTACK_AIR && situation == *SITUATION_KIND_AIR
-            && (up_air || forward_air || back_air || down_air || motion == Hash40::new("attack_air_n").hash)));
+            && (up_air || (mario && (forward_air || back_air || down_air))
+                || motion == Hash40::new("attack_air_n").hash)));
+    let trigger = if landing { 4.0 } else { model::EVENT_FRAME };
+    let restore_frame = if landing { 10.0 } else { persistent::RESTORE_FRAME };
     let stopped = StopModule::is_stop(boma) || StatusModule::is_changing(boma);
 
+    let mut request_fall = false;
     let completed = {
         let Some(mut state) = STATE.try_lock() else { return; };
         let same_identity = state.trial.as_ref().is_some_and(|t|
-            t.boid == boid && t.accessor == boma as usize);
+            t.boid == boid && t.accessor == boma as usize && t.fighter == fighter);
         // Wait for a stable destination status before observing an interrupted move.
         if stopped && same_identity && training { return; }
         let stale = state.trial.as_ref().is_some_and(|t|
@@ -231,7 +251,7 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
         } else { None };
 
         if active && !stopped && frame.is_finite() && frame >= 0.0 {
-            if state.trial.is_none() && frame <= 4.0 {
+            if state.trial.is_none() && frame <= 4.0 && frame < trigger {
                 state.next_id = state.next_id.saturating_add(1);
                 state.trial = Some(Trial {
                     id: state.next_id,
@@ -239,6 +259,8 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                     accessor: boma as usize,
                     motion,
                     status,
+                    fighter,
+                    interrupt_requested: false,
                     change: None,
                     progress: Progress::default(),
                     last_sample: None,
@@ -246,13 +268,15 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                 });
             }
             if let Some(trial) = state.trial.as_mut() {
-                let mode = trial.progress.observe(frame, buttons(boma), false);
+                let mode = trial.progress.observe_at(frame, buttons(boma), false, trigger);
                 if let Some(mode) = mode {
                     let mode = if up_air { mode.for_up_air() }
                         else if forward_air { mode.for_forward_air() }
                         else if back_air { mode.for_back_air() }
                         else if down_air { mode.for_down_air() }
-                        else if dash_attack || up_special { mode.for_motion_attack() } else { mode };
+                        else if dash_attack { mode.for_dash_attack() }
+                        else if up_special { mode.for_motion_attack() }
+                        else if landing { mode.for_landing() } else { mode };
                     trial.progress.mode = Some(mode);
                     // Seed only the two previously inconclusive Nair cases. The native
                     // add_speed call was already measured successfully in v1.
@@ -279,6 +303,13 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                         trial.lines.push(seed);
                         let _ = persistent::set_control_x(boma);
                     }
+                    if matches!(mode, Mode::GroundBrake | Mode::GroundBrakeBaseline) {
+                        let seed = snapshot(trial, boma, "pre_seed", "");
+                        trial.lines.push(seed);
+                        let result = persistent::set_energy_x(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP, 1.2);
+                        let seeded = snapshot(trial, boma, "seed", result);
+                        trial.lines.push(seeded);
+                    }
                     let before = snapshot(trial, boma, "before", "");
                     trial.lines.push(before);
                     let result = if mode.persistent() {
@@ -290,11 +321,27 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
                     let after = snapshot(trial, boma, "after", result);
                     trial.lines.push(after);
                     trial.last_sample = Some(frame.floor() as u32);
-                } else if trial.change.is_some() && frame >= persistent::RESTORE_FRAME {
+                } else if trial.change.is_some() && frame >= restore_frame {
                     let before = snapshot(trial, boma, "before_restore", "");
                     trial.lines.push(before);
                     let result = trial.change.take().unwrap().restore(boma);
                     let after = snapshot(trial, boma, "after_restore", result);
+                    trial.lines.push(after);
+                    trial.last_sample = Some(frame.floor() as u32);
+                } else if trial.change.is_some() && trial.progress.mode == Some(Mode::InterruptGravity)
+                    && frame >= 16.0 && !trial.interrupt_requested
+                {
+                    trial.interrupt_requested = true;
+                    request_fall = true;
+                    let line = snapshot(trial, boma, "interrupt_request", "request_fall");
+                    trial.lines.push(line);
+                } else if trial.change.is_some() && trial.progress.mode == Some(Mode::MotionAngle)
+                    && frame < restore_frame
+                {
+                    let before = snapshot(trial, boma, "before_refresh", "");
+                    trial.lines.push(before);
+                    let result = trial.change.as_mut().unwrap().refresh_angle(boma);
+                    let after = snapshot(trial, boma, "after_refresh", result);
                     trial.lines.push(after);
                     trial.last_sample = Some(frame.floor() as u32);
                 } else if trial.progress.mode.is_some() && frame <= LAST_SAMPLE_FRAME {
@@ -309,6 +356,11 @@ unsafe extern "C" fn movement_probe_fighter_line(agent: &mut L2CFighterBase) {
         }
         completed
     };
+
+    // Request outside the lock: a native status change can invoke the End callback.
+    if request_fall {
+        StatusModule::change_status_request_from_script(boma, *FIGHTER_STATUS_KIND_FALL, false);
+    }
 
     // No filesystem access on each frame; append a completed move outside the state lock.
     if let Some(lines) = completed {
@@ -327,7 +379,7 @@ unsafe extern "C" fn movement_probe_end_line(agent: &mut L2CFighterBase) {
     let boma = app::sv_system::battle_object_module_accessor(lua_state) as *mut BattleObjectModuleAccessor;
     if boma.is_null()
         || app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER
-        || app::utility::get_kind(&mut *boma) != *FIGHTER_KIND_MARIO
+        || !supported_fighter(boma)
         || WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_ENTRY_ID) != 0
         || !app::smashball::is_training_mode()
     { return; }
@@ -336,9 +388,13 @@ unsafe extern "C" fn movement_probe_end_line(agent: &mut L2CFighterBase) {
     let Some(mut state) = STATE.try_lock() else { return; };
     let Some(trial) = state.trial.as_mut() else { return; };
     if trial.boid != boid || trial.accessor != boma as usize
-        || trial.status != StatusModule::status_kind(boma)
-        || trial.motion != MotionModule::motion_kind(boma) || trial.change.is_none()
+        || trial.fighter != app::utility::get_kind(&mut *boma) || trial.change.is_none()
     { return; }
+    if trial.status != StatusModule::status_kind(boma) || trial.motion != MotionModule::motion_kind(boma) {
+        let line = snapshot(trial, boma, "end_context_changed", "no_write");
+        trial.lines.push(line);
+        return;
+    }
     let before = snapshot(trial, boma, "before_end_restore", "");
     trial.lines.push(before);
     let result = trial.change.take().unwrap().restore(boma);

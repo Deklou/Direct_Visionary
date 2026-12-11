@@ -18,7 +18,7 @@ Les initialisations de vitesse sont tracées par pre_seed. Fair/Bair : garder le
 
 Les paramètres persistants sont modifiés à la frame moteur 12 et restaurés à la frame 22. Un callback End Smashline tente la restauration avant l'appel natif de fin du statut, uniquement si le statut, le mouvement, l'objet, le type cinétique, l'énergie et la valeur modifiée correspondent encore. Ne jamais restaurer à l'aveugle dans un nouveau statut. Les phases before_end_restore/after_end_restore documentent le résultat ; une sortie sans restauration reste explicitement signalée. Réinitialiser l'entraînement avant de recommencer si un comportement persiste.
 
-Fichiers SD : `movement_probe/boot.txt`, `movement_probe/movement_v4.csv`. Les CSV v1/v2/v3 sont conservés. Les lignes sont écrites à la fin de chaque attaque. Tester sans Visionary ni autres plugins de gameplay, avec Skyline, NRO Hook et Smashline 2 installés.
+Fichiers SD : `movement_probe/boot.txt`, `movement_probe/movement_v5.csv`. Les CSV v1 à v4 sont conservés. Les lignes sont écrites à la fin de chaque attaque. Tester sans Visionary ni autres plugins de gameplay, avec Skyline, NRO Hook et Smashline 2 installés.
 
 V1 : 46 essais / 636 mesures. V2 : 80 essais / 1227 mesures ; vitesses X/Y, gravité, vitesse stable et accélération X confirmées sur Mario. 47 restaurations en cours d'attaque et 2 sorties par atterrissage avec valeur encore modifiée. V3 : 85 essais / 1352 mesures ; stall, suspension, désactivation, limite Y et frein aérien mesurés. 52/53 restaurations, essai 79 : situation sol mais statut/mouvement/type cinétique inchangés. Le frein aérien n'est pas la friction au sol.
 
@@ -34,4 +34,25 @@ V1 : 46 essais / 636 mesures. V2 : 80 essais / 1227 mesures ; vitesses X/Y, grav
 
 Les changements de type et le reset sont ponctuels, uniquement depuis MOTION_FALL en ATTACK_AIR. Le moteur peut réinitialiser plusieurs paramètres ; aucun retour forcé au type précédent. Comparer les énergies et le retour au comportement normal au prochain statut. Pour les deux essais MOTION, l'énergie doit être active ; si sa contribution est nulle, la modification du champ seule ne valide pas le déplacement. Up B : commencer assez tôt pour que le callback observe la frame 12 ; le mouvement peut changer avant la restauration.
 
-V4 ajoute la restauration sur sortie de situation tant que statut, mouvement, identité, type cinétique, adresse et valeur correspondent encore. Tester aussi Bair gauche avec atterrissage entre les frames 12 et 22 (cas V3). Pas de restauration dans un nouveau statut, pas de réutilisation de pointeur. V4 non compilée et non validée en jeu.
+V4 ajoute la restauration sur sortie de situation tant que statut, mouvement, identité, type cinétique, adresse et valeur correspondent encore. Tester aussi Bair gauche avec atterrissage entre les frames 12 et 22 (cas V3). Pas de restauration dans un nouveau statut, pas de réutilisation de pointeur. V4 : changements de type, reset GRAVITY et multiplicateur MOTION validés sur Mario ; angle partiel. Aucune sortie anticipée testée.
+
+## V5
+
+Mario J1, entraînement sur Destination Finale (ou terrain plat), mannequin éloigné. Les anciens tests sont conservés sauf Bair droite (interruption). Les autres combattants autorisés sont Luigi et Fox, uniquement Nair/Uair pour les tests de régression.
+
+| Action | D-pad | Test |
+|---|---|---|
+| Dash Attack | Aucun / Bas | Référence / correction GROUND ou CLIFF_STOP selon la valeur native |
+| Dash Attack | Gauche | Position X +3, près du centre du terrain |
+| Up B | Aucun / Droite | Référence / angle MOTION +0,35 réappliqué entre 12 et 22 |
+| Bair | Droite | Demi-gravité à 12 ; demande de statut FALL à 16 |
+| Bair | Gauche | Demi-gravité, atterrissage naturel avant 22 |
+| Atterrissage après esquive aérienne | Aucun / Haut | STOP X initialisé à 1,2 à la frame 4 ; frein natif / frein X à 0,5 jusqu'à 10 |
+
+Pour l'atterrissage après esquive, utiliser une esquive aérienne neutre juste au-dessus du sol, relâcher le stick et sélectionner Haut dès l'atterrissage (ralentir l'entraînement si nécessaire). Ce test porte sur le frein de STOP et non sur la friction globale du terrain ; celle-ci est différée faute de getter de restauration vérifié.
+
+L'angle est recalculé seulement quand le moteur a changé la valeur ; le dernier angle natif est retenu pour la restauration. Le callback Main peut encore arriver trop tard pour influer sur le calcul du déplacement de la frame courante. L'effet physique reste à mesurer.
+
+L'interruption demande FALL hors du verrou, après une modification persistante. Le journal trace la demande, le callback End si appelé et l'état de sortie. La demande peut être refusée par le moteur ; pas de restauration aveugle dans un statut différent.
+
+V5 : compilation et validation en jeu à faire. CSV supplémentaire : identifiant du combattant, frein STOP et correction du terrain. Les essais Nair/Uair de Luigi et Fox ne constituent pas une validation universelle.

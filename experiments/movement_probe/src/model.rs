@@ -23,10 +23,33 @@ pub enum Mode {
     FallKinetic,
     MotionSpeed,
     MotionAngle,
+    GroundBrake,
+    GroundBrakeBaseline,
+    GroundCorrection,
+    AddPosition,
+    InterruptGravity,
     Invalid,
 }
 
 impl Mode {
+    pub fn for_dash_attack(self) -> Self {
+        match self {
+            Self::SetGravityY => Self::MotionSpeed,
+            Self::AddXY => Self::MotionAngle,
+            Self::ClearAll => Self::GroundCorrection,
+            Self::InvertControlGravity => Self::AddPosition,
+            other => other,
+        }
+    }
+
+    pub fn for_landing(self) -> Self {
+        match self {
+            Self::Baseline => Self::GroundBrakeBaseline,
+            Self::SetGravityY => Self::GroundBrake,
+            _ => Self::Invalid,
+        }
+    }
+
     pub fn for_down_air(self) -> Self {
         match self {
             Self::SetGravityY => Self::AirStop,
@@ -59,7 +82,7 @@ impl Mode {
     pub fn for_back_air(self) -> Self {
         match self {
             Self::SetGravityY => Self::DisableControl,
-            Self::AddXY => Self::DoubleControlAccel,
+            Self::AddXY => Self::InterruptGravity,
             Self::ClearAll => Self::SlowFall,
             Self::InvertControlGravity => Self::HalfGravity,
             other => other,
@@ -69,7 +92,8 @@ impl Mode {
     pub fn persistent(self) -> bool {
         matches!(self, Self::HalfGravity | Self::SlowFall | Self::DoubleControlAccel
             | Self::Stall | Self::SuspendControl | Self::LimitGravity
-            | Self::ControlBrake | Self::DisableControl | Self::MotionSpeed | Self::MotionAngle)
+            | Self::ControlBrake | Self::DisableControl | Self::MotionSpeed | Self::MotionAngle | Self::GroundBrake
+            | Self::GroundCorrection | Self::InterruptGravity)
     }
 
     pub fn for_up_air(self) -> Self {
@@ -103,6 +127,10 @@ pub struct Progress {
 
 impl Progress {
     pub fn observe(&mut self, frame: f32, held: u8, stopped: bool) -> Option<Mode> {
+        self.observe_at(frame, held, stopped, EVENT_FRAME)
+    }
+
+    pub fn observe_at(&mut self, frame: f32, held: u8, stopped: bool, event: f32) -> Option<Mode> {
         if stopped || !frame.is_finite() || frame < 0.0 {
             return None;
         }
@@ -111,7 +139,7 @@ impl Progress {
             return None;
         }
         self.mask |= held;
-        if previous.is_some_and(|p| p < EVENT_FRAME && frame >= EVENT_FRAME) {
+        if previous.is_some_and(|p| p < event && frame >= event) {
             let mode = Mode::from_mask(self.mask);
             self.mode = Some(mode);
             return Some(mode);
@@ -178,7 +206,7 @@ mod tests {
         assert_eq!(Mode::from_mask(4).for_forward_air(), Mode::LimitGravity);
         assert_eq!(Mode::from_mask(8).for_forward_air(), Mode::ControlBrake);
         assert_eq!(Mode::from_mask(1).for_back_air(), Mode::DisableControl);
-        assert_eq!(Mode::from_mask(2).for_back_air(), Mode::DoubleControlAccel);
+        assert_eq!(Mode::from_mask(2).for_back_air(), Mode::InterruptGravity);
         assert_eq!(Mode::from_mask(4).for_back_air(), Mode::SlowFall);
         assert_eq!(Mode::from_mask(8).for_back_air(), Mode::HalfGravity);
         for mode in [Mode::Stall, Mode::SuspendControl, Mode::LimitGravity,
@@ -202,6 +230,21 @@ mod tests {
         assert!(Mode::MotionAngle.persistent());
         assert!(!Mode::AirStop.persistent());
         assert!(!Mode::ResetGravity.persistent());
+    }
+
+    #[test]
+    fn v5_selection_and_early_landing_event() {
+        assert_eq!(Mode::from_mask(4).for_dash_attack(), Mode::GroundCorrection);
+        assert_eq!(Mode::from_mask(8).for_dash_attack(), Mode::AddPosition);
+        assert_eq!(Mode::from_mask(0).for_landing(), Mode::GroundBrakeBaseline);
+        assert_eq!(Mode::from_mask(1).for_landing(), Mode::GroundBrake);
+        assert_eq!(Mode::from_mask(2).for_landing(), Mode::Invalid);
+        assert!(Mode::InterruptGravity.persistent());
+        assert!(!Mode::GroundBrakeBaseline.persistent());
+        let mut p = Progress::default();
+        assert_eq!(p.observe_at(1.0, 0, false, 4.0), None);
+        assert_eq!(p.observe_at(3.0, 1, false, 4.0), None);
+        assert_eq!(p.observe_at(4.0, 1, false, 4.0), Some(Mode::SetGravityY));
     }
 
     #[test]

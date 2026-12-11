@@ -51,6 +51,8 @@ enum Field {
     ControlEnabled,
     MotionSpeed,
     MotionAngle,
+    StopBrake,
+    GroundCorrection,
 }
 
 impl Field {
@@ -58,6 +60,8 @@ impl Field {
         let id = match self {
             Self::GravityAccel | Self::GravityStable | Self::GravityLimit => *FIGHTER_KINETIC_ENERGY_ID_GRAVITY,
             Self::MotionSpeed | Self::MotionAngle => *FIGHTER_KINETIC_ENERGY_ID_MOTION,
+            Self::StopBrake => *FIGHTER_KINETIC_ENERGY_ID_STOP,
+            Self::GroundCorrection => return boma.cast(),
             _ => *FIGHTER_KINETIC_ENERGY_ID_CONTROL,
         };
         energy(boma, id)
@@ -76,6 +80,8 @@ impl Field {
             Self::ControlEnabled => u8::from(enabled(p)) as f32,
             Self::MotionSpeed => get_motion_speed_mul(p.cast()),
             Self::MotionAngle => FighterKineticEnergyMotion::get_angle(p.cast()),
+            Self::StopBrake => brake_x(p),
+            Self::GroundCorrection => GroundModule::get_correct(boma) as f32,
         }
     }
 
@@ -93,6 +99,8 @@ impl Field {
             }
             Self::MotionSpeed => FighterKineticEnergyMotion::set_speed_mul(p.cast(), v),
             Self::MotionAngle => FighterKineticEnergyMotion::set_angle(p.cast(), v),
+            Self::StopBrake => set_brake_x(p, v),
+            Self::GroundCorrection => { GroundModule::correct(boma, app::GroundCorrectKind(v as i32)); }
             Self::ControlEnabled => {
                 if v == 0.0 { KineticModule::unable_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
                 else { KineticModule::enable_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL); }
@@ -114,7 +122,7 @@ pub struct Change {
     edits: Vec<Edit>,
 }
 
-pub unsafe fn parameters(boma: *mut BattleObjectModuleAccessor) -> [f32; 9] {
+pub unsafe fn parameters(boma: *mut BattleObjectModuleAccessor) -> [f32; 10] {
     let g = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY);
     let c = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL);
     let motion = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_MOTION);
@@ -128,13 +136,14 @@ pub unsafe fn parameters(boma: *mut BattleObjectModuleAccessor) -> [f32; 9] {
         Field::ControlSuspended.read(boma, c),
         Field::MotionSpeed.read(boma, motion),
         Field::MotionAngle.read(boma, motion),
+        Field::StopBrake.read(boma, energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP)),
     ]
 }
 
 impl Change {
     pub unsafe fn begin(boma: *mut BattleObjectModuleAccessor, mode: Mode) -> Result<Self, &'static str> {
         let fields: &[Field] = match mode {
-            Mode::HalfGravity | Mode::Stall => &[Field::GravityAccel],
+            Mode::HalfGravity | Mode::Stall | Mode::InterruptGravity => &[Field::GravityAccel],
             Mode::LimitGravity => &[Field::GravityLimit],
             Mode::ControlBrake => &[Field::ControlBrake],
             Mode::SuspendControl => &[Field::ControlSuspended],
@@ -143,13 +152,19 @@ impl Change {
             Mode::DoubleControlAccel => &[Field::ControlMul, Field::ControlAdd],
             Mode::MotionSpeed => &[Field::MotionSpeed],
             Mode::MotionAngle => &[Field::MotionAngle],
+            Mode::GroundBrake => &[Field::StopBrake],
+            Mode::GroundCorrection => &[Field::GroundCorrection],
             _ => return Err("not_persistent"),
         };
         let mut edits = Vec::new();
         // Validate every field before the first write.
         for &field in fields {
             let p = field.pointer(boma);
-            if !enabled(p) { return Err("energy_disabled_or_missing"); }
+            if matches!(field, Field::GroundCorrection) {
+                if StatusModule::situation_kind(boma) != *SITUATION_KIND_GROUND {
+                    return Err("not_grounded");
+                }
+            } else if !enabled(p) { return Err("energy_disabled_or_missing"); }
             if matches!(field, Field::ControlSuspended | Field::ControlEnabled)
                 && KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL)
             { return Err("already_suspended"); }
@@ -168,6 +183,14 @@ impl Change {
                 Field::MotionSpeed => return Err("unexpected_motion_multiplier"),
                 Field::MotionAngle if original.abs() < 3.0 => original + 0.35,
                 Field::MotionAngle => return Err("unexpected_motion_angle"),
+                Field::StopBrake if original >= 0.0 && original < 0.5 => 0.5,
+                Field::StopBrake => return Err("unexpected_stop_brake"),
+                Field::GroundCorrection if original == *GROUND_CORRECT_KIND_GROUND as f32 =>
+                    *GROUND_CORRECT_KIND_GROUND_CLIFF_STOP as f32,
+                Field::GroundCorrection if original == *GROUND_CORRECT_KIND_GROUND_CLIFF_STOP as f32
+                    || original == *GROUND_CORRECT_KIND_GROUND_CLIFF_STOP_ATTACK as f32 =>
+                    *GROUND_CORRECT_KIND_GROUND as f32,
+                Field::GroundCorrection => return Err("unexpected_ground_correction"),
                 // Preserve the sign convention of the actual vanilla value.
                 Field::GravityStable if original.abs() > 0.4 => 0.4_f32.copysign(original),
                 Field::GravityStable => return Err("unexpected_stable_speed"),
@@ -183,7 +206,31 @@ impl Change {
         Ok(Self { kinetic, edits })
     }
 
-    // Only called while the original aerial status/motion and accessor are still active.
+    // A windowed angle edit follows the last native value, not the previously applied angle.
+    // Called at most once per active Main callback, never in another status or motion.
+    pub unsafe fn refresh_angle(&mut self, boma: *mut BattleObjectModuleAccessor) -> &'static str {
+        if KineticModule::get_kinetic_type(boma) != self.kinetic {
+            return "kinetic_changed_no_refresh";
+        }
+        let Some(edit) = self.edits.iter_mut().find(|e| matches!(e.field, Field::MotionAngle)) else {
+            return "not_angle";
+        };
+        let p = edit.field.pointer(boma);
+        if p as usize != edit.address || !enabled(p) {
+            return "energy_changed_no_refresh";
+        }
+        let current = edit.field.read(boma, p);
+        if current.to_bits() == edit.applied.to_bits() { return "angle_retained"; }
+        if !current.is_finite() || current.abs() >= 3.0 { return "invalid_native_angle"; }
+        edit.original = current;
+        edit.applied = current + 0.35;
+        edit.field.write(boma, p, edit.applied);
+        if edit.field.read(boma, p).to_bits() == edit.applied.to_bits() {
+            "angle_reapplied"
+        } else { "angle_write_unconfirmed" }
+    }
+
+    // Only called while the original status/motion and accessor are still active.
     // Never use a saved pointer or overwrite a field that the engine has changed.
     pub unsafe fn restore(self, boma: *mut BattleObjectModuleAccessor) -> &'static str {
         if KineticModule::get_kinetic_type(boma) != self.kinetic {
@@ -193,7 +240,10 @@ impl Change {
         for edit in &self.edits {
             let p = edit.field.pointer(boma);
             let flag = matches!(edit.field, Field::ControlEnabled | Field::ControlSuspended);
-            if p as usize == edit.address && !p.is_null() && (flag || enabled(p))
+            let can_write = if matches!(edit.field, Field::GroundCorrection) {
+                StatusModule::situation_kind(boma) == *SITUATION_KIND_GROUND
+            } else { flag || enabled(p) };
+            if p as usize == edit.address && !p.is_null() && can_write
                 && edit.field.read(boma, p).to_bits() == edit.applied.to_bits()
             {
                 edit.field.write(boma, p, edit.original);
@@ -209,8 +259,12 @@ impl Change {
 }
 
 pub unsafe fn set_control_x(boma: *mut BattleObjectModuleAccessor) -> &'static str {
-    let p = energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL);
-    if !enabled(p) { return "control_disabled_or_missing"; }
+    set_energy_x(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL, 1.2)
+}
+
+pub unsafe fn set_energy_x(boma: *mut BattleObjectModuleAccessor, id: i32, x: f32) -> &'static str {
+    let p = energy(boma, id);
+    if !enabled(p) { return "energy_disabled_or_missing"; }
     let y = KineticEnergy::get_speed_y(p);
     if !y.is_finite() { return "invalid_control_speed"; }
     // The native setter loads 16 bytes, even though its declared argument is Vector2f.
@@ -219,7 +273,7 @@ pub unsafe fn set_control_x(boma: *mut BattleObjectModuleAccessor) -> &'static s
         value: Vector2f,
         padding: [f32; 2],
     }
-    let speed = PaddedSpeed { value: Vector2f { x: 1.2, y }, padding: [0.0; 2] };
+    let speed = PaddedSpeed { value: Vector2f { x, y }, padding: [0.0; 2] };
     KineticEnergyNormal::set_speed(p.cast(), &speed.value);
     "called"
 }
@@ -258,4 +312,20 @@ pub unsafe fn reinitialize(boma: *mut BattleObjectModuleAccessor, mode: Mode) ->
         }
         _ => "invalid_reinitialize_mode",
     }
+}
+
+pub unsafe fn add_position(boma: *mut BattleObjectModuleAccessor) -> &'static str {
+    if StatusModule::situation_kind(boma) != *SITUATION_KIND_GROUND {
+        return "not_grounded";
+    }
+    let Some(pos) = PostureModule::pos(boma).as_ref() else { return "missing_position"; };
+    // Small world-X displacement; stay near the centre of a flat training stage.
+    if !pos.x.is_finite() || !pos.y.is_finite() || pos.x.abs() > 25.0 {
+        return "outside_test_area";
+    }
+    #[repr(C, align(16))]
+    struct PaddedPosition(Vector3f, f32);
+    let delta = PaddedPosition(Vector3f { x: 3.0, y: 0.0, z: 0.0 }, 0.0);
+    PostureModule::add_pos(boma, &delta.0);
+    "called"
 }
