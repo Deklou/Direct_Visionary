@@ -1,12 +1,12 @@
-//! Observes native reads and energy states without changing the engine or ACMD capture ownership.
-use super::{is_injecting, rule_target, RuntimeTarget, RULES, CAT_MOVEMENT_TRIAL,
+//! Native movement observation and scoped getter overrides; separate from ACMD capture ownership.
+use super::{is_injecting, rule_target, RuntimeTarget, RULES, HitboxRule, LuaArg, CAT_MOVEMENT_TRIAL, CAT_MOVEMENT_NATIVE_PARAM,
     CAT_SPEED, CAT_SPEED_EX, CAT_ADD_SPEED_NO_LIMIT, CAT_CLR_SPEED, CAT_CHANGE_KINETIC,
     CAT_KINETIC_ADD_SPEED, CAT_KINETIC_CLEAR_SPEED_ALL, CAT_KINETIC_SUSPEND_ENERGY,
     CAT_KINETIC_RESUME_ENERGY, CAT_KINETIC_ENABLE_ENERGY, CAT_KINETIC_UNABLE_ENERGY,
     CAT_SET_AIR, CAT_KINETIC_SET_CONSIDER_GROUND_FRICTION};
 use smash::app::{self, BattleObjectModuleAccessor, lua_bind::{FighterKineticEnergyGravity,
     KineticEnergy, KineticModule, MotionModule, PostureModule, StatusModule, StopModule}};
-use std::{collections::{HashMap, VecDeque}, sync::{LazyLock, atomic::{AtomicBool, Ordering}}};
+use std::{collections::{HashMap, HashSet, VecDeque}, sync::{LazyLock, atomic::{AtomicBool, Ordering}}};
 use parking_lot::Mutex;
 use crate::rust_extender::net::simple_server as net;
 
@@ -14,10 +14,12 @@ use crate::rust_extender::net::simple_server as net;
 mod model { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/movement_native.rs")); }
 pub(super) use model::Value;
 pub use model::Trace;
-use model::{Read, Sample, Energy, MAX_SAMPLES};
+use model::{Read, Sample, Energy, MAX_SAMPLES, ParamEdit, Route};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static CLEAR: AtomicBool = AtomicBool::new(false);
+static HAVE_EDITS: AtomicBool = AtomicBool::new(false);
+static TRACED: LazyLock<Mutex<HashSet<(i32, i32, u64, Route, u32)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
 
 #[derive(Default)]
@@ -50,7 +52,76 @@ pub(super) fn install() {
     let enabled = crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("movementnative");
     ENABLED.store(enabled, Ordering::Release);
-    crate::slight::diag::note(format!("MOVEMENT_NATIVE version=1 enabled={enabled}"));
+    crate::slight::diag::note(format!("MOVEMENT_NATIVE version=2 enabled={enabled}"));
+}
+
+pub(super) fn note_rules(rules: &[HitboxRule]) {
+    HAVE_EDITS.store(rules.iter().any(|r| r.category == CAT_MOVEMENT_NATIVE_PARAM), Ordering::Release);
+}
+
+fn parse_value(arg: &LuaArg) -> Option<Value> {
+    match arg {
+        LuaArg::Num(v) if v.is_finite() => Some(Value::Float(*v)),
+        LuaArg::Int(v) => i32::try_from(*v).ok().map(Value::Int),
+        _ => None,
+    }
+}
+
+fn parse_edit(rule: &HitboxRule) -> Option<ParamEdit> {
+    let injection = rule.inject.as_ref()?;
+    if injection.command.as_deref() != Some("MOVEMENT_NATIVE_PARAM_V1")
+        || rule.fighter_kind.is_none() || rule.costume_slots.as_ref().is_none_or(|s| s.is_empty())
+        || rule.suppress || !rule.hitbox_id.is_some_and(|id| (1..=model::MAX_NATIVE_EDITS as u64).contains(&id)) {
+        return None;
+    }
+    let [LuaArg::Int(status), LuaArg::Hash(parent), LuaArg::Hash(child), LuaArg::Int(entry), original, value] = injection.args.as_slice() else {
+        return None;
+    };
+    let route = Route { status: i32::try_from(*status).ok()?, parent: *parent, child: *child,
+        entry: match *entry { 0 => false, 1 => true, _ => return None } };
+    let edit = ParamEdit { route, original: parse_value(original)?, value: parse_value(value)? };
+    edit.valid(rule.fighter_kind?, rule.motion).then_some(edit)
+}
+
+// Existing WorkModule getter hook calls this before returning the value to the game.
+pub(super) unsafe fn replacement(boma: *mut BattleObjectModuleAccessor, parent: u64, child: u64, old: Value) -> Value {
+    if !ENABLED.load(Ordering::Acquire) || !HAVE_EDITS.load(Ordering::Acquire)
+        || !model::candidate(parent, child) || is_injecting() { return old; }
+    let Some(target) = rule_target(boma) else { return old; };
+    let boid = (*boma).battle_object_id;
+    if !app::sv_battle_object::is_active(boid) || app::sv_battle_object::module_accessor(boid) != boma {
+        return old;
+    }
+    let motion = MotionModule::motion_kind(boma);
+    let status = StatusModule::status_kind(boma);
+    let changing = StatusModule::is_changing(boma);
+    let airborne = StatusModule::situation_kind(boma) == *smash::lib::lua_const::SITUATION_KIND_AIR;
+    let route = Route { status, parent, child, entry: changing };
+    let resolved = {
+        let rules = RULES.lock();
+        let mut matched = None;
+        for rule in rules.iter().filter(|r| r.category == CAT_MOVEMENT_NATIVE_PARAM
+            && target.matches(r.fighter_kind, r.costume_slots.as_deref())) {
+            let Some(edit) = parse_edit(rule) else { continue; };
+            if edit.route != route || !route.matches(target.fighter_kind, rule.motion, motion, status, changing, airborne) {
+                continue;
+            }
+            // Two rules claiming the same getter are ambiguous, even if one baseline differs.
+            if matched.is_some() { return old; }
+            matched = Some((rule.motion, edit));
+        }
+        matched
+    };
+    let Some((selected, edit)) = resolved else { return old; };
+    let Some(value) = edit.replacement(target.fighter_kind, selected, motion, status, changing, airborne, old) else { return old; };
+    let bits = match value { Value::Float(v) => v.to_bits(), Value::Int(v) => v as u32 };
+    let first = TRACED.try_lock().is_some_and(|mut seen|
+        seen.len() < 256 && seen.insert((target.fighter_kind, target.costume, selected, route, bits)));
+    if first {
+        crate::slight::diag::note(format!("MOVEMENT_NATIVE_EDIT kind={} costume={} motion={selected:#x} read_motion={motion:#x} status={status:#x} parent={parent:#x} child={child:#x} entry={changing} original={old:?} value={value:?}",
+            target.fighter_kind, target.costume));
+    }
+    value
 }
 
 fn listening() -> bool { ENABLED.load(Ordering::Acquire) && net::has_client() }
@@ -70,7 +141,7 @@ unsafe fn context(boma: *mut BattleObjectModuleAccessor) -> Option<Context> {
     // If contention prevents proof, label the observation as potentially modified.
     let rules_active = RULES.try_lock().map_or(true, |rules| rules.iter().any(|r|
         r.motion == motion && target.matches(r.fighter_kind, r.costume_slots.as_deref())
-        && matches!(r.category, CAT_MOVEMENT_TRIAL | CAT_SPEED | CAT_SPEED_EX
+        && matches!(r.category, CAT_MOVEMENT_NATIVE_PARAM | CAT_MOVEMENT_TRIAL | CAT_SPEED | CAT_SPEED_EX
             | CAT_ADD_SPEED_NO_LIMIT | CAT_CLR_SPEED | CAT_CHANGE_KINETIC
             | CAT_KINETIC_ADD_SPEED | CAT_KINETIC_CLEAR_SPEED_ALL | CAT_KINETIC_SUSPEND_ENERGY
             | CAT_KINETIC_RESUME_ENERGY | CAT_KINETIC_ENABLE_ENERGY | CAT_KINETIC_UNABLE_ENERGY

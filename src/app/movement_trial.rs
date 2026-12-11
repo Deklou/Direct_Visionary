@@ -1,5 +1,6 @@
 use super::VisionaryApp;
-use crate::game_link::{HitboxRuleWire, InjectRuleWire, LuaArgWire, CAT_MOVEMENT_TRIAL};
+use crate::game_link::{HitboxRuleWire, InjectRuleWire, LuaArgWire, CAT_MOVEMENT_TRIAL, CAT_MOVEMENT_NATIVE_PARAM};
+use crate::movement_native::{self as native, ParamEdit, Route, Value};
 use crate::mod_project::MovementEdit;
 use crate::movement_trial_model::{self as model, Direction, Operation, Point};
 
@@ -34,10 +35,14 @@ fn summary(p: Point) -> String {
     if impulse.is_empty() { gravity } else { format!("{gravity} / {impulse}") }
 }
 
+fn wire_value(value: Value) -> LuaArgWire {
+    match value { Value::Float(v) => LuaArgWire::Num(v), Value::Int(v) => LuaArgWire::Int(i64::from(v)) }
+}
+
 impl MovementEdit {
     fn wire(&self) -> Vec<HitboxRuleWire> {
         if !self.valid() { return Vec::new(); }
-        self.points.iter().enumerate().map(|(i, p)| HitboxRuleWire {
+        let mut rules: Vec<_> = self.points.iter().enumerate().map(|(i, p)| HitboxRuleWire {
             motion: self.motion,
             category: CAT_MOVEMENT_TRIAL,
             hitbox_id: Some(i as u64 + 1),
@@ -59,7 +64,18 @@ impl MovementEdit {
                 command: Some("MOVEMENT_TRIAL_V3".into()),
             }),
             func: None,
-        }).collect()
+        }).collect();
+        rules.extend(self.native.iter().enumerate().map(|(i, p)| HitboxRuleWire {
+            motion: self.motion, category: CAT_MOVEMENT_NATIVE_PARAM, hitbox_id: Some(i as u64 + 1),
+            suppress: false, frame_start: None, frame_end: None, overrides: None, func: None,
+            inject: Some(InjectRuleWire {
+                frame: 0.0, command: Some("MOVEMENT_NATIVE_PARAM_V1".into()),
+                args: vec![LuaArgWire::Int(i64::from(p.route.status)), LuaArgWire::Hash(p.route.parent),
+                    LuaArgWire::Hash(p.route.child), LuaArgWire::Int(if p.route.entry { 1 } else { 0 }),
+                    wire_value(p.original), wire_value(p.value)],
+            }),
+        }));
+        rules
     }
 }
 
@@ -82,8 +98,63 @@ impl VisionaryApp {
             return;
         };
         let slot = self.selected_costume_slot;
-        ui.weak(format!("{} · c{slot:02}", binding.scope.key));
+        ui.weak(format!("{} · {} costume(s)", binding.scope.key, binding.scope.slots.len()))
+            .on_hover_text(binding.scope.slots.iter().map(|s| format!("c{s:02}")).collect::<Vec<_>>().join(", "));
         let trace = self.game_link.movement_native(kind, slot, motion);
+        let saved = self.movement_edits.iter().find(|e| e.binding == binding && e.motion == motion)
+            .map(|e| e.native.clone()).unwrap_or_default();
+        let mut rows = trace.as_ref().map(native::editable_reads).unwrap_or_default();
+        // Saved overrides remain visible after reconnect, even without a new capture.
+        for edit in &saved {
+            if !rows.iter().any(|(route, _)| *route == edit.route) { rows.push((edit.route, edit.original)); }
+        }
+        ui.strong("Native movement");
+        if rows.is_empty() {
+            ui.weak(if trace.is_none() { "Play the move once to reveal its native settings." }
+                else { "No editable native settings identified. Add a custom event if needed." });
+        } else {
+            let mut change: Option<(Route, Option<ParamEdit>)> = None;
+            egui::Grid::new("native_movement_edit_grid").num_columns(3).striped(true).show(ui, |ui| {
+                for (route, original) in rows {
+                    let Some(spec) = route.spec(kind, motion) else { continue; };
+                    let edit = saved.iter().find(|e| e.route == route).copied();
+                    let baseline = edit.map(|e| e.original).unwrap_or(original);
+                    let mut value = edit.map(|e| e.value).unwrap_or(original);
+                    let changed = ui.push_id((route.status, route.parent, route.child, route.entry), |ui| {
+                        ui.label(spec.label).on_hover_text(format!("Original: {} · {}", original.display(),
+                            if route.entry { "status entry" } else { "native getter" }));
+                        let different = baseline != original;
+                        let changed = match &mut value {
+                            Value::Float(v) => ui.add_enabled(!different, egui::DragValue::new(v)
+                                .range(spec.min..=spec.max).speed(spec.step).max_decimals(4)).changed(),
+                            Value::Int(v) => ui.add_enabled(!different, egui::DragValue::new(v)
+                                .range(spec.min as i32..=spec.max as i32).speed(1.0)).changed(),
+                        };
+                        if ui.add_enabled(edit.is_some(), egui::Button::new("Reset").small())
+                            .on_hover_text(if different { "Original differs from saved value; reset before editing again." }
+                                else { "Restore native value" }).clicked() {
+                            change = Some((route, None));
+                        }
+                        ui.end_row();
+                        changed
+                    }).inner;
+                    if changed {
+                        change = Some((route, (value != baseline).then_some(ParamEdit { route, original: baseline, value })));
+                    }
+                }
+            });
+            if let Some((route, edit)) = change {
+                let mut next = saved.clone();
+                next.retain(|e| e.route != route);
+                if let Some(edit) = edit { next.push(edit); }
+                self.set_native_movement(&binding, kind, motion, next);
+            }
+            ui.weak("Replay the move to test changes. Native triggers are preserved.");
+        }
+        if !saved.is_empty() && ui.small_button("Reset native settings").clicked() {
+            self.set_native_movement(&binding, kind, motion, Vec::new());
+        }
+        ui.collapsing("Advanced / Diagnostics", |ui| {
         if let Some(trace) = trace.as_ref() {
             if ui.small_button("Copy native capture").on_hover_text("Copy the observed parameters and physics samples as JSON.").clicked() {
                 if let Ok(json) = serde_json::to_string_pretty(trace) {
@@ -91,12 +162,12 @@ impl VisionaryApp {
                 }
             }
         }
-        egui::CollapsingHeader::new("Native parameters (observed reads)").default_open(true).show(ui, |ui| {
+        egui::CollapsingHeader::new("Native parameters (observed reads)").default_open(false).show(ui, |ui| {
             let Some(trace) = trace.as_ref() else {
                 ui.weak("Perform this move in the connected game, then let it finish.");
                 return;
             };
-            ui.weak("Original getter values in the installed game. Some are not movement parameters. Read-only until their native route is verified.");
+            ui.weak("Original getter values in the installed game. Unidentified or ambiguous parameters remain read-only.");
             if trace.reads.is_empty() {
                 ui.weak("No matching parameter getter observed on this visit.");
                 return;
@@ -164,6 +235,25 @@ impl VisionaryApp {
             });
             ui.weak("Captured Module calls may originate in status code. Only source-backed commands below are directly editable.");
         });
+        });
+    }
+
+    fn set_native_movement(&mut self, binding: &crate::cancel_rules::CancelBinding, kind: i32, motion: u64, native: Vec<ParamEdit>) {
+        let conflict = self.movement_edits.iter().any(|other| other.binding != *binding
+            && super::fighter_kind_id(&other.binding.scope.fighter) == Some(kind) && other.motion == motion
+            && other.binding.scope.slots.iter().any(|s| binding.scope.slots.contains(s)));
+        if !native::valid_edits(kind, motion, &native) || (conflict && !native.is_empty()) {
+            self.state.status = "Native movement not applied: invalid or overlapping scope.".into();
+            return;
+        }
+        let points = self.movement_edits.iter().find(|e| e.binding == *binding && e.motion == motion)
+            .map(|e| e.points.clone()).unwrap_or_default();
+        self.movement_edits.retain(|e| !(e.binding == *binding && e.motion == motion));
+        if !native.is_empty() || !points.is_empty() {
+            self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native });
+        }
+        self.send_live_hitbox_rules();
+        self.state.status = "Native movement updated — replay the move.".into();
     }
 
     pub(super) fn movement_trial_wire_rules(&self) -> Vec<(i32, &[u8], HitboxRuleWire)> {
@@ -275,9 +365,11 @@ impl VisionaryApp {
                 if conflict && !points.is_empty() {
                     self.state.status = "Movement not applied: overlapping character scope.".into();
                 } else {
+                    let native = self.movement_edits.iter().find(|e| e.binding == binding && e.motion == motion)
+                        .map(|e| e.native.clone()).unwrap_or_default();
                     self.movement_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-                    if !points.is_empty() {
-                        self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points });
+                    if !points.is_empty() || !native.is_empty() {
+                        self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native });
                     }
                     self.send_live_hitbox_rules();
                     self.state.status = "Movement updated — replay the move.".into();

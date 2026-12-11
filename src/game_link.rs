@@ -787,6 +787,7 @@ pub const CAT_SHIELD_PUSHBACK: u8 = 42;
 pub const CAT_ATTACKER_HITLAG: u8 = 43;
 pub const CAT_ADDITIONAL_HITSTUN: u8 = 44;
 pub const CAT_MOVEMENT_TRIAL: u8 = 45;
+pub const CAT_MOVEMENT_NATIVE_PARAM: u8 = 46;
 
 /// The wire category a modifier's rules go out under.
 pub fn attack_mod_category(kind: crate::data::AttackModKind) -> u8 {

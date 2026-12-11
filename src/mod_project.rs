@@ -33,7 +33,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 16: saved scoped movement edits (single selected costume).
 /// 17: movement edits use the verified logical owner's full costume scope.
 /// 18: ordered movement events with independent gravity settings.
-pub const PROJECT_VERSION: u32 = 18;
+/// 19: native movement parameter overrides, independent of custom events.
+pub const PROJECT_VERSION: u32 = 19;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -325,7 +326,7 @@ impl ModProjectFile {
                     if let Some(previous) = merged.iter().find(|e|
                         e.binding == edit.binding && e.motion == edit.motion)
                     {
-                        if previous.points != edit.points {
+                        if previous.points != edit.points || previous.native != edit.native {
                             anyhow::bail!("conflicting V16 movement edits for {fighter}, motion {:#x}; resolve in V16 before upgrading", edit.motion);
                         }
                     } else {
@@ -1120,6 +1121,8 @@ pub struct MovementEdit {
     pub motion: u64,
     #[serde(alias = "point", deserialize_with = "deserialize_movement_points")]
     pub points: Vec<crate::movement_trial_model::Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native: Vec<crate::movement_native::ParamEdit>,
 }
 
 // V16/V17 serialized a single point. Preserve its settings as the first event.
@@ -1138,7 +1141,10 @@ fn deserialize_movement_points<'de, D: serde::Deserializer<'de>>(d: D)
 
 impl MovementEdit {
     pub fn valid(&self) -> bool {
-        crate::movement_trial_model::valid_points(&self.points)
+        let Some(kind) = crate::app::fighter_kind_id(&self.binding.scope.fighter) else { return false; };
+        (!self.points.is_empty() || !self.native.is_empty())
+            && (self.points.is_empty() || crate::movement_trial_model::valid_points(&self.points))
+            && crate::movement_native::valid_edits(kind, self.motion, &self.native)
             && crate::movement_trial_model::valid_motion(self.motion)
             && !self.binding.scope.slots.is_empty()
             && self.binding.scope.slots.windows(2).all(|pair| pair[0] < pair[1])
@@ -2504,6 +2510,29 @@ mod movement_project_tests {
     use crate::movement_trial_model::{Direction, Operation, Point};
 
     #[test]
+    fn native_only_movement_is_saved_and_validated() {
+        use crate::movement_native::{ParamEdit, Route, Value, MARIO_CAPE};
+        let binding = crate::cancel_rules::CancelBinding {
+            scope: crate::roster::edit_scope::EditScope {
+                key: crate::roster::RosterKey::fighter("mario"),
+                fighter: "mario".into(), slots: vec![0, 4],
+            }, authored_name_id: None,
+        };
+        let param = ParamEdit { route: Route { status: 477, parent: 0xfea97fe73, child: 0x1632aee85c, entry: false },
+            original: Value::Float(0.031), value: Value::Float(0.01) };
+        let edit = MovementEdit { binding, motion: MARIO_CAPE, points: vec![], native: vec![param] };
+        let mut p = ModProjectFile::default();
+        p.fighters.entry("mario".into()).or_default().movement.push(edit.clone());
+        assert!(!p.is_empty());
+        crate::mod_export::validate_project(&p).unwrap();
+        let restored: ModProjectFile = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(restored.fighters["mario"].movement, vec![edit]);
+        assert!(crate::mod_export::source_project(&restored).is_err());
+        p.fighters.get_mut("mario").unwrap().movement[0].native.push(param);
+        assert!(crate::mod_export::validate_project(&p).is_err());
+    }
+
+    #[test]
     fn movement_round_trip_and_scope() {
         let binding = crate::cancel_rules::CancelBinding {
             scope: crate::roster::edit_scope::EditScope {
@@ -2513,6 +2542,7 @@ mod movement_project_tests {
         };
         let edit = MovementEdit {
             binding, motion: hash40::hash40("attack_air_n").0,
+            native: Vec::new(),
             points: vec![Point { x: 0.5, y: 0.0, operation: Operation::Add, direction: Direction::Facing,
                 stall: true, stall_start: 5, stall_end: 14, ..Point::default() }],
         };

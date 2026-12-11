@@ -162,9 +162,170 @@ impl Trace {
     }
 }
 
+// Native edits return a replacement at a recognized getter, not a velocity write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Route {
+    pub status: i32,
+    pub parent: u64,
+    pub child: u64,
+    pub entry: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParamEdit {
+    pub route: Route,
+    pub original: Value,
+    pub value: Value,
+}
+
+#[derive(Clone, Copy)]
+pub struct Spec {
+    pub label: &'static str,
+    pub min: f32,
+    pub max: f32,
+    pub step: f32,
+    pub integer: bool,
+}
+
+impl Spec {
+    pub fn accepts(self, v: Value) -> bool {
+        match v {
+            Value::Float(x) => !self.integer && x.is_finite() && (self.min..=self.max).contains(&x),
+            Value::Int(x) => self.integer && (self.min..=self.max).contains(&(x as f32)),
+        }
+    }
+}
+
+impl Value {
+    pub fn display(self) -> String {
+        match self { Self::Float(v) => format!("{v:.4}"), Self::Int(v) => v.to_string() }
+    }
+}
+
+fn float(label: &'static str, min: f32, max: f32, step: f32) -> Spec {
+    Spec { label, min, max, step, integer: false }
+}
+
+// These special routes were observed in the V6 captures. Labels were resolved
+// against ParamLabels.csv. Entry routes are deliberately more restrictive.
+pub const MARIO_CAPE: u64 = hash40("special_air_s");
+pub const GW_BUCKET_START: u64 = hash40("special_air_lw_start");
+pub const GW_BUCKET: u64 = hash40("special_air_lw");
+
+impl Route {
+    pub fn from_read(r: &Read) -> Self {
+        Self { status: r.status, parent: r.parent, child: r.child, entry: r.changing }
+    }
+
+    pub fn spec(self, kind: i32, motion: u64) -> Option<Spec> {
+        if !(0..1024).contains(&kind) || !(0..=0xffff).contains(&self.status)
+            || !(1..=0xff_ffff_ffff).contains(&motion) { return None; }
+        if kind == 0 && motion == MARIO_CAPE && self.status == 477
+            && self.parent == hash40("param_special_s") {
+            match (self.child, self.entry) {
+                (0x193c3b8a67, true) => return Some(float("Initial horizontal speed multiplier", 0.0, 5.0, 0.05)),
+                (0x199065d7af, true) => return Some(float("Horizontal brake", 0.0, 0.2, 0.0005)),
+                (0x1664318577, false) => return Some(float("Stall vertical impulse", -5.0, 5.0, 0.05)),
+                (0x1632aee85c, false) => return Some(float("Stall gravity", 0.0, 0.5, 0.005)),
+                (0x164678c67a, false) => return Some(float("Stall fall speed limit", 0.0, 5.0, 0.05)),
+                _ => {}
+            }
+        }
+        if kind == 28 && motion == GW_BUCKET && self.status == 484
+            && self.parent == hash40("param_special_lw") {
+            match (self.child, self.entry) {
+                (0x0f18fe813e, true) => return Some(float("Horizontal speed multiplier", 0.0, 5.0, 0.05)),
+                (0x0efa42dfa9, false) => return Some(Spec {
+                    label: "Minimum hold duration (frames)", min: 1.0, max: 180.0, step: 1.0, integer: true
+                }),
+                _ => {}
+            }
+        }
+        // Common physics parameters are scoped to the exact observed status and motion.
+        // Never allow an arbitrary hash, a transition, or an unknown table.
+        if self.entry || self.child != 0 { return None; }
+        match self.parent {
+            x if x == hash40("air_accel_y") => Some(float("Normal gravity", 0.0, 0.5, 0.005)),
+            x if x == hash40("air_speed_y_stable") => Some(float("Normal fall speed", 0.0, 5.0, 0.05)),
+            x if x == hash40("air_speed_x_stable") => Some(float("Air speed limit", 0.0, 5.0, 0.05)),
+            x if x == hash40("air_accel_x_mul") => Some(float("Air acceleration multiplier", 0.0, 2.0, 0.01)),
+            x if x == hash40("air_accel_x_add") => Some(float("Air acceleration", 0.0, 2.0, 0.01)),
+            x if x == hash40("air_brake_x") => Some(float("Air brake", 0.0, 0.5, 0.005)),
+            _ => None,
+        }
+    }
+
+    pub fn matches(self, kind: i32, selected: u64, motion: u64, status: i32,
+        changing: bool, airborne: bool) -> bool {
+        if self.status != status || self.entry != changing || self.spec(kind, selected).is_none() {
+            return false;
+        }
+        if self.entry {
+            airborne && ((kind == 0 && selected == MARIO_CAPE)
+                || (kind == 28 && selected == GW_BUCKET && motion == GW_BUCKET_START))
+        } else {
+            motion == selected
+        }
+    }
+}
+
+impl ParamEdit {
+    pub fn valid(self, kind: i32, motion: u64) -> bool {
+        self.route.spec(kind, motion).is_some_and(|s| s.accepts(self.original)
+            && s.accepts(self.value) && self.original != self.value)
+    }
+
+    pub fn replacement(self, kind: i32, selected: u64, motion: u64, status: i32,
+        changing: bool, airborne: bool, original: Value) -> Option<Value> {
+        (self.valid(kind, selected) && self.original == original
+            && self.route.matches(kind, selected, motion, status, changing, airborne)).then_some(self.value)
+    }
+}
+
+pub const MAX_NATIVE_EDITS: usize = 16;
+
+pub fn valid_edits(kind: i32, motion: u64, edits: &[ParamEdit]) -> bool {
+    edits.len() <= MAX_NATIVE_EDITS && edits.iter().enumerate().all(|(i, e)|
+        e.valid(kind, motion) && !edits[..i].iter().any(|other| other.route == e.route))
+}
+
+pub fn editable_reads(trace: &Trace) -> Vec<(Route, Value)> {
+    let mut out = Vec::new();
+    for read in &trace.reads {
+        let route = Route::from_read(read);
+        let Some(spec) = route.spec(trace.kind, trace.motion) else { continue; };
+        let air = trace.samples.first().is_some_and(|s| s.situation == 2);
+        if !spec.accepts(read.value) || !route.matches(trace.kind, trace.motion, read.motion, read.status, read.changing, air) {
+            continue;
+        }
+        // A varying original value is not one editable constant.
+        if trace.reads.iter().any(|other| Route::from_read(other) == route && other.value != read.value) {
+            continue;
+        }
+        if !out.iter().any(|(old, _)| *old == route) { out.push((route, read.value)); }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_edit_is_exact_and_preserves_transition_scope() {
+        let route = Route { status: 477, parent: hash40("param_special_s"), child: 0x1632aee85c, entry: false };
+        let edit = ParamEdit { route, original: Value::Float(0.031), value: Value::Float(0.01) };
+        assert_eq!(edit.replacement(0, MARIO_CAPE, MARIO_CAPE, 477, false, true, edit.original), Some(edit.value));
+        assert!(edit.replacement(18, MARIO_CAPE, MARIO_CAPE, 477, false, true, edit.original).is_none());
+        assert!(edit.replacement(0, MARIO_CAPE, MARIO_CAPE, 478, false, true, edit.original).is_none());
+        assert!(edit.replacement(0, MARIO_CAPE, MARIO_CAPE, 477, false, true, Value::Float(0.04)).is_none());
+        assert!(!valid_edits(0, MARIO_CAPE, &[edit, edit]));
+        let entry = Route { status: 484, parent: hash40("param_special_lw"), child: 0x0f18fe813e, entry: true };
+        let e = ParamEdit { route: entry, original: Value::Float(1.0), value: Value::Float(2.0) };
+        assert_eq!(e.replacement(28, GW_BUCKET, GW_BUCKET_START, 484, true, true, e.original), Some(e.value));
+        assert!(e.replacement(28, GW_BUCKET, GW_BUCKET_START, 484, true, false, e.original).is_none());
+        assert!(e.replacement(28, GW_BUCKET, GW_BUCKET, 484, true, true, e.original).is_none());
+        assert!(e.replacement(28, GW_BUCKET, GW_BUCKET_START, 484, false, true, e.original).is_none());
+    }
     #[test]
     fn exact_parameter_hashes() {
         assert_eq!(hash40("param_special_s"), 0xfea97fe73);
