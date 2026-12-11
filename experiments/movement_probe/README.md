@@ -1,21 +1,23 @@
 # Movement probe
 
-NRO autonome de diagnostic des vitesses cinétiques de Smash Ultimate 13.0.5.
+NRO autonome de diagnostic des énergies cinétiques de Smash Ultimate 13.0.5.
 
-- Dépendances : Skyline, NRO Hook et Smashline 2 déjà utilisés dans l'environnement Ryujinx BSD ; aucun lien avec Visionary.
-- Compilation WSL depuis ce dossier : `cargo skyline build --release --locked`. Sortie attendue : `target/aarch64-skyline-switch/release/libmovement_probe.nro`. Pas de déploiement automatique.
-- Test : entraînement, Mario J1 (costume vanilla), Nair en plein saut, sans toucher le mannequin. Maintenir une direction de la croix après le début du Nair et avant la frame moteur 12 (frame 13 de l'éditeur). Sans direction : baseline.
+Compilation WSL dans ce dossier : `cargo skyline build --release` (la version locale de cargo-skyline ne reconnaît pas --locked). Vérifier que Cargo.lock ne change pas. Sortie : `target/aarch64-skyline-switch/release/libmovement_probe.nro`.
 
-| Croix | Test unique |
-|---|---|
-| Aucune | Mesure seule |
-| Haut | Vitesse Y de GRAVITY = +2 |
-| Droite | Ajout X +1, Y +2 |
-| Bas | clear_speed_all |
-| Gauche | Inversion X de CONTROL et Y de GRAVITY |
+Entraînement, Mario J1, mannequin immobile et éloigné. Maintenir une direction du D-pad après le début de l'attaque, avant la frame moteur 12. Une seule direction par attaque ; plusieurs directions annulent la sélection.
 
-Une seule direction par Nair ; plusieurs directions détectées annulent l'écriture. Les paramètres persistants ne sont pas modifiés. Le plugin ne rétablit pas artificiellement l'élan : le moteur poursuit normalement son calcul. L'affectation directe X, les vitesses stables, la gravité persistante et les cas spéciaux sont hors de ce premier lot.
+| D-pad | Nair (vitesses) | Uair (paramètres) |
+|---|---|---|
+| Aucune | Référence | Référence |
+| Haut | Vitesse Y de GRAVITY = +2 | Accélération de GRAVITY divisée par 2 |
+| Droite | Ajout X +1, Y +2 | Accélération CONTROL X (mul/add) doublée |
+| Bas | Annulation des vitesses | Vitesse stable de chute ramenée à 0,4 (limite inchangée) |
+| Gauche | Inversion X CONTROL / Y GRAVITY | Vitesse X CONTROL fixée à +1,2 |
 
-Sorties SD : `movement_probe/boot.txt`, `movement_probe/velocity.csv`. Les échantillons avant/après et les frames suivantes sont écrits à la sortie du Nair. Les mesures distinguent MAIN, ALL, GRAVITY et CONTROL. Un résultat `called` signifie que l'appel natif est exécuté, pas que l'effet a été validé en jeu.
+Pour Bas/Gauche du Nair, une impulsion X +1 est ajoutée si CONTROL X est proche de zéro ; pour Bas du Uair, GRAVITY Y est initialisée à -0,3. Ces initialisations sont identifiées par la phase pre_seed ; les mesures before/after encadrent l'opération étudiée. Pour Droite du Uair, utiliser le stick horizontal après le départ de l'attaque.
 
-Le NRO doit être testé sans Visionary ni autres plugins de gameplay, sans modifier ou supprimer les installations existantes. Garder les dépendances de chargement.
+Paramètres persistants : appliqués à la frame moteur 12, restauration à la frame 22 si le statut, le mouvement, l'énergie et la valeur modifiée sont toujours cohérents. En cas d'interruption, observation du nouveau statut sans réécriture inter-statut. Ne pas considérer une sortie interrompue comme restaurée sans lire les mesures. Réinitialiser l'entraînement avant de recommencer si un comportement persiste.
+
+Fichiers SD : `movement_probe/boot.txt`, `movement_probe/movement_v2.csv`. Le CSV v1 n'est pas écrasé. Les lignes sont écrites à la fin de chaque attaque. Aucun déploiement automatique. Le test doit rester isolé de Visionary et des autres plugins de gameplay, avec Skyline, NRO Hook et Smashline 2 installés.
+
+V1 : 46 essais, 636 mesures (Ryujinx BSD) : affectation Y, ajout X/Y, annulation et inversion Y confirmés dans le CSV ; X initial nul lors des tests d'annulation et d'inversion. V2 : compilation et validation en jeu à faire.

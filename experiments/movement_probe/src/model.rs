@@ -8,10 +8,24 @@ pub enum Mode {
     AddXY,
     ClearAll,
     InvertControlGravity,
+    SetControlX,
+    HalfGravity,
+    SlowFall,
+    DoubleControlAccel,
     Invalid,
 }
 
 impl Mode {
+    pub fn for_up_air(self) -> Self {
+        match self {
+            Self::SetGravityY => Self::HalfGravity,
+            Self::AddXY => Self::DoubleControlAccel,
+            Self::ClearAll => Self::SlowFall,
+            Self::InvertControlGravity => Self::SetControlX,
+            other => other,
+        }
+    }
+
     pub fn from_mask(mask: u8) -> Self {
         match mask {
             0 => Self::Baseline,
@@ -89,6 +103,16 @@ mod tests {
         let mut p = Progress::default();
         assert_eq!(p.observe(13.0, 2, false), None);
         assert_eq!(p.observe(14.0, 2, false), None);
+    }
+
+    #[test]
+    fn up_air_selects_the_second_bank() {
+        assert_eq!(Mode::from_mask(1).for_up_air(), Mode::HalfGravity);
+        assert_eq!(Mode::from_mask(2).for_up_air(), Mode::DoubleControlAccel);
+        assert_eq!(Mode::from_mask(4).for_up_air(), Mode::SlowFall);
+        assert_eq!(Mode::from_mask(8).for_up_air(), Mode::SetControlX);
+        assert_eq!(Mode::Baseline.for_up_air(), Mode::Baseline);
+        assert_eq!(Mode::Invalid.for_up_air(), Mode::Invalid);
     }
 
     #[test]
