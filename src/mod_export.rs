@@ -95,6 +95,9 @@ fn automatic_rumble_exports(project: &mut ModProjectFile) {
 }
 
 pub fn source_project(project: &ModProjectFile) -> Result<Option<GeneratedSource>> {
+    if project.fighters.values().any(|fighter| !fighter.movement.is_empty()) {
+        anyhow::bail!("Movement edits are live-only in this build; standalone source export is not implemented.");
+    }
     if project.fighters.values().any(|fighter| !fighter.animation_speed.is_empty()) {
         anyhow::bail!("Animation speed ranges are live-only in this build; standalone source export is not implemented.");
     }
@@ -875,7 +878,17 @@ pub fn validate_project(project: &ModProjectFile) -> Result<()> {
     let mut hitstun_claims: std::collections::HashMap<(i32, u8, u64, u32), Vec<&crate::mod_project::AdditionalHitstunEdit>> = std::collections::HashMap::new();
     let mut animation_claims = std::collections::HashSet::new();
     let mut animation_count = 0;
+    let mut movement_claims = std::collections::HashSet::new();
+    let mut movement_count = 0;
     for (fighter, edits) in &project.fighters {
+        for edit in &edits.movement {
+            movement_count += 1;
+            let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown movement fighter {fighter}"); };
+            if movement_count > 2048 || !edit.valid(kind)
+                || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
+                || !movement_claims.insert((kind, edit.slot[0], edit.motion))
+            { bail!("invalid or overlapping movement edits for {fighter}"); }
+        }
         for edit in &edits.animation_speed {
             animation_count += edit.ranges.len();
             let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown animation speed fighter {fighter}"); };

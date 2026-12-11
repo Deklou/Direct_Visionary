@@ -590,6 +590,7 @@ struct EditSnapshot {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct MoveLiveEdits {
+    movement_edits: Vec<crate::mod_project::MovementEdit>,
     self_damage_edits: Vec<crate::self_damage::Edit>,
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
     shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
@@ -3223,8 +3224,9 @@ pub struct VisionaryApp {
     hurtbox_original_volumes: Vec<crate::data::HurtboxVolume>,
     // Project-owned rules retain the exact verified logical owner that created them.
     hurtbox_geometry_rules: Vec<(crate::cancel_rules::CancelBinding, crate::game_link::HurtboxGeometryWire)>,
-    movement_trial: Option<movement_trial::Trial>,
+    movement_edits: Vec<crate::mod_project::MovementEdit>,
     movement_trial_draft: movement_trial::Point,
+    movement_trial_draft_key: Option<(crate::cancel_rules::CancelBinding, u8, u64)>,
     self_damage_edits: Vec<crate::self_damage::Edit>,
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
     shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
@@ -3808,8 +3810,9 @@ impl VisionaryApp {
             hurtbox_volumes: Vec::new(),
             hurtbox_original_volumes: Vec::new(),
             hurtbox_geometry_rules: Vec::new(),
-            movement_trial: None,
+            movement_edits: Vec::new(),
             movement_trial_draft: Default::default(),
+            movement_trial_draft_key: None,
             self_damage_edits: Vec::new(),
             shieldstun_edits: Vec::new(),
             shield_pushback_edits: Vec::new(),
@@ -4226,9 +4229,8 @@ impl VisionaryApp {
         self.hurtbox_geometry_rules.retain(|(binding, _)| {
             !binding.scope.fighter.eq_ignore_ascii_case(&fighter)
         });
-        if self.movement_trial.as_ref().is_some_and(|trial| trial.binding.scope.fighter.eq_ignore_ascii_case(&fighter)) {
-            self.movement_trial = None;
-        }
+        self.movement_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
+        self.movement_trial_draft_key = None;
         self.self_damage_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shieldstun_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shield_pushback_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
@@ -18564,6 +18566,8 @@ If you step every basis for a                          type and NONE of them mat
             return MoveLiveEdits::default();
         };
         MoveLiveEdits {
+            movement_edits: self.movement_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
             self_damage_edits: self.self_damage_edits.iter()
                 .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
             shieldstun_edits: self.shieldstun_edits.iter()
@@ -18585,6 +18589,9 @@ If you step every basis for a                          type and NONE of them mat
         motion: u64,
         edits: &MoveLiveEdits,
     ) {
+        self.movement_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.movement_edits.extend(edits.movement_edits.iter().cloned());
+        self.movement_trial_draft_key = None;
         self.self_damage_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
         self.self_damage_edits.extend(edits.self_damage_edits.iter().cloned());
         self.shieldstun_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
@@ -19263,7 +19270,8 @@ If you step every basis for a                          type and NONE of them mat
         let Some(key) = self.current_move_key() else {
             return false;
         };
-        self.self_damage_context().is_some_and(|(binding, _, motion)| self.self_damage_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+        self.self_damage_context().is_some_and(|(binding, _, motion)| self.movement_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+            || self.self_damage_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.shieldstun_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.shield_pushback_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.attacker_hitlag_edits.iter().any(|e| e.binding == binding && e.motion == motion)
@@ -19297,10 +19305,7 @@ If you step every basis for a                          type and NONE of them mat
             return;
         };
         if let Some((binding, motion)) = self.history_live_target() {
-            if self.movement_trial.as_ref().is_some_and(|trial| trial.binding == binding && trial.motion == motion) {
-                self.movement_trial = None;
-            }
-            self.replace_move_live_edits(&binding, motion, &MoveLiveEdits::default());
+             self.replace_move_live_edits(&binding, motion, &MoveLiveEdits::default());
         }
         let previous_rates = self.state.script.motion_rate_sites();
         // Capture-only moves do not retain an original source body. The first history entry is
@@ -19702,6 +19707,9 @@ If you step every basis for a                          type and NONE of them mat
         for (binding, rule) in &self.hurtbox_geometry_rules {
             project.fighters.entry(binding.scope.fighter.clone()).or_default()
                 .hurtbox_geometry.push((binding.clone(), rule.clone()));
+        }
+        for edit in &self.movement_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().movement.push(edit.clone());
         }
         for edit in &self.self_damage_edits {
             project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().self_damage.push(edit.clone());
@@ -21677,6 +21685,7 @@ If you step every basis for a                          type and NONE of them mat
         let mut n_eff = 0;
         for (fighter, mut fm) in project.fighters {
             self.hurtbox_geometry_rules.append(&mut fm.hurtbox_geometry);
+            self.movement_edits.append(&mut fm.movement);
             self.self_damage_edits.append(&mut fm.self_damage);
             self.shieldstun_edits.append(&mut fm.shieldstun);
             self.shield_pushback_edits.append(&mut fm.shield_pushback);
@@ -22211,8 +22220,9 @@ If you step every basis for a                          type and NONE of them mat
         self.effect_control_rules_store.clear();
         self.hitbox_rules_store.clear();
         self.hurtbox_geometry_rules.clear();
-        self.movement_trial = None;
+        self.movement_edits.clear();
         self.movement_trial_draft = Default::default();
+        self.movement_trial_draft_key = None;
         self.self_damage_edits.clear();
         self.shieldstun_edits.clear();
         self.shield_pushback_edits.clear();

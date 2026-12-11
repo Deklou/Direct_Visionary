@@ -1,5 +1,5 @@
 // Shared validation and frame-crossing logic for the live velocity trial.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Operation {
     Add,
     MultiplyEnergies,
@@ -64,7 +64,7 @@ pub fn supports_move(kind: i32, motion: &str) -> bool {
     supports_aerial(kind, motion) || (kind == 0x12 && motion == "special_air_s")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Direction { World, Facing }
 
 pub fn effective_x(operation: Operation, direction: Direction, x: f32, lr: f32) -> Option<f32> {
@@ -74,7 +74,7 @@ pub fn effective_x(operation: Operation, direction: Direction, x: f32, lr: f32) 
     } else { Some(x) }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Point {
     pub frame: u32,
     pub operation: Operation,

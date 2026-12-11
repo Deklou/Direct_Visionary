@@ -1,33 +1,20 @@
 use super::VisionaryApp;
-use crate::cancel_rules::CancelBinding;
 use crate::game_link::{HitboxRuleWire, InjectRuleWire, LuaArgWire, CAT_MOVEMENT_TRIAL};
 
-mod model {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/movement_trial_model.rs"));
-}
+use crate::movement_trial_model as model;
+use crate::mod_project::MovementEdit;
 pub(super) use model::Point;
 use model::{Direction, Operation};
-
-pub(super) struct Trial {
-    pub binding: CancelBinding,
-    pub slot: [u8; 1],
-    pub motion: u64,
-    point: Point,
-}
 
 fn move_name(motion: u64) -> Option<&'static str> {
     model::MOVES.into_iter()
         .find(|name| hash40::hash40(name).0 == motion)
 }
 
-impl Trial {
+impl MovementEdit {
     fn wire(&self) -> Option<HitboxRuleWire> {
-        let name = move_name(self.motion)?;
         let kind = super::fighter_kind_id(&self.binding.scope.fighter)?;
-        if !self.point.valid() || !model::supports_move(kind, name)
-            || !self.binding.scope.slots.contains(&self.slot[0]) {
-            return None;
-        }
+        if !self.valid(kind) { return None; }
         let point = self.point;
         Some(HitboxRuleWire {
             motion: self.motion,
@@ -54,31 +41,23 @@ impl Trial {
 
 impl VisionaryApp {
     pub(super) fn movement_trial_wire_rules(&self) -> Vec<(i32, &[u8], HitboxRuleWire)> {
-        let Some(trial) = &self.movement_trial else { return Vec::new(); };
-        if !self.verified_acmd_binding(&trial.binding) {
-            return Vec::new();
+        let mut out = Vec::new();
+        for edit in &self.movement_edits {
+            if !self.verified_acmd_binding(&edit.binding) { continue; }
+            let Some(kind) = super::fighter_kind_id(&edit.binding.scope.fighter) else { continue; };
+            if self.movement_edits.iter().filter(|other| other.motion == edit.motion
+                && other.slot == edit.slot
+                && super::fighter_kind_id(&other.binding.scope.fighter) == Some(kind)).count() != 1 {
+                continue;
+            }
+            if let Some(rule) = edit.wire() { out.push((kind, edit.slot.as_slice(), rule)); }
         }
-        let Some(kind) = super::fighter_kind_id(&trial.binding.scope.fighter) else { return Vec::new(); };
-        trial.wire().map(|rule| vec![(kind, trial.slot.as_slice(), rule)]).unwrap_or_default()
+        out
     }
 
     pub(super) fn draw_movement_trial(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("Movement test (live only)", |ui| {
-            ui.weak("Training / P1 only. Mario aerials; Luigi/Fox Nair/Uair; Dr. Mario aerial Side B (new test). One move and costume at a time. Live only. Replay after each change.");
-            if let Some(trial) = &self.movement_trial {
-                ui.label(format!("Active: {} / c{:02} / {} / frame {} / {:?} ({}, {}) / {:?}",
-                    trial.binding.scope.fighter, trial.slot[0], move_name(trial.motion).unwrap_or("?"),
-                    trial.point.frame, trial.point.operation, trial.point.x, trial.point.y, trial.point.direction));
-                if trial.point.stall {
-                    ui.label(format!("Air stall: {}–{}", trial.point.stall_start, trial.point.stall_end));
-                }
-                if ui.button("Clear movement test").clicked() {
-                    self.movement_trial = None;
-                    self.send_live_hitbox_rules();
-                }
-            } else {
-                ui.weak("No active test.");
-            }
+        ui.collapsing("Movement (saved / live)", |ui| {
+            ui.weak("Training / P1 only. Mario aerials; Luigi/Fox Nair/Uair; Dr. Mario aerial Side B. Applied edits are saved in the project, not standalone export.");
             let Some((binding, _, motion)) = self.self_damage_context() else {
                 ui.weak("Select a verified character and move.");
                 return;
@@ -93,6 +72,26 @@ impl VisionaryApp {
                 return;
             }
             ui.label(format!("Selected: {} / c{:02} / {name}", binding.scope.fighter, self.selected_costume_slot));
+            let slot = self.selected_costume_slot;
+            let key = (binding.clone(), slot, motion);
+            let saved = self.movement_edits.iter().find(|edit|
+                edit.binding == binding && edit.slot == [slot] && edit.motion == motion).map(|edit| edit.point);
+            if self.movement_trial_draft_key.as_ref() != Some(&key) {
+                self.movement_trial_draft = saved.unwrap_or_default();
+                self.movement_trial_draft_key = Some(key);
+            }
+            if let Some(saved) = saved {
+                ui.label(format!("Applied: frame {} / {:?} ({}, {}) / {:?}", saved.frame, saved.operation, saved.x, saved.y, saved.direction));
+                if saved.stall { ui.label(format!("Air stall: {}–{}", saved.stall_start, saved.stall_end)); }
+                if ui.button("Clear movement for this costume").clicked() {
+                    self.movement_edits.retain(|edit| !(edit.binding == binding && edit.slot == [slot] && edit.motion == motion));
+                    self.movement_trial_draft = Default::default();
+                    self.send_live_hitbox_rules();
+                    self.state.status = "Movement removed for this costume and move.".into();
+                }
+            } else {
+                ui.weak("No applied movement edit for this costume and move.");
+            }
             let point = &mut self.movement_trial_draft;
             ui.checkbox(&mut point.stall, "Air stall (temporary gravity stop)");
             if point.stall {
@@ -148,11 +147,21 @@ impl VisionaryApp {
                     }
                 });
             }
-            if ui.add_enabled(point.valid(), egui::Button::new("Apply movement test")).clicked() {
-                self.movement_trial = Some(Trial { binding, slot: [self.selected_costume_slot], motion, point: *point });
-                self.send_live_hitbox_rules();
-                self.state.status = "Movement test armed — replay the move.".into();
+            if ui.add_enabled(point.valid(), egui::Button::new("Apply movement")).clicked() {
+                let edit = MovementEdit { binding: binding.clone(), slot: [slot], motion, point: *point };
+                let conflict = self.movement_edits.iter().any(|other| other.binding != binding
+                    && super::fighter_kind_id(&other.binding.scope.fighter) == Some(kind)
+                    && other.motion == motion && other.slot == [slot]);
+                if conflict {
+                    self.state.status = "Movement not applied: another character owner claims this costume and move.".into();
+                } else {
+                    self.movement_edits.retain(|other| !(other.binding == binding && other.slot == [slot] && other.motion == motion));
+                    self.movement_edits.push(edit);
+                    self.send_live_hitbox_rules();
+                    self.state.status = "Movement applied — replay the move. Saved with the project.".into();
+                }
             }
+            ui.weak("Apply before switching move or costume; unapplied draft changes are not saved.");
             ui.weak("Facing X: positive forward, negative backward. Multipliers always act on existing components. Required energies must be active. Stall is experimental on the cape; do not combine with other live kinetic edits.");
         });
     }

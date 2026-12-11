@@ -30,7 +30,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 13: scoped native additional reaction frames per source ATTACK.
 /// 14: optional live wavedash mechanics, global and per engine fighter.
 /// 15: optional global ledge hogging mechanic.
-pub const PROJECT_VERSION: u32 = 15;
+/// 16: saved scoped movement edits.
+pub const PROJECT_VERSION: u32 = 16;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -205,6 +206,7 @@ fn scoped_fighter(
     if let Some(name) = selected_move {
         let motion = name.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok())
             .unwrap_or_else(|| hash40::hash40(&name.to_lowercase()).0);
+        scoped.movement.retain(|edit| edit.motion == motion);
         scoped.self_damage.retain(|edit| edit.motion == motion);
         scoped.shieldstun.retain(|edit| edit.motion == motion);
         scoped.shield_pushback.retain(|edit| edit.motion == motion);
@@ -266,6 +268,7 @@ impl ModProjectFile {
                 && f.cancel_rules.is_empty()
                 && f.recovery_rules.is_empty()
                 && f.hurtbox_geometry.is_empty()
+                && f.movement.is_empty()
                 && f.self_damage.is_empty()
                 && f.shieldstun.is_empty()
                 && f.shield_pushback.is_empty()
@@ -1090,8 +1093,28 @@ mod shieldstun_tests {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MovementEdit {
+    pub binding: crate::cancel_rules::CancelBinding,
+    pub slot: [u8; 1],
+    pub motion: u64,
+    pub point: crate::movement_trial_model::Point,
+}
+
+impl MovementEdit {
+    pub fn valid(&self, kind: i32) -> bool {
+        self.point.valid()
+            && self.binding.scope.slots.contains(&self.slot[0])
+            && crate::movement_trial_model::MOVES.iter().any(|name|
+                hash40::hash40(*name).0 == self.motion
+                    && crate::movement_trial_model::supports_move(kind, name))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FighterMod {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub movement: Vec<MovementEdit>,
     /// Live hurtbox edits with exact logical character and costume ownership.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hurtbox_geometry: Vec<(crate::cancel_rules::CancelBinding, crate::game_link::HurtboxGeometryWire)>,
@@ -2438,5 +2461,43 @@ mod acmd_bank_tests {
         legacy.put_into_fighter(&mut fighter);
         assert!(fighter.acmd.contains_key("attack_hi3"));
         assert_eq!(fighter.scoped_acmd[0].edits.move_sources["attack_hi3"].body, "mod");
+    }
+}
+
+#[cfg(test)]
+mod movement_project_tests {
+    use super::*;
+    use crate::movement_trial_model::{Direction, Operation, Point};
+
+    #[test]
+    fn movement_round_trip_and_scope() {
+        let binding = crate::cancel_rules::CancelBinding {
+            scope: crate::roster::edit_scope::EditScope {
+                key: crate::roster::RosterKey::fighter("mario"),
+                fighter: "mario".into(), slots: vec![0, 4],
+            }, authored_name_id: None,
+        };
+        let edit = MovementEdit {
+            binding, slot: [4], motion: hash40::hash40("attack_air_n").0,
+            point: Point { x: 0.5, y: 0.0, operation: Operation::Add, direction: Direction::Facing,
+                stall: true, stall_start: 5, stall_end: 14, ..Point::default() },
+        };
+        let mut p = ModProjectFile::default();
+        p.fighters.entry("mario".into()).or_default().movement.push(edit.clone());
+        assert!(!p.is_empty());
+        crate::mod_export::validate_project(&p).unwrap();
+        let restored: ModProjectFile = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(restored.fighters["mario"].movement, vec![edit.clone()]);
+        assert!(crate::mod_export::source_project(&restored).is_err());
+        let scoped = scope_acmd_project(&restored, AcmdProjectScope::Move { fighter: "mario", move_name: "attack_air_n" });
+        assert_eq!(scoped.fighters["mario"].movement, vec![edit.clone()]);
+        let scoped = scope_acmd_project(&restored, AcmdProjectScope::Move { fighter: "mario", move_name: "attack_air_f" });
+        assert!(scoped.fighters["mario"].movement.is_empty());
+        p.fighters.get_mut("mario").unwrap().movement.push(edit);
+        assert!(crate::mod_export::validate_project(&p).is_err());
+        let mut old: ModProjectFile = serde_json::from_str(r#"{"version":15,"name":"old","fighters":{"mario":{}}}"#).unwrap();
+        old.migrate().unwrap();
+        assert_eq!(old.version, PROJECT_VERSION);
+        assert!(old.fighters["mario"].movement.is_empty());
     }
 }
