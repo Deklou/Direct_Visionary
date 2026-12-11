@@ -90,7 +90,7 @@ pub(super) fn install() {
     let enabled = crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("movementtrial");
     ENABLED.store(enabled, Ordering::Release);
-    crate::slight::diag::note(format!("MOVEMENT_DIAG version=8 enabled={enabled}"));
+    crate::slight::diag::note(format!("MOVEMENT_DIAG version=9 enabled={enabled}"));
 }
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
@@ -124,14 +124,18 @@ fn events_for(target: RuntimeTarget, motion: u64) -> Result<Vec<Point>, &'static
             || events.iter().any(|(old, _)| *old == id) { return Err("duplicate_or_invalid_scope"); }
         scope = Some(slots);
         let injection = rule.inject.as_ref().ok_or("missing_injection")?;
-        let (args, fall_speed_cap, horizontal_brake) = match (injection.command.as_deref(), injection.args.as_slice()) {
-            (Some("MOVEMENT_TRIAL_V3"), args) if args.len() == 9 => (args, None, None),
+        let (args, fall_speed_cap, horizontal_brake, keep_initial_y) = match (injection.command.as_deref(), injection.args.as_slice()) {
+            (Some("MOVEMENT_TRIAL_V3"), args) if args.len() == 9 => (args, None, None, false),
             (Some("MOVEMENT_TRIAL_V4"), [args @ .., LuaArg::Num(cap)]) if args.len() == 9
-                && model::valid_fall_cap(*cap) && model::fall_cap_supported(target.fighter_kind, motion) => (args, Some(*cap), None),
+                && model::valid_fall_cap(*cap) && model::fall_cap_supported(target.fighter_kind, motion) => (args, Some(*cap), None, false),
             (Some("MOVEMENT_TRIAL_V5"), [args @ .., LuaArg::Num(cap), LuaArg::Num(brake)]) if args.len() == 9
                 && (*cap == 0.0 || (model::valid_fall_cap(*cap) && model::fall_cap_supported(target.fighter_kind, motion)))
                 && model::valid_horizontal_brake(*brake) && model::horizontal_brake_supported(motion) =>
-                    (args, (*cap != 0.0).then_some(*cap), Some(*brake)),
+                    (args, (*cap != 0.0).then_some(*cap), Some(*brake), false),
+            (Some("MOVEMENT_TRIAL_V6"), [args @ .., LuaArg::Num(cap), LuaArg::Num(brake), LuaArg::Int(keep)]) if args.len() == 9
+                && (*cap == 0.0 || (model::valid_fall_cap(*cap) && model::fall_cap_supported(target.fighter_kind, motion)))
+                && (*brake == -1.0 || (model::valid_horizontal_brake(*brake) && model::horizontal_brake_supported(motion)))
+                && matches!(*keep, 0 | 1) => (args, (*cap != 0.0).then_some(*cap), (*brake != -1.0).then_some(*brake), *keep == 1),
             _ => return Err("invalid_command_or_physics"),
         };
         if !injection.frame.is_finite() || !(1.0..=9999.0).contains(&injection.frame)
@@ -149,7 +153,7 @@ fn events_for(target: RuntimeTarget, motion: u64) -> Result<Vec<Point>, &'static
             stall_start: u32::try_from(*start).map_err(|_| "invalid_start")?,
             stall_end: u32::try_from(*end).map_err(|_| "invalid_end")?,
             gravity_percent: u32::try_from(*percent).map_err(|_| "invalid_gravity")?,
-            initial_y: *initial_y, once_per_airtime, fall_speed_cap, horizontal_brake,
+            initial_y: *initial_y, once_per_airtime, fall_speed_cap, horizontal_brake, keep_initial_y,
         };
         events.push((id, point));
     }
@@ -321,12 +325,12 @@ impl Visit {
             trace(format!("MOVEMENT_BRAKE phase=begin boid={} frame={} original={} applied={} control_x={}",
                 self.boid, MotionModule::frame(boma), b.original, b.applied, KineticEnergy::get_speed_x(c)));
         }
-        FighterKineticEnergyGravity::set_speed(p.cast(), point.initial_y);
-        trace(format!("MOVEMENT_STALL phase=begin boid={} kind={} costume={} motion={:#x} frame={} method={} percent={} initial_y={} accel_before={original} accel_after={} y_before={speed} y_after={} pos_y={start_y}",
+        if !point.keep_initial_y { FighterKineticEnergyGravity::set_speed(p.cast(), point.initial_y); }
+        trace(format!("MOVEMENT_STALL phase=begin boid={} kind={} costume={} motion={:#x} frame={} method={} percent={} initial_y={} keep_initial_y={} accel_before={original} accel_after={} y_before={speed} y_after={} pos_y={start_y}",
             self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma),
-            if suspended { "suspend" } else if cape_context { "native_getter" } else { "accel" }, point.gravity_percent, point.initial_y,
+            if suspended { "suspend" } else if cape_context { "native_getter" } else { "accel" }, point.gravity_percent, point.initial_y, point.keep_initial_y,
             FighterKineticEnergyGravity::get_accel(p.cast()), KineticEnergy::get_speed_y(p)));
-        if KineticEnergy::get_speed_y(p) != point.initial_y {
+        if !point.keep_initial_y && KineticEnergy::get_speed_y(p) != point.initial_y {
             self.restore(boma, "initial_speed_unconfirmed");
             return false;
         }
@@ -599,13 +603,17 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget, mo
             KineticModule::clear_speed_all(boma);
             "called"
         }
-        Operation::SetGravityY if gravity_active => {
-            FighterKineticEnergyGravity::set_speed(gravity.cast(), event.y);
-            "called"
+        Operation::SetGravityY | Operation::AddGravityY if gravity_active => {
+            let y = if event.operation == Operation::AddGravityY { gravity_before.1 + event.y } else { event.y };
+            if !y.is_finite() { "invalid_gravity_speed" } else {
+                FighterKineticEnergyGravity::set_speed(gravity.cast(), y);
+                "called"
+            }
         }
-        Operation::SetControlX if control_active => {
+        Operation::SetControlX | Operation::AddControlX if control_active => {
             let y = KineticEnergy::get_speed_y(control);
-            if !y.is_finite() { "invalid_control_speed" } else {
+            let x = if event.operation == Operation::AddControlX { control_before.0 + x } else { x };
+            if !x.is_finite() || !y.is_finite() { "invalid_control_speed" } else {
                 // Native setter reads 16 bytes, not just Vector2f.
                 #[repr(C, align(16))]
                 struct Speed(smash::phx::Vector2f, [f32; 2]);
