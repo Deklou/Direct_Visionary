@@ -2,34 +2,56 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     Add,
-    Multiply,
+    MultiplyEnergies,
     Clear,
-    ClearThenAdd,
+    SetGravityY,
+    SetControlX,
 }
 
 impl Operation {
     pub fn code(self) -> i64 {
         match self {
             Self::Add => 0,
-            Self::Multiply => 1,
+            Self::MultiplyEnergies => 6,
             Self::Clear => 2,
-            Self::ClearThenAdd => 3,
+            Self::SetGravityY => 4,
+            Self::SetControlX => 5,
         }
     }
 
     pub fn from_code(code: i64) -> Option<Self> {
         match code {
             0 => Some(Self::Add),
-            1 => Some(Self::Multiply),
+            6 => Some(Self::MultiplyEnergies),
             2 => Some(Self::Clear),
-            3 => Some(Self::ClearThenAdd),
+            4 => Some(Self::SetGravityY),
+            5 => Some(Self::SetControlX),
             _ => None,
         }
     }
 
     pub fn valid_values(self, x: f32, y: f32) -> bool {
-        let limit = if self == Self::Multiply { 3.0 } else { 5.0 };
-        x.is_finite() && y.is_finite() && x.abs() <= limit && y.abs() <= limit
+        let limit = if self == Self::MultiplyEnergies { 3.0 } else { 5.0 };
+        if !x.is_finite() || !y.is_finite() || x.abs() > limit || y.abs() > limit {
+            return false;
+        }
+        match self {
+            Self::SetControlX => y == 0.0,
+            Self::SetGravityY => x == 0.0,
+            Self::Clear => x == 0.0 && y == 0.0,
+            _ => true,
+        }
+    }
+}
+
+// The first integrated test is limited to the fighter/motion families exercised by the probe.
+pub const AERIALS: [&str; 5] = ["attack_air_n", "attack_air_f", "attack_air_b", "attack_air_hi", "attack_air_lw"];
+
+pub fn supports_aerial(kind: i32, motion: &str) -> bool {
+    match kind {
+        0 => AERIALS.contains(&motion), // Mario
+        7 | 9 => matches!(motion, "attack_air_n" | "attack_air_hi"), // Fox, Luigi
+        _ => false,
     }
 }
 
@@ -110,13 +132,25 @@ mod tests {
 
     #[test]
     fn bounds_and_operation_codes() {
-        for operation in [Operation::Add, Operation::Multiply, Operation::Clear, Operation::ClearThenAdd] {
+        for operation in [Operation::Add, Operation::MultiplyEnergies, Operation::Clear, Operation::SetGravityY, Operation::SetControlX] {
             assert_eq!(Operation::from_code(operation.code()), Some(operation));
         }
-        assert_eq!(Operation::from_code(4), None);
+        assert_eq!(Operation::from_code(1), None);
+        assert_eq!(Operation::from_code(3), None);
+        assert_eq!(Operation::from_code(7), None);
+        assert!(Operation::SetControlX.valid_values(1.2, 0.0));
+        assert!(!Operation::SetControlX.valid_values(1.2, 1.0));
+        assert!(Operation::SetGravityY.valid_values(0.0, 2.0));
+        assert!(!Operation::SetGravityY.valid_values(1.0, 2.0));
+        assert!(!Operation::Clear.valid_values(1.0, 0.0));
+        assert!(supports_aerial(0, "attack_air_lw"));
+        assert!(supports_aerial(7, "attack_air_hi"));
+        assert!(supports_aerial(9, "attack_air_n"));
+        assert!(!supports_aerial(7, "attack_air_lw"));
+        assert!(!supports_aerial(1, "attack_air_n"));
         assert!(Point::default().valid());
         assert!(!Point { frame: 1, ..Point::default() }.valid());
         assert!(!Point { x: f32::NAN, ..Point::default() }.valid());
-        assert!(!Point { operation: Operation::Multiply, x: 4.0, ..Point::default() }.valid());
+        assert!(!Point { operation: Operation::MultiplyEnergies, x: 4.0, ..Point::default() }.valid());
     }
 }

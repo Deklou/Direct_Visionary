@@ -16,14 +16,15 @@ pub(super) struct Trial {
 }
 
 fn aerial_name(motion: u64) -> Option<&'static str> {
-    ["attack_air_n", "attack_air_f", "attack_air_b", "attack_air_hi", "attack_air_lw"]
-        .into_iter()
+    model::AERIALS.into_iter()
         .find(|name| hash40::hash40(name).0 == motion)
 }
 
 impl Trial {
     fn wire(&self) -> Option<HitboxRuleWire> {
-        if !self.point.valid() || aerial_name(self.motion).is_none()
+        let name = aerial_name(self.motion)?;
+        let kind = super::fighter_kind_id(&self.binding.scope.fighter)?;
+        if !self.point.valid() || !model::supports_aerial(kind, name)
             || !self.binding.scope.slots.contains(&self.slot[0]) {
             return None;
         }
@@ -58,7 +59,7 @@ impl VisionaryApp {
 
     pub(super) fn draw_movement_trial(&mut self, ui: &mut egui::Ui) {
         ui.collapsing("Movement test (live only)", |ui| {
-            ui.weak("Experimental: one aerial attack and one costume at a time. Not saved or exported. Replay the move after each change. Do not mix with other live velocity edits on this move.");
+            ui.weak("Training / P1 only. Mario aerials; Luigi and Fox Nair/Uair. One move and costume at a time. Not saved or exported. Replay the move after each change. Do not mix with other live kinetic edits.");
             if let Some(trial) = &self.movement_trial {
                 ui.label(format!("Active: {} / c{:02} / {} / frame {} / {:?} ({}, {})",
                     trial.binding.scope.fighter, trial.slot[0], aerial_name(trial.motion).unwrap_or("?"),
@@ -78,28 +79,39 @@ impl VisionaryApp {
                 ui.weak("Select a neutral, forward, back, up or down aerial.");
                 return;
             };
+            let Some(kind) = super::fighter_kind_id(&binding.scope.fighter) else { return; };
+            if !model::supports_aerial(kind, name) {
+                ui.weak("This fighter/move is outside the validated probe scope.");
+                return;
+            }
             ui.label(format!("Selected: {} / c{:02} / {name}", binding.scope.fighter, self.selected_costume_slot));
             let point = &mut self.movement_trial_draft;
             ui.add(egui::DragValue::new(&mut point.frame).range(2..=10000).prefix("Frame "));
             let previous = point.operation;
             ui.horizontal_wrapped(|ui| {
                 ui.radio_value(&mut point.operation, Operation::Add, "Add velocity");
-                ui.radio_value(&mut point.operation, Operation::Multiply, "Multiply (MAIN)");
+                ui.radio_value(&mut point.operation, Operation::SetControlX, "Set CONTROL X");
+                ui.radio_value(&mut point.operation, Operation::SetGravityY, "Set GRAVITY Y");
+                ui.radio_value(&mut point.operation, Operation::MultiplyEnergies, "Multiply CONTROL X / GRAVITY Y");
                 ui.radio_value(&mut point.operation, Operation::Clear, "Clear all");
-                ui.radio_value(&mut point.operation, Operation::ClearThenAdd, "Clear + add");
             });
             if previous != point.operation {
                 (point.x, point.y) = match point.operation {
-                    Operation::Multiply => (1.0, 0.0),
+                    Operation::MultiplyEnergies => (1.0, 1.0),
                     Operation::Clear => (0.0, 0.0),
+                    Operation::SetControlX => (1.2, 0.0),
                     _ => (0.0, 2.0),
                 };
             }
             if point.operation != Operation::Clear {
-                let limit = if point.operation == Operation::Multiply { 3.0 } else { 5.0 };
+                let limit = if point.operation == Operation::MultiplyEnergies { 3.0 } else { 5.0 };
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut point.x).range(-limit..=limit).speed(0.1).prefix("X "));
-                    ui.add(egui::DragValue::new(&mut point.y).range(-limit..=limit).speed(0.1).prefix("Y "));
+                    if point.operation != Operation::SetGravityY {
+                        ui.add(egui::DragValue::new(&mut point.x).range(-limit..=limit).speed(0.1).prefix("X "));
+                    }
+                    if point.operation != Operation::SetControlX {
+                        ui.add(egui::DragValue::new(&mut point.y).range(-limit..=limit).speed(0.1).prefix("Y "));
+                    }
                 });
             }
             if ui.add_enabled(point.valid(), egui::Button::new("Apply movement test")).clicked() {
@@ -107,7 +119,7 @@ impl VisionaryApp {
                 self.send_live_hitbox_rules();
                 self.state.status = "Movement test armed — replay the move.".into();
             }
-            ui.weak("Clear + add is a sequence of two native operations, not SET_SPEED_EX. Multiplication targets the MAIN reserve; the test measures its effect.");
+            ui.weak("X/Y setters and multipliers affect individual energies, not total velocity. X is in world coordinates. Required energies must be active.");
         });
     }
 }

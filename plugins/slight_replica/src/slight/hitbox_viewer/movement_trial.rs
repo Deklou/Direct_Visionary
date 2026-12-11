@@ -1,5 +1,5 @@
 use super::*;
-use smash::app::{self, BattleObjectModuleAccessor, lua_bind::{KineticModule, MotionModule, StatusModule, StopModule}};
+use smash::app::{self, BattleObjectModuleAccessor, lua_bind::{FighterKineticEnergyGravity, KineticEnergy, KineticEnergyNormal, KineticModule, MotionModule, StatusModule, StopModule, WorkModule}};
 use smash::lib::lua_const::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -76,7 +76,7 @@ fn event_for(target: RuntimeTarget, motion: u64) -> Option<Event> {
 }
 
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
-    if !ENABLED.load(Ordering::Acquire) {
+    if !ENABLED.load(Ordering::Acquire) || !app::smashball::is_training_mode() {
         return;
     }
     let active = ACTIVE.load(Ordering::Acquire);
@@ -84,17 +84,22 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
         return;
     }
     let Some(target) = rule_target(boma) else { return; };
+    if WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_ENTRY_ID) != 0 { return; }
     let boid = (*boma).battle_object_id;
     if app::sv_battle_object::module_accessor(boid) != boma {
         return;
     }
-    if StatusModule::status_kind(boma) != *FIGHTER_STATUS_KIND_ATTACK_AIR {
+    let motion = MotionModule::motion_kind(boma);
+    let supported = model::AERIALS.iter().any(|name|
+        model::supports_aerial(target.fighter_kind, name)
+        && smash::phx::Hash40::new(name).hash == motion);
+    if !supported || StatusModule::status_kind(boma) != *FIGHTER_STATUS_KIND_ATTACK_AIR
+        || StatusModule::situation_kind(boma) != *SITUATION_KIND_AIR {
         let mut visits = VISITS.lock();
         visits.remove(&boid);
         TRACKING.store(!visits.is_empty(), Ordering::Release);
         return;
     }
-    let motion = MotionModule::motion_kind(boma);
     let frame = MotionModule::frame(boma);
     let stopped = StopModule::is_stop(boma) || StatusModule::is_changing(boma);
     let event = if active { event_for(target, motion) } else { None };
@@ -122,23 +127,52 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     let all = *KINETIC_ENERGY_RESERVE_ATTRIBUTE_ALL;
     let before = (KineticModule::get_sum_speed_x(boma, reserve), KineticModule::get_sum_speed_y(boma, reserve));
     let total_before = (KineticModule::get_sum_speed_x(boma, all), KineticModule::get_sum_speed_y(boma, all));
-    let vector = smash::phx::Vector3f { x: event.x, y: event.y, z: 0.0 };
-    match event.operation {
-        Operation::Add => { KineticModule::add_speed(boma, &vector); }
-        Operation::Multiply => {
-            let factor = smash::phx::Vector3f { x: event.x, y: event.y, z: 1.0 };
-            KineticModule::mul_speed(boma, &factor, reserve);
+    let control = KineticModule::get_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL) as *mut app::KineticEnergy;
+    let gravity = KineticModule::get_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY) as *mut app::KineticEnergy;
+    let enabled = |p: *mut app::KineticEnergy| !p.is_null() && KineticEnergy::is_enable(p);
+    let energy_xy = |p: *mut app::KineticEnergy| {
+        if enabled(p) { (KineticEnergy::get_speed_x(p), KineticEnergy::get_speed_y(p)) }
+        else { (f32::NAN, f32::NAN) }
+    };
+    let control_before = energy_xy(control);
+    let gravity_before = energy_xy(gravity);
+    let result = match event.operation {
+        Operation::Add => {
+            KineticModule::add_speed(boma, &smash::phx::Vector3f { x: event.x, y: event.y, z: 0.0 });
+            "called"
         }
-        Operation::Clear => { KineticModule::clear_speed_all(boma); }
-        Operation::ClearThenAdd => {
+        Operation::Clear => {
             KineticModule::clear_speed_all(boma);
-            KineticModule::add_speed(boma, &vector);
+            "called"
         }
-    }
+        Operation::SetGravityY if enabled(gravity) => {
+            FighterKineticEnergyGravity::set_speed(gravity.cast(), event.y);
+            "called"
+        }
+        Operation::SetControlX if enabled(control) => {
+            let y = KineticEnergy::get_speed_y(control);
+            if !y.is_finite() { "invalid_control_speed" } else {
+                // Native setter reads 16 bytes, not just Vector2f.
+                #[repr(C, align(16))]
+                struct Speed(smash::phx::Vector2f, [f32; 2]);
+                let speed = Speed(smash::phx::Vector2f { x: event.x, y }, [0.0; 2]);
+                KineticEnergyNormal::set_speed(control.cast(), &speed.0);
+                "called"
+            }
+        }
+        Operation::MultiplyEnergies if enabled(control) && enabled(gravity) && control != gravity => {
+            KineticEnergy::mul_speed(control, &smash::phx::Vector3f { x: event.x, y: 1.0, z: 1.0 });
+            KineticEnergy::mul_speed(gravity, &smash::phx::Vector3f { x: 1.0, y: event.y, z: 1.0 });
+            "called"
+        }
+        _ => "energy_disabled_or_missing",
+    };
+    let control_after = energy_xy(control);
+    let gravity_after = energy_xy(gravity);
     let after = (KineticModule::get_sum_speed_x(boma, reserve), KineticModule::get_sum_speed_y(boma, reserve));
     let total_after = (KineticModule::get_sum_speed_x(boma, all), KineticModule::get_sum_speed_y(boma, all));
     if TRACE_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 64).then_some(n + 1)).is_ok() {
-        crate::slight::diag::note(format!("MOVEMENT_TRIAL kind={} costume={} motion={motion:#x} frame={frame} operation={:?} x={} y={} MAIN_before={before:?} MAIN_after={after:?} ALL_before={total_before:?} ALL_after={total_after:?}",
+        crate::slight::diag::note(format!("MOVEMENT_TRIAL kind={} costume={} motion={motion:#x} frame={frame} operation={:?} result={result} x={} y={} MAIN_before={before:?} MAIN_after={after:?} ALL_before={total_before:?} ALL_after={total_after:?} CONTROL_before={control_before:?} CONTROL_after={control_after:?} GRAVITY_before={gravity_before:?} GRAVITY_after={gravity_after:?}",
             target.fighter_kind, target.costume, event.operation, event.x, event.y));
     }
 }
