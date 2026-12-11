@@ -83,6 +83,54 @@ fn number(value: Option<f32>) -> String {
     value.map(|v| format!("{v:.4}")).unwrap_or_else(|| "—".into())
 }
 
+fn frame_label(raw: f32) -> String {
+    let frame = raw + 1.0;
+    if frame.fract() == 0.0 { format!("{frame:.0}") } else { format!("{frame:.2}") }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GravityPhase {
+    first: f32,
+    last: f32,
+    accel: Option<f32>,
+    limit: Option<f32>,
+}
+
+fn gravity_phases(samples: &[native::Sample]) -> Vec<GravityPhase> {
+    let mut phases: Vec<GravityPhase> = Vec::new();
+    for sample in samples {
+        if sample.gravity_accel.is_none() && sample.gravity_limit.is_none() { continue; }
+        if let Some(last) = phases.last_mut() {
+            if sample.frame > last.last && sample.frame - last.last <= 1.01
+                && last.accel == sample.gravity_accel && last.limit == sample.gravity_limit {
+                last.last = sample.frame;
+                continue;
+            }
+        }
+        phases.push(GravityPhase { first: sample.frame, last: sample.frame,
+            accel: sample.gravity_accel, limit: sample.gravity_limit });
+    }
+    phases
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    #[test]
+    fn gravity_phases_do_not_invent_frames_or_merge_separate_phases() {
+        let sample = |frame, accel, limit| native::Sample { frame, situation: 2, kinetic: 53,
+            lr: None, x: None, y: None, pos_x: None, pos_y: None, energies: [None; 4],
+            gravity_accel: Some(accel), gravity_stable: None, gravity_limit: Some(limit) };
+        let samples = [sample(10.0, -0.087, 1.5), sample(11.0, -0.087, 1.5),
+            sample(12.0, -0.031, 1.0), sample(13.0, -0.031, 1.0),
+            sample(20.0, -0.031, 1.0), sample(21.0, -0.087, 1.5)];
+        let phases = gravity_phases(&samples);
+        assert_eq!(phases.iter().map(|p| (p.first, p.last)).collect::<Vec<_>>(),
+            vec![(10.0, 11.0), (12.0, 13.0), (20.0, 20.0), (21.0, 21.0)]);
+        assert_eq!(frame_label(12.0), "13");
+    }
+}
+
 fn observed_command(func: &str) -> bool {
     matches!(func, "SET_SPEED" | "SET_SPEED_EX" | "ADD_SPEED_NO_LIMIT" | "CLR_SPEED"
         | "CORRECT" | "SET_AIR" | "KineticModule::change_kinetic" | "KineticModule::add_speed"
@@ -100,10 +148,10 @@ impl VisionaryApp {
         let slot = self.selected_costume_slot;
         ui.weak(format!("{} · {} costume(s)", binding.scope.key, binding.scope.slots.len()))
             .on_hover_text(binding.scope.slots.iter().map(|s| format!("c{s:02}")).collect::<Vec<_>>().join(", "));
-        let trace = self.game_link.movement_native(kind, slot, motion);
+        let (trace, mut rows) = self.game_link.movement_native_snapshot(kind, slot, motion);
         let saved = self.movement_edits.iter().find(|e| e.binding == binding && e.motion == motion)
             .map(|e| e.native.clone()).unwrap_or_default();
-        let mut rows = trace.as_ref().map(native::editable_reads).unwrap_or_default();
+        let observed = rows.clone();
         // Saved overrides remain visible after reconnect, even without a new capture.
         for edit in &saved {
             if !rows.iter().any(|(route, _)| *route == edit.route) { rows.push((edit.route, edit.original)); }
@@ -139,6 +187,15 @@ impl VisionaryApp {
                             changed
                         }).inner
                     }).inner;
+                    let timing = if let Some(read) = trace.as_ref().and_then(|t| t.reads.iter()
+                        .find(|r| Route::from_read(r) == route && r.value == original)) {
+                        if route.entry { "On status entry".to_owned() }
+                        else { format!("First read F{} · {} read(s)", frame_label(read.frame), read.count) }
+                    } else if observed.iter().any(|(r, _)| *r == route) {
+                        if route.entry { "On status entry · previously observed".to_owned() }
+                        else { "Previously observed · replay for timing".to_owned() }
+                    } else { "Saved override · replay to observe".to_owned() };
+                    ui.weak(timing);
                     if changed {
                         change = Some((route, (value != baseline).then_some(ParamEdit { route, original: baseline, value })));
                     }
@@ -154,6 +211,23 @@ impl VisionaryApp {
         }
         if !saved.is_empty() && ui.small_button("Reset native settings").clicked() {
             self.set_native_movement(&binding, kind, motion, Vec::new());
+        }
+        if let Some(trace) = trace.as_ref() {
+            let phases = gravity_phases(&trace.samples);
+            if !phases.is_empty() {
+                egui::CollapsingHeader::new("Observed gravity phases").default_open(true).show(ui, |ui| {
+                    ui.weak(if trace.rules_active {
+                        "Latest capture with movement edits active."
+                    } else { "Latest capture in the installed game." });
+                    if trace.truncated || !trace.complete { ui.weak("Capture incomplete."); }
+                    for phase in phases {
+                        let frames = if phase.first == phase.last { format!("F{}", frame_label(phase.first)) }
+                            else { format!("F{}–{}", frame_label(phase.first), frame_label(phase.last)) };
+                        ui.label(format!("{frames} · Gravity {} · Fall limit {}", number(phase.accel.map(f32::abs)), number(phase.limit)));
+                    }
+                    ui.weak("Measured animation frames, not editable trigger timings.");
+                });
+            }
         }
         ui.collapsing("Advanced / Diagnostics", |ui| {
         if let Some(trace) = trace.as_ref() {
