@@ -62,6 +62,15 @@ pub fn effective_x(operation: Operation, direction: Direction, x: f32, lr: f32) 
     } else { Some(x) }
 }
 
+// KineticModule::add_speed consumes a facing-relative X in the observed
+// fighter paths. Direct CONTROL setters consume world-space X.
+pub fn native_add_x(direction: Direction, x: f32, lr: f32) -> Option<f32> {
+    if lr != 1.0 && lr != -1.0 { return None; }
+    Some(if direction == Direction::World { x * lr } else { x })
+}
+
+pub const MAX_EVENTS: usize = 16;
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Point {
     pub frame: u32,
@@ -72,11 +81,18 @@ pub struct Point {
     pub stall: bool,
     pub stall_start: u32,
     pub stall_end: u32,
+    #[serde(default)]
+    pub gravity_percent: u32,
+    #[serde(default)]
+    pub initial_y: f32,
+    #[serde(default)]
+    pub once_per_airtime: bool,
 }
 
 impl Default for Point {
     fn default() -> Self {
-        Self { frame: 10, operation: Operation::Add, x: 0.0, y: 2.0, direction: Direction::World, stall: false, stall_start: 5, stall_end: 14 }
+        Self { frame: 10, operation: Operation::Add, x: 0.0, y: 2.0, direction: Direction::World, stall: false, stall_start: 5, stall_end: 14,
+            gravity_percent: 0, initial_y: 0.0, once_per_airtime: false }
     }
 }
 
@@ -87,9 +103,30 @@ impl Point {
                 (2..=9999).contains(&self.stall_start)
                     && self.stall_end >= self.stall_start && self.stall_end <= 9999
                     && self.stall_end - self.stall_start < 60
-                    && matches!(self.operation, Operation::None | Operation::Add | Operation::SetControlX)
-                    && self.y == 0.0
+                    && self.gravity_percent <= 100
+                    && self.initial_y.is_finite() && self.initial_y.abs() <= 5.0
             } else { self.operation != Operation::None }
+    }
+}
+
+pub fn valid_points(points: &[Point]) -> bool {
+    !points.is_empty() && points.len() <= MAX_EVENTS
+        && points.iter().all(|p| p.valid())
+        && points.iter().enumerate().all(|(i, a)| !a.stall ||
+            !points[i + 1..].iter().any(|b| b.stall
+                && a.stall_start <= b.stall_end && b.stall_start <= a.stall_end))
+}
+
+impl Point {
+    pub fn affects_vertical(self) -> bool {
+        matches!(self.operation, Operation::SetGravityY | Operation::MultiplyEnergies | Operation::Clear)
+            || self.operation == Operation::Add && self.y != 0.0
+    }
+
+    pub fn can_suspend(self, points: &[Point]) -> bool {
+        self.stall && self.gravity_percent == 0 && self.initial_y == 0.0
+            && !points.iter().any(|p| p.affects_vertical()
+                && (self.stall_start..=self.stall_end).contains(&p.frame))
     }
 }
 
@@ -168,7 +205,21 @@ mod tests {
         let point = Point { stall: true, x: 0.5, y: 0.0, ..Point::default() };
         assert!(point.valid());
         assert!(!Point { stall_end: 65, ..point }.valid());
-        assert!(!Point { y: 1.0, ..point }.valid());
+        assert!(Point { y: 1.0, ..point }.valid());
+        assert!(point.can_suspend(&[point]));
+        assert!(!point.can_suspend(&[Point { y: 1.0, ..point }]));
+        assert!(!point.can_suspend(&[Point { frame: 6, ..Point::default() }]));
+        assert!(!Point { initial_y: 6.0, ..point }.valid());
+        assert!(!Point { gravity_percent: 101, ..point }.valid());
+        assert!(!valid_points(&[point, point]));
+        assert!(valid_points(&[point, Point::default()]));
+        assert!(valid_points(&[point, Point { stall_start: 15, stall_end: 20, ..point }]));
+        assert!(!valid_points(&[point, Point { stall_start: 14, stall_end: 20, ..point }]));
+        assert!(!valid_points(&vec![Point::default(); MAX_EVENTS + 1]));
+        assert_eq!(native_add_x(Direction::Facing, 1.0, -1.0), Some(1.0));
+        assert_eq!(native_add_x(Direction::World, 1.0, -1.0), Some(-1.0));
+        assert_eq!(native_add_x(Direction::World, 1.0, 1.0), Some(1.0));
+        assert_eq!(native_add_x(Direction::Facing, -1.0, -1.0), Some(-1.0));
         assert!(Point { operation: Operation::None, x: 0.0, ..point }.valid());
         assert!(valid_motion(0xd2b3a620b));
         assert!(!valid_motion(0));

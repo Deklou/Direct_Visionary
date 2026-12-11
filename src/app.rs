@@ -3225,7 +3225,7 @@ pub struct VisionaryApp {
     // Project-owned rules retain the exact verified logical owner that created them.
     hurtbox_geometry_rules: Vec<(crate::cancel_rules::CancelBinding, crate::game_link::HurtboxGeometryWire)>,
     movement_edits: Vec<crate::mod_project::MovementEdit>,
-    movement_trial_draft: movement_trial::Point,
+    movement_trial_draft: movement_trial::Draft,
     movement_trial_draft_key: Option<(crate::cancel_rules::CancelBinding, u64)>,
     self_damage_edits: Vec<crate::self_damage::Edit>,
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,

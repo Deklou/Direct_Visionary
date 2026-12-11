@@ -32,7 +32,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 15: optional global ledge hogging mechanic.
 /// 16: saved scoped movement edits (single selected costume).
 /// 17: movement edits use the verified logical owner's full costume scope.
-pub const PROJECT_VERSION: u32 = 17;
+/// 18: ordered movement events with independent gravity settings.
+pub const PROJECT_VERSION: u32 = 18;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -324,7 +325,7 @@ impl ModProjectFile {
                     if let Some(previous) = merged.iter().find(|e|
                         e.binding == edit.binding && e.motion == edit.motion)
                     {
-                        if previous.point != edit.point {
+                        if previous.points != edit.points {
                             anyhow::bail!("conflicting V16 movement edits for {fighter}, motion {:#x}; resolve in V16 before upgrading", edit.motion);
                         }
                     } else {
@@ -1117,12 +1118,27 @@ mod shieldstun_tests {
 pub struct MovementEdit {
     pub binding: crate::cancel_rules::CancelBinding,
     pub motion: u64,
-    pub point: crate::movement_trial_model::Point,
+    #[serde(alias = "point", deserialize_with = "deserialize_movement_points")]
+    pub points: Vec<crate::movement_trial_model::Point>,
+}
+
+// V16/V17 serialized a single point. Preserve its settings as the first event.
+fn deserialize_movement_points<'de, D: serde::Deserializer<'de>>(d: D)
+    -> Result<Vec<crate::movement_trial_model::Point>, D::Error>
+{
+    use crate::movement_trial_model::Point;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SavedPoints { Many(Vec<Point>), One(Point) }
+    Ok(match SavedPoints::deserialize(d)? {
+        SavedPoints::Many(points) => points,
+        SavedPoints::One(point) => vec![point],
+    })
 }
 
 impl MovementEdit {
     pub fn valid(&self) -> bool {
-        self.point.valid()
+        crate::movement_trial_model::valid_points(&self.points)
             && crate::movement_trial_model::valid_motion(self.motion)
             && !self.binding.scope.slots.is_empty()
             && self.binding.scope.slots.windows(2).all(|pair| pair[0] < pair[1])
@@ -2497,8 +2513,8 @@ mod movement_project_tests {
         };
         let edit = MovementEdit {
             binding, motion: hash40::hash40("attack_air_n").0,
-            point: Point { x: 0.5, y: 0.0, operation: Operation::Add, direction: Direction::Facing,
-                stall: true, stall_start: 5, stall_end: 14, ..Point::default() },
+            points: vec![Point { x: 0.5, y: 0.0, operation: Operation::Add, direction: Direction::Facing,
+                stall: true, stall_start: 5, stall_end: 14, ..Point::default() }],
         };
         let mut p = ModProjectFile::default();
         p.fighters.entry("mario".into()).or_default().movement.push(edit.clone());
@@ -2518,16 +2534,29 @@ mod movement_project_tests {
         assert_eq!(p.fighters["mario"].movement, vec![edit.clone()]);
         let mut legacy = serde_json::to_value(&p).unwrap();
         legacy["version"] = serde_json::json!(16);
-        legacy["fighters"]["mario"]["movement"][0]["slot"] = serde_json::json!([4]);
+        let first = &mut legacy["fighters"]["mario"]["movement"][0];
+        let mut old_point = first["points"][0].clone();
+        for field in ["gravity_percent", "initial_y", "once_per_airtime"] {
+            old_point.as_object_mut().unwrap().remove(field);
+        }
+        first.as_object_mut().unwrap().remove("points");
+        first["point"] = old_point;
+        first["slot"] = serde_json::json!([4]);
         let mut legacy: ModProjectFile = serde_json::from_value(legacy).unwrap();
         legacy.migrate().unwrap();
         assert_eq!(legacy.fighters["mario"].movement, vec![edit.clone()]);
         let mut conflicting = edit.clone();
-        conflicting.point.x = 2.0;
+        conflicting.points[0].x = 2.0;
         legacy.fighters.get_mut("mario").unwrap().movement.push(conflicting);
         legacy.version = 16;
         assert!(legacy.migrate().is_err());
         assert_eq!(legacy.version, 16);
+        let mut multiple = restored.clone();
+        let edits = &mut multiple.fighters.get_mut("mario").unwrap().movement;
+        edits[0].points.push(Point { frame: 19, ..Point::default() });
+        crate::mod_export::validate_project(&multiple).unwrap();
+        let decoded: ModProjectFile = serde_json::from_str(&serde_json::to_string(&multiple).unwrap()).unwrap();
+        assert_eq!(decoded.fighters["mario"].movement, multiple.fighters["mario"].movement);
         let mut old: ModProjectFile = serde_json::from_str(r#"{"version":15,"name":"old","fighters":{"mario":{}}}"#).unwrap();
         old.migrate().unwrap();
         assert_eq!(old.version, PROJECT_VERSION);

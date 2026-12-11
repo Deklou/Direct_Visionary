@@ -14,21 +14,14 @@ static TRACKING: AtomicBool = AtomicBool::new(false);
 static TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static RULE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Clone, Copy, PartialEq)]
-struct Event {
-    frame: f32,
-    operation: Operation,
-    x: f32,
-    y: f32,
-    direction: Direction,
-    stall: Option<(f32, f32)>,
-}
-
 struct Stall {
     address: usize,
     kinetic: i32,
     original: f32,
+    applied: f32,
     suspended: bool,
+    reapply_native: bool,
+    end_frame: u32,
     start_y: f32,
     samples: u8,
 }
@@ -39,9 +32,8 @@ struct Visit {
     boid: u32,
     status: i32,
     motion: u64,
-    event: Event,
-    crossing: Crossing,
-    stall_crossing: Crossing,
+    events: Vec<Point>,
+    crossings: Vec<(Crossing, Crossing)>,
     stall: Option<Stall>,
     cancelled: bool,
     impulse_sample: Option<f32>,
@@ -49,26 +41,61 @@ struct Visit {
 
 static VISITS: LazyLock<Mutex<HashMap<u32, Visit>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+struct AirUse {
+    target: RuntimeTarget,
+    accessor: usize,
+    motions: HashSet<u64>,
+}
+static AIR_USES: LazyLock<Mutex<HashMap<u32, AirUse>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static AIR_TRACKING: AtomicBool = AtomicBool::new(false);
+
+// Preserve usage through status changes, but never across a landing or object identity change.
+fn update_air_use(boid: u32, target: RuntimeTarget, accessor: usize, reset: bool) {
+    if !AIR_TRACKING.load(Ordering::Acquire) { return; }
+    let mut uses = AIR_USES.lock();
+    if reset || uses.get(&boid).is_some_and(|u| u.target != target || u.accessor != accessor) {
+        uses.remove(&boid);
+    }
+    AIR_TRACKING.store(!uses.is_empty(), Ordering::Release);
+}
+
+unsafe fn air_use_available(boid: u32, target: RuntimeTarget, accessor: usize, motion: u64, once: bool) -> bool {
+    let mut uses = AIR_USES.lock();
+    if uses.len() >= 32 && !uses.contains_key(&boid) {
+        uses.retain(|id, u| app::sv_battle_object::is_active(*id)
+            && app::sv_battle_object::module_accessor(*id) as usize == u.accessor);
+        if uses.len() >= 32 { return false; }
+    }
+    let u = uses.entry(boid).or_insert_with(|| AirUse { target, accessor, motions: HashSet::new() });
+    AIR_TRACKING.store(true, Ordering::Release);
+    (!once || !u.motions.contains(&motion)) && (u.motions.len() < 64 || u.motions.contains(&motion))
+}
+
+fn record_air_use(boid: u32, motion: u64) {
+    if let Some(u) = AIR_USES.lock().get_mut(&boid) { u.motions.insert(motion); }
+}
+
 pub(super) fn install() {
     let enabled = crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("movementtrial");
     ENABLED.store(enabled, Ordering::Release);
-    crate::slight::diag::note(format!("MOVEMENT_DIAG version=4 enabled={enabled}"));
+    crate::slight::diag::note(format!("MOVEMENT_DIAG version=5 enabled={enabled}"));
 }
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
     ACTIVE.store(rules.iter().any(|rule| rule.category == CAT_MOVEMENT_TRIAL), Ordering::Release);
     for rule in rules.iter().filter(|rule| rule.category == CAT_MOVEMENT_TRIAL) {
-        if RULE_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 24).then_some(n + 1)).is_ok() {
+        if RULE_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 96).then_some(n + 1)).is_ok() {
             crate::slight::diag::note(format!("MOVEMENT_DIAG rule kind={:?} slots={:?} motion={:#x} id={:?} inject={:?}",
                 rule.fighter_kind, rule.costume_slots, rule.motion, rule.hitbox_id, rule.inject));
         }
     }
 }
 
-fn event_for(target: RuntimeTarget, motion: u64) -> Result<Event, &'static str> {
+fn events_for(target: RuntimeTarget, motion: u64) -> Result<Vec<Point>, &'static str> {
     let rules = RULES.lock();
-    let mut trial = None;
+    let mut events = Vec::new();
+    let mut scope = None;
     for rule in rules.iter().filter(|rule| rule.motion == motion
         && target.matches(rule.fighter_kind, rule.costume_slots.as_deref())) {
         if matches!(rule.category, CAT_SPEED | CAT_SPEED_EX | CAT_ADD_SPEED_NO_LIMIT
@@ -79,17 +106,21 @@ fn event_for(target: RuntimeTarget, motion: u64) -> Result<Event, &'static str> 
             return Err("conflicting_kinetic_rule");
         }
         if rule.category != CAT_MOVEMENT_TRIAL { continue; }
-        if trial.is_some() || rule.hitbox_id != Some(1)
-            || rule.fighter_kind.is_none()
-            || rule.costume_slots.as_ref().map_or(true, |slots| slots.is_empty()) {
-            return Err("duplicate_or_invalid_scope");
-        }
+        let id = rule.hitbox_id.ok_or("missing_id")?;
+        let slots = rule.costume_slots.as_deref().filter(|s| !s.is_empty()).ok_or("missing_scope")?;
+        if rule.fighter_kind.is_none() || scope.is_some_and(|old| old != slots)
+            || events.len() >= model::MAX_EVENTS || !(1..=model::MAX_EVENTS as u64).contains(&id)
+            || events.iter().any(|(old, _)| *old == id) { return Err("duplicate_or_invalid_scope"); }
+        scope = Some(slots);
         let injection = rule.inject.as_ref().ok_or("missing_injection")?;
-        if injection.command.as_deref() != Some("MOVEMENT_TRIAL_V2")
+        if injection.command.as_deref() != Some("MOVEMENT_TRIAL_V3")
             || !injection.frame.is_finite() || !(1.0..=9999.0).contains(&injection.frame)
             || injection.frame.fract() != 0.0 { return Err("invalid_command_or_frame"); }
-        let [LuaArg::Int(code), LuaArg::Num(x), LuaArg::Num(y), LuaArg::Int(dir), LuaArg::Int(start), LuaArg::Int(end)] = injection.args.as_slice() else { return Err("invalid_args"); };
+        let [LuaArg::Int(code), LuaArg::Num(x), LuaArg::Num(y), LuaArg::Int(dir),
+            LuaArg::Int(start), LuaArg::Int(end), LuaArg::Int(percent), LuaArg::Num(initial_y),
+            LuaArg::Int(once)] = injection.args.as_slice() else { return Err("invalid_args"); };
         let direction = match *dir { 0 => Direction::World, 1 => Direction::Facing, _ => return Err("invalid_direction") };
+        let once_per_airtime = match *once { 0 => false, 1 => true, _ => return Err("invalid_once") };
         let point = Point {
             frame: injection.frame as u32 + 1,
             operation: Operation::from_code(*code).ok_or("invalid_operation")?,
@@ -97,12 +128,15 @@ fn event_for(target: RuntimeTarget, motion: u64) -> Result<Event, &'static str> 
             stall: *start != 0 || *end != 0,
             stall_start: u32::try_from(*start).map_err(|_| "invalid_start")?,
             stall_end: u32::try_from(*end).map_err(|_| "invalid_end")?,
+            gravity_percent: u32::try_from(*percent).map_err(|_| "invalid_gravity")?,
+            initial_y: *initial_y, once_per_airtime,
         };
-        if !point.valid() { return Err("invalid_point"); }
-        trial = Some(Event { frame: injection.frame, operation: point.operation, x: *x, y: *y,
-            direction, stall: point.stall.then(|| ((point.stall_start - 1) as f32, point.stall_end as f32)) });
+        events.push((id, point));
     }
-    trial.ok_or("no_matching_rule")
+    events.sort_by_key(|(id, _)| *id);
+    let points: Vec<_> = events.into_iter().map(|(_, p)| p).collect();
+    if !model::valid_points(&points) { return Err("invalid_or_empty_schedule"); }
+    Ok(points)
 }
 
 unsafe fn gravity(boma: *mut BattleObjectModuleAccessor) -> *mut app::KineticEnergy {
@@ -115,7 +149,7 @@ unsafe fn active_gravity(boma: *mut BattleObjectModuleAccessor, p: *mut app::Kin
 }
 
 fn trace(message: String) {
-    if TRACE_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 512).then_some(n + 1)).is_ok() {
+    if TRACE_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 768).then_some(n + 1)).is_ok() {
         crate::slight::diag::note(message);
     }
 }
@@ -128,51 +162,55 @@ impl Visit {
             && self.motion == MotionModule::motion_kind(boma)
     }
 
-    unsafe fn start_stall(&mut self, boma: *mut BattleObjectModuleAccessor) {
+    unsafe fn start_stall(&mut self, boma: *mut BattleObjectModuleAccessor, point: Point) -> bool {
+        if self.stall.is_some() { return false; }
         let p = gravity(boma);
         if !active_gravity(boma, p) {
             trace("MOVEMENT_STALL result=gravity_disabled_or_missing".into());
-            return;
+            return false;
         }
         let original = FighterKineticEnergyGravity::get_accel(p.cast());
         if !original.is_finite() || original >= 0.0 || original < -2.0 {
             trace(format!("MOVEMENT_STALL result=unexpected_accel original={original}"));
-            return;
+            return false;
         }
         let speed = KineticEnergy::get_speed_y(p);
-        if !speed.is_finite() { return; }
+        if !speed.is_finite() { return false; }
         let _guard = InjectGuard::new();
-        // On the cape the native status restores acceleration each tick. Test
-        // suspension instead, leaving the engine's acceleration untouched.
         let cape = self.target.fighter_kind == *FIGHTER_KIND_MARIOD
             && self.motion == smash::phx::Hash40::new("special_air_s").hash;
-        let suspended = cape && self.status == *FIGHTER_STATUS_KIND_SPECIAL_S
+        let cape_context = cape && self.status == *FIGHTER_STATUS_KIND_SPECIAL_S
             && KineticModule::get_kinetic_type(boma) == *FIGHTER_KINETIC_TYPE_UNIQ;
+        if cape && !cape_context {
+            trace("MOVEMENT_STALL result=unexpected_cape_kinetic".into());
+            return false;
+        }
+        // Keep the validated suspension path for a true stationary cape stall.
+        // Partial gravity or vertical movement requires an active gravity energy.
+        let suspended = cape_context && point.can_suspend(&self.events);
+        let applied = if point.gravity_percent == 0 { 0.0 } else { original * point.gravity_percent as f32 / 100.0 };
         if suspended {
             KineticModule::suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY);
             if !KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY) {
                 trace("MOVEMENT_STALL result=suspend_unconfirmed".into());
-                return;
+                return false;
             }
         } else {
-            // Do not fall back to the known ineffective acceleration method on the cape.
-            if cape {
-                trace("MOVEMENT_STALL result=unexpected_cape_kinetic".into());
-                return;
-            }
-            FighterKineticEnergyGravity::set_accel(p.cast(), 0.0);
-            if FighterKineticEnergyGravity::get_accel(p.cast()).to_bits() != 0 {
+            FighterKineticEnergyGravity::set_accel(p.cast(), applied);
+            if FighterKineticEnergyGravity::get_accel(p.cast()).to_bits() != applied.to_bits() {
                 trace("MOVEMENT_STALL result=accel_write_unconfirmed".into());
-                return;
+                return false;
             }
         }
-        FighterKineticEnergyGravity::set_speed(p.cast(), 0.0);
+        FighterKineticEnergyGravity::set_speed(p.cast(), point.initial_y);
         let start_y = PostureModule::pos(boma).as_ref().map(|pos| pos.y).unwrap_or(f32::NAN);
-        self.stall = Some(Stall { address: p as usize, kinetic: KineticModule::get_kinetic_type(boma), original, suspended, start_y, samples: 0 });
-        trace(format!("MOVEMENT_STALL phase=begin boid={} kind={} costume={} motion={:#x} frame={} method={} accel_before={original} accel_after={} y_before={speed} y_after={} pos_y={start_y}",
+        self.stall = Some(Stall { address: p as usize, kinetic: KineticModule::get_kinetic_type(boma),
+            original, applied, suspended, reapply_native: cape_context && !suspended, end_frame: point.stall_end, start_y, samples: 0 });
+        trace(format!("MOVEMENT_STALL phase=begin boid={} kind={} costume={} motion={:#x} frame={} method={} percent={} initial_y={} accel_before={original} accel_after={} y_before={speed} y_after={} pos_y={start_y}",
             self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma),
-            if suspended { "suspend" } else { "accel" },
+            if suspended { "suspend" } else { "accel" }, point.gravity_percent, point.initial_y,
             FighterKineticEnergyGravity::get_accel(p.cast()), KineticEnergy::get_speed_y(p)));
+        true
     }
 
     unsafe fn restore(&mut self, boma: *mut BattleObjectModuleAccessor, reason: &str) {
@@ -191,7 +229,7 @@ impl Visit {
                     "resumed"
                 } else { "resume_unconfirmed" }
             }
-        } else if FighterKineticEnergyGravity::get_accel(p.cast()).to_bits() != 0 {
+        } else if FighterKineticEnergyGravity::get_accel(p.cast()).to_bits() != stall.applied.to_bits() {
             "engine_changed_no_restore"
         } else {
             let _guard = InjectGuard::new();
@@ -214,7 +252,17 @@ impl Visit {
             && if stall.suspended {
                 KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY)
             } else {
-                active_gravity(boma, p) && FighterKineticEnergyGravity::get_accel(p.cast()).to_bits() == 0
+                active_gravity(boma, p) && {
+                    let current = FighterKineticEnergyGravity::get_accel(p.cast());
+                    // Cape status rewrites its native acceleration. Retry only
+                    // the observed original value, never an unrelated change.
+                    if stall.reapply_native && current.to_bits() == stall.original.to_bits()
+                        && current.to_bits() != stall.applied.to_bits() {
+                        let _guard = InjectGuard::new();
+                        FighterKineticEnergyGravity::set_accel(p.cast(), stall.applied);
+                    }
+                    FighterKineticEnergyGravity::get_accel(p.cast()).to_bits() == stall.applied.to_bits()
+                }
             };
         if !intact {
             self.restore(boma, "engine_changed");
@@ -253,7 +301,7 @@ pub(super) unsafe fn end(boma: *mut BattleObjectModuleAccessor) {
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     if !ENABLED.load(Ordering::Acquire) { return; }
     let active = ACTIVE.load(Ordering::Acquire);
-    if !active && !TRACKING.load(Ordering::Acquire) { return; }
+    if !active && !TRACKING.load(Ordering::Acquire) && !AIR_TRACKING.load(Ordering::Acquire) { return; }
     let Some(target) = rule_target(boma) else { return; };
     let boid = (*boma).battle_object_id;
     if !app::sv_battle_object::is_active(boid)
@@ -269,7 +317,8 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
             *FIGHTER_STATUS_KIND_REBIRTH].contains(&status)
         && !crate::slight::frame_context::is_after_win();
     let stopped = StopModule::is_stop(boma) || StatusModule::is_changing(boma);
-    let event = if active && eligible { event_for(target, motion).ok() } else { None };
+    update_air_use(boid, target, boma as usize, !airborne || !eligible);
+    let events = if active && eligible { events_for(target, motion).ok() } else { None };
     let Some(mut visits) = VISITS.try_lock() else { return; };
 
     if visits.get(&boid).is_some_and(|visit| !visit.same(boma, target)) {
@@ -287,20 +336,20 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
         return;
     }
     if !visits.contains_key(&boid) {
-        let Some(event) = event else { return; };
+        let Some(events) = events.clone() else { return; };
         // Do not evict live visits with outstanding restorations.
         if visits.len() >= 32 {
             visits.retain(|id, v| app::sv_battle_object::is_active(*id)
                 && app::sv_battle_object::module_accessor(*id) as usize == v.accessor);
             if visits.len() >= 32 { return; }
         }
-        visits.insert(boid, Visit { target, accessor: boma as usize, boid, status, motion, event,
-            crossing: Crossing::default(), stall_crossing: Crossing::default(), stall: None,
-            cancelled: false, impulse_sample: None });
+        let crossings = (0..events.len()).map(|_| (Crossing::default(), Crossing::default())).collect();
+        visits.insert(boid, Visit { target, accessor: boma as usize, boid, status, motion, events,
+            crossings, stall: None, cancelled: false, impulse_sample: None });
     }
     TRACKING.store(true, Ordering::Release);
     let visit = visits.get_mut(&boid).unwrap();
-    if event != Some(visit.event) {
+    if events.as_ref() != Some(&visit.events) {
         visit.restore(boma, "rule_changed");
         visit.cancelled = true;
     }
@@ -310,21 +359,45 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
         let pos_x = PostureModule::pos(boma).as_ref().map(|pos| pos.x).unwrap_or(f32::NAN);
         trace(format!("MOVEMENT_TRIAL_NEXT boid={boid} previous_frame={previous_frame} frame={frame} all_x={all_x} pos_x={pos_x}"));
     }
-    let event = visit.event;
-    if let Some((start, end)) = event.stall {
-        if !airborne { visit.restore(boma, "left_air"); }
-        if frame >= end { visit.restore(boma, "range_end"); }
-        let due = visit.stall_crossing.observe(frame, Some(start), false);
-        if due && airborne && frame < end { visit.start_stall(boma); }
-        visit.sample(boma);
+    if !airborne { visit.restore(boma, "left_air"); }
+    if visit.stall.as_ref().is_some_and(|s| frame >= s.end_frame as f32) {
+        visit.restore(boma, "range_end");
     }
-    if visit.crossing.observe(frame, Some(event.frame), false) && event.operation != Operation::None {
-        apply(boma, target, motion, frame, event);
-        visit.impulse_sample = Some(frame);
+    visit.sample(boma);
+
+    // Chronological order even if animation retiming crosses several thresholds
+    // in one tick. Gravity starts before impulses at the same script frame.
+    let mut due = Vec::new();
+    for (i, (point, (impulse, stall))) in visit.events.iter().zip(visit.crossings.iter_mut()).enumerate() {
+        if point.stall && stall.observe(frame, Some((point.stall_start - 1) as f32), false)
+            && airborne && frame < point.stall_end as f32 {
+            due.push((point.stall_start, 0u8, i));
+        }
+        if impulse.observe(frame, Some((point.frame - 1) as f32), false)
+            && point.operation != Operation::None {
+            due.push((point.frame, 1u8, i));
+        }
+    }
+    due.sort_unstable();
+    for (_, action, i) in due {
+        let point = visit.events[i];
+        if action == 0 {
+            if air_use_available(boid, target, boma as usize, motion, point.once_per_airtime) {
+                if visit.start_stall(boma, point) {
+                    record_air_use(boid, motion);
+                    visit.sample(boma);
+                }
+            } else {
+                trace(format!("MOVEMENT_STALL boid={boid} motion={motion:#x} result=airtime_limit"));
+            }
+        } else {
+            apply(boma, target, motion, frame, point);
+            visit.impulse_sample = Some(frame);
+        }
     }
 }
 
-unsafe fn apply(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget, motion: u64, frame: f32, event: Event) {
+unsafe fn apply(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget, motion: u64, frame: f32, event: Point) {
     let _guard = InjectGuard::new();
     let lr = PostureModule::lr(boma);
     let Some(x) = model::effective_x(event.operation, event.direction, event.x, lr) else { return; };
@@ -350,7 +423,8 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget, mo
     let motion_before = energy_xy(motion_energy);
     let result = match event.operation {
         Operation::Add => {
-            KineticModule::add_speed(boma, &smash::phx::Vector3f { x, y: event.y, z: 0.0 });
+            let Some(native_x) = model::native_add_x(event.direction, event.x, lr) else { return; };
+            KineticModule::add_speed(boma, &smash::phx::Vector3f { x: native_x, y: event.y, z: 0.0 });
             "called"
         }
         Operation::Clear => {

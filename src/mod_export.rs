@@ -882,7 +882,7 @@ pub fn validate_project(project: &ModProjectFile) -> Result<()> {
     let mut movement_count = 0;
     for (fighter, edits) in &project.fighters {
         for edit in &edits.movement {
-            movement_count += 1;
+            movement_count += edit.points.len();
             let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown movement fighter {fighter}"); };
             if movement_count > 2048 || !edit.valid()
                 || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
