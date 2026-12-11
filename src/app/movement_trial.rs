@@ -93,6 +93,17 @@ impl MovementEdit {
                     wire_value(p.original), wire_value(p.value)],
             }),
         }));
+        if let Some(timing) = self.cape_timing {
+            rules.push(HitboxRuleWire {
+                motion: self.motion, category: CAT_MOVEMENT_NATIVE_PARAM,
+                hitbox_id: Some(native::MAX_NATIVE_EDITS as u64 + 1),
+                suppress: false, frame_start: None, frame_end: None, overrides: None, func: None,
+                inject: Some(InjectRuleWire {
+                    frame: 0.0, command: Some("MOVEMENT_CAPE_TIMING_V1".into()),
+                    args: vec![LuaArgWire::Int(i64::from(timing.start)), LuaArgWire::Int(i64::from(timing.end))],
+                }),
+            });
+        }
         rules
     }
 }
@@ -151,7 +162,7 @@ mod timing_tests {
             }, authored_name_id: None,
         };
         let mut edit = MovementEdit {
-            binding, motion: 0xdde67d935, native: Vec::new(),
+            binding, motion: 0xdde67d935, native: Vec::new(), cape_timing: None,
             points: vec![Point { operation: Operation::None, x: 0.0, y: 0.0,
                 stall: true, gravity_percent: 50, ..Point::default() }],
         };
@@ -195,6 +206,28 @@ mod timing_tests {
         assert!(edit.wire().is_empty());
     }
 
+    #[test]
+    fn cape_timing_round_trips_and_has_separate_wire_command() {
+        let binding = crate::cancel_rules::CancelBinding {
+            scope: crate::roster::edit_scope::EditScope {
+                key: crate::roster::RosterKey::fighter("mario"),
+                fighter: "mario".into(), slots: vec![0],
+            }, authored_name_id: None,
+        };
+        let mut edit = MovementEdit { binding, motion: native::MARIO_CAPE,
+            points: vec![], native: vec![], cape_timing: Some(native::CapeTiming { start: 8, end: 26 }) };
+        assert!(edit.valid());
+        let restored: MovementEdit = serde_json::from_str(&serde_json::to_string(&edit).unwrap()).unwrap();
+        assert_eq!(restored, edit);
+        let wire = edit.wire();
+        assert_eq!(wire.len(), 1);
+        let injection = wire[0].inject.as_ref().unwrap();
+        assert_eq!(injection.command.as_deref(), Some("MOVEMENT_CAPE_TIMING_V1"));
+        assert!(matches!(injection.args.as_slice(), [LuaArgWire::Int(8), LuaArgWire::Int(26)]));
+        edit.points.push(Point::default());
+        assert!(!edit.valid());
+        assert!(edit.wire().is_empty());
+    }
     #[test]
     fn observed_calls_include_native_flag_transitions() {
         assert!(observed_command("WorkModule::on_flag"));
@@ -295,10 +328,33 @@ impl VisionaryApp {
                 if let Some(edit) = edit { next.push(edit); }
                 self.set_native_movement(&binding, kind, motion, next);
             }
-            ui.weak("Replay the move to test changes. Native triggers are preserved.");
+            ui.weak("Replay the move to test changes. Parameter overrides keep native triggers.");
         }
         if !saved.is_empty() && ui.small_button("Reset native settings").clicked() {
             self.set_native_movement(&binding, kind, motion, Vec::new());
+        }
+        if kind == 0 && motion == native::MARIO_CAPE {
+            let edit = self.movement_edits.iter().find(|e| e.binding == binding && e.motion == motion);
+            let saved_timing = edit.and_then(|e| e.cape_timing);
+            let has_custom = edit.is_some_and(|e| !e.points.is_empty());
+            let mut timing = saved_timing.unwrap_or(native::CapeTiming::STOCK);
+            ui.separator();
+            ui.strong("Native stall timing (experimental)");
+            let changed = ui.horizontal_wrapped(|ui| {
+                ui.label("Start");
+                let start_changed = ui.add_enabled(!has_custom, egui::DragValue::new(&mut timing.start)
+                    .range(2..=timing.end - 1).prefix("F")).changed();
+                ui.label("End (exclusive)");
+                let end_changed = ui.add_enabled(!has_custom, egui::DragValue::new(&mut timing.end)
+                    .range(timing.start + 1..=35).prefix("F")).changed();
+                start_changed || end_changed
+            }).inner;
+            if changed { self.set_cape_timing(&binding, motion, timing); }
+            if ui.add_enabled(saved_timing.is_some(), egui::Button::new("Reset timing").small()).clicked() {
+                self.set_cape_timing(&binding, motion, native::CapeTiming::STOCK);
+            }
+            ui.weak(if has_custom { "Remove custom events on this move before changing native timing." }
+                else { "Stock F12–F21 (9 frames). Replay to test. Native flag reads only; ACMD calls are unchanged." });
         }
         if let Some(trace) = trace.as_ref() {
             let phases = gravity_phases(&trace.samples);
@@ -410,6 +466,27 @@ impl VisionaryApp {
         });
     }
 
+    fn set_cape_timing(&mut self, binding: &crate::cancel_rules::CancelBinding, motion: u64, timing: native::CapeTiming) {
+        let conflict = self.movement_edits.iter().any(|e| e.binding != *binding
+            && e.motion == motion && super::fighter_kind_id(&e.binding.scope.fighter) == Some(0)
+            && e.binding.scope.slots.iter().any(|s| binding.scope.slots.contains(s)));
+        let old = self.movement_edits.iter().find(|e| e.binding == *binding && e.motion == motion);
+        let points = old.map(|e| e.points.clone()).unwrap_or_default();
+        let native_edits = old.map(|e| e.native.clone()).unwrap_or_default();
+        let cape_timing = (timing != native::CapeTiming::STOCK).then_some(timing);
+        if !timing.valid(super::fighter_kind_id(&binding.scope.fighter).unwrap_or(-1), motion)
+            || (cape_timing.is_some() && (conflict || !points.is_empty())) {
+            self.state.status = "Native timing not applied: invalid or conflicting scope/events.".into();
+            return;
+        }
+        self.movement_edits.retain(|e| !(e.binding == *binding && e.motion == motion));
+        if cape_timing.is_some() || !points.is_empty() || !native_edits.is_empty() {
+            self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native: native_edits, cape_timing });
+        }
+        self.send_live_hitbox_rules();
+        self.state.status = "Native stall timing updated — replay the move.".into();
+    }
+
     fn set_native_movement(&mut self, binding: &crate::cancel_rules::CancelBinding, kind: i32, motion: u64, native: Vec<ParamEdit>) {
         let conflict = self.movement_edits.iter().any(|other| other.binding != *binding
             && super::fighter_kind_id(&other.binding.scope.fighter) == Some(kind) && other.motion == motion
@@ -418,11 +495,12 @@ impl VisionaryApp {
             self.state.status = "Native movement not applied: invalid or overlapping scope.".into();
             return;
         }
-        let points = self.movement_edits.iter().find(|e| e.binding == *binding && e.motion == motion)
-            .map(|e| e.points.clone()).unwrap_or_default();
+        let old = self.movement_edits.iter().find(|e| e.binding == *binding && e.motion == motion);
+        let points = old.map(|e| e.points.clone()).unwrap_or_default();
+        let cape_timing = old.and_then(|e| e.cape_timing);
         self.movement_edits.retain(|e| !(e.binding == *binding && e.motion == motion));
-        if !native.is_empty() || !points.is_empty() {
-            self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native });
+        if !native.is_empty() || !points.is_empty() || cape_timing.is_some() {
+            self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native, cape_timing });
         }
         self.send_live_hitbox_rules();
         self.state.status = "Native movement updated — replay the move.".into();
@@ -451,8 +529,9 @@ impl VisionaryApp {
             };
             if !model::valid_motion(motion) { return; }
             let key = (binding.clone(), motion);
-            let saved = self.movement_edits.iter().find(|e| e.binding == binding && e.motion == motion)
-                .map(|e| e.points.clone()).unwrap_or_default();
+            let old = self.movement_edits.iter().find(|e| e.binding == binding && e.motion == motion);
+            let saved = old.map(|e| e.points.clone()).unwrap_or_default();
+            let cape_timing = old.and_then(|e| e.cape_timing);
             if self.movement_trial_draft_key.as_ref() != Some(&key) {
                 self.movement_trial_draft = Draft { points: saved.clone(), selected: 0 };
                 self.movement_trial_draft_key = Some(key);
@@ -516,6 +595,10 @@ impl VisionaryApp {
                 && (model::fall_cap_supported(kind, motion) || draft.points.iter().all(|p| p.fall_speed_cap.is_none()))
                 && (model::horizontal_brake_supported(motion) || draft.points.iter().all(|p| p.horizontal_brake.is_none())));
             if !valid { ui.weak("Invalid values or overlapping gravity ranges."); }
+            let valid = valid && (cape_timing.is_none() || draft.points.is_empty());
+            if cape_timing.is_some() && !draft.points.is_empty() {
+                ui.weak("Reset native stall timing before adding custom events to this move.");
+            }
             let mut apply = false;
             ui.horizontal(|ui| {
                 apply = ui.add_enabled(dirty && valid, egui::Button::new("Apply")).on_hover_text("Save all events and send them to the game. Replay the move.").clicked();
@@ -542,8 +625,8 @@ impl VisionaryApp {
                     let native = self.movement_edits.iter().find(|e| e.binding == binding && e.motion == motion)
                         .map(|e| e.native.clone()).unwrap_or_default();
                     self.movement_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-                    if !points.is_empty() || !native.is_empty() {
-                        self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native });
+                    if !points.is_empty() || !native.is_empty() || cape_timing.is_some() {
+                        self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native, cape_timing });
                     }
                     self.send_live_hitbox_rules();
                     self.state.status = "Movement updated — replay the move.".into();
