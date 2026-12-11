@@ -6,6 +6,8 @@ pub enum Operation {
     Clear,
     SetGravityY,
     SetControlX,
+    AddControlX,
+    AddGravityY,
     None,
 }
 
@@ -17,6 +19,8 @@ impl Operation {
             Self::Clear => 2,
             Self::SetGravityY => 4,
             Self::SetControlX => 5,
+            Self::AddControlX => 9,
+            Self::AddGravityY => 10,
             Self::None => 8,
         }
     }
@@ -28,6 +32,8 @@ impl Operation {
             2 => Some(Self::Clear),
             4 => Some(Self::SetGravityY),
             5 => Some(Self::SetControlX),
+            9 => Some(Self::AddControlX),
+            10 => Some(Self::AddGravityY),
             8 => Some(Self::None),
             _ => None,
         }
@@ -39,8 +45,8 @@ impl Operation {
             return false;
         }
         match self {
-            Self::SetControlX => y == 0.0,
-            Self::SetGravityY => x == 0.0,
+            Self::SetControlX | Self::AddControlX => y == 0.0,
+            Self::SetGravityY | Self::AddGravityY => x == 0.0,
             Self::Clear | Self::None => x == 0.0 && y == 0.0,
             _ => true,
         }
@@ -56,7 +62,7 @@ pub fn valid_motion(motion: u64) -> bool {
 pub enum Direction { World, Facing }
 
 pub fn effective_x(operation: Operation, direction: Direction, x: f32, lr: f32) -> Option<f32> {
-    if direction == Direction::Facing && matches!(operation, Operation::Add | Operation::SetControlX) {
+    if direction == Direction::Facing && matches!(operation, Operation::Add | Operation::SetControlX | Operation::AddControlX) {
         if lr != 1.0 && lr != -1.0 { return None; }
         Some(x * lr)
     } else { Some(x) }
@@ -91,12 +97,14 @@ pub struct Point {
     pub fall_speed_cap: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub horizontal_brake: Option<f32>,
+    #[serde(default)]
+    pub keep_initial_y: bool,
 }
 
 impl Default for Point {
     fn default() -> Self {
         Self { frame: 10, operation: Operation::Add, x: 0.0, y: 2.0, direction: Direction::World, stall: false, stall_start: 5, stall_end: 14,
-            gravity_percent: 0, initial_y: 0.0, once_per_airtime: false, fall_speed_cap: None, horizontal_brake: None }
+            gravity_percent: 0, initial_y: 0.0, once_per_airtime: false, fall_speed_cap: None, horizontal_brake: None, keep_initial_y: false }
     }
 }
 
@@ -107,6 +115,7 @@ impl Point {
             && self.initial_y.is_finite() && self.initial_y.abs() <= 5.0
             && self.fall_speed_cap.is_none_or(|cap| self.stall && valid_fall_cap(cap))
             && self.horizontal_brake.is_none_or(|brake| self.stall && valid_horizontal_brake(brake))
+            && (!self.keep_initial_y || self.stall)
             && if self.stall {
                 (2..=9999).contains(&self.stall_start)
                     && self.stall_end >= self.stall_start && self.stall_end <= 9999
@@ -125,12 +134,12 @@ pub fn valid_points(points: &[Point]) -> bool {
 
 impl Point {
     pub fn affects_vertical(self) -> bool {
-        matches!(self.operation, Operation::SetGravityY | Operation::MultiplyEnergies | Operation::Clear)
+        matches!(self.operation, Operation::SetGravityY | Operation::AddGravityY | Operation::MultiplyEnergies | Operation::Clear)
             || self.operation == Operation::Add && self.y != 0.0
     }
 
     pub fn can_suspend(self, points: &[Point]) -> bool {
-        self.stall && self.gravity_percent == 0 && self.initial_y == 0.0 && self.fall_speed_cap.is_none()
+        self.stall && self.gravity_percent == 0 && self.initial_y == 0.0 && !self.keep_initial_y && self.fall_speed_cap.is_none()
             && !points.iter().any(|p| p.affects_vertical()
                 && (self.stall_start..=self.stall_end).contains(&p.frame))
     }
@@ -242,6 +251,26 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn targeted_impulses_and_keep_y() {
+        for op in [Operation::AddControlX, Operation::AddGravityY] {
+            assert_eq!(Operation::from_code(op.code()), Some(op));
+        }
+        assert!(Operation::AddControlX.valid_values(1.0, 0.0));
+        assert!(!Operation::AddControlX.valid_values(1.0, 1.0));
+        assert!(Operation::AddGravityY.valid_values(0.0, 1.0));
+        assert!(!Operation::AddGravityY.valid_values(1.0, 1.0));
+        assert_eq!(effective_x(Operation::AddControlX, Direction::Facing, 1.0, -1.0), Some(-1.0));
+        let p = Point { stall: true, keep_initial_y: true, ..Point::default() };
+        assert!(p.valid());
+        assert!(!p.can_suspend(&[p]));
+        assert!(!Point { stall: false, ..p }.valid());
+        let mut old = serde_json::to_value(Point::default()).unwrap();
+        old.as_object_mut().unwrap().remove("keep_initial_y");
+        assert!(!serde_json::from_value::<Point>(old).unwrap().keep_initial_y);
+        assert!(Point { operation: Operation::AddGravityY, ..Point::default() }.affects_vertical());
+    }
 
     #[test]
     fn horizontal_brake_is_optional_and_bounded() {
