@@ -60,10 +60,11 @@ unsafe fn hook_param_float(boma:*mut BattleObjectModuleAccessor,parent:u64,child
     super::movement_native::param_read(boma,parent,child,super::movement_native::Value::Float(old));
     let value = param_value(boma,parent,child,false,old);
     if value != old { return value; }
-    match super::movement_native::replacement(boma,parent,child,super::movement_native::Value::Float(old)) {
+    let base = match super::movement_native::replacement(boma,parent,child,super::movement_native::Value::Float(old)) {
         super::movement_native::Value::Float(v) => v,
         _ => old,
-    }
+    };
+    super::movement_trial::gravity_param(boma,parent,child,base)
 }
 #[skyline::hook(replace = WorkModule::get_param_int)]
 unsafe fn hook_param_int(boma:*mut BattleObjectModuleAccessor,parent:u64,child:u64)->i32 {
