@@ -14,6 +14,13 @@ static TRACKING: AtomicBool = AtomicBool::new(false);
 static TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static RULE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Clone, Copy)]
+struct Brake {
+    address: usize,
+    original: f32,
+    applied: f32,
+}
+
 struct Stall {
     address: usize,
     kinetic: i32,
@@ -25,6 +32,7 @@ struct Stall {
     end_frame: u32,
     getter_reads: u32,
     fall_cap: Option<(FallSpeeds, FallSpeeds)>,
+    brake: Option<Brake>,
     start_y: f32,
     samples: u8,
 }
@@ -82,7 +90,7 @@ pub(super) fn install() {
     let enabled = crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("movementtrial");
     ENABLED.store(enabled, Ordering::Release);
-    crate::slight::diag::note(format!("MOVEMENT_DIAG version=7 enabled={enabled}"));
+    crate::slight::diag::note(format!("MOVEMENT_DIAG version=8 enabled={enabled}"));
 }
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
@@ -116,11 +124,15 @@ fn events_for(target: RuntimeTarget, motion: u64) -> Result<Vec<Point>, &'static
             || events.iter().any(|(old, _)| *old == id) { return Err("duplicate_or_invalid_scope"); }
         scope = Some(slots);
         let injection = rule.inject.as_ref().ok_or("missing_injection")?;
-        let (args, fall_speed_cap) = match (injection.command.as_deref(), injection.args.as_slice()) {
-            (Some("MOVEMENT_TRIAL_V3"), args) if args.len() == 9 => (args, None),
+        let (args, fall_speed_cap, horizontal_brake) = match (injection.command.as_deref(), injection.args.as_slice()) {
+            (Some("MOVEMENT_TRIAL_V3"), args) if args.len() == 9 => (args, None, None),
             (Some("MOVEMENT_TRIAL_V4"), [args @ .., LuaArg::Num(cap)]) if args.len() == 9
-                && model::valid_fall_cap(*cap) && model::fall_cap_supported(target.fighter_kind, motion) => (args, Some(*cap)),
-            _ => return Err("invalid_command_or_cap"),
+                && model::valid_fall_cap(*cap) && model::fall_cap_supported(target.fighter_kind, motion) => (args, Some(*cap), None),
+            (Some("MOVEMENT_TRIAL_V5"), [args @ .., LuaArg::Num(cap), LuaArg::Num(brake)]) if args.len() == 9
+                && (*cap == 0.0 || (model::valid_fall_cap(*cap) && model::fall_cap_supported(target.fighter_kind, motion)))
+                && model::valid_horizontal_brake(*brake) && model::horizontal_brake_supported(motion) =>
+                    (args, (*cap != 0.0).then_some(*cap), Some(*brake)),
+            _ => return Err("invalid_command_or_physics"),
         };
         if !injection.frame.is_finite() || !(1.0..=9999.0).contains(&injection.frame)
             || injection.frame.fract() != 0.0 { return Err("invalid_command_or_frame"); }
@@ -137,7 +149,7 @@ fn events_for(target: RuntimeTarget, motion: u64) -> Result<Vec<Point>, &'static
             stall_start: u32::try_from(*start).map_err(|_| "invalid_start")?,
             stall_end: u32::try_from(*end).map_err(|_| "invalid_end")?,
             gravity_percent: u32::try_from(*percent).map_err(|_| "invalid_gravity")?,
-            initial_y: *initial_y, once_per_airtime, fall_speed_cap,
+            initial_y: *initial_y, once_per_airtime, fall_speed_cap, horizontal_brake,
         };
         events.push((id, point));
     }
@@ -171,6 +183,38 @@ unsafe fn restore_fall_speeds(p: *mut app::KineticEnergy, original: FallSpeeds, 
     if current.limit.to_bits() == applied.limit.to_bits() {
         FighterKineticEnergyGravity::set_limit_speed(p.cast(), original.limit);
     }
+}
+
+// The pinned skyline-smash binding declares get_brake as f32, but the
+// 13.0.5 implementation returns a pointer. The setter copies all 16 bytes.
+extern "C" {
+    #[link_name = "\u{1}_ZN3app8lua_bind35KineticEnergyNormal__get_brake_implEPNS_19KineticEnergyNormalE"]
+    fn normal_brake_ptr(energy: *mut app::KineticEnergyNormal) -> *const [u32; 4];
+}
+
+unsafe fn control(boma: *mut BattleObjectModuleAccessor) -> *mut app::KineticEnergy {
+    KineticModule::get_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL) as *mut app::KineticEnergy
+}
+
+unsafe fn active_control(boma: *mut BattleObjectModuleAccessor, p: *mut app::KineticEnergy) -> bool {
+    !p.is_null() && KineticEnergy::is_enable(p)
+        && !KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL)
+}
+
+unsafe fn control_brake(p: *mut app::KineticEnergy) -> Option<[u32; 4]> {
+    if p.is_null() { return None; }
+    let raw = normal_brake_ptr(p.cast());
+    if raw.is_null() { return None; }
+    Some(raw.read_unaligned())
+}
+
+unsafe fn set_control_brake_x(p: *mut app::KineticEnergy, x: f32) -> bool {
+    let Some(raw) = control_brake(p) else { return false; };
+    #[repr(C, align(16))]
+    struct BrakeVector(smash::phx::Vector2f, [u32; 2]);
+    let value = BrakeVector(smash::phx::Vector2f { x, y: f32::from_bits(raw[1]) }, [raw[2], raw[3]]);
+    KineticEnergyNormal::set_brake(p.cast(), &value.0);
+    control_brake(p).is_some_and(|r| r[0] == x.to_bits())
 }
 
 fn trace(message: String) {
@@ -208,6 +252,22 @@ impl Visit {
                 return false;
             };
             Some((original, applied))
+        } else { None };
+        let brake = if let Some(applied) = point.horizontal_brake {
+            let c = control(boma);
+            if self.status != *FIGHTER_STATUS_KIND_ATTACK_AIR
+                || KineticModule::get_kinetic_type(boma) != *FIGHTER_KINETIC_TYPE_MOTION_FALL
+                || !active_control(boma, c) {
+                trace("MOVEMENT_BRAKE result=unsupported_control_context".into());
+                return false;
+            }
+            let Some(raw) = control_brake(c) else { return false; };
+            let original = f32::from_bits(raw[0]);
+            if !original.is_finite() || !(0.0..=1.0).contains(&original) {
+                trace(format!("MOVEMENT_BRAKE result=unexpected_original original={original}"));
+                return false;
+            }
+            Some(Brake { address: c as usize, original, applied })
         } else { None };
         let _guard = InjectGuard::new();
         let cape = self.target.fighter_kind == *FIGHTER_KIND_MARIOD
@@ -248,11 +308,20 @@ impl Visit {
             }
             trace(format!("MOVEMENT_FALL_CAP phase=begin boid={} original={before:?} applied={after:?}", self.boid));
         }
-        FighterKineticEnergyGravity::set_speed(p.cast(), point.initial_y);
         let start_y = PostureModule::pos(boma).as_ref().map(|pos| pos.y).unwrap_or(f32::NAN);
         self.stall = Some(Stall { address: p as usize, kinetic: KineticModule::get_kinetic_type(boma),
             original, applied, suspended, scale_native: cape_context && !suspended,
-            start_frame: MotionModule::frame(boma), end_frame: point.stall_end, getter_reads: 0, fall_cap, start_y, samples: 0 });
+            start_frame: MotionModule::frame(boma), end_frame: point.stall_end, getter_reads: 0, fall_cap, brake, start_y, samples: 0 });
+        if let Some(b) = brake {
+            let c = control(boma);
+            if c as usize != b.address || !set_control_brake_x(c, b.applied) {
+                self.restore(boma, "brake_write_unconfirmed");
+                return false;
+            }
+            trace(format!("MOVEMENT_BRAKE phase=begin boid={} frame={} original={} applied={} control_x={}",
+                self.boid, MotionModule::frame(boma), b.original, b.applied, KineticEnergy::get_speed_x(c)));
+        }
+        FighterKineticEnergyGravity::set_speed(p.cast(), point.initial_y);
         trace(format!("MOVEMENT_STALL phase=begin boid={} kind={} costume={} motion={:#x} frame={} method={} percent={} initial_y={} accel_before={original} accel_after={} y_before={speed} y_after={} pos_y={start_y}",
             self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma),
             if suspended { "suspend" } else if cape_context { "native_getter" } else { "accel" }, point.gravity_percent, point.initial_y,
@@ -264,8 +333,23 @@ impl Visit {
         true
     }
 
+    unsafe fn restore_brake(&self, boma: *mut BattleObjectModuleAccessor, brake: Brake, kinetic: i32, reason: &str) {
+        let c = control(boma);
+        let result = if c.is_null() || c as usize != brake.address || KineticModule::get_kinetic_type(boma) != kinetic {
+            "context_changed_no_restore"
+        } else if !control_brake(c).is_some_and(|r| r[0] == brake.applied.to_bits()) {
+            "engine_changed_no_restore"
+        } else {
+            let _guard = InjectGuard::new();
+            if set_control_brake_x(c, brake.original) { "restored" } else { "restore_unconfirmed" }
+        };
+        trace(format!("MOVEMENT_BRAKE phase=end boid={} reason={reason} result={result} frame={} original={}",
+            self.boid, MotionModule::frame(boma), brake.original));
+    }
+
     unsafe fn restore(&mut self, boma: *mut BattleObjectModuleAccessor, reason: &str) {
         let Some(stall) = self.stall.take() else { return; };
+        if let Some(brake) = stall.brake { self.restore_brake(boma, brake, stall.kinetic, reason); }
         let p = gravity(boma);
         if let Some((original, applied)) = stall.fall_cap {
             if !p.is_null() && p as usize == stall.address
@@ -307,6 +391,14 @@ impl Visit {
     }
 
     unsafe fn sample(&mut self, boma: *mut BattleObjectModuleAccessor) {
+        if let Some((brake, kinetic)) = self.stall.as_ref().and_then(|s| s.brake.map(|b| (b, s.kinetic))) {
+            let c = control(boma);
+            if c as usize != brake.address || KineticModule::get_kinetic_type(boma) != kinetic
+                || !active_control(boma, c) || !control_brake(c).is_some_and(|r| r[0] == brake.applied.to_bits()) {
+                self.stall.as_mut().unwrap().brake = None;
+                self.restore_brake(boma, brake, kinetic, "engine_changed");
+            }
+        }
         let Some(stall) = self.stall.as_mut() else { return; };
         let p = gravity(boma);
         let intact = !p.is_null() && p as usize == stall.address
