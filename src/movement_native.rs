@@ -212,6 +212,32 @@ pub const MARIO_CAPE: u64 = hash40("special_air_s");
 pub const GW_BUCKET_START: u64 = hash40("special_air_lw_start");
 pub const GW_BUCKET: u64 = hash40("special_air_lw");
 
+/// The Cape's SPECIAL_FALL branch is confirmed in 13.0.5's Mario NRO.
+pub const MARIO_CAPE_FALL_FLAG: i32 = 0x2100000d;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapeTiming {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl CapeTiming {
+    pub const STOCK: Self = Self { start: 12, end: 21 };
+
+    pub fn valid(self, kind: i32, motion: u64) -> bool {
+        kind == 0 && motion == MARIO_CAPE && (2..=34).contains(&self.start)
+            && self.end > self.start && self.end <= 35
+    }
+
+    /// The observed ACMD calls are at raw 11 and 20. Do not extend
+    /// into the separate kinetic phase starting at editor frame 35.
+    pub fn flag_at(self, kind: i32, motion: u64, status: i32,
+        airborne: bool, changing: bool, frame: f32) -> Option<bool> {
+        (self.valid(kind, motion) && status == 477 && airborne && !changing
+            && frame.is_finite() && (0.0..34.0).contains(&frame))
+            .then_some(frame >= (self.start - 1) as f32 && frame < (self.end - 1) as f32)
+    }
+}
+
 impl Route {
     pub fn from_read(r: &Read) -> Self {
         Self { status: r.status, parent: r.parent, child: r.child, entry: r.changing }
@@ -310,6 +336,23 @@ pub fn editable_reads(trace: &Trace) -> Vec<(Route, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cape_timing_is_scoped_and_uses_raw_frame_boundaries() {
+        let t = CapeTiming { start: 8, end: 26 };
+        let flag = |raw| t.flag_at(0, MARIO_CAPE, 477, true, false, raw);
+        assert_eq!(flag(6.99), Some(false));
+        assert_eq!(flag(7.0), Some(true));
+        assert_eq!(flag(24.99), Some(true));
+        assert_eq!(flag(25.0), Some(false));
+        assert_eq!(flag(34.0), None);
+        assert_eq!(flag(f32::NAN), None);
+        assert_eq!(t.flag_at(18, MARIO_CAPE, 477, true, false, 10.0), None);
+        assert_eq!(t.flag_at(0, MARIO_CAPE, 477, false, false, 10.0), None);
+        assert_eq!(t.flag_at(0, MARIO_CAPE, 477, true, true, 10.0), None);
+        assert_eq!(t.flag_at(0, MARIO_CAPE, 478, true, false, 10.0), None);
+        assert!(!CapeTiming { start: 21, end: 21 }.valid(0, MARIO_CAPE));
+        assert!(!CapeTiming { start: 12, end: 36 }.valid(0, MARIO_CAPE));
+    }
     #[test]
     fn native_edit_is_exact_and_preserves_transition_scope() {
         let route = Route { status: 477, parent: hash40("param_special_s"), child: 0x1632aee85c, entry: false };
