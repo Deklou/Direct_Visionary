@@ -5,6 +5,15 @@ use smash::phx::Vector2f;
 
 pub const RESTORE_FRAME: f32 = 22.0;
 
+// The pinned skyline-smash bindings declare these getters as u64.
+// In 13.0.5 both return the float in s0, not x0.
+extern "C" {
+    #[link_name = "\u{1}_ZN3app8lua_bind52FighterKineticEnergyController__get_accel_x_mul_implEPNS_30FighterKineticEnergyControllerE"]
+    fn get_control_accel_x_mul(p: *mut app::FighterKineticEnergyController) -> f32;
+    #[link_name = "\u{1}_ZN3app8lua_bind52FighterKineticEnergyController__get_accel_x_add_implEPNS_30FighterKineticEnergyControllerE"]
+    fn get_control_accel_x_add(p: *mut app::FighterKineticEnergyController) -> f32;
+}
+
 #[derive(Clone, Copy)]
 enum Field {
     GravityAccel,
@@ -27,8 +36,8 @@ impl Field {
         match self {
             Self::GravityAccel => FighterKineticEnergyGravity::get_accel(p.cast()),
             Self::GravityStable => FighterKineticEnergyGravity::get_stable_speed(p.cast()),
-            Self::ControlMul => FighterKineticEnergyController::get_accel_x_mul(p.cast()),
-            Self::ControlAdd => FighterKineticEnergyController::get_accel_x_add(p.cast()),
+            Self::ControlMul => get_control_accel_x_mul(p.cast()),
+            Self::ControlAdd => get_control_accel_x_add(p.cast()),
         }
     }
 
