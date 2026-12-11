@@ -114,29 +114,30 @@ impl VisionaryApp {
                 else { "No editable native settings identified. Add a custom event if needed." });
         } else {
             let mut change: Option<(Route, Option<ParamEdit>)> = None;
-            egui::Grid::new("native_movement_edit_grid").num_columns(3).striped(true).show(ui, |ui| {
+            ui.vertical(|ui| {
                 for (route, original) in rows {
                     let Some(spec) = route.spec(kind, motion) else { continue; };
                     let edit = saved.iter().find(|e| e.route == route).copied();
                     let baseline = edit.map(|e| e.original).unwrap_or(original);
                     let mut value = edit.map(|e| e.value).unwrap_or(original);
                     let changed = ui.push_id((route.status, route.parent, route.child, route.entry), |ui| {
-                        ui.label(spec.label).on_hover_text(format!("Original: {} · {}", original.display(),
-                            if route.entry { "status entry" } else { "native getter" }));
-                        let different = baseline != original;
-                        let changed = match &mut value {
-                            Value::Float(v) => ui.add_enabled(!different, egui::DragValue::new(v)
-                                .range(spec.min..=spec.max).speed(spec.step).max_decimals(4)).changed(),
-                            Value::Int(v) => ui.add_enabled(!different, egui::DragValue::new(v)
-                                .range(spec.min as i32..=spec.max as i32).speed(1.0)).changed(),
-                        };
-                        if ui.add_enabled(edit.is_some(), egui::Button::new("Reset").small())
-                            .on_hover_text(if different { "Original differs from saved value; reset before editing again." }
-                                else { "Restore native value" }).clicked() {
-                            change = Some((route, None));
-                        }
-                        ui.end_row();
-                        changed
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(spec.label).on_hover_text(format!("Original: {} · {}", original.display(),
+                                if route.entry { "status entry" } else { "native getter" }));
+                            let different = baseline != original;
+                            let changed = match &mut value {
+                                Value::Float(v) => ui.add_enabled(!different, egui::DragValue::new(v)
+                                    .range(spec.min..=spec.max).speed(spec.step).max_decimals(4)).changed(),
+                                Value::Int(v) => ui.add_enabled(!different, egui::DragValue::new(v)
+                                    .range(spec.min as i32..=spec.max as i32).speed(1.0)).changed(),
+                            };
+                            if ui.add_enabled(edit.is_some(), egui::Button::new("Reset").small())
+                                .on_hover_text(if different { "Original differs from saved value; reset before editing again." }
+                                    else { "Restore native value" }).clicked() {
+                                change = Some((route, None));
+                            }
+                            changed
+                        }).inner
                     }).inner;
                     if changed {
                         change = Some((route, (value != baseline).then_some(ParamEdit { route, original: baseline, value })));
