@@ -33,6 +33,7 @@ fn summary(p: Point) -> String {
     if !p.stall { return impulse; }
     let mut gravity = format!("F{}–{} · Gravity {}%", p.stall_start, p.stall_end, p.gravity_percent);
     if let Some(cap) = p.fall_speed_cap { gravity.push_str(&format!(" · Cap {cap:.2}")); }
+    if let Some(brake) = p.horizontal_brake { gravity.push_str(&format!(" · Brake X {brake:.3}")); }
     if impulse.is_empty() { gravity } else { format!("{gravity} / {impulse}") }
 }
 
@@ -63,10 +64,13 @@ impl MovementEdit {
                     LuaArgWire::Num(p.initial_y),
                     LuaArgWire::Int(if p.once_per_airtime { 1 } else { 0 }),
                     ];
-                    if let Some(cap) = p.fall_speed_cap { args.push(LuaArgWire::Num(cap)); }
+                    if let Some(brake) = p.horizontal_brake {
+                        args.push(LuaArgWire::Num(p.fall_speed_cap.unwrap_or(0.0)));
+                        args.push(LuaArgWire::Num(brake));
+                    } else if let Some(cap) = p.fall_speed_cap { args.push(LuaArgWire::Num(cap)); }
                     args
                 },
-                command: Some(if p.fall_speed_cap.is_some() { "MOVEMENT_TRIAL_V4" } else { "MOVEMENT_TRIAL_V3" }.into()),
+                command: Some(if p.horizontal_brake.is_some() { "MOVEMENT_TRIAL_V5" } else if p.fall_speed_cap.is_some() { "MOVEMENT_TRIAL_V4" } else { "MOVEMENT_TRIAL_V3" }.into()),
             }),
             func: None,
         }).collect();
@@ -155,6 +159,15 @@ mod timing_tests {
         assert_eq!(injection.command.as_deref(), Some("MOVEMENT_TRIAL_V4"));
         assert_eq!(injection.args.len(), 10);
         assert!(matches!(injection.args.last(), Some(LuaArgWire::Num(v)) if *v == 0.2));
+        edit.points[0].horizontal_brake = Some(0.1);
+        let rules = edit.wire();
+        let injection = rules[0].inject.as_ref().unwrap();
+        assert_eq!(injection.command.as_deref(), Some("MOVEMENT_TRIAL_V5"));
+        assert_eq!(injection.args.len(), 11);
+        assert!(matches!(injection.args.last(), Some(LuaArgWire::Num(v)) if *v == 0.1));
+        edit.points[0].fall_speed_cap = None;
+        let rules = edit.wire();
+        assert!(matches!(rules[0].inject.as_ref().unwrap().args.get(9), Some(LuaArgWire::Num(v)) if *v == 0.0));
         edit.motion = 0xd2b3a620b;
         assert!(!edit.valid());
         assert!(edit.wire().is_empty());
@@ -456,13 +469,14 @@ impl VisionaryApp {
                         draft.points.swap(selected, move_to);
                         draft.selected = move_to;
                     }
-                    draw_point(ui, &mut draft.points[draft.selected], model::fall_cap_supported(kind, motion));
+                    draw_point(ui, &mut draft.points[draft.selected], model::fall_cap_supported(kind, motion), model::horizontal_brake_supported(motion));
                 }
             }
 
             let dirty = draft.points != saved;
             let valid = draft.points.is_empty() || (model::valid_points(&draft.points)
-                && (model::fall_cap_supported(kind, motion) || draft.points.iter().all(|p| p.fall_speed_cap.is_none())));
+                && (model::fall_cap_supported(kind, motion) || draft.points.iter().all(|p| p.fall_speed_cap.is_none()))
+                && (model::horizontal_brake_supported(motion) || draft.points.iter().all(|p| p.horizontal_brake.is_none())));
             if !valid { ui.weak("Invalid values or overlapping gravity ranges."); }
             let mut apply = false;
             ui.horizontal(|ui| {
@@ -501,7 +515,7 @@ impl VisionaryApp {
     }
 }
 
-fn draw_point(ui: &mut egui::Ui, p: &mut Point, cap_supported: bool) {
+fn draw_point(ui: &mut egui::Ui, p: &mut Point, cap_supported: bool, brake_supported: bool) {
     let old = p.operation;
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("movement_operation").selected_text(operation_name(p.operation))
@@ -573,7 +587,19 @@ fn draw_point(ui: &mut egui::Ui, p: &mut Point, cap_supported: bool) {
             });
         }
         if !cap_supported { ui.weak("Custom fall cap unavailable on this cape status."); }
+        if brake_supported || p.horizontal_brake.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                let mut enabled = p.horizontal_brake.is_some();
+                if ui.checkbox(&mut enabled, "Horizontal brake").on_hover_text("Native CONTROL X brake during this air range; release the stick to test. Only common aerial attack contexts are supported.").changed() {
+                    p.horizontal_brake = enabled.then_some(0.1);
+                }
+                if let Some(brake) = &mut p.horizontal_brake {
+                    ui.add(egui::DragValue::new(brake).range(0.0..=1.0).speed(0.0025).max_decimals(4));
+                }
+            });
+        }
     } else {
         p.fall_speed_cap = None;
+        p.horizontal_brake = None;
     }
 }
