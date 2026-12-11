@@ -141,6 +141,12 @@ pub fn notify_recovery_source(observation: &impl serde::Serialize) {
     emit("RecoverySource", &serde_json::json!({ "RecoverySource": observation }));
 }
 
+pub fn notify_movement_native(trace: &crate::slight::hitbox_viewer::MovementNativeTrace) {
+    if crate::rust_extender::net::simple_server::has_client() {
+        emit("MovementNative", &serde_json::json!({ "MovementNative": trace }));
+    }
+}
+
 pub fn notify_acmd_capture(line: &crate::slight::hitbox_viewer::CaptureLine) {
     // Capture history remains in the plugin for a later connection, but there is no reason to
     // allocate a JSON value for every ordinary move when neither a client nor debug fallback can

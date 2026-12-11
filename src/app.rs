@@ -4,6 +4,7 @@ use egui::{Color32, RichText, ScrollArea, Ui};
 mod recovery_rate;
 mod recovery;
 mod self_damage;
+mod movement_trial;
 mod shieldstun;
 mod attacker_hitlag;
 mod additional_hitstun;
@@ -589,6 +590,7 @@ struct EditSnapshot {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct MoveLiveEdits {
+    movement_edits: Vec<crate::mod_project::MovementEdit>,
     self_damage_edits: Vec<crate::self_damage::Edit>,
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
     shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
@@ -3222,6 +3224,9 @@ pub struct VisionaryApp {
     hurtbox_original_volumes: Vec<crate::data::HurtboxVolume>,
     // Project-owned rules retain the exact verified logical owner that created them.
     hurtbox_geometry_rules: Vec<(crate::cancel_rules::CancelBinding, crate::game_link::HurtboxGeometryWire)>,
+    movement_edits: Vec<crate::mod_project::MovementEdit>,
+    movement_trial_draft: movement_trial::Draft,
+    movement_trial_draft_key: Option<(crate::cancel_rules::CancelBinding, u64)>,
     self_damage_edits: Vec<crate::self_damage::Edit>,
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
     shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
@@ -3805,6 +3810,9 @@ impl VisionaryApp {
             hurtbox_volumes: Vec::new(),
             hurtbox_original_volumes: Vec::new(),
             hurtbox_geometry_rules: Vec::new(),
+            movement_edits: Vec::new(),
+            movement_trial_draft: Default::default(),
+            movement_trial_draft_key: None,
             self_damage_edits: Vec::new(),
             shieldstun_edits: Vec::new(),
             shield_pushback_edits: Vec::new(),
@@ -4221,6 +4229,8 @@ impl VisionaryApp {
         self.hurtbox_geometry_rules.retain(|(binding, _)| {
             !binding.scope.fighter.eq_ignore_ascii_case(&fighter)
         });
+        self.movement_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
+        self.movement_trial_draft_key = None;
         self.self_damage_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shieldstun_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shield_pushback_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
@@ -11728,45 +11738,57 @@ impl VisionaryApp {
             self.draw_attack_mod_section(ui);
         }
         if matches!(self.primary_tab, PrimaryEditorTab::MotionState) {
-            // A few structural command editors stay visible on any loaded game script or move
-            // with hitboxes so the user can add the first point. Include that add surface in the
-            // group even when the current script has no typed movement command yet.
-            let has_movement_edit_surface =
-                !self.state.script.stmts.is_empty() || !self.state.hitboxes.is_empty();
-            if has_movement_edit_surface {
-                ui.separator();
-                editor_section_heading_with_badge(
-                    ui,
-                    "Motion & state commands",
-                    "Facing, velocity, kinetic, animation-timing, ground/air, and stored script-state commands from the game_ script. Each command family below keeps its exact native name beside the plain-language section name.",
-                    egui::Color32::from_rgb(175, 195, 225),
-                    "game_ script",
-                );
-            }
-            self.draw_reverse_lr_section(ui);
-            self.draw_speed_section(ui);
-            self.draw_speed_ex_section(ui);
-            self.draw_add_speed_no_limit_section(ui);
-            self.draw_correct_section(ui);
-            self.draw_ft_catch_stop_section(ui);
-            self.draw_ft_start_adjust_motion_frame_section(ui);
-            self.draw_motion_module_set_rate_section(ui);
-            self.draw_motion_module_set_rate_partial_section(ui);
-            self.draw_motion_module_set_frame_partial_section(ui);
-            self.draw_motion_module_set_helper_calculation_section(ui);
-            self.draw_clr_speed_section(ui);
-            self.draw_change_kinetic_section(ui);
-            self.draw_kinetic_energy_section(ui);
-            self.draw_kinetic_add_speed_section(ui);
-            self.draw_kinetic_clear_speed_all_section(ui);
-            self.draw_kinetic_set_consider_ground_friction_section(ui);
-            self.draw_set_air_section(ui);
-            self.draw_work_flag_section(ui);
-            self.draw_work_transition_term_section(ui);
-            self.draw_work_module_inc_int_section(ui);
-            self.draw_work_module_set_section(ui);
-            self.draw_recovery_rate_section(ui);
-            self.draw_motion_rate_section(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("motion_state_panel")
+                .auto_shrink([false, false])
+                .max_height(ui.available_height().max(1.0))
+                .show(ui, |ui| {
+                    ui.collapsing("Movement", |ui| {
+                        self.draw_native_movement(ui);
+                        ui.collapsing("Source commands (editable)", |ui| {
+                            self.draw_speed_section(ui);
+                            self.draw_speed_ex_section(ui);
+                            self.draw_add_speed_no_limit_section(ui);
+                            self.draw_correct_section(ui);
+                            self.draw_clr_speed_section(ui);
+                            self.draw_change_kinetic_section(ui);
+                            self.draw_kinetic_energy_section(ui);
+                            self.draw_kinetic_add_speed_section(ui);
+                            self.draw_kinetic_clear_speed_all_section(ui);
+                            self.draw_kinetic_set_consider_ground_friction_section(ui);
+                            self.draw_set_air_section(ui);
+                        });
+                        self.draw_movement_trial(ui);
+                    });
+                    // A few structural command editors stay visible on any loaded game script or move
+                    // with hitboxes so the user can add the first point. Include that add surface in the
+                    // group even when the current script has no typed movement command yet.
+                    let has_movement_edit_surface =
+                        !self.state.script.stmts.is_empty() || !self.state.hitboxes.is_empty();
+                    if has_movement_edit_surface {
+                        ui.separator();
+                        editor_section_heading_with_badge(
+                            ui,
+                            "Motion & state commands",
+                            "Facing, velocity, kinetic, animation-timing, ground/air, and stored script-state commands from the game_ script. Each command family below keeps its exact native name beside the plain-language section name.",
+                            egui::Color32::from_rgb(175, 195, 225),
+                            "game_ script",
+                        );
+                    }
+                    self.draw_reverse_lr_section(ui);
+                    self.draw_ft_catch_stop_section(ui);
+                    self.draw_ft_start_adjust_motion_frame_section(ui);
+                    self.draw_motion_module_set_rate_section(ui);
+                    self.draw_motion_module_set_rate_partial_section(ui);
+                    self.draw_motion_module_set_frame_partial_section(ui);
+                    self.draw_motion_module_set_helper_calculation_section(ui);
+                    self.draw_work_flag_section(ui);
+                    self.draw_work_transition_term_section(ui);
+                    self.draw_work_module_inc_int_section(ui);
+                    self.draw_work_module_set_section(ui);
+                    self.draw_recovery_rate_section(ui);
+                    self.draw_motion_rate_section(ui);
+                });
         }
         if matches!(self.primary_tab, PrimaryEditorTab::Cancels) {
             egui::ScrollArea::vertical()
@@ -18555,6 +18577,8 @@ If you step every basis for a                          type and NONE of them mat
             return MoveLiveEdits::default();
         };
         MoveLiveEdits {
+            movement_edits: self.movement_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
             self_damage_edits: self.self_damage_edits.iter()
                 .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
             shieldstun_edits: self.shieldstun_edits.iter()
@@ -18576,6 +18600,9 @@ If you step every basis for a                          type and NONE of them mat
         motion: u64,
         edits: &MoveLiveEdits,
     ) {
+        self.movement_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.movement_edits.extend(edits.movement_edits.iter().cloned());
+        self.movement_trial_draft_key = None;
         self.self_damage_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
         self.self_damage_edits.extend(edits.self_damage_edits.iter().cloned());
         self.shieldstun_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
@@ -18989,6 +19016,7 @@ If you step every basis for a                          type and NONE of them mat
 
     fn send_live_hitbox_rules(&self) {
         let mut extra = self.self_damage_wire_rules();
+        extra.extend(self.movement_trial_wire_rules());
         extra.extend(self.shieldstun_wire_rules());
         extra.extend(self.shield_pushback_wire_rules());
         extra.extend(self.attacker_hitlag_wire_rules());
@@ -19253,7 +19281,8 @@ If you step every basis for a                          type and NONE of them mat
         let Some(key) = self.current_move_key() else {
             return false;
         };
-        self.self_damage_context().is_some_and(|(binding, _, motion)| self.self_damage_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+        self.self_damage_context().is_some_and(|(binding, _, motion)| self.movement_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+            || self.self_damage_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.shieldstun_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.shield_pushback_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.attacker_hitlag_edits.iter().any(|e| e.binding == binding && e.motion == motion)
@@ -19287,7 +19316,7 @@ If you step every basis for a                          type and NONE of them mat
             return;
         };
         if let Some((binding, motion)) = self.history_live_target() {
-            self.replace_move_live_edits(&binding, motion, &MoveLiveEdits::default());
+             self.replace_move_live_edits(&binding, motion, &MoveLiveEdits::default());
         }
         let previous_rates = self.state.script.motion_rate_sites();
         // Capture-only moves do not retain an original source body. The first history entry is
@@ -19689,6 +19718,9 @@ If you step every basis for a                          type and NONE of them mat
         for (binding, rule) in &self.hurtbox_geometry_rules {
             project.fighters.entry(binding.scope.fighter.clone()).or_default()
                 .hurtbox_geometry.push((binding.clone(), rule.clone()));
+        }
+        for edit in &self.movement_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().movement.push(edit.clone());
         }
         for edit in &self.self_damage_edits {
             project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().self_damage.push(edit.clone());
@@ -21664,6 +21696,7 @@ If you step every basis for a                          type and NONE of them mat
         let mut n_eff = 0;
         for (fighter, mut fm) in project.fighters {
             self.hurtbox_geometry_rules.append(&mut fm.hurtbox_geometry);
+            self.movement_edits.append(&mut fm.movement);
             self.self_damage_edits.append(&mut fm.self_damage);
             self.shieldstun_edits.append(&mut fm.shieldstun);
             self.shield_pushback_edits.append(&mut fm.shield_pushback);
@@ -22198,6 +22231,9 @@ If you step every basis for a                          type and NONE of them mat
         self.effect_control_rules_store.clear();
         self.hitbox_rules_store.clear();
         self.hurtbox_geometry_rules.clear();
+        self.movement_edits.clear();
+        self.movement_trial_draft = Default::default();
+        self.movement_trial_draft_key = None;
         self.self_damage_edits.clear();
         self.shieldstun_edits.clear();
         self.shield_pushback_edits.clear();

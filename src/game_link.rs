@@ -786,6 +786,8 @@ pub const CAT_SHIELDSTUN: u8 = 41;
 pub const CAT_SHIELD_PUSHBACK: u8 = 42;
 pub const CAT_ATTACKER_HITLAG: u8 = 43;
 pub const CAT_ADDITIONAL_HITSTUN: u8 = 44;
+pub const CAT_MOVEMENT_TRIAL: u8 = 45;
+pub const CAT_MOVEMENT_NATIVE_PARAM: u8 = 46;
 
 /// The wire category a modifier's rules go out under.
 pub fn attack_mod_category(kind: crate::data::AttackModKind) -> u8 {
@@ -1378,6 +1380,8 @@ struct Shared {
     captures_seq: u64,
     /// Compact outcome rows keyed exactly like the plugin capture cache.
     capture_debug: BTreeMap<(i32, u64), CaptureDebugSnapshot>,
+    movement_native: BTreeMap<(i32, u8, u64), crate::movement_native::Trace>,
+    movement_native_settings: BTreeMap<(i32, u8, u64), Vec<(crate::movement_native::Route, crate::movement_native::Value)>>,
     /// Live-carrier readiness reported by the plugin: 0 = none, 1 = staged/building, 2 = live.
     carrier_state: u8,
     /// The carrier battle object exists and is active — the real "can spawn now" signal.
@@ -1560,6 +1564,8 @@ impl Default for Shared {
             capture_claimed_runs: BTreeMap::new(),
             captures_seq: 0,
             capture_debug: BTreeMap::new(),
+            movement_native: BTreeMap::new(),
+            movement_native_settings: BTreeMap::new(),
             carrier_state: 0,
             carrier_spawned: false,
             carrier_kinds: 0,
@@ -2243,6 +2249,17 @@ impl GameLink {
         v
     }
 
+    #[cfg(test)]
+    pub fn movement_native(&self, kind: i32, costume: u8, motion: u64) -> Option<crate::movement_native::Trace> {
+        self.shared.lock().ok()?.movement_native.get(&(kind, costume, motion)).cloned()
+    }
+
+    pub fn movement_native_snapshot(&self, kind: i32, costume: u8, motion: u64) -> (Option<crate::movement_native::Trace>, Vec<(crate::movement_native::Route, crate::movement_native::Value)>) {
+        let Ok(s) = self.shared.lock() else { return (None, Vec::new()); };
+        let key = (kind, costume, motion);
+        (s.movement_native.get(&key).cloned(), s.movement_native_settings.get(&key).cloned().unwrap_or_default())
+    }
+
     /// The exact captured costume, not a guess based on the newest run of the engine fighter.
     pub fn latest_run_for_costume(&self, motion: u64, kind: i32, costume: u8) -> Vec<CaptureLine> {
         let Ok(s) = self.shared.lock() else { return Vec::new(); };
@@ -2280,6 +2297,8 @@ impl GameLink {
     /// claims. A game-thread acknowledgement clears any old line already in flight.
     pub fn clear_captures(&self) {
         if let Ok(mut s) = self.shared.lock() {
+            s.movement_native.clear();
+            s.movement_native_settings.clear();
             s.captures.clear();
             s.capture_claimed_runs.clear();
             s.capture_debug.clear();
@@ -2300,6 +2319,8 @@ impl GameLink {
     pub fn forget_captures_for_kind(&self, kind: i32) {
         if let Ok(mut s) = self.shared.lock() {
             s.ignored_capture_kinds.insert(kind);
+            s.movement_native.retain(|(k, _, _), _| *k != kind);
+            s.movement_native_settings.retain(|(k, _, _), _| *k != kind);
             for lines in s.captures.values_mut() {
                 lines.retain(|line| line.kind != kind);
             }
@@ -2950,6 +2971,38 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 }
             }
         }
+        "MovementNative" => {
+            let Some(data) = body.get("MovementNative") else { return; };
+            let Ok(trace) = serde_json::from_value::<crate::movement_native::Trace>(data.clone()) else { return; };
+            if s.client_id != Some(trace.client) || !trace.valid()
+                || s.ignored_capture_kinds.contains(&trace.kind) { return; }
+            let key = trace.key();
+            if s.movement_native.get(&key).is_some_and(|old| old.sequence > trace.sequence
+                || (old.sequence == trace.sequence && old.complete && !trace.complete)) { return; }
+            if s.movement_native.len() >= crate::movement_native::MAX_TRACES && !s.movement_native.contains_key(&key) {
+                if let Some(old) = s.movement_native.iter().min_by_key(|(_, t)| t.sequence).map(|(key, _)| *key) {
+                    s.movement_native.remove(&old);
+                    s.movement_native_settings.remove(&old);
+                }
+            }
+            // Keep recognized settings across visits, not the physical samples.
+            // A new status invalidates the catalog; a newly observed ambiguous
+            // route is removed rather than silently retaining a stale baseline.
+            let status_changed = s.movement_native.get(&key).is_some_and(|old| old.status != trace.status);
+            let settings = s.movement_native_settings.entry(key).or_default();
+            if status_changed { settings.clear(); }
+            let editable = crate::movement_native::editable_reads(&trace);
+            settings.retain(|(route, _)| !trace.reads.iter().any(|r| crate::movement_native::Route::from_read(r) == *route)
+                || editable.iter().any(|(new, _)| new == route));
+            for (route, value) in editable {
+                if let Some((_, old)) = settings.iter_mut().find(|(old, _)| *old == route) {
+                    *old = value;
+                } else if settings.len() < crate::movement_native::MAX_READS {
+                    settings.push((route, value));
+                }
+            }
+            s.movement_native.insert(key, trace);
+        }
         "AcmdCapture" => {
             let Some(c) = body.get("AcmdCapture") else {
                 return;
@@ -3028,6 +3081,8 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             // The acknowledgement is emitted only after the game thread has discarded its
             // pending queue and ownership claims. Clear again here so no pre-command line that
             // was already in flight can repopulate the editor after the user requested reset.
+            s.movement_native.clear();
+            s.movement_native_settings.clear();
             s.captures.clear();
             s.capture_claimed_runs.clear();
             s.capture_debug.clear();
@@ -3159,6 +3214,8 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
         }
         "GiveClientId" => {
             s.collision_requests.clear();
+            s.movement_native.clear();
+            s.movement_native_settings.clear();
             let client_id = body
                 .get("GiveClientId")
                 .and_then(|g| g.get("client_id"))
@@ -4028,6 +4085,63 @@ mod tests {
 
     /// A plugin build without run ids sends no `run` field at all. Everything then shares run
     /// 0 and behaves exactly as it did before — one bucket, no crash, no empty load.
+    #[test]
+    fn movement_observations_are_client_and_costume_scoped_and_not_acmd_donors() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().client_id = Some(7);
+        let make = |client, costume, sequence| plugin_frame("MovementNative", &serde_json::json!({
+            "MovementNative": {
+                "client": client, "sequence": sequence, "kind": 0, "costume": costume,
+                "motion": 1234, "status": 477, "samples": [], "reads": [{
+                    "motion": 1234, "status": 477, "frame": 0.0, "changing": false,
+                    "parent": 0xfea97fe73u64, "child": 1, "value": {"type":"Int","value":12}, "count":1
+                }], "complete": true, "truncated":false, "rules_active":false
+            }
+        }));
+        feed(&link, &[make(7, 0, 3), make(7, 4, 5), make(7, 4, 2), make(6, 4, 99)]);
+        assert_eq!(link.movement_native(0, 0, 1234).unwrap().sequence, 3);
+        assert_eq!(link.movement_native(0, 4, 1234).unwrap().sequence, 5);
+        assert!(link.movement_native(0, 1, 1234).is_none());
+        assert!(link.latest_run_for_costume(1234, 0, 4).is_empty());
+        link.clear_captures();
+        assert!(link.movement_native(0, 4, 1234).is_none());
+    }
+
+    #[test]
+    fn movement_catalog_keeps_entry_reads_but_not_stale_samples_or_ambiguous_values() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().client_id = Some(7);
+        let motion = crate::movement_native::GW_BUCKET;
+        let entry = serde_json::json!({
+            "motion": crate::movement_native::GW_BUCKET_START, "status": 484, "frame": 4.0,
+            "changing": true, "parent": 0x1018dfb2f4u64, "child": 0x0f18fe813eu64,
+            "value":{"type":"Float","value":1.0}, "count":1
+        });
+        let hold = serde_json::json!({
+            "motion": motion, "status":484, "frame":0.0, "changing":false,
+            "parent":0x1018dfb2f4u64,"child":0x0efa42dfa9u64,"value":{"type":"Int","value":25},"count":14
+        });
+        let make = |sequence, reads: Vec<serde_json::Value>| plugin_frame("MovementNative", &serde_json::json!({
+            "MovementNative": {
+                "client":7,"sequence":sequence,"kind":28,"costume":0,"motion":motion,"status":484,
+                "samples":[{"frame":0.0,"situation":2,"kinetic":53,"energies":[null,null,null,null]}],
+                "reads":reads,"complete":true,"truncated":false,"rules_active":false
+            }
+        }));
+        feed(&link, &[make(1, vec![entry.clone(), hold.clone()]), make(2, vec![hold.clone()])]);
+        let (latest, rows) = link.movement_native_snapshot(28, 0, motion);
+        assert_eq!(latest.unwrap().reads.len(), 1);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|(route, value)| route.entry && *value == crate::movement_native::Value::Float(1.0)));
+        assert!(link.movement_native_snapshot(28, 1, motion).1.is_empty());
+        let mut conflicting = entry.clone();
+        conflicting["value"]["value"] = serde_json::json!(2.0);
+        feed(&link, &[make(3, vec![entry, conflicting, hold])]);
+        assert_eq!(link.movement_native_snapshot(28, 0, motion).1.len(), 1);
+        link.clear_captures();
+        assert!(link.movement_native_snapshot(28, 0, motion).1.is_empty());
+    }
+
     #[test]
     fn scoped_acmd_captures_keep_costume_runs_separate() {
         let link = GameLink::default();

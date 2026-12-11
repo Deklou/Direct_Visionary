@@ -60,6 +60,14 @@ pub fn install() {
         StatusLine::Main,
         fighter_line_main as *const (),
     );
+    if crate::slight::ver::is_13_0_5()
+        && !crate::slight::smash_utils::subsystem_disabled("movementtrial") {
+        api::install_line_callback(
+            Some(Hash40::new("fighter")),
+            StatusLine::End,
+            fighter_line_end as *const (),
+        );
+    }
     api::install_line_callback(
         Some(Hash40::new("weapon")),
         StatusLine::Main,
@@ -89,6 +97,7 @@ unsafe extern "C" fn fighter_line_main(agent: &mut L2CFighterBase) {
         crate::slight::hurtbox_geometry::tick(boma);
         crate::slight::collision_view::tick(boma);
         crate::slight::hitbox_viewer::self_damage_tick(boma);
+        crate::slight::hitbox_viewer::movement_trial_tick(boma);
     }
     // End-of-motion watch: tells the editor when a captured move's script has finished, so
     // its auto "live fetch" adopts the WHOLE script instead of the first few frames.
@@ -99,6 +108,12 @@ unsafe extern "C" fn fighter_line_main(agent: &mut L2CFighterBase) {
         crate::slight::wavedash_edge::tick(boma);
         crate::slight::jab_cancel::tick(agent, boma);
         crate::slight::recovery_trace::early_tick(boma);
+    }
+}
+
+unsafe extern "C" fn fighter_line_end(agent: &mut L2CFighterBase) {
+    if let Some(boma) = boma_from_lua(agent.agent.lua_state_agent) {
+        crate::slight::hitbox_viewer::movement_trial_end(boma);
     }
 }
 

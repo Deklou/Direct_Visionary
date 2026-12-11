@@ -36,6 +36,9 @@ mod capture_archive;
 mod rate_hooks;
 mod sound_hooks;
 mod self_damage;
+mod movement_trial;
+mod movement_native;
+pub use movement_native::Trace as MovementNativeTrace;
 mod attacker_hitlag;
 mod additional_hitstun;
 mod throw_hitstun;
@@ -286,6 +289,8 @@ pub const CAT_SHIELDSTUN: u8 = 41;
 pub const CAT_SHIELD_PUSHBACK: u8 = 42;
 pub const CAT_ATTACKER_HITLAG: u8 = 43;
 pub const CAT_ADDITIONAL_HITSTUN: u8 = 44;
+pub const CAT_MOVEMENT_TRIAL: u8 = 45;
+pub const CAT_MOVEMENT_NATIVE_PARAM: u8 = 46;
 
 /// Targetless rule key for `SET_AIR`. Must equal `game_link::KINETIC_KEY_SET_AIR`.
 const KINETIC_KEY_SET_AIR: u64 = u64::MAX - 2;
@@ -976,6 +981,7 @@ fn clear_captures_if_requested() {
     clear_capture_debug();
     MOTION_WATCH_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
     capture_archive::clear();
+    movement_native::request_clear();
     // A fresh capture window is a fresh thing to debug. The archive is cleared in the same
     // game-thread transaction as the in-memory ownership state.
     CLAIM_DROPS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1405,6 +1411,8 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
     {
         let mut guard = RULES.lock();
         self_damage::note_rules(&rules);
+        movement_trial::note_rules(&rules);
+        movement_native::note_rules(&rules);
         attacker_hitlag::note_rules(&rules);
         additional_hitstun::note_rules(&rules);
         throw_hitstun::note_rules(&rules);
@@ -1474,6 +1482,8 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
                     CAT_SELF_DAMAGE_ACMD => "self_damage_acmd",
                     CAT_SELF_DAMAGE_PARAM => "self_damage_param",
                     CAT_SELF_DAMAGE_ADD => "self_damage_add",
+                    CAT_MOVEMENT_TRIAL => "movement_trial",
+                    CAT_MOVEMENT_NATIVE_PARAM => "movement_native_param",
                     CAT_SHIELDSTUN => "shieldstun",
                     CAT_SHIELD_PUSHBACK => "shield_pushback",
                     CAT_ATTACKER_HITLAG => "attacker_hitlag",
@@ -2656,6 +2666,8 @@ fn injections_for(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<(u64, u
                 && r.motion == motion
                 && r.inject.is_some()
                 && r.category != CAT_SELF_DAMAGE_ADD
+                && r.category != CAT_MOVEMENT_TRIAL
+                && r.category != CAT_MOVEMENT_NATIVE_PARAM
                 && (r.category != CAT_MOTION_MODULE_SET_RATE
                     || r.frame_end.map(|end| frame < end + 1.0).unwrap_or(true))
                 && (r.category != CAT_ATTACK_LIFETIME
@@ -4683,6 +4695,20 @@ pub unsafe fn self_damage_tick(boma: *mut smash::app::BattleObjectModuleAccessor
     self_damage::tick(boma);
 }
 
+pub unsafe fn movement_trial_tick(boma: *mut smash::app::BattleObjectModuleAccessor) {
+    movement_native::tick(boma);
+    movement_trial::tick(boma);
+}
+
+pub unsafe fn movement_trial_end(boma: *mut smash::app::BattleObjectModuleAccessor) {
+    movement_native::end(boma);
+    movement_trial::end(boma);
+}
+
+pub fn take_movement_native(max: usize) -> Vec<MovementNativeTrace> {
+    movement_native::take_pending(max)
+}
+
 pub fn install() {
     capture_archive::init();
     skyline::install_hooks!(
@@ -4751,6 +4777,8 @@ pub fn install() {
     sound_hooks::install();
     rate_hooks::install();
     self_damage::install();
+    movement_trial::install();
+    movement_native::install();
     attacker_hitlag::install();
     // **After the hooks, not before.** This used to be the first statement in the function, which
     // was harmless while it only reported a stage — and became a lie the moment it started

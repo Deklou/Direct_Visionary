@@ -36,6 +36,8 @@ mod game_link;
 mod mod_export;
 mod mod_import;
 mod mod_project;
+mod movement_trial_model;
+mod movement_native;
 mod motion_guess;
 mod motion_list_editor;
 mod sound_bank;
