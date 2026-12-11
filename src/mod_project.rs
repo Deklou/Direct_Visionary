@@ -30,8 +30,9 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 13: scoped native additional reaction frames per source ATTACK.
 /// 14: optional live wavedash mechanics, global and per engine fighter.
 /// 15: optional global ledge hogging mechanic.
-/// 16: saved scoped movement edits.
-pub const PROJECT_VERSION: u32 = 16;
+/// 16: saved scoped movement edits (single selected costume).
+/// 17: movement edits use the verified logical owner's full costume scope.
+pub const PROJECT_VERSION: u32 = 17;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -312,6 +313,25 @@ impl ModProjectFile {
                     }
                 }
                 fighter.effect_calls_full.values_mut().flatten().for_each(swap);
+            }
+        }
+        if self.version < 17 {
+            // Identical V16 costume rules can be consolidated. Different values
+            // cannot be widened safely without an explicit decision.
+            for (fighter, edits) in &mut self.fighters {
+                let mut merged: Vec<MovementEdit> = Vec::new();
+                for edit in &edits.movement {
+                    if let Some(previous) = merged.iter().find(|e|
+                        e.binding == edit.binding && e.motion == edit.motion)
+                    {
+                        if previous.point != edit.point {
+                            anyhow::bail!("conflicting V16 movement edits for {fighter}, motion {:#x}; resolve in V16 before upgrading", edit.motion);
+                        }
+                    } else {
+                        merged.push(edit.clone());
+                    }
+                }
+                edits.movement = merged;
             }
         }
         self.version = PROJECT_VERSION;
@@ -1096,18 +1116,16 @@ mod shieldstun_tests {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MovementEdit {
     pub binding: crate::cancel_rules::CancelBinding,
-    pub slot: [u8; 1],
     pub motion: u64,
     pub point: crate::movement_trial_model::Point,
 }
 
 impl MovementEdit {
-    pub fn valid(&self, kind: i32) -> bool {
+    pub fn valid(&self) -> bool {
         self.point.valid()
-            && self.binding.scope.slots.contains(&self.slot[0])
-            && crate::movement_trial_model::MOVES.iter().any(|name|
-                hash40::hash40(*name).0 == self.motion
-                    && crate::movement_trial_model::supports_move(kind, name))
+            && crate::movement_trial_model::valid_motion(self.motion)
+            && !self.binding.scope.slots.is_empty()
+            && self.binding.scope.slots.windows(2).all(|pair| pair[0] < pair[1])
     }
 }
 
@@ -2478,7 +2496,7 @@ mod movement_project_tests {
             }, authored_name_id: None,
         };
         let edit = MovementEdit {
-            binding, slot: [4], motion: hash40::hash40("attack_air_n").0,
+            binding, motion: hash40::hash40("attack_air_n").0,
             point: Point { x: 0.5, y: 0.0, operation: Operation::Add, direction: Direction::Facing,
                 stall: true, stall_start: 5, stall_end: 14, ..Point::default() },
         };
@@ -2493,8 +2511,23 @@ mod movement_project_tests {
         assert_eq!(scoped.fighters["mario"].movement, vec![edit.clone()]);
         let scoped = scope_acmd_project(&restored, AcmdProjectScope::Move { fighter: "mario", move_name: "attack_air_f" });
         assert!(scoped.fighters["mario"].movement.is_empty());
-        p.fighters.get_mut("mario").unwrap().movement.push(edit);
+        p.fighters.get_mut("mario").unwrap().movement.push(edit.clone());
         assert!(crate::mod_export::validate_project(&p).is_err());
+        p.version = 16;
+        p.migrate().unwrap();
+        assert_eq!(p.fighters["mario"].movement, vec![edit.clone()]);
+        let mut legacy = serde_json::to_value(&p).unwrap();
+        legacy["version"] = serde_json::json!(16);
+        legacy["fighters"]["mario"]["movement"][0]["slot"] = serde_json::json!([4]);
+        let mut legacy: ModProjectFile = serde_json::from_value(legacy).unwrap();
+        legacy.migrate().unwrap();
+        assert_eq!(legacy.fighters["mario"].movement, vec![edit.clone()]);
+        let mut conflicting = edit.clone();
+        conflicting.point.x = 2.0;
+        legacy.fighters.get_mut("mario").unwrap().movement.push(conflicting);
+        legacy.version = 16;
+        assert!(legacy.migrate().is_err());
+        assert_eq!(legacy.version, 16);
         let mut old: ModProjectFile = serde_json::from_str(r#"{"version":15,"name":"old","fighters":{"mario":{}}}"#).unwrap();
         old.migrate().unwrap();
         assert_eq!(old.version, PROJECT_VERSION);

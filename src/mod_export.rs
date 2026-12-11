@@ -884,9 +884,9 @@ pub fn validate_project(project: &ModProjectFile) -> Result<()> {
         for edit in &edits.movement {
             movement_count += 1;
             let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown movement fighter {fighter}"); };
-            if movement_count > 2048 || !edit.valid(kind)
+            if movement_count > 2048 || !edit.valid()
                 || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
-                || !movement_claims.insert((kind, edit.slot[0], edit.motion))
+                || !edit.binding.scope.slots.iter().all(|slot| movement_claims.insert((kind, *slot, edit.motion)))
             { bail!("invalid or overlapping movement edits for {fighter}"); }
         }
         for edit in &edits.animation_speed {

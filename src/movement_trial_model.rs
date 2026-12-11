@@ -47,21 +47,9 @@ impl Operation {
     }
 }
 
-// The first integrated test is limited to the fighter/motion families exercised by the probe.
-pub const AERIALS: [&str; 5] = ["attack_air_n", "attack_air_f", "attack_air_b", "attack_air_hi", "attack_air_lw"];
-
-pub fn supports_aerial(kind: i32, motion: &str) -> bool {
-    match kind {
-        0 => AERIALS.contains(&motion), // Mario
-        7 | 9 => matches!(motion, "attack_air_n" | "attack_air_hi"), // Fox, Luigi
-        _ => false,
-    }
-}
-
-pub const MOVES: [&str; 6] = ["attack_air_n", "attack_air_f", "attack_air_b", "attack_air_hi", "attack_air_lw", "special_air_s"];
-
-pub fn supports_move(kind: i32, motion: &str) -> bool {
-    supports_aerial(kind, motion) || (kind == 0x12 && motion == "special_air_s")
+// The verified owner and selected motion hash determine the live target.
+pub fn valid_motion(motion: u64) -> bool {
+    motion != 0 && motion <= 0xff_ffff_ffff
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -146,6 +134,17 @@ mod tests {
     }
 
     #[test]
+    fn two_visits_fire_independently() {
+        let (mut a, mut b) = (Crossing::default(), Crossing::default());
+        assert!(!a.observe(2.0, Some(5.0), false));
+        assert!(!b.observe(3.0, Some(5.0), false));
+        assert!(a.observe(5.0, Some(5.0), false));
+        assert!(b.observe(6.0, Some(5.0), false));
+        assert!(!a.observe(7.0, Some(5.0), false));
+        assert!(!b.observe(8.0, Some(5.0), false));
+    }
+
+    #[test]
     fn skips_stop_and_does_not_apply_missed_events() {
         let mut crossing = Crossing::default();
         assert!(!crossing.observe(8.0, Some(9.0), false));
@@ -171,8 +170,9 @@ mod tests {
         assert!(!Point { stall_end: 65, ..point }.valid());
         assert!(!Point { y: 1.0, ..point }.valid());
         assert!(Point { operation: Operation::None, x: 0.0, ..point }.valid());
-        assert!(supports_move(0x12, "special_air_s"));
-        assert!(!supports_move(0x12, "attack_air_n"));
+        assert!(valid_motion(0xd2b3a620b));
+        assert!(!valid_motion(0));
+        assert!(!valid_motion(0x100_0000_0000));
     }
 
     #[test]
@@ -188,11 +188,7 @@ mod tests {
         assert!(Operation::SetGravityY.valid_values(0.0, 2.0));
         assert!(!Operation::SetGravityY.valid_values(1.0, 2.0));
         assert!(!Operation::Clear.valid_values(1.0, 0.0));
-        assert!(supports_aerial(0, "attack_air_lw"));
-        assert!(supports_aerial(7, "attack_air_hi"));
-        assert!(supports_aerial(9, "attack_air_n"));
-        assert!(!supports_aerial(7, "attack_air_lw"));
-        assert!(!supports_aerial(1, "attack_air_n"));
+        assert!(valid_motion(0xabc123456));
         assert!(Point::default().valid());
         assert!(!Point { frame: 1, ..Point::default() }.valid());
         assert!(!Point { x: f32::NAN, ..Point::default() }.valid());

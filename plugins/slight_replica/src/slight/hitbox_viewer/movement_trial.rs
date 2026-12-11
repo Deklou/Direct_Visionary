@@ -1,5 +1,5 @@
 use super::*;
-use smash::app::{self, BattleObjectModuleAccessor, lua_bind::{FighterKineticEnergyGravity, KineticEnergy, KineticEnergyNormal, KineticModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule}};
+use smash::app::{self, BattleObjectModuleAccessor, lua_bind::{FighterKineticEnergyGravity, KineticEnergy, KineticEnergyNormal, KineticModule, MotionModule, PostureModule, StatusModule, StopModule}};
 use smash::lib::lua_const::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -12,9 +12,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRACKING: AtomicBool = AtomicBool::new(false);
 static TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
-static CONTEXT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static RULE_COUNT: AtomicUsize = AtomicUsize::new(0);
-static LAST_CONTEXT: LazyLock<Mutex<Option<(u32, i32, i32, u32)>>> = LazyLock::new(|| Mutex::new(None));
 
 #[derive(Clone, Copy, PartialEq)]
 struct Event {
@@ -49,13 +47,13 @@ struct Visit {
     impulse_sample: Option<f32>,
 }
 
-static VISIT: LazyLock<Mutex<Option<Visit>>> = LazyLock::new(|| Mutex::new(None));
+static VISITS: LazyLock<Mutex<HashMap<u32, Visit>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(super) fn install() {
     let enabled = crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("movementtrial");
     ENABLED.store(enabled, Ordering::Release);
-    crate::slight::diag::note(format!("MOVEMENT_DIAG version=2.2 enabled={enabled}"));
+    crate::slight::diag::note(format!("MOVEMENT_DIAG version=4 enabled={enabled}"));
 }
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
@@ -82,7 +80,10 @@ fn event_for(target: RuntimeTarget, motion: u64) -> Result<Event, &'static str> 
         }
         if rule.category != CAT_MOVEMENT_TRIAL { continue; }
         if trial.is_some() || rule.hitbox_id != Some(1)
-            || rule.costume_slots.as_ref().map(Vec::len) != Some(1) { return Err("duplicate_or_invalid_scope"); }
+            || rule.fighter_kind.is_none()
+            || rule.costume_slots.as_ref().map_or(true, |slots| slots.is_empty()) {
+            return Err("duplicate_or_invalid_scope");
+        }
         let injection = rule.inject.as_ref().ok_or("missing_injection")?;
         if injection.command.as_deref() != Some("MOVEMENT_TRIAL_V2")
             || !injection.frame.is_finite() || !(1.0..=9999.0).contains(&injection.frame)
@@ -114,7 +115,7 @@ unsafe fn active_gravity(boma: *mut BattleObjectModuleAccessor, p: *mut app::Kin
 }
 
 fn trace(message: String) {
-    if TRACE_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 128).then_some(n + 1)).is_ok() {
+    if TRACE_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 512).then_some(n + 1)).is_ok() {
         crate::slight::diag::note(message);
     }
 }
@@ -143,8 +144,9 @@ impl Visit {
         let _guard = InjectGuard::new();
         // On the cape the native status restores acceleration each tick. Test
         // suspension instead, leaving the engine's acceleration untouched.
-        let suspended = self.target.fighter_kind == *FIGHTER_KIND_MARIOD
-            && self.motion == smash::phx::Hash40::new("special_air_s").hash
+        let cape = self.target.fighter_kind == *FIGHTER_KIND_MARIOD
+            && self.motion == smash::phx::Hash40::new("special_air_s").hash;
+        let suspended = cape && self.status == *FIGHTER_STATUS_KIND_SPECIAL_S
             && KineticModule::get_kinetic_type(boma) == *FIGHTER_KINETIC_TYPE_UNIQ;
         if suspended {
             KineticModule::suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY);
@@ -154,7 +156,7 @@ impl Visit {
             }
         } else {
             // Do not fall back to the known ineffective acceleration method on the cape.
-            if self.target.fighter_kind == *FIGHTER_KIND_MARIOD {
+            if cape {
                 trace("MOVEMENT_STALL result=unexpected_cape_kinetic".into());
                 return;
             }
@@ -167,8 +169,8 @@ impl Visit {
         FighterKineticEnergyGravity::set_speed(p.cast(), 0.0);
         let start_y = PostureModule::pos(boma).as_ref().map(|pos| pos.y).unwrap_or(f32::NAN);
         self.stall = Some(Stall { address: p as usize, kinetic: KineticModule::get_kinetic_type(boma), original, suspended, start_y, samples: 0 });
-        trace(format!("MOVEMENT_STALL phase=begin kind={} motion={:#x} frame={} method={} accel_before={original} accel_after={} y_before={speed} y_after={} pos_y={start_y}",
-            self.target.fighter_kind, self.motion, MotionModule::frame(boma),
+        trace(format!("MOVEMENT_STALL phase=begin boid={} kind={} costume={} motion={:#x} frame={} method={} accel_before={original} accel_after={} y_before={speed} y_after={} pos_y={start_y}",
+            self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma),
             if suspended { "suspend" } else { "accel" },
             FighterKineticEnergyGravity::get_accel(p.cast()), KineticEnergy::get_speed_y(p)));
     }
@@ -199,8 +201,8 @@ impl Visit {
             } else { "restore_unconfirmed" }
         };
         let pos_y = PostureModule::pos(boma).as_ref().map(|pos| pos.y).unwrap_or(f32::NAN);
-        trace(format!("MOVEMENT_STALL phase=end reason={reason} result={result} kind={} motion={:#x} frame={} original={} pos_y={pos_y} delta_y={}",
-            self.target.fighter_kind, self.motion, MotionModule::frame(boma), stall.original, pos_y - stall.start_y));
+        trace(format!("MOVEMENT_STALL phase=end reason={reason} result={result} boid={} kind={} costume={} motion={:#x} frame={} original={} pos_y={pos_y} delta_y={}",
+            self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma), stall.original, pos_y - stall.start_y));
     }
 
     unsafe fn sample(&mut self, boma: *mut BattleObjectModuleAccessor) {
@@ -224,7 +226,7 @@ impl Visit {
             let y = KineticEnergy::get_speed_y(p);
             let total = KineticModule::get_sum_speed_y(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_ALL);
             let pos = PostureModule::pos(boma).as_ref().map(|p| p.y).unwrap_or(f32::NAN);
-            trace(format!("MOVEMENT_STALL phase=sample frame={} gravity_y={y} all_y={total} pos_y={pos} suspended={} accel={}", MotionModule::frame(boma),
+            trace(format!("MOVEMENT_STALL phase=sample boid={} frame={} gravity_y={y} all_y={total} pos_y={pos} suspended={} accel={}", self.boid, MotionModule::frame(boma),
                 KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY),
                 FighterKineticEnergyGravity::get_accel(p.cast())));
         }
@@ -234,12 +236,18 @@ impl Visit {
 pub(super) unsafe fn end(boma: *mut BattleObjectModuleAccessor) {
     if !TRACKING.load(Ordering::Acquire) { return; }
     let Some(target) = rule_target(boma) else { return; };
-    if app::sv_battle_object::module_accessor((*boma).battle_object_id) != boma { return; }
-    let Some(mut slot) = VISIT.try_lock() else { return; };
-    if slot.as_ref().is_some_and(|visit| visit.same(boma, target)) {
-        if let Some(mut visit) = slot.take() { visit.restore(boma, "status_end"); }
-        TRACKING.store(false, Ordering::Release);
+    let boid = (*boma).battle_object_id;
+    if !app::sv_battle_object::is_active(boid)
+        || app::sv_battle_object::module_accessor(boid) != boma { return; }
+    let Some(mut visits) = VISITS.try_lock() else { return; };
+    if let Some(mut visit) = visits.remove(&boid) {
+        if visit.same(boma, target) {
+            visit.restore(boma, "status_end");
+        } else if visit.stall.is_some() {
+            trace(format!("MOVEMENT_STALL boid={boid} result=identity_or_status_changed_no_restore"));
+        }
     }
+    TRACKING.store(!visits.is_empty(), Ordering::Release);
 }
 
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
@@ -247,70 +255,51 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     let active = ACTIVE.load(Ordering::Acquire);
     if !active && !TRACKING.load(Ordering::Acquire) { return; }
     let Some(target) = rule_target(boma) else { return; };
-    let entry = WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_ENTRY_ID);
     let boid = (*boma).battle_object_id;
-    let valid_accessor = app::sv_battle_object::module_accessor(boid) == boma;
-    // Observe both player slots on the experimental cape without widening write eligibility.
-    if active && target.fighter_kind == *FIGHTER_KIND_MARIOD && valid_accessor {
-        let motion = MotionModule::motion_kind(boma);
-        if motion == smash::phx::Hash40::new("special_air_s").hash {
-            let frame = MotionModule::frame(boma);
-            let status = StatusModule::status_kind(boma);
-            let situation = StatusModule::situation_kind(boma);
-            if frame.is_finite() && frame >= 0.0 {
-                let key = (boid, status, situation, frame as u32 / 5);
-                let changed = LAST_CONTEXT.try_lock().map(|mut last| {
-                    let changed = *last != Some(key);
-                    *last = Some(key);
-                    changed
-                }).unwrap_or(false);
-                if changed && CONTEXT_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 80).then_some(n + 1)).is_ok() {
-                    let p = gravity(boma);
-                    let enabled = !p.is_null() && KineticEnergy::is_enable(p);
-                    let suspended = KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_GRAVITY);
-                    let accel = if p.is_null() { f32::NAN } else { FighterKineticEnergyGravity::get_accel(p.cast()) };
-                    let gy = if p.is_null() { f32::NAN } else { KineticEnergy::get_speed_y(p) };
-                    let rule = match event_for(target, motion) { Ok(_) => "matched", Err(reason) => reason };
-                    crate::slight::diag::note(format!("MOVEMENT_DIAG cape entry={entry} costume={} status={status:#x} expected_status={:#x} situation={situation} expected_air={} frame={frame} training={} stop={} changing={} kinetic={} gravity_enabled={enabled} gravity_suspended={suspended} accel={accel} gravity_y={gy} rule={rule}",
-                        target.costume, *FIGHTER_STATUS_KIND_SPECIAL_S, *SITUATION_KIND_AIR,
-                        app::smashball::is_training_mode(), StopModule::is_stop(boma), StatusModule::is_changing(boma),
-                        KineticModule::get_kinetic_type(boma)));
-                }
-            }
-        }
-    }
-    if entry != 0 || !valid_accessor { return; }
+    if !app::sv_battle_object::is_active(boid)
+        || app::sv_battle_object::module_accessor(boid) != boma { return; }
     let motion = MotionModule::motion_kind(boma);
     let status = StatusModule::status_kind(boma);
     let frame = MotionModule::frame(boma);
-    let supported = model::MOVES.iter().any(|name| model::supports_move(target.fighter_kind, name)
-        && smash::phx::Hash40::new(name).hash == motion
-        && if *name == "special_air_s" { status == *FIGHTER_STATUS_KIND_SPECIAL_S }
-            else { status == *FIGHTER_STATUS_KIND_ATTACK_AIR });
-    let eligible = supported && app::smashball::is_training_mode()
-        && StatusModule::situation_kind(boma) == *SITUATION_KIND_AIR;
+    let situation = StatusModule::situation_kind(boma);
+    let airborne = situation == *SITUATION_KIND_AIR;
+    let eligible = model::valid_motion(motion)
+        && (airborne || situation == *SITUATION_KIND_GROUND)
+        && ![*FIGHTER_STATUS_KIND_ENTRY, *FIGHTER_STATUS_KIND_DEAD,
+            *FIGHTER_STATUS_KIND_REBIRTH].contains(&status)
+        && !crate::slight::frame_context::is_after_win();
     let stopped = StopModule::is_stop(boma) || StatusModule::is_changing(boma);
     let event = if active && eligible { event_for(target, motion).ok() } else { None };
-    let Some(mut slot) = VISIT.try_lock() else { return; };
-    if slot.as_ref().is_some_and(|v| !v.same(boma, target)) {
-        if slot.as_ref().is_some_and(|v| v.stall.is_some()) {
-            trace("MOVEMENT_STALL result=identity_or_status_changed_no_restore".into());
+    let Some(mut visits) = VISITS.try_lock() else { return; };
+
+    if visits.get(&boid).is_some_and(|visit| !visit.same(boma, target)) {
+        if let Some(visit) = visits.remove(&boid) {
+            if visit.stall.is_some() {
+                trace(format!("MOVEMENT_STALL boid={boid} result=identity_or_status_changed_no_restore"));
+            }
         }
-        *slot = None;
     }
+    TRACKING.store(!visits.is_empty(), Ordering::Release);
     if stopped || !frame.is_finite() || frame < 0.0 { return; }
     if !eligible {
-        if let Some(mut v) = slot.take() { v.restore(boma, "left_air"); }
-        TRACKING.store(false, Ordering::Release);
+        if let Some(mut visit) = visits.remove(&boid) { visit.restore(boma, "ineligible"); }
+        TRACKING.store(!visits.is_empty(), Ordering::Release);
         return;
     }
-    if slot.is_none() {
-        let Some(event) = event else { TRACKING.store(false, Ordering::Release); return; };
-        *slot = Some(Visit { target, accessor: boma as usize, boid, status, motion, event,
-            crossing: Crossing::default(), stall_crossing: Crossing::default(), stall: None, cancelled: false, impulse_sample: None });
+    if !visits.contains_key(&boid) {
+        let Some(event) = event else { return; };
+        // Do not evict live visits with outstanding restorations.
+        if visits.len() >= 32 {
+            visits.retain(|id, v| app::sv_battle_object::is_active(*id)
+                && app::sv_battle_object::module_accessor(*id) as usize == v.accessor);
+            if visits.len() >= 32 { return; }
+        }
+        visits.insert(boid, Visit { target, accessor: boma as usize, boid, status, motion, event,
+            crossing: Crossing::default(), stall_crossing: Crossing::default(), stall: None,
+            cancelled: false, impulse_sample: None });
     }
     TRACKING.store(true, Ordering::Release);
-    let visit = slot.as_mut().unwrap();
+    let visit = visits.get_mut(&boid).unwrap();
     if event != Some(visit.event) {
         visit.restore(boma, "rule_changed");
         visit.cancelled = true;
@@ -319,17 +308,17 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     if let Some(previous_frame) = visit.impulse_sample.take() {
         let all_x = KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_ALL);
         let pos_x = PostureModule::pos(boma).as_ref().map(|pos| pos.x).unwrap_or(f32::NAN);
-        trace(format!("MOVEMENT_TRIAL_NEXT previous_frame={previous_frame} frame={frame} all_x={all_x} pos_x={pos_x}"));
+        trace(format!("MOVEMENT_TRIAL_NEXT boid={boid} previous_frame={previous_frame} frame={frame} all_x={all_x} pos_x={pos_x}"));
     }
     let event = visit.event;
     if let Some((start, end)) = event.stall {
+        if !airborne { visit.restore(boma, "left_air"); }
         if frame >= end { visit.restore(boma, "range_end"); }
         let due = visit.stall_crossing.observe(frame, Some(start), false);
-        if due && frame < end { visit.start_stall(boma); }
+        if due && airborne && frame < end { visit.start_stall(boma); }
         visit.sample(boma);
     }
-    if !visit.cancelled && visit.crossing.observe(frame, Some(event.frame), false)
-        && event.operation != Operation::None {
+    if visit.crossing.observe(frame, Some(event.frame), false) && event.operation != Operation::None {
         apply(boma, target, motion, frame, event);
         visit.impulse_sample = Some(frame);
     }
@@ -352,6 +341,9 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget, mo
     };
     let control_before = energy_xy(control);
     let gravity_before = energy_xy(gravity);
+    let control_active = enabled(control)
+        && !KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL);
+    let gravity_active = active_gravity(boma, gravity);
     let stop = KineticModule::get_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_STOP) as *mut app::KineticEnergy;
     let motion_energy = KineticModule::get_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_MOTION) as *mut app::KineticEnergy;
     let stop_before = energy_xy(stop);
@@ -365,11 +357,11 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget, mo
             KineticModule::clear_speed_all(boma);
             "called"
         }
-        Operation::SetGravityY if enabled(gravity) => {
+        Operation::SetGravityY if gravity_active => {
             FighterKineticEnergyGravity::set_speed(gravity.cast(), event.y);
             "called"
         }
-        Operation::SetControlX if enabled(control) => {
+        Operation::SetControlX if control_active => {
             let y = KineticEnergy::get_speed_y(control);
             if !y.is_finite() { "invalid_control_speed" } else {
                 // Native setter reads 16 bytes, not just Vector2f.
@@ -380,7 +372,7 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget, mo
                 "called"
             }
         }
-        Operation::MultiplyEnergies if enabled(control) && enabled(gravity) && control != gravity => {
+        Operation::MultiplyEnergies if control_active && gravity_active && control != gravity => {
             KineticEnergy::mul_speed(control, &smash::phx::Vector3f { x, y: 1.0, z: 1.0 });
             KineticEnergy::mul_speed(gravity, &smash::phx::Vector3f { x: 1.0, y: event.y, z: 1.0 });
             "called"
@@ -394,8 +386,7 @@ unsafe fn apply(boma: *mut BattleObjectModuleAccessor, target: RuntimeTarget, mo
     let pos_x = PostureModule::pos(boma).as_ref().map(|pos| pos.x).unwrap_or(f32::NAN);
     let after = (KineticModule::get_sum_speed_x(boma, reserve), KineticModule::get_sum_speed_y(boma, reserve));
     let total_after = (KineticModule::get_sum_speed_x(boma, all), KineticModule::get_sum_speed_y(boma, all));
-    if TRACE_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 64).then_some(n + 1)).is_ok() {
-        crate::slight::diag::note(format!("MOVEMENT_TRIAL kind={} costume={} motion={motion:#x} frame={frame} operation={:?} result={result} lr={lr} x={x} y={} MAIN_before={before:?} MAIN_after={after:?} ALL_before={total_before:?} ALL_after={total_after:?} CONTROL_before={control_before:?} CONTROL_after={control_after:?} GRAVITY_before={gravity_before:?} GRAVITY_after={gravity_after:?} STOP_before={stop_before:?} STOP_after={stop_after:?} MOTION_before={motion_before:?} MOTION_after={motion_after:?} pos_x={pos_x}",
-            target.fighter_kind, target.costume, event.operation, event.y));
-    }
+    let boid = (*boma).battle_object_id;
+    trace(format!("MOVEMENT_TRIAL boid={boid} kind={} costume={} motion={motion:#x} frame={frame} operation={:?} result={result} lr={lr} x={x} y={} MAIN_before={before:?} MAIN_after={after:?} ALL_before={total_before:?} ALL_after={total_after:?} CONTROL_before={control_before:?} CONTROL_after={control_after:?} GRAVITY_before={gravity_before:?} GRAVITY_after={gravity_after:?} STOP_before={stop_before:?} STOP_after={stop_after:?} MOTION_before={motion_before:?} MOTION_after={motion_after:?} pos_x={pos_x}",
+        target.fighter_kind, target.costume, event.operation, event.y));
 }
