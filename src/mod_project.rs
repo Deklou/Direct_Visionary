@@ -35,7 +35,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 18: ordered movement events with independent gravity settings.
 /// 19: native movement parameter overrides, independent of custom events.
 /// 20: optional custom gravity speed cap.
-pub const PROJECT_VERSION: u32 = 20;
+/// 21: optional custom horizontal CONTROL brake.
+pub const PROJECT_VERSION: u32 = 21;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -1147,6 +1148,8 @@ impl MovementEdit {
             && (self.points.is_empty() || crate::movement_trial_model::valid_points(&self.points))
             && (crate::movement_trial_model::fall_cap_supported(kind, self.motion)
                 || self.points.iter().all(|p| p.fall_speed_cap.is_none()))
+            && (crate::movement_trial_model::horizontal_brake_supported(self.motion)
+                || self.points.iter().all(|p| p.horizontal_brake.is_none()))
             && crate::movement_native::valid_edits(kind, self.motion, &self.native)
             && crate::movement_trial_model::valid_motion(self.motion)
             && !self.binding.scope.slots.is_empty()
