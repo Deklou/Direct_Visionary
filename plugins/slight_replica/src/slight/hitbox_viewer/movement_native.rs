@@ -3,9 +3,9 @@ use super::{is_injecting, rule_target, RuntimeTarget, RULES, HitboxRule, LuaArg,
     CAT_SPEED, CAT_SPEED_EX, CAT_ADD_SPEED_NO_LIMIT, CAT_CLR_SPEED, CAT_CHANGE_KINETIC,
     CAT_KINETIC_ADD_SPEED, CAT_KINETIC_CLEAR_SPEED_ALL, CAT_KINETIC_SUSPEND_ENERGY,
     CAT_KINETIC_RESUME_ENERGY, CAT_KINETIC_ENABLE_ENERGY, CAT_KINETIC_UNABLE_ENERGY,
-    CAT_SET_AIR, CAT_KINETIC_SET_CONSIDER_GROUND_FRICTION};
+    CAT_SET_AIR, CAT_KINETIC_SET_CONSIDER_GROUND_FRICTION, CAT_WORK_FLAG};
 use smash::app::{self, BattleObjectModuleAccessor, lua_bind::{FighterKineticEnergyGravity,
-    KineticEnergy, KineticModule, MotionModule, PostureModule, StatusModule, StopModule}};
+    KineticEnergy, KineticModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule}};
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::{LazyLock, atomic::{AtomicBool, Ordering}}};
 use parking_lot::Mutex;
 use crate::rust_extender::net::simple_server as net;
@@ -14,11 +14,13 @@ use crate::rust_extender::net::simple_server as net;
 mod model { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/movement_native.rs")); }
 pub(super) use model::Value;
 pub use model::Trace;
-use model::{Read, Sample, Energy, MAX_SAMPLES, ParamEdit, Route};
+use model::{Read, Sample, Energy, MAX_SAMPLES, ParamEdit, Route, CapeTiming};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static CLEAR: AtomicBool = AtomicBool::new(false);
 static HAVE_EDITS: AtomicBool = AtomicBool::new(false);
+static HAVE_CAPE_TIMING: AtomicBool = AtomicBool::new(false);
+static TIMING_LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TRACED: LazyLock<Mutex<HashSet<(i32, i32, u64, Route, u32)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
 
@@ -52,11 +54,73 @@ pub(super) fn install() {
     let enabled = crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("movementnative");
     ENABLED.store(enabled, Ordering::Release);
-    crate::slight::diag::note(format!("MOVEMENT_NATIVE version=2 enabled={enabled}"));
+    if enabled { skyline::install_hooks!(hook_cape_flag); }
+    crate::slight::diag::note(format!("MOVEMENT_NATIVE version=3 enabled={enabled}"));
 }
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
     HAVE_EDITS.store(rules.iter().any(|r| r.category == CAT_MOVEMENT_NATIVE_PARAM), Ordering::Release);
+    HAVE_CAPE_TIMING.store(rules.iter().any(|r| parse_cape_timing(r).is_some()), Ordering::Release);
+}
+
+fn parse_cape_timing(rule: &HitboxRule) -> Option<CapeTiming> {
+    let injection = rule.inject.as_ref()?;
+    if rule.category != CAT_MOVEMENT_NATIVE_PARAM || rule.fighter_kind != Some(0)
+        || rule.motion != model::MARIO_CAPE || rule.suppress
+        || rule.costume_slots.as_ref().is_none_or(|s| s.is_empty())
+        || rule.hitbox_id != Some(model::MAX_NATIVE_EDITS as u64 + 1)
+        || injection.command.as_deref() != Some("MOVEMENT_CAPE_TIMING_V1")
+        || injection.frame != 0.0 { return None; }
+    let [LuaArg::Int(start), LuaArg::Int(end)] = injection.args.as_slice() else { return None; };
+    let timing = CapeTiming { start: u32::try_from(*start).ok()?, end: u32::try_from(*end).ok()? };
+    (timing.valid(0, rule.motion) && timing != CapeTiming::STOCK).then_some(timing)
+}
+
+// 13.0.5 WorkModule::is_flag_impl (main+0x208dc80): the Cape status reads
+// SPECIAL_FALL to select its native gravity branch. Only substitute this read;
+// the actual WorkModule flag, the HOP flag and all ACMD calls remain native.
+#[skyline::hook(replace = WorkModule::is_flag)]
+unsafe fn hook_cape_flag(boma: *mut BattleObjectModuleAccessor, flag: i32) -> bool {
+    let old = original!()(boma, flag);
+    if flag != model::MARIO_CAPE_FALL_FLAG || !HAVE_CAPE_TIMING.load(Ordering::Acquire)
+        || !ENABLED.load(Ordering::Acquire) || is_injecting() { return old; }
+    let Some(target) = rule_target(boma) else { return old; };
+    if target.fighter_kind != 0 { return old; }
+    let boid = (*boma).battle_object_id;
+    if !app::sv_battle_object::is_active(boid) || app::sv_battle_object::module_accessor(boid) != boma {
+        return old;
+    }
+    let motion = MotionModule::motion_kind(boma);
+    let status = StatusModule::status_kind(boma);
+    let airborne = StatusModule::situation_kind(boma) == *smash::lib::lua_const::SITUATION_KIND_AIR;
+    let changing = StatusModule::is_changing(boma);
+    if motion != model::MARIO_CAPE || status != 477 || !airborne || changing { return old; }
+    let frame = MotionModule::frame(boma);
+    let timing = {
+        let Some(rules) = RULES.try_lock() else { return old; };
+        let mut matched = None;
+        for rule in rules.iter().filter(|r| r.motion == motion
+            && target.matches(r.fighter_kind, r.costume_slots.as_deref())) {
+            // Do not compete with other authored flag/physics changes on this move.
+            if matches!(rule.category, CAT_WORK_FLAG | CAT_MOVEMENT_TRIAL
+                | CAT_SPEED | CAT_SPEED_EX | CAT_ADD_SPEED_NO_LIMIT | CAT_CLR_SPEED | CAT_CHANGE_KINETIC
+                | CAT_KINETIC_ADD_SPEED | CAT_KINETIC_CLEAR_SPEED_ALL | CAT_KINETIC_SUSPEND_ENERGY
+                | CAT_KINETIC_RESUME_ENERGY | CAT_KINETIC_ENABLE_ENERGY | CAT_KINETIC_UNABLE_ENERGY
+                | CAT_SET_AIR | CAT_KINETIC_SET_CONSIDER_GROUND_FRICTION) { return old; }
+            if let Some(timing) = parse_cape_timing(rule) {
+                if matched.replace(timing).is_some() { return old; }
+            }
+        }
+        matched
+    };
+    let Some(timing) = timing else { return old; };
+    let Some(value) = timing.flag_at(target.fighter_kind, motion, status, airborne, changing, frame) else { return old; };
+    if value != old && TIMING_LOG_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+        |n| (n < 64).then_some(n + 1)).is_ok() {
+        crate::slight::diag::note(format!("MOVEMENT_CAPE_TIMING boid={boid} costume={} raw={frame} start={} end={} original={old} value={value}",
+            target.costume, timing.start, timing.end));
+    }
+    value
 }
 
 fn parse_value(arg: &LuaArg) -> Option<Value> {
