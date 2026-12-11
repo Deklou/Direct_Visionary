@@ -31,6 +31,7 @@ struct Stall {
     start_frame: f32,
     end_frame: u32,
     getter_reads: u32,
+    fast_fall_clamps: u32,
     fall_cap: Option<(FallSpeeds, FallSpeeds)>,
     brake: Option<Brake>,
     start_y: f32,
@@ -89,8 +90,9 @@ fn record_air_use(boid: u32, motion: u64) {
 pub(super) fn install() {
     let enabled = crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("movementtrial");
+    if enabled { skyline::install_hooks!(hook_gravity_update); }
     ENABLED.store(enabled, Ordering::Release);
-    crate::slight::diag::note(format!("MOVEMENT_DIAG version=9 enabled={enabled}"));
+    crate::slight::diag::note(format!("MOVEMENT_DIAG version=10 enabled={enabled}"));
 }
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
@@ -315,7 +317,7 @@ impl Visit {
         let start_y = PostureModule::pos(boma).as_ref().map(|pos| pos.y).unwrap_or(f32::NAN);
         self.stall = Some(Stall { address: p as usize, kinetic: KineticModule::get_kinetic_type(boma),
             original, applied, suspended, scale_native: cape_context && !suspended,
-            start_frame: MotionModule::frame(boma), end_frame: point.stall_end, getter_reads: 0, fall_cap, brake, start_y, samples: 0 });
+            start_frame: MotionModule::frame(boma), end_frame: point.stall_end, getter_reads: 0, fast_fall_clamps: 0, fall_cap, brake, start_y, samples: 0 });
         if let Some(b) = brake {
             let c = control(boma);
             if c as usize != b.address || !set_control_brake_x(c, b.applied) {
@@ -390,8 +392,8 @@ impl Visit {
             } else { "restore_unconfirmed" }
         };
         let pos_y = PostureModule::pos(boma).as_ref().map(|pos| pos.y).unwrap_or(f32::NAN);
-        trace(format!("MOVEMENT_STALL phase=end reason={reason} result={result} boid={} kind={} costume={} motion={:#x} frame={} original={} pos_y={pos_y} delta_y={} getter_reads={}",
-            self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma), stall.original, pos_y - stall.start_y, stall.getter_reads));
+        trace(format!("MOVEMENT_STALL phase=end reason={reason} result={result} boid={} kind={} costume={} motion={:#x} frame={} original={} pos_y={pos_y} delta_y={} getter_reads={} fast_fall_clamps={}",
+            self.boid, self.target.fighter_kind, self.target.costume, self.motion, MotionModule::frame(boma), stall.original, pos_y - stall.start_y, stall.getter_reads, stall.fast_fall_clamps));
     }
 
     unsafe fn sample(&mut self, boma: *mut BattleObjectModuleAccessor) {
@@ -434,6 +436,50 @@ impl Visit {
 
 // Only Dr. Mario's observed cape route needs the native getter override.
 // It is owned by a successfully started gravity range, not by a global trait.
+// 13.0.5: GRAVITY update, vtable +0x18. RESERVE_DIVE selects dive_speed_y
+// instead of the normal acceleration/limit path. Run native physics first;
+// clamp the live energy before its caller reads the resulting speed.
+#[skyline::hook(offset = 0x6d5030)]
+unsafe fn hook_gravity_update(p: *mut app::KineticEnergy, boma: *mut BattleObjectModuleAccessor) {
+    original!()(p, boma);
+    if !ENABLED.load(Ordering::Acquire) || !ACTIVE.load(Ordering::Acquire)
+        || !TRACKING.load(Ordering::Acquire) || is_injecting()
+        || boma.is_null() || p.is_null() { return; }
+    let Some(target) = rule_target(boma) else { return; };
+    let boid = (*boma).battle_object_id;
+    if !app::sv_battle_object::is_active(boid)
+        || app::sv_battle_object::module_accessor(boid) != boma
+        || StatusModule::is_changing(boma) || StopModule::is_stop(boma)
+        || StatusModule::situation_kind(boma) != *SITUATION_KIND_AIR
+        || StatusModule::status_kind(boma) != *FIGHTER_STATUS_KIND_ATTACK_AIR
+        || KineticModule::get_kinetic_type(boma) != *FIGHTER_KINETIC_TYPE_MOTION_FALL
+        || !smash::app::lua_bind::WorkModule::is_flag(boma, *FIGHTER_STATUS_WORK_ID_FLAG_RESERVE_DIVE)
+        || gravity(boma) != p || !active_gravity(boma, p) { return; }
+    let Some(mut visits) = VISITS.try_lock() else { return; };
+    let Some(visit) = visits.get_mut(&boid) else { return; };
+    if visit.cancelled || !visit.same(boma, target) { return; }
+    let Some(stall) = visit.stall.as_mut() else { return; };
+    let Some((_, applied)) = stall.fall_cap else { return; };
+    if stall.address != p as usize || stall.suspended
+        || stall.kinetic != *FIGHTER_KINETIC_TYPE_MOTION_FALL
+        || !fall_speeds(p).matches(applied)
+        || FighterKineticEnergyGravity::get_accel(p.cast()).to_bits() != stall.applied.to_bits() { return; }
+    let frame = MotionModule::frame(boma);
+    let speed = KineticEnergy::get_speed_y(p);
+    let Some(value) = model::fast_fall_cap_value(speed, applied.limit, frame, stall.start_frame, stall.end_frame) else { return; };
+    let _guard = InjectGuard::new();
+    FighterKineticEnergyGravity::set_speed(p.cast(), value);
+    let current = KineticEnergy::get_speed_y(p);
+    if current.to_bits() == value.to_bits() {
+        if stall.fast_fall_clamps == 0 {
+            trace(format!("MOVEMENT_FAST_FALL phase=clamp boid={boid} frame={frame} before={speed} after={current}"));
+        }
+        stall.fast_fall_clamps = stall.fast_fall_clamps.saturating_add(1);
+    } else {
+        trace(format!("MOVEMENT_FAST_FALL result=unconfirmed boid={boid} frame={frame} before={speed} expected={value} current={current}"));
+    }
+}
+
 pub(super) unsafe fn gravity_param(boma: *mut BattleObjectModuleAccessor, parent: u64, child: u64, base: f32) -> f32 {
     if parent != 0x0ba18057d9 || child != 0 || !TRACKING.load(Ordering::Acquire)
         || !ACTIVE.load(Ordering::Acquire) || is_injecting() || boma.is_null() { return base; }
