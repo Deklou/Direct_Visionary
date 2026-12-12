@@ -3294,6 +3294,7 @@ pub struct VisionaryApp {
     /// Fighters the user has forgotten from the sidebar. Their source files remain on disk;
     /// this is the persisted roster filter used by the right-click "Forget fighter" action.
     forgotten_fighters: BTreeSet<String>,
+    favorite_fighters: BTreeSet<String>,
     /// The selected fighter's resolved ef_*.eff — re-queued when the Eff Editor opens.
     current_eff_path: Option<PathBuf>,
     /// Effs opened from outside the game data root (most-recent first), persisted.
@@ -3867,6 +3868,11 @@ impl VisionaryApp {
             undecodable_textures: std::collections::HashSet::new(),
             sync_report: None,
             forgotten_fighters: if load_preferences { load_forgotten_fighters() } else { Default::default() },
+            favorite_fighters: if load_preferences {
+                config_path("favorite_fighters")
+                    .map(|path| load_favorite_fighters(&path))
+                    .unwrap_or_default()
+            } else { Default::default() },
             current_eff_path: None,
             recent_effs: if load_preferences { load_recent_effs() } else { Default::default() },
             export_build: None,
@@ -10395,6 +10401,90 @@ impl VisionaryApp {
         }
     }
 
+    fn draw_fighter_row(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        list_width: f32,
+        forget_fighter: &mut Option<String>,
+    ) {
+        let fighter = self.state.fighters[index].clone();
+        let selected = self.state.selected_fighter == Some(index);
+        let key = fighter.name.to_ascii_lowercase();
+        let favorite = self.favorite_fighters.contains(&key);
+        let mut label = fighter.display_name.clone();
+        let slot_count = fighter.slots.len();
+        if fighter.is_modded() {
+            label.push_str("  [mod]");
+        }
+        if slot_count != crate::data::VANILLA_SLOT_COUNT as usize {
+            label.push_str(&format!("  ({slot_count} skins)"));
+        }
+        let mut hover = format!("{label}\n{slot_count} costume slot(s), base c{:02}", fighter.base_slot());
+        if fighter.is_modded() {
+            hover.push_str("\nModded character (not in the vanilla roster)");
+        }
+
+        ui.push_id(&key, |ui| {
+            ui.horizontal(|ui| {
+                let height = ui.spacing().interact_size.y;
+                let width = ui.available_width().min(list_width).max(1.0);
+                let label_width = (width - height - ui.spacing().item_spacing.x).max(1.0);
+                let response = ui.add_sized(
+                    egui::vec2(label_width, height),
+                    egui::Button::selectable(selected, &label).truncate().right_text(""),
+                ).on_hover_text(hover);
+                let clicked = response.clicked();
+                let (star_rect, star) = ui.allocate_exact_size(
+                    egui::vec2(height, height),
+                    egui::Sense::click(),
+                );
+                if favorite || response.hovered() || star.hovered() || star.has_focus() {
+                    ui.painter().text(
+                        star_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if favorite { "★" } else { "☆" },
+                        egui::FontId::proportional(14.0),
+                        if favorite { Color32::from_rgb(235, 190, 90) } else { ui.visuals().text_color() },
+                    );
+                }
+                if star.clicked() {
+                    if favorite {
+                        self.favorite_fighters.remove(&key);
+                    } else {
+                        self.favorite_fighters.insert(key.clone());
+                    }
+                    if let Some(path) = config_path("favorite_fighters") {
+                        let _ = save_favorite_fighters(&path, &self.favorite_fighters);
+                    }
+                    ui.ctx().request_repaint();
+                }
+                star.on_hover_text(if favorite { "Remove from favorites" } else { "Add to favorites" });
+                response.context_menu(|ui| {
+                    editor_subsection_heading(
+                        ui,
+                        "Cached fighter data",
+                        "Scripts, edits, and live-preview data Visionary has remembered for this fighter during editing.",
+                    );
+                    ui.label(
+                        egui::RichText::new(concat!(
+                            "Clears cached scripts, edits, and live effect previews. ",
+                            "Source files stay on disk."
+                        ))
+                        .small(),
+                    );
+                    if ui.button("Forget fighter").clicked() {
+                        *forget_fighter = Some(fighter.name.clone());
+                        ui.close();
+                    }
+                });
+                if clicked && !selected {
+                    self.select_fighter(index);
+                }
+            });
+        });
+    }
+
     fn draw_left_panel(&mut self, ui: &mut Ui) {
         if self.state.data_root.is_none() {
             if ui
@@ -10441,70 +10531,49 @@ impl VisionaryApp {
             .max_height(fighter_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // (index, internal name, label, modded, slot count, base slot) — modded fighters and
-                // non-vanilla skin counts are called out so an added-character mod is
-                // visibly picked up rather than silently indistinguishable from vanilla.
-                let fighters: Vec<(usize, String, String, bool, usize, u8)> = self
-                    .state
-                    .fighters
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| {
+                let fighters: Vec<usize> = self.state.fighters.iter().enumerate()
+                    .filter(|(_, fighter)| {
                         fighter_query.is_empty()
-                            || f.display_name.to_lowercase().contains(&fighter_query)
-                            || f.name.to_lowercase().contains(&fighter_query)
+                            || fighter.display_name.to_lowercase().contains(&fighter_query)
+                            || fighter.name.to_lowercase().contains(&fighter_query)
                     })
-                    .map(|(i, f)| {
-                        (
-                            i,
-                            f.name.clone(),
-                            f.display_name.clone(),
-                            f.is_modded(),
-                            f.slots.len(),
-                            f.base_slot(),
-                        )
-                    })
+                    .map(|(index, _)| index)
                     .collect();
-                if fighters.is_empty() {
-                    ui.weak("No matching fighters");
+                let favorites: Vec<usize> = fighters.iter().copied()
+                    .filter(|&index| self.favorite_fighters.contains(
+                        &self.state.fighters[index].name.to_ascii_lowercase()
+                    ))
+                    .collect();
+                let list_width = ui.available_width();
+                let searching = !fighter_query.is_empty();
+
+                if !searching || !favorites.is_empty() {
+                    egui::CollapsingHeader::new(format!("Favorites ({})", favorites.len()))
+                        .id_salt("favorite_fighters_section")
+                        .default_open(true)
+                        .open(searching.then_some(true))
+                        .show_unindented(ui, |ui| {
+                            if favorites.is_empty() {
+                                ui.weak("Hover a fighter to add it.");
+                            }
+                            for index in favorites {
+                                self.draw_fighter_row(ui, index, list_width, &mut forget_fighter);
+                            }
+                        });
+                    ui.separator();
                 }
-                for (i, fighter_name, name, modded, slot_count, base) in fighters {
-                    let selected = self.state.selected_fighter == Some(i);
-                    let mut label = name.clone();
-                    if modded {
-                        label.push_str("  [mod]");
-                    }
-                    if slot_count != crate::data::VANILLA_SLOT_COUNT as usize {
-                        label.push_str(&format!("  ({slot_count} skins)"));
-                    }
-                    let mut hover = format!("{slot_count} costume slot(s), base c{base:02}");
-                    if modded {
-                        hover.push_str("\nModded character (not in the vanilla roster)");
-                    }
-                    let response = ui.selectable_label(selected, &label).on_hover_text(hover);
-                    let clicked = response.clicked();
-                    response.context_menu(|ui| {
-                        editor_subsection_heading(
-                            ui,
-                            "Cached fighter data",
-                            "Scripts, edits, and live-preview data Visionary has remembered for this fighter during editing.",
-                        );
-                        ui.label(
-                            egui::RichText::new(concat!(
-                                "Clears cached scripts, edits, and live effect previews. ",
-                                "Source files stay on disk."
-                            ))
-                            .small(),
-                        );
-                        if ui.button("Forget fighter").clicked() {
-                            forget_fighter = Some(fighter_name.clone());
-                            ui.close();
+                egui::CollapsingHeader::new("All fighters")
+                    .id_salt("all_fighters_section")
+                    .default_open(true)
+                    .open(searching.then_some(true))
+                    .show_unindented(ui, |ui| {
+                        if fighters.is_empty() {
+                            ui.weak("No matching fighters");
+                        }
+                        for index in fighters {
+                            self.draw_fighter_row(ui, index, list_width, &mut forget_fighter);
                         }
                     });
-                    if clicked && !selected {
-                        self.select_fighter(i);
-                    }
-                }
             });
         if let Some(fighter) = forget_fighter {
             self.forget_fighter(&fighter);
@@ -41010,6 +41079,39 @@ fn load_mod_roots() -> Vec<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_dir())
         .collect()
+}
+
+fn load_favorite_fighters(path: &std::path::Path) -> BTreeSet<String> {
+    std::fs::read_to_string(path).unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn save_favorite_fighters(path: &std::path::Path, fighters: &BTreeSet<String>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, fighters.iter().map(String::as_str).collect::<Vec<_>>().join("\n"))
+}
+
+#[cfg(test)]
+#[test]
+fn favorite_fighters_persist_by_internal_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("favorite_fighters");
+    assert!(load_favorite_fighters(&path).is_empty());
+    let mut favorites = BTreeSet::from(["mario".to_string(), "eflame".to_string()]);
+    save_favorite_fighters(&path, &favorites).unwrap();
+    assert_eq!(load_favorite_fighters(&path), favorites);
+    favorites.remove("mario");
+    save_favorite_fighters(&path, &favorites).unwrap();
+    assert_eq!(load_favorite_fighters(&path), favorites);
+    favorites.clear();
+    save_favorite_fighters(&path, &favorites).unwrap();
+    assert!(load_favorite_fighters(&path).is_empty());
 }
 
 /// Fighters hidden from the sidebar, one canonical lowercase fighter name per line.
