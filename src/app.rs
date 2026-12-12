@@ -1943,7 +1943,7 @@ fn angle_short_label(angle: i32) -> String {
 
 /// Draw an angle picker: a special-angle dropdown + a circular drag widget.
 /// Smash Ultimate angle convention: 0=right, 90=up, 180=left, 270=down.
-fn angle_picker(ui: &mut egui::Ui, angle: &mut i32) {
+fn angle_picker(ui: &mut egui::Ui, angle: &mut i32, original: OriginalNumber<i32>) {
     let special_label = SPECIAL_ANGLES
         .iter()
         .find(|&&(_, v)| v == *angle)
@@ -1990,7 +1990,9 @@ fn angle_picker(ui: &mut egui::Ui, angle: &mut i32) {
                 }
             },
         );
-        ui.add(egui::DragValue::new(angle).range(0..=368).suffix("°"));
+        draw_modified_number(ui, angle, original, |ui, value| {
+            ui.add(egui::DragValue::new(value).range(0..=368).suffix("°"))
+        });
     });
 
     // ── Circle diagram ────────────────────────────────────────────────────
@@ -2054,7 +2056,11 @@ fn angle_picker(ui: &mut egui::Ui, angle: &mut i32) {
         egui::Align2::CENTER_TOP,
         &label_text,
         egui::FontId::monospace(10.0),
-        egui::Color32::from_gray(200),
+        if !is_special && original.changed(*angle) {
+            modified_number_color(ui)
+        } else {
+            egui::Color32::from_gray(200)
+        },
     );
 
     // Drag/click to set angle — only for non-special angles
@@ -2724,20 +2730,181 @@ fn hitbox_color(hitbox_type: u32) -> Color32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OriginalNumber<T> {
+    Unknown,
+    Added,
+    Value(T),
+}
+
+impl<T: Copy + PartialEq> OriginalNumber<T> {
+    fn changed(self, current: T) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::Added => true,
+            Self::Value(original) => current != original,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CollisionOriginal<'a> {
+    Unknown,
+    Added,
+    Value(&'a crate::data::Hitbox),
+}
+
+impl CollisionOriginal<'_> {
+    fn number<T>(self, read: impl FnOnce(&crate::data::Hitbox) -> Option<T>) -> OriginalNumber<T> {
+        match self {
+            Self::Unknown => OriginalNumber::Unknown,
+            Self::Added => OriginalNumber::Added,
+            Self::Value(hitbox) => read(hitbox).map_or(OriginalNumber::Added, OriginalNumber::Value),
+        }
+    }
+}
+
+fn same_collision_family(a: &crate::data::Hitbox, b: &crate::data::Hitbox) -> bool {
+    if a.category != b.category {
+        return false;
+    }
+    match a.category {
+        crate::data::CAT_ABS => {
+            a.abs.as_ref().map(|abs| abs.kind.as_str()) == b.abs.as_ref().map(|abs| abs.kind.as_str())
+        }
+        2 => {
+            a.wind.as_ref().map(|wind| wind.command.as_str())
+                == b.wind.as_ref().map(|wind| wind.command.as_str())
+        }
+        _ => true,
+    }
+}
+
+// Match unchanged rows first, then mutually unique source occurrences. Never use a
+// list index as an identity: deleting or inserting a collision can shift every row.
+fn collision_originals<'a>(
+    pristine: &'a [crate::data::Hitbox],
+    current: &[crate::data::Hitbox],
+    source_known: bool,
+) -> Vec<CollisionOriginal<'a>> {
+    if !source_known {
+        return vec![CollisionOriginal::Unknown; current.len()];
+    }
+
+    let mut matched = vec![None; current.len()];
+    let mut used = vec![false; pristine.len()];
+    for (i, hitbox) in current.iter().enumerate() {
+        if let Some(j) = pristine.iter().enumerate().position(|(j, original)| {
+            !used[j] && original == hitbox
+        }) {
+            matched[i] = Some(j);
+            used[j] = true;
+        }
+    }
+
+    // Allow one edited identity component only if the occurrence is unique in both directions.
+    for relaxed in [false, true] {
+        let matches = |a: &crate::data::Hitbox, b: &crate::data::Hitbox| {
+            if !same_collision_family(a, b) {
+                return false;
+            }
+            let same_id = a.id == b.id;
+            let same_part = a.part == b.part;
+            let same_start = a.active_start == b.active_start;
+            if relaxed {
+                (same_id && same_part) || (same_id && same_start) || (same_part && same_start)
+            } else {
+                same_id && same_part && same_start
+            }
+        };
+        let pairs: Vec<_> = current.iter().enumerate().filter_map(|(i, hitbox)| {
+            if matched[i].is_some() {
+                return None;
+            }
+            let mut candidates = pristine.iter().enumerate().filter(|(j, original)| {
+                !used[*j] && matches(hitbox, original)
+            });
+            let (j, original) = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+            let reverse_count = current.iter().enumerate().filter(|(k, candidate)| {
+                matched[*k].is_none() && matches(candidate, original)
+            }).count();
+            (reverse_count == 1).then_some((i, j))
+        }).collect();
+
+        for (i, j) in pairs {
+            matched[i] = Some(j);
+            used[j] = true;
+        }
+    }
+
+    current.iter().enumerate().map(|(i, hitbox)| {
+        if let Some(j) = matched[i] {
+            CollisionOriginal::Value(&pristine[j])
+        } else if pristine.iter().enumerate().any(|(j, original)| {
+            !used[j] && original.category == hitbox.category
+        }) {
+            CollisionOriginal::Unknown
+        } else {
+            CollisionOriginal::Added
+        }
+    }).collect()
+}
+
+fn modified_number_color(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(100, 175, 255)
+    } else {
+        Color32::from_rgb(0, 85, 180)
+    }
+}
+
+fn draw_modified_number<T: Copy + PartialEq + std::fmt::Display>(
+    ui: &mut Ui,
+    value: &mut T,
+    original: OriginalNumber<T>,
+    draw: impl FnOnce(&mut Ui, &mut T) -> egui::Response,
+) -> egui::Response {
+    let modified = original.changed(*value);
+    let response = if modified {
+        let previous = ui.visuals().override_text_color;
+        let color = modified_number_color(ui);
+        ui.visuals_mut().override_text_color = Some(color);
+        let response = draw(ui, value);
+        ui.visuals_mut().override_text_color = previous;
+        match original {
+            OriginalNumber::Value(before) => response.on_hover_text(format!("Original: {before}")),
+            OriginalNumber::Added => response.on_hover_text("Added value"),
+            OriginalNumber::Unknown => response,
+        }
+    } else {
+        draw(ui, value)
+    };
+    if response.changed() {
+        ui.ctx().request_repaint();
+    }
+    response
+}
+
 /// Sliders that DON'T clamp typed input to the visual range — drag within the range, but
-/// double-click and type any value (bigger or negative) to override it. Used across the
-/// hitbox property editor so the ranges are just handles, not hard limits.
+/// double-click and type any value (bigger or negative) to override it.
 fn wide_slider_f32(
     ui: &mut Ui,
     v: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     text: &str,
+    original: OriginalNumber<f32>,
 ) -> egui::Response {
-    ui.add(
-        egui::Slider::new(v, range)
+    let label_color = ui.visuals().text_color();
+    let modified = original.changed(*v);
+    draw_modified_number(ui, v, original, |ui, value| {
+        let slider = egui::Slider::new(value, range)
             .text(text)
-            .clamping(egui::SliderClamping::Never),
-    )
+            .clamping(egui::SliderClamping::Never);
+        ui.add(if modified { slider.text(egui::RichText::new(text).color(label_color)) } else { slider })
+    })
 }
 
 fn wide_slider_i32(
@@ -2745,12 +2912,16 @@ fn wide_slider_i32(
     v: &mut i32,
     range: std::ops::RangeInclusive<i32>,
     text: &str,
+    original: OriginalNumber<i32>,
 ) -> egui::Response {
-    ui.add(
-        egui::Slider::new(v, range)
+    let label_color = ui.visuals().text_color();
+    let modified = original.changed(*v);
+    draw_modified_number(ui, v, original, |ui, value| {
+        let slider = egui::Slider::new(value, range)
             .text(text)
-            .clamping(egui::SliderClamping::Never),
-    )
+            .clamping(egui::SliderClamping::Never);
+        ui.add(if modified { slider.text(egui::RichText::new(text).color(label_color)) } else { slider })
+    })
 }
 
 fn wide_slider_u32(
@@ -2758,12 +2929,70 @@ fn wide_slider_u32(
     v: &mut u32,
     range: std::ops::RangeInclusive<u32>,
     text: &str,
+    original: OriginalNumber<u32>,
 ) -> egui::Response {
-    ui.add(
-        egui::Slider::new(v, range)
+    let label_color = ui.visuals().text_color();
+    let modified = original.changed(*v);
+    draw_modified_number(ui, v, original, |ui, value| {
+        let slider = egui::Slider::new(value, range)
             .text(text)
-            .clamping(egui::SliderClamping::Never),
-    )
+            .clamping(egui::SliderClamping::Never);
+        ui.add(if modified { slider.text(egui::RichText::new(text).color(label_color)) } else { slider })
+    })
+}
+
+#[cfg(test)]
+mod collision_highlight_tests {
+    use super::*;
+    use crate::data::Hitbox;
+
+    fn hitbox(id: u32, start: u32, damage: f32) -> Hitbox {
+        Hitbox { id, active_start: start, damage, ..Hitbox::default() }
+    }
+
+    #[test]
+    fn compares_individual_values_and_restored_values() {
+        let pristine = [hitbox(0, 3, 10.0)];
+        let current = [hitbox(0, 3, 14.0)];
+        let original = collision_originals(&pristine, &current, true)[0];
+        let damage = original.number(|h| Some(h.damage));
+        assert!(damage.changed(14.0));
+        assert!(!damage.changed(10.0));
+        assert!(!original.number(|h| Some(h.angle)).changed(current[0].angle));
+        assert!(original.number(|h| h.capsule_end.map(|p| p[0])).changed(0.0));
+    }
+
+    #[test]
+    fn deletion_and_addition_do_not_shift_the_source() {
+        let pristine = [hitbox(0, 3, 8.0), hitbox(1, 3, 10.0)];
+        let mut current = vec![pristine[1].clone(), hitbox(2, 8, 12.0)];
+        current[0].damage = 14.0;
+        let originals = collision_originals(&pristine, &current, true);
+        assert_eq!(originals[0], CollisionOriginal::Value(&pristine[1]));
+        assert_eq!(originals[1], CollisionOriginal::Unknown);
+
+        let current = [pristine[0].clone(), pristine[1].clone(), hitbox(2, 8, 12.0)];
+        let originals = collision_originals(&pristine, &current, true);
+        assert_eq!(originals[2], CollisionOriginal::Added);
+    }
+
+    #[test]
+    fn repeated_ids_and_unique_retiming_are_matched_by_occurrence() {
+        let pristine = [hitbox(0, 3, 8.0), hitbox(0, 9, 10.0)];
+        let current = [hitbox(0, 3, 14.0), hitbox(0, 10, 10.0)];
+        let originals = collision_originals(&pristine, &current, true);
+        assert_eq!(originals[0], CollisionOriginal::Value(&pristine[0]));
+        assert_eq!(originals[1], CollisionOriginal::Value(&pristine[1]));
+    }
+
+    #[test]
+    fn ambiguous_or_missing_source_does_not_claim_a_change() {
+        let pristine = [hitbox(0, 3, 8.0), hitbox(0, 3, 10.0)];
+        let current = [hitbox(0, 3, 14.0)];
+        assert_eq!(collision_originals(&pristine, &current, true), vec![CollisionOriginal::Unknown]);
+        assert_eq!(collision_originals(&[], &current, false), vec![CollisionOriginal::Unknown]);
+        assert_eq!(collision_originals(&[], &current, true), vec![CollisionOriginal::Added]);
+    }
 }
 
 /// Preview color by collision family: attack keeps the per-type palette, grab = cyan,
@@ -11024,7 +11253,7 @@ impl VisionaryApp {
                 ui.add(egui::Slider::new(&mut self.add_size, 0.1..=50.0).text(size_label));
                 if self.add_hitbox_category == 0 {
                     ui.add(egui::Slider::new(&mut self.add_damage, 0.0..=50.0).text("Damage"));
-                    angle_picker(ui, &mut self.add_angle);
+                    angle_picker(ui, &mut self.add_angle, OriginalNumber::Unknown);
                     ui.add(egui::Slider::new(&mut self.add_kb_base, 0..=200).text("KB Base"));
                     ui.add(egui::Slider::new(&mut self.add_kb_scaling, 0..=200).text("KB Scaling"));
                 }
@@ -11305,6 +11534,12 @@ impl VisionaryApp {
                                 .max(FIRST_GAME_FRAME);
                             let mut hitlag = self.attacker_hitlag_controls(idx);
                             let mut hitstun = self.additional_hitstun_controls(idx);
+                            let originals = collision_originals(
+                                &self.state.hitboxes_pristine,
+                                &self.state.hitboxes,
+                                !self.state.hitboxes_pristine.is_empty() || !self.state.acmd_source.is_empty(),
+                            );
+                            let original = originals.get(idx).copied().unwrap_or(CollisionOriginal::Unknown);
                             if let Some(hb) = self.state.hitboxes.get_mut(idx) {
                                 ui.separator();
                                 let (cat_label, cat_color, cat_description) = match hb.category {
@@ -11395,7 +11630,9 @@ impl VisionaryApp {
                                     }
                                     ui.horizontal(|ui| {
                                         ui.label("ID:");
-                                        ui.add(egui::DragValue::new(&mut hb.id));
+                                        draw_modified_number(ui, &mut hb.id, original.number(|h| Some(h.id)), |ui, value| {
+                                            ui.add(egui::DragValue::new(value))
+                                        });
                                     });
                                 }
                                 // Wind areas are object-relative 2D regions rather than bone-local attack
@@ -11423,7 +11660,9 @@ impl VisionaryApp {
                                     }
                                     ui.horizontal(|ui| {
                                         ui.label("ID:");
-                                        ui.add(egui::DragValue::new(&mut hb.id));
+                                        draw_modified_number(ui, &mut hb.id, original.number(|h| Some(h.id)), |ui, value| {
+                                            ui.add(egui::DragValue::new(value))
+                                        });
                                         // `SEARCH` takes a part slot too, and the write-back keys on it —
                                         // so it has to be visible here, or a box could never be told apart
                                         // from another with the same id.
@@ -11432,7 +11671,9 @@ impl VisionaryApp {
                                             || hb.category == crate::data::CAT_ATTACK_FP
                                         {
                                             ui.label("Part:");
-                                            ui.add(egui::DragValue::new(&mut hb.part));
+                                            draw_modified_number(ui, &mut hb.part, original.number(|h| Some(h.part)), |ui, value| {
+                                            ui.add(egui::DragValue::new(value))
+                                        });
                                         }
                                     });
                                 }
@@ -11458,11 +11699,35 @@ impl VisionaryApp {
                                 "ATTACK_IGNORE_THROW still hits a fighter who is already being \
                              thrown. Everything else about the two is identical.",
                             );
-                                    wide_slider_f32(ui, &mut hb.damage, 0.0..=50.0, "Damage");
-                                    angle_picker(ui, &mut hb.angle);
-                                    wide_slider_i32(ui, &mut hb.kb_base, 0..=200, "KB Base");
-                                    wide_slider_i32(ui, &mut hb.kb_scaling, 0..=200, "KB Scaling");
-                                    wide_slider_i32(ui, &mut hb.fkb, 0..=200, "Fixed KB");
+                                    wide_slider_f32(
+                                        ui,
+                                        &mut hb.damage,
+                                        0.0..=50.0,
+                                        "Damage",
+                                        original.number(|h| Some(h.damage)),
+                                    );
+                                    angle_picker(ui, &mut hb.angle, original.number(|h| Some(h.angle)));
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_base,
+                                        0..=200,
+                                        "KB Base",
+                                        original.number(|h| Some(h.kb_base)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_scaling,
+                                        0..=200,
+                                        "KB Scaling",
+                                        original.number(|h| Some(h.kb_scaling)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.fkb,
+                                        0..=200,
+                                        "Fixed KB",
+                                        original.number(|h| Some(h.fkb)),
+                                    );
                                 }
 
                                 // ATTACK_FP keeps its own complete payload and has no proven bone-local
@@ -11473,11 +11738,35 @@ impl VisionaryApp {
                                     ui.weak(
                             "ATTACK_FP geometry is preserved but not shown as a bone-local volume.",
                         );
-                                    wide_slider_f32(ui, &mut hb.damage, 0.0..=50.0, "Damage");
-                                    angle_picker(ui, &mut hb.angle);
-                                    wide_slider_i32(ui, &mut hb.kb_base, 0..=200, "KB Base");
-                                    wide_slider_i32(ui, &mut hb.kb_scaling, 0..=200, "KB Scaling");
-                                    wide_slider_i32(ui, &mut hb.fkb, 0..=200, "Fixed KB");
+                                    wide_slider_f32(
+                                        ui,
+                                        &mut hb.damage,
+                                        0.0..=50.0,
+                                        "Damage",
+                                        original.number(|h| Some(h.damage)),
+                                    );
+                                    angle_picker(ui, &mut hb.angle, original.number(|h| Some(h.angle)));
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_base,
+                                        0..=200,
+                                        "KB Base",
+                                        original.number(|h| Some(h.kb_base)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_scaling,
+                                        0..=200,
+                                        "KB Scaling",
+                                        original.number(|h| Some(h.kb_scaling)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.fkb,
+                                        0..=200,
+                                        "Fixed KB",
+                                        original.number(|h| Some(h.fkb)),
+                                    );
                                     editor_collapsing(
                                         ui,
                                         "Editable hit behavior",
@@ -11488,18 +11777,19 @@ impl VisionaryApp {
                                             &mut hb.hitlag_mult,
                                             0.0..=5.0,
                                             "Hitlag Mult",
+                                            original.number(|h| Some(h.hitlag_mult)),
                                         );
                                         wide_slider_f32(
                                             ui,
                                             &mut hb.sdi_mult,
                                             0.0..=5.0,
                                             "SDI Mult",
+                                            original.number(|h| Some(h.sdi_mult)),
                                         );
                                         lr_check_combo(ui, &mut hb.lr_check, "fp_lr_check");
-                                        ui.add(
-                                            egui::DragValue::new(&mut hb.ground_or_air)
-                                                .prefix("Rehit: "),
-                                        );
+                                        draw_modified_number(ui, &mut hb.ground_or_air, original.number(|h| Some(h.ground_or_air)), |ui, value| {
+                                            ui.add(egui::DragValue::new(value).prefix("Rehit: "))
+                                        });
                                         ui.checkbox(&mut hb.is_clang, "Clang");
                                         ui.checkbox(&mut hb.is_reflectable, "Reflectable");
                                         ui.checkbox(&mut hb.is_absorbable, "Absorbable");
@@ -11529,12 +11819,42 @@ impl VisionaryApp {
                                     if let Some(controls) = hitstun.as_mut() {
                                         controls.draw(ui, hb);
                                     }
-                                    wide_slider_f32(ui, &mut hb.damage, 0.0..=50.0, "Damage");
-                                    angle_picker(ui, &mut hb.angle);
-                                    wide_slider_i32(ui, &mut hb.kb_base, 0..=200, "KB Base");
-                                    wide_slider_i32(ui, &mut hb.kb_scaling, 0..=200, "KB Scaling");
-                                    wide_slider_i32(ui, &mut hb.fkb, 0..=200, "Fixed KB");
-                                    wide_slider_f32(ui, &mut hb.hitlag_mult, 0.0..=5.0, "Hitlag");
+                                    wide_slider_f32(
+                                        ui,
+                                        &mut hb.damage,
+                                        0.0..=50.0,
+                                        "Damage",
+                                        original.number(|h| Some(h.damage)),
+                                    );
+                                    angle_picker(ui, &mut hb.angle, original.number(|h| Some(h.angle)));
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_base,
+                                        0..=200,
+                                        "KB Base",
+                                        original.number(|h| Some(h.kb_base)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_scaling,
+                                        0..=200,
+                                        "KB Scaling",
+                                        original.number(|h| Some(h.kb_scaling)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.fkb,
+                                        0..=200,
+                                        "Fixed KB",
+                                        original.number(|h| Some(h.fkb)),
+                                    );
+                                    wide_slider_f32(
+                                        ui,
+                                        &mut hb.hitlag_mult,
+                                        0.0..=5.0,
+                                        "Hitlag",
+                                        original.number(|h| Some(h.hitlag_mult)),
+                                    );
                                     lr_check_combo(ui, &mut hb.lr_check, "abs_lr_check");
                                     editor_collapsing(
                                         ui,
@@ -11566,9 +11886,9 @@ impl VisionaryApp {
                                         ui.horizontal(|ui| {
                                             ui.label("ID:");
                                             let mut id = wind.id();
-                                            if ui
-                                                .add(egui::DragValue::new(&mut id).range(0..=255))
-                                                .changed()
+                                            if draw_modified_number(ui, &mut id, original.number(|h| h.wind.as_ref().map(|w| w.id())), |ui, value| {
+                                                ui.add(egui::DragValue::new(value).range(0..=255))
+                                            }).changed()
                                             {
                                                 wind.args[0] = id as f32;
                                             }
@@ -11583,6 +11903,7 @@ impl VisionaryApp {
                                                 &mut wind.args[1],
                                                 0.0..=5.0,
                                                 "Strength",
+                                                original.number(|h| h.wind.as_ref()?.args.get(1).copied()),
                                             );
                                             let second = if radial {
                                                 "Radial Falloff"
@@ -11594,18 +11915,21 @@ impl VisionaryApp {
                                                 &mut wind.args[2],
                                                 -360.0..=360.0,
                                                 second,
+                                                original.number(|h| h.wind.as_ref()?.args.get(2).copied()),
                                             );
                                             wide_slider_f32(
                                                 ui,
                                                 &mut wind.args[3],
                                                 0.0..=1000.0,
                                                 "Speed Limit",
+                                                original.number(|h| h.wind.as_ref()?.args.get(3).copied()),
                                             );
                                             wide_slider_f32(
                                                 ui,
                                                 &mut wind.args[4],
                                                 0.0..=5.0,
                                                 "Acceleration",
+                                                original.number(|h| h.wind.as_ref()?.args.get(4).copied()),
                                             );
                                             },
                                         );
@@ -11619,12 +11943,14 @@ impl VisionaryApp {
                                                 &mut wind.args[5],
                                                 -50.0..=50.0,
                                                 "Offset X",
+                                                original.number(|h| h.wind.as_ref()?.args.get(5).copied()),
                                             );
                                             wide_slider_f32(
                                                 ui,
                                                 &mut wind.args[6],
                                                 -50.0..=50.0,
                                                 "Offset Y",
+                                                original.number(|h| h.wind.as_ref()?.args.get(6).copied()),
                                             );
                                             if radial {
                                                 wide_slider_f32(
@@ -11632,6 +11958,7 @@ impl VisionaryApp {
                                                     &mut wind.args[7],
                                                     0.1..=100.0,
                                                     "Radius",
+                                                    original.number(|h| h.wind.as_ref()?.args.get(7).copied()),
                                                 );
                                             } else {
                                                 wide_slider_f32(
@@ -11639,12 +11966,14 @@ impl VisionaryApp {
                                                     &mut wind.args[7],
                                                     0.1..=100.0,
                                                     "Width",
+                                                    original.number(|h| h.wind.as_ref()?.args.get(7).copied()),
                                                 );
                                                 wide_slider_f32(
                                                     ui,
                                                     &mut wind.args[8],
                                                     0.1..=100.0,
                                                     "Height",
+                                                    original.number(|h| h.wind.as_ref()?.args.get(8).copied()),
                                                 );
                                             }
                                             },
@@ -11656,6 +11985,7 @@ impl VisionaryApp {
                                                 &mut wind.args[last],
                                                 0.0..=600.0,
                                                 "Lifetime",
+                                                original.number(|h| h.wind.as_ref()?.args.get(last).copied()),
                                             );
                                         } else {
                                             ui.label(
@@ -11695,7 +12025,13 @@ impl VisionaryApp {
                                 } else if hb.category != crate::data::CAT_ABS
                                     && hb.category != crate::data::CAT_ATTACK_FP
                                 {
-                                    wide_slider_f32(ui, &mut hb.size, 0.1..=20.0, "Size");
+                                    wide_slider_f32(
+                                        ui,
+                                        &mut hb.size,
+                                        0.1..=20.0,
+                                        "Size",
+                                        original.number(|h| Some(h.size)),
+                                    );
                                     editor_collapsing(
                                         ui,
                                         "Shape & position",
@@ -11706,18 +12042,21 @@ impl VisionaryApp {
                                             &mut hb.offset_x,
                                             -20.0..=20.0,
                                             "Offset X",
+                                            original.number(|h| Some(h.offset_x)),
                                         );
                                         wide_slider_f32(
                                             ui,
                                             &mut hb.offset_y,
                                             -20.0..=20.0,
                                             "Offset Y",
+                                            original.number(|h| Some(h.offset_y)),
                                         );
                                         wide_slider_f32(
                                             ui,
                                             &mut hb.offset_z,
                                             -20.0..=20.0,
                                             "Offset Z",
+                                            original.number(|h| Some(h.offset_z)),
                                         );
                                         let is_capsule = hb.capsule_end.is_some();
                                         let mut toggle = is_capsule;
@@ -11729,9 +12068,27 @@ impl VisionaryApp {
                                             hb.capsule_end = None;
                                         }
                                         if let Some(ref mut end) = hb.capsule_end {
-                                            wide_slider_f32(ui, &mut end[0], -20.0..=20.0, "End X");
-                                            wide_slider_f32(ui, &mut end[1], -20.0..=20.0, "End Y");
-                                            wide_slider_f32(ui, &mut end[2], -20.0..=20.0, "End Z");
+                                            wide_slider_f32(
+                                                ui,
+                                                &mut end[0],
+                                                -20.0..=20.0,
+                                                "End X",
+                                                original.number(|h| h.capsule_end.map(|p| p[0])),
+                                            );
+                                            wide_slider_f32(
+                                                ui,
+                                                &mut end[1],
+                                                -20.0..=20.0,
+                                                "End Y",
+                                                original.number(|h| h.capsule_end.map(|p| p[1])),
+                                            );
+                                            wide_slider_f32(
+                                                ui,
+                                                &mut end[2],
+                                                -20.0..=20.0,
+                                                "End Z",
+                                                original.number(|h| h.capsule_end.map(|p| p[2])),
+                                            );
                                         }
                                         },
                                     );
@@ -11755,17 +12112,18 @@ impl VisionaryApp {
                                             &mut hb.sdi_mult,
                                             0.0..=5.0,
                                             "SDI Mult",
+                                            original.number(|h| Some(h.sdi_mult)),
                                         );
                                         wide_slider_f32(
                                             ui,
                                             &mut hb.hitbox_attr,
                                             -10.0..=10.0,
                                             "Hitbox Attr",
+                                            original.number(|h| Some(h.hitbox_attr)),
                                         );
-                                        ui.add(
-                                            egui::DragValue::new(&mut hb.ground_or_air)
-                                                .prefix("Rehit: "),
-                                        );
+                                        draw_modified_number(ui, &mut hb.ground_or_air, original.number(|h| Some(h.ground_or_air)), |ui, value| {
+                                            ui.add(egui::DragValue::new(value).prefix("Rehit: "))
+                                        });
 
                                         setoff_combo(ui, &mut hb.setoff_kind, "setoff_kind");
                                         lr_check_combo(ui, &mut hb.lr_check, "lr_check");
@@ -11881,12 +12239,14 @@ impl VisionaryApp {
                                     &mut hb.active_start,
                                     FIRST_GAME_FRAME..=max_frame,
                                     "Start Frame",
+                                    original.number(|h| Some(h.active_start)),
                                 );
                                 wide_slider_u32(
                                     ui,
                                     &mut hb.active_end,
                                     FIRST_GAME_FRAME..=max_frame,
                                     "End Frame",
+                                    original.number(|h| Some(h.active_end)),
                                 );
                             }
                             if let Some(controls) = hitlag {
