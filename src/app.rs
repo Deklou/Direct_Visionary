@@ -4529,6 +4529,8 @@ impl VisionaryApp {
             ui.menu_button("Game", |ui| self.game_menu(ui));
             ui.menu_button("View", |ui| self.view_menu(ui));
             ui.menu_button("Options", |ui| self.options_menu(ui));
+            ui.menu_button("Status", |ui| self.status_menu(ui))
+                .response.on_hover_text("Latest operation, ACMD source and project save status");
             ui.separator();
             // the two things done most, one click away
             if ui
@@ -4574,6 +4576,30 @@ impl VisionaryApp {
                     .unwrap_or_else(|| "In memory: File → Save As… to autosave".into());
                 ui.label(RichText::new(name).strong()).on_hover_text(where_);
             });
+        });
+    }
+
+    fn status_menu(&self, ui: &mut Ui) {
+        ui.set_width(420.0);
+        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+            ui.add(egui::Label::new(&self.state.status).wrap().selectable(true));
+            if !self.state.acmd_source.is_empty() {
+                ui.separator();
+                ui.add(egui::Label::new(format!("Source: {}", self.state.acmd_source)).wrap().selectable(true));
+            }
+            ui.separator();
+            if let Some(error) = &self.project_autosave_error {
+                ui.add(egui::Label::new(RichText::new(error).color(ui.visuals().warn_fg_color)).wrap());
+            } else if self.project_autosave_pending_since.is_some() {
+                ui.weak("Saving…");
+            } else if self.project_path.is_some() {
+                ui.weak("Autosaved");
+            }
+            if let Some(path) = &self.project_path {
+                ui.add(egui::Label::new(format!("Project: {}", path.display())).wrap().selectable(true));
+            } else {
+                ui.weak("Project: in memory (File → Save As… to autosave)");
+            }
         });
     }
 
@@ -36748,60 +36774,6 @@ impl eframe::App for VisionaryApp {
         egui::Panel::top("menu").show_inside(ui, |ui| self.top_bar(ui));
         self.perf.end("menu_bar", t_menu);
 
-        // Keep transient fetch/export/live-link messages out of the command row.  The narrow
-        // strip remains visible while the editor tabs and timeline resize, so the user can tell
-        // whether a value is merely staged or has reached the game without sacrificing a menu
-        // button to a long status sentence.
-        egui::Panel::bottom("status_strip")
-            .default_size(24.0)
-            .min_size(24.0)
-            .max_size(24.0)
-            .resizable(false)
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&self.state.status)
-                            .small()
-                            .color(Color32::LIGHT_GRAY),
-                    );
-                    if !self.state.acmd_source.is_empty() {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("Source: {}", self.state.acmd_source))
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    }
-                    // One current project holds every edit: always show where autosave goes.
-                    ui.separator();
-                    if let Some(err) = &self.project_autosave_error {
-                        ui.label(RichText::new(err.clone()).small().color(Color32::YELLOW));
-                        ui.separator();
-                    } else if self.project_autosave_pending_since.is_some() {
-                        ui.label(RichText::new("saving…").small().color(Color32::YELLOW));
-                        ui.separator();
-                    }
-                    if let Some(path) = &self.project_path {
-                        let suffix = if self.project_autosave_error.is_some() {
-                            ""
-                        } else {
-                            " · autosaved"
-                        };
-                        ui.label(
-                            RichText::new(format!("Project: {}{suffix}", path.display()))
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("Project: in memory (File → Save As… to autosave)")
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    }
-                });
-            });
-
         // Bottom timeline
         let t = self.perf.start();
         let total = self.timeline_total_frames();
@@ -36817,8 +36789,13 @@ impl eframe::App for VisionaryApp {
             timeline_row_count,
             (ui.available_height() * 0.55).max(100.0),
         );
-        egui::Panel::bottom("scrubber")
-            .default_size(180.0)
+        // Give the timeline the space previously reserved for the status strip, while
+        // retaining the user's previous timeline height as the starting point.
+        let timeline_default_height = egui::containers::panel::PanelState::load(
+            &ctx, egui::Id::new("scrubber"),
+        ).map_or(180.0, |state| state.size().y) + 24.0;
+        egui::Panel::bottom("scrubber_without_status")
+            .default_size(timeline_default_height)
             .min_size(72.0)
             .max_size(max_scrubber_height)
             .resizable(true)
