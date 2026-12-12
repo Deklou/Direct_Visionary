@@ -333,17 +333,15 @@ impl VisionaryApp {
             ui.weak("ACMD target changed — saved edits are kept under their old identity.");
             return;
         }
-        ui.label(format!("ACMD target: {} — {}", binding.scope.key,
-            binding.scope.slots.iter().map(|slot| format!("c{slot:02}")).collect::<Vec<_>>().join(", ")));
         let stale = self.scoped_acmd_banks.get(&fighter).into_iter().flatten().filter(|bank| {
             bank.binding.scope.key == binding.scope.key && bank.binding != binding && bank.edits.has_edits()
         }).count();
         if stale > 0 {
-            ui.weak(format!("{stale} saved ACMD bank(s) have a changed identity. They remain separate."));
+            ui.weak(format!("{stale} ACMD bank(s) need review"))
+                .on_hover_text("Saved ACMD banks have a changed identity. They remain separate.");
         }
         let Some(legacy) = self.parked_legacy_acmd.as_ref() else { return; };
         if !legacy.has_edits() { return; }
-        ui.weak("Unassigned ACMD edits are preserved but are not shown in this character's bank.");
         let compatible = self.legacy_acmd_costumes.get(&fighter)
             .is_none_or(|slots| slots.is_empty() || slots == &binding.scope.slots)
             && legacy.acmd.values().all(|record| {
@@ -352,10 +350,12 @@ impl VisionaryApp {
             });
         let active_empty = !self.snapshot_acmd_workspace(&fighter).has_edits();
         if !compatible {
-            ui.weak("Legacy edits contain different costume scopes. Automatic assignment is refused.");
+            ui.weak("Unassigned ACMD edits")
+                .on_hover_text("Saved edits are preserved. Assignment is blocked because the costume scopes differ.");
         } else if !active_empty {
-            ui.weak("Assignment requires an empty target bank so no existing edit can be overwritten.");
-        } else if ui.button("Assign all unassigned ACMD edits to this character")
+            ui.weak("Unassigned ACMD edits")
+                .on_hover_text("Saved edits are preserved. Assignment requires an empty target bank so no existing edit can be overwritten.");
+        } else if ui.button("Assign ACMD edits")
             .on_hover_text("Explicitly assigns every unassigned move of this engine fighter to the displayed owner. Other character banks are unchanged.")
             .clicked()
         {

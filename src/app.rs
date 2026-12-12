@@ -1778,6 +1778,22 @@ fn set_persistent_collapsing_open(ui: &Ui, salt: impl Hash, open: bool) {
     state.store(ui.ctx());
 }
 
+fn sidebar_fighter_height(budget: f32, fraction: f32) -> f32 {
+    let budget = budget.max(2.0);
+    let minimum = 48.0_f32.min(budget / 2.0);
+    (budget * fraction).clamp(minimum, budget - minimum)
+}
+
+#[cfg(test)]
+#[test]
+fn sidebar_split_keeps_both_lists_accessible() {
+    assert_eq!(sidebar_fighter_height(400.0, 0.5), 200.0);
+    assert_eq!(sidebar_fighter_height(400.0, 0.25), 100.0);
+    assert_eq!(sidebar_fighter_height(400.0, -1.0), 48.0);
+    assert_eq!(sidebar_fighter_height(400.0, 2.0), 352.0);
+    assert_eq!(sidebar_fighter_height(20.0, 0.9), 10.0);
+}
+
 /// Allocate a scroll viewport from the space that remains in its parent rather than letting a
 /// fixed pixel height dominate small windows or leave a large unused strip in tall ones.
 fn adaptive_scroll_height(available_height: f32, fraction: f32, minimum: f32, maximum: f32) -> f32 {
@@ -3385,6 +3401,8 @@ pub struct VisionaryApp {
     /// the donor (GitHub scripts, disk-cached) — not just moves already played/opened.
     use_scan: Option<UseScan>,
     fighter_search: String,
+    sidebar_fighter_fraction: f32,
+    sidebar_middle_height: f32,
     move_search: String,
     /// Open/closed move categories captured immediately before move search mode began.
     move_expansion_before_search: Option<BTreeMap<crate::move_kinds::MoveGroup, bool>>,
@@ -3430,6 +3448,7 @@ pub struct VisionaryApp {
     /// The open project's `modproject.json` path. `None` means in-memory only
     /// ("Browse without project"). Persisted so the hub can Resume last.
     project_path: Option<PathBuf>,
+    last_edited_move: Option<EditorResumeTarget>,
     /// Last saved editable snapshot (move sources cleared), for the autosave
     /// pass. `None` means "never saved this session" — dirty iff non-empty.
     last_saved_snapshot: Option<serde_json::Value>,
@@ -3894,6 +3913,8 @@ impl VisionaryApp {
             downloaded_labels: HashMap::new(),
             use_scan: None,
             fighter_search: String::new(),
+            sidebar_fighter_fraction: if load_preferences { load_sidebar_fighter_fraction() } else { 0.5 },
+            sidebar_middle_height: 112.0,
             move_search: String::new(),
             move_expansion_before_search: None,
             move_search_opened: BTreeSet::new(),
@@ -3918,6 +3939,7 @@ impl VisionaryApp {
             carrier_push_callers: Vec::new(),
             project_name: "unnamed_mod".into(),
             project_path: None,
+            last_edited_move: None,
             last_saved_snapshot: None,
             project_autosave_pending_since: None,
             project_autosave_last_check: std::time::Instant::now(),
@@ -5483,7 +5505,6 @@ impl VisionaryApp {
         self.hurtbox_condition_edit_end = FIRST_GAME_FRAME;
         self.state.selected_effect_call = None;
         self.selected_command = None;
-        self.primary_tab = PrimaryEditorTab::Collisions;
         self.show_add_hitbox = false;
         // The frame count is parsed here rather than when the list was built. Reading ~460
         // `.nuanmb` files up front is what the old six-substring family filter existed to avoid,
@@ -10388,11 +10409,6 @@ impl VisionaryApp {
             return;
         }
 
-        let available = ui.available_height();
-        // Keep both lists proportional to the panel while retaining a usable minimum when the
-        // window is compressed below its normal height.
-        let half = ((available - 80.0) / 2.0).max(1.0);
-
         let mut restore_forgotten = false;
         let mut forget_fighter: Option<String> = None;
         ui.horizontal_wrapped(|ui| {
@@ -10417,9 +10433,12 @@ impl VisionaryApp {
             "Search fighters…",
         );
         let fighter_query = self.fighter_search.trim().to_lowercase();
+        let list_budget = (ui.available_height() - self.sidebar_middle_height).max(2.0);
+        let fighter_height = sidebar_fighter_height(list_budget, self.sidebar_fighter_fraction);
         ScrollArea::both()
             .id_salt("fighters")
-            .max_height(half)
+            .min_scrolled_height(1.0)
+            .max_height(fighter_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // (index, internal name, label, modded, slot count, base slot) — modded fighters and
@@ -10493,6 +10512,35 @@ impl VisionaryApp {
             self.restore_forgotten_fighters();
         }
 
+        let middle_start = ui.available_rect_before_wrap().top();
+        let (handle, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.0), 8.0),
+            egui::Sense::drag(),
+        );
+        let response = response.on_hover_cursor(egui::CursorIcon::ResizeVertical)
+            .on_hover_text("Drag to resize Fighters and Moves");
+        let stroke = if response.hovered() || response.dragged() {
+            ui.visuals().widgets.hovered.fg_stroke
+        } else {
+            ui.visuals().widgets.inactive.bg_stroke
+        };
+        ui.painter().line_segment(
+            [egui::pos2(handle.left(), handle.center().y),
+             egui::pos2(handle.right(), handle.center().y)],
+            stroke,
+        );
+        if response.dragged() {
+            let height = sidebar_fighter_height(
+                list_budget,
+                (fighter_height + response.drag_delta().y) / list_budget,
+            );
+            self.sidebar_fighter_fraction = height / list_budget;
+            ui.ctx().request_repaint();
+        }
+        if response.drag_stopped() {
+            save_sidebar_fighter_fraction(self.sidebar_fighter_fraction);
+        }
+
         // Costume slot picker: the viewport and move list only ever show ONE slot's data, and
         // a slot-add mod's model or moveset lives entirely under a slot other than the
         // fighter's base one, so it needs its own switch rather than being folded into the
@@ -10537,9 +10585,17 @@ impl VisionaryApp {
         crate::ui::search_field(ui, "move_search", &mut self.move_search, "Search moves…");
         let move_query = self.move_search.trim().to_lowercase();
         let move_searching = !move_query.trim().is_empty();
+        // Account for wrapped costume buttons and conditional ACMD warnings at the current width.
+        let middle_height = (ui.available_rect_before_wrap().top() - middle_start).max(0.0);
+        if (self.sidebar_middle_height - middle_height).abs() > 0.5 {
+            self.sidebar_middle_height = middle_height;
+            ui.ctx().request_repaint();
+        }
+        let moves_height = ui.available_height().max(1.0);
         ScrollArea::both()
             .id_salt("moves")
-            .max_height(half)
+            .min_scrolled_height(1.0)
+            .max_height(moves_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Group the (filtered) moves into the familiar move families, preserving order.
@@ -10551,11 +10607,7 @@ impl VisionaryApp {
                     .collect();
                 let mut groups: Vec<Vec<MoveEntry>> = order.iter().map(|_| Vec::new()).collect();
                 for m in self.move_list.iter().filter(|m| {
-                    move_query.is_empty()
-                        || m.name.to_lowercase().contains(&move_query)
-                        || format_move_name(&m.name)
-                            .to_lowercase()
-                            .contains(&move_query)
+                    move_matches_query(&m.name, &move_query)
                 }) {
                     let g = m.group();
                     let idx = order
@@ -19175,6 +19227,28 @@ If you step every basis for a                          type and NONE of them mat
         report
     }
 
+    fn remember_last_edited_move(&mut self) {
+        let Some(fighter) = self.state.selected_fighter
+            .and_then(|index| self.state.fighters.get(index)) else { return; };
+        let Some(motion) = self.state.selected_move.as_ref() else { return; };
+        if !self.active_acmd_binding.as_ref().is_some_and(|binding| {
+            binding.scope.matches(&fighter.name, Some(self.selected_costume_slot))
+        }) {
+            return;
+        }
+        let target = (fighter.name.clone(), self.selected_costume_slot, motion.name.clone());
+        if self.last_edited_move.as_ref() != Some(&target) {
+            self.last_edited_move = Some(target);
+            self.persist_last_edited_move();
+        }
+    }
+
+    fn persist_last_edited_move(&self) {
+        if let (Some(project), Some(config_dir)) = (&self.project_path, app_config_dir()) {
+            let _ = save_project_resume_target(&config_dir, project, self.last_edited_move.as_ref());
+        }
+    }
+
     fn queue_history_action(&mut self, action: HistoryAction) {
         self.pending_history_action = Some(action);
         self.history_suppress_frame = true;
@@ -19208,6 +19282,7 @@ If you step every basis for a                          type and NONE of them mat
                     HistoryAction::Redo => history.undo.push(entry),
                 }
             }
+            self.remember_last_edited_move();
             self.state.status = match action {
                 HistoryAction::Undo => format!("Undid {entry_label}."),
                 HistoryAction::Redo => format!("Redid {entry_label}."),
@@ -19261,6 +19336,7 @@ If you step every basis for a                          type and NONE of them mat
                 history.undo.remove(0);
             }
             history.redo.clear();
+            self.remember_last_edited_move();
         }
         self.history_suppress_frame = false;
     }
@@ -20037,6 +20113,7 @@ If you step every basis for a                          type and NONE of them mat
         project: &crate::mod_project::ModProjectFile,
     ) {
         self.project_path = Some(path.to_path_buf());
+        self.persist_last_edited_move();
         self.last_saved_snapshot = Some(Self::snapshot_for_dirty(project));
         self.project_autosave_pending_since = None;
         self.project_autosave_error = None;
@@ -20292,6 +20369,8 @@ If you step every basis for a                          type and NONE of them mat
         self.roster.clear_edit_target();
         self.roster.params.clear();
         self.edit_history.clear();
+        self.history_before_frame = None;
+        self.last_edited_move = None;
         self.game_link.end_project_batch();
         self.game_link.send_reset_pins();
         self.publish_live_rule_union();
@@ -21646,6 +21725,7 @@ If you step every basis for a                          type and NONE of them mat
             return;
         }
 
+        self.history_before_frame = None;
         // Loading is replacement, not an undocumented merge. Clear the previous project's
         // runtime rules/carrier first, then replace every local edit store so saving immediately
         // after a load reproduces exactly the file that was opened. The project barrier covers
@@ -21850,7 +21930,13 @@ If you step every basis for a                          type and NONE of them mat
         // when the JSON was opened.
         self.normalize_effect_call_storage();
         let live_report = self.rebuild_all_saved_live_rules();
-        let resume_target = live_report.resume_target.clone();
+        self.last_edited_move = app_config_dir()
+            .and_then(|dir| load_project_resume_target(&dir, path))
+            .filter(|(fighter, slot, _)| {
+                self.state.fighters.iter().any(|entry| entry.name.eq_ignore_ascii_case(fighter))
+                    && self.acmd_binding_for_slot(fighter, *slot).is_some()
+            });
+        let resume_target = self.last_edited_move.clone().or_else(|| live_report.resume_target.clone());
         self.push_effect_aliases();
         // Rebuild merged views for every fighter with transplant ops so the eff editor and
         // viewport show them (character-centric overlays survive project reloads).
@@ -40042,6 +40128,26 @@ fn sound_candidates(labels: &HashMap<u64, String>, fighter: &str) -> Vec<String>
     out
 }
 
+fn move_matches_query(name: &str, query: &str) -> bool {
+    let raw = name.to_lowercase();
+    let label = format_move_name(name).to_lowercase();
+    query.split_whitespace().all(|word| {
+        raw.contains(word) || label.contains(word)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn move_search_matches_separated_words() {
+    assert!(move_matches_query("attack_air_s", "air s"));
+    assert!(move_matches_query("attack_air_r_s", "air s"));
+    assert!(move_matches_query("attack_air_r_s", "r   s"));
+    assert!(move_matches_query("attack_air_r_s", "attack_air"));
+    assert!(!move_matches_query("attack_air_n", "air s"));
+    assert!(!move_matches_query("attack_air_s", "throw"));
+    assert!(move_matches_query("attack_air_s", ""));
+}
+
 fn format_move_name(name: &str) -> String {
     let stripped = if name.len() > 3 {
         let b = name.as_bytes();
@@ -40523,6 +40629,84 @@ fn run_export(
 }
 
 // ── Persistent config ─────────────────────────────────────────────────────────
+
+type EditorResumeTarget = (String, u8, String);
+
+// Editor navigation is local to this installation, not part of the mod's data.
+fn project_resume_key(project: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf())
+}
+
+fn project_resume_targets(config_dir: &std::path::Path) -> HashMap<PathBuf, EditorResumeTarget> {
+    std::fs::read(config_dir.join("project_resume_targets.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn load_project_resume_target(
+    config_dir: &std::path::Path,
+    project: &std::path::Path,
+) -> Option<EditorResumeTarget> {
+    project_resume_targets(config_dir).remove(&project_resume_key(project))
+}
+
+fn save_project_resume_target(
+    config_dir: &std::path::Path,
+    project: &std::path::Path,
+    target: Option<&EditorResumeTarget>,
+) -> std::io::Result<()> {
+    let mut targets = project_resume_targets(config_dir);
+    let key = project_resume_key(project);
+    if targets.get(&key) == target {
+        return Ok(());
+    }
+    if let Some(target) = target {
+        targets.insert(key, target.clone());
+    } else {
+        targets.remove(&key);
+    }
+    std::fs::create_dir_all(config_dir)?;
+    let bytes = serde_json::to_vec(&targets).map_err(std::io::Error::other)?;
+    std::fs::write(config_dir.join("project_resume_targets.json"), bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn editor_resume_target_is_project_specific() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.json");
+    let second = dir.path().join("second.json");
+    let mario = ("mario".to_string(), 3, "attack_air_n".to_string());
+    let luigi = ("luigi".to_string(), 0, "attack_11".to_string());
+
+    assert_eq!(load_project_resume_target(dir.path(), &first), None);
+    save_project_resume_target(dir.path(), &first, Some(&mario)).unwrap();
+    save_project_resume_target(dir.path(), &second, Some(&luigi)).unwrap();
+    assert_eq!(load_project_resume_target(dir.path(), &first), Some(mario));
+    assert_eq!(load_project_resume_target(dir.path(), &second), Some(luigi.clone()));
+    save_project_resume_target(dir.path(), &first, None).unwrap();
+    assert_eq!(load_project_resume_target(dir.path(), &first), None);
+    assert_eq!(load_project_resume_target(dir.path(), &second), Some(luigi));
+}
+
+fn load_sidebar_fighter_fraction() -> f32 {
+    config_path("sidebar_fighter_fraction")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|body| body.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 1.0))
+        .unwrap_or(0.5)
+}
+
+fn save_sidebar_fighter_fraction(fraction: f32) {
+    if let Some(path) = config_path("sidebar_fighter_fraction") {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, fraction.to_string());
+    }
+}
 
 fn load_config_flag(key: &str) -> bool {
     config_path(key)

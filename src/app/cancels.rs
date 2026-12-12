@@ -283,6 +283,7 @@ impl VisionaryApp {
                     .insert(motion, all_rules);
             }
             self.publish_cancel_rules();
+            self.remember_last_edited_move();
         }
     }
 }
