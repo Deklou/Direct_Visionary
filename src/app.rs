@@ -1778,6 +1778,22 @@ fn set_persistent_collapsing_open(ui: &Ui, salt: impl Hash, open: bool) {
     state.store(ui.ctx());
 }
 
+fn sidebar_fighter_height(budget: f32, fraction: f32) -> f32 {
+    let budget = budget.max(2.0);
+    let minimum = 48.0_f32.min(budget / 2.0);
+    (budget * fraction).clamp(minimum, budget - minimum)
+}
+
+#[cfg(test)]
+#[test]
+fn sidebar_split_keeps_both_lists_accessible() {
+    assert_eq!(sidebar_fighter_height(400.0, 0.5), 200.0);
+    assert_eq!(sidebar_fighter_height(400.0, 0.25), 100.0);
+    assert_eq!(sidebar_fighter_height(400.0, -1.0), 48.0);
+    assert_eq!(sidebar_fighter_height(400.0, 2.0), 352.0);
+    assert_eq!(sidebar_fighter_height(20.0, 0.9), 10.0);
+}
+
 /// Allocate a scroll viewport from the space that remains in its parent rather than letting a
 /// fixed pixel height dominate small windows or leave a large unused strip in tall ones.
 fn adaptive_scroll_height(available_height: f32, fraction: f32, minimum: f32, maximum: f32) -> f32 {
@@ -3385,6 +3401,8 @@ pub struct VisionaryApp {
     /// the donor (GitHub scripts, disk-cached) — not just moves already played/opened.
     use_scan: Option<UseScan>,
     fighter_search: String,
+    sidebar_fighter_fraction: f32,
+    sidebar_middle_height: f32,
     move_search: String,
     /// Open/closed move categories captured immediately before move search mode began.
     move_expansion_before_search: Option<BTreeMap<crate::move_kinds::MoveGroup, bool>>,
@@ -3895,6 +3913,8 @@ impl VisionaryApp {
             downloaded_labels: HashMap::new(),
             use_scan: None,
             fighter_search: String::new(),
+            sidebar_fighter_fraction: if load_preferences { load_sidebar_fighter_fraction() } else { 0.5 },
+            sidebar_middle_height: 112.0,
             move_search: String::new(),
             move_expansion_before_search: None,
             move_search_opened: BTreeSet::new(),
@@ -10389,11 +10409,6 @@ impl VisionaryApp {
             return;
         }
 
-        let available = ui.available_height();
-        // Keep both lists proportional to the panel while retaining a usable minimum when the
-        // window is compressed below its normal height.
-        let half = ((available - 80.0) / 2.0).max(1.0);
-
         let mut restore_forgotten = false;
         let mut forget_fighter: Option<String> = None;
         ui.horizontal_wrapped(|ui| {
@@ -10418,9 +10433,12 @@ impl VisionaryApp {
             "Search fighters…",
         );
         let fighter_query = self.fighter_search.trim().to_lowercase();
+        let list_budget = (ui.available_height() - self.sidebar_middle_height).max(2.0);
+        let fighter_height = sidebar_fighter_height(list_budget, self.sidebar_fighter_fraction);
         ScrollArea::both()
             .id_salt("fighters")
-            .max_height(half)
+            .min_scrolled_height(1.0)
+            .max_height(fighter_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // (index, internal name, label, modded, slot count, base slot) — modded fighters and
@@ -10494,6 +10512,35 @@ impl VisionaryApp {
             self.restore_forgotten_fighters();
         }
 
+        let middle_start = ui.available_rect_before_wrap().top();
+        let (handle, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.0), 8.0),
+            egui::Sense::drag(),
+        );
+        let response = response.on_hover_cursor(egui::CursorIcon::ResizeVertical)
+            .on_hover_text("Drag to resize Fighters and Moves");
+        let stroke = if response.hovered() || response.dragged() {
+            ui.visuals().widgets.hovered.fg_stroke
+        } else {
+            ui.visuals().widgets.inactive.bg_stroke
+        };
+        ui.painter().line_segment(
+            [egui::pos2(handle.left(), handle.center().y),
+             egui::pos2(handle.right(), handle.center().y)],
+            stroke,
+        );
+        if response.dragged() {
+            let height = sidebar_fighter_height(
+                list_budget,
+                (fighter_height + response.drag_delta().y) / list_budget,
+            );
+            self.sidebar_fighter_fraction = height / list_budget;
+            ui.ctx().request_repaint();
+        }
+        if response.drag_stopped() {
+            save_sidebar_fighter_fraction(self.sidebar_fighter_fraction);
+        }
+
         // Costume slot picker: the viewport and move list only ever show ONE slot's data, and
         // a slot-add mod's model or moveset lives entirely under a slot other than the
         // fighter's base one, so it needs its own switch rather than being folded into the
@@ -10538,9 +10585,17 @@ impl VisionaryApp {
         crate::ui::search_field(ui, "move_search", &mut self.move_search, "Search moves…");
         let move_query = self.move_search.trim().to_lowercase();
         let move_searching = !move_query.trim().is_empty();
+        // Account for wrapped costume buttons and conditional ACMD warnings at the current width.
+        let middle_height = (ui.available_rect_before_wrap().top() - middle_start).max(0.0);
+        if (self.sidebar_middle_height - middle_height).abs() > 0.5 {
+            self.sidebar_middle_height = middle_height;
+            ui.ctx().request_repaint();
+        }
+        let moves_height = ui.available_height().max(1.0);
         ScrollArea::both()
             .id_salt("moves")
-            .max_height(half)
+            .min_scrolled_height(1.0)
+            .max_height(moves_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Group the (filtered) moves into the familiar move families, preserving order.
@@ -40633,6 +40688,24 @@ fn editor_resume_target_is_project_specific() {
     save_project_resume_target(dir.path(), &first, None).unwrap();
     assert_eq!(load_project_resume_target(dir.path(), &first), None);
     assert_eq!(load_project_resume_target(dir.path(), &second), Some(luigi));
+}
+
+fn load_sidebar_fighter_fraction() -> f32 {
+    config_path("sidebar_fighter_fraction")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|body| body.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 1.0))
+        .unwrap_or(0.5)
+}
+
+fn save_sidebar_fighter_fraction(fraction: f32) {
+    if let Some(path) = config_path("sidebar_fighter_fraction") {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, fraction.to_string());
+    }
 }
 
 fn load_config_flag(key: &str) -> bool {
