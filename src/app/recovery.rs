@@ -115,6 +115,7 @@ impl VisionaryApp {
         });
         if changed {
             self.publish_recovery_rules();
+            self.remember_last_edited_move();
             self.state.status = "Special reuse updated — replay the move to test.".into();
         }
     }
@@ -159,6 +160,7 @@ impl VisionaryApp {
             if ui.button("Remove inactive recovery settings").clicked() {
                 self.recovery_edits.retain(|edit| !stale(edit));
                 self.publish_recovery_rules();
+                self.remember_last_edited_move();
             }
         }
         let original = self.recovery_edits.iter().find(|edit| same(edit)).cloned();
@@ -315,6 +317,7 @@ impl VisionaryApp {
         self.recovery_edits.retain(|edit| !same(edit));
         if let Some(edit) = replacement { self.recovery_edits.push(edit); }
         self.publish_recovery_rules();
+        self.remember_last_edited_move();
         self.state.status = "Special fall updated — replay the move to test.".into();
     }
 }

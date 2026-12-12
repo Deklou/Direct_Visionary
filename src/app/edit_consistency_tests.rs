@@ -94,6 +94,37 @@ fn edit_consistency_animation_speed_history() {
     history_round_trip(|app| &mut app.animation_speed_edits, speed);
 }
 
+#[test]
+fn last_edited_move_tracks_speed_edit_not_browsing() {
+    let mut app = editor();
+    app.begin_history_frame();
+    app.finish_history_frame();
+    assert_eq!(app.last_edited_move, None);
+
+    let owner = app.active_acmd_binding.clone().unwrap();
+    app.begin_history_frame();
+    app.animation_speed_edits.push(speed(owner, MOTION));
+    app.finish_history_frame();
+    let mario = ("mario".to_string(), 0, "attack_11".to_string());
+    assert_eq!(app.last_edited_move, Some(mario.clone()));
+
+    app.begin_history_frame();
+    app.state.selected_fighter = Some(1);
+    app.active_acmd_binding = app.acmd_binding_for_slot("luigi", 0);
+    app.finish_history_frame();
+    assert_eq!(app.last_edited_move, Some(mario.clone()));
+
+    app.begin_history_frame();
+    app.finish_history_frame();
+    assert_eq!(app.last_edited_move, Some(mario));
+
+    let owner = app.active_acmd_binding.clone().unwrap();
+    app.begin_history_frame();
+    app.animation_speed_edits.push(speed(owner, MOTION));
+    app.finish_history_frame();
+    assert_eq!(app.last_edited_move, Some(("luigi".into(), 0, "attack_11".into())));
+}
+
 fn additional_hitstun(binding: CancelBinding, motion: u64) -> AdditionalHitstunEdit {
     let hb = Hitbox::default();
     AdditionalHitstunEdit {

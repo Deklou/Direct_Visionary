@@ -3430,6 +3430,7 @@ pub struct VisionaryApp {
     /// The open project's `modproject.json` path. `None` means in-memory only
     /// ("Browse without project"). Persisted so the hub can Resume last.
     project_path: Option<PathBuf>,
+    last_edited_move: Option<EditorResumeTarget>,
     /// Last saved editable snapshot (move sources cleared), for the autosave
     /// pass. `None` means "never saved this session" — dirty iff non-empty.
     last_saved_snapshot: Option<serde_json::Value>,
@@ -3918,6 +3919,7 @@ impl VisionaryApp {
             carrier_push_callers: Vec::new(),
             project_name: "unnamed_mod".into(),
             project_path: None,
+            last_edited_move: None,
             last_saved_snapshot: None,
             project_autosave_pending_since: None,
             project_autosave_last_check: std::time::Instant::now(),
@@ -19171,6 +19173,28 @@ If you step every basis for a                          type and NONE of them mat
         report
     }
 
+    fn remember_last_edited_move(&mut self) {
+        let Some(fighter) = self.state.selected_fighter
+            .and_then(|index| self.state.fighters.get(index)) else { return; };
+        let Some(motion) = self.state.selected_move.as_ref() else { return; };
+        if !self.active_acmd_binding.as_ref().is_some_and(|binding| {
+            binding.scope.matches(&fighter.name, Some(self.selected_costume_slot))
+        }) {
+            return;
+        }
+        let target = (fighter.name.clone(), self.selected_costume_slot, motion.name.clone());
+        if self.last_edited_move.as_ref() != Some(&target) {
+            self.last_edited_move = Some(target);
+            self.persist_last_edited_move();
+        }
+    }
+
+    fn persist_last_edited_move(&self) {
+        if let (Some(project), Some(config_dir)) = (&self.project_path, app_config_dir()) {
+            let _ = save_project_resume_target(&config_dir, project, self.last_edited_move.as_ref());
+        }
+    }
+
     fn queue_history_action(&mut self, action: HistoryAction) {
         self.pending_history_action = Some(action);
         self.history_suppress_frame = true;
@@ -19204,6 +19228,7 @@ If you step every basis for a                          type and NONE of them mat
                     HistoryAction::Redo => history.undo.push(entry),
                 }
             }
+            self.remember_last_edited_move();
             self.state.status = match action {
                 HistoryAction::Undo => format!("Undid {entry_label}."),
                 HistoryAction::Redo => format!("Redid {entry_label}."),
@@ -19257,6 +19282,7 @@ If you step every basis for a                          type and NONE of them mat
                 history.undo.remove(0);
             }
             history.redo.clear();
+            self.remember_last_edited_move();
         }
         self.history_suppress_frame = false;
     }
@@ -20033,6 +20059,7 @@ If you step every basis for a                          type and NONE of them mat
         project: &crate::mod_project::ModProjectFile,
     ) {
         self.project_path = Some(path.to_path_buf());
+        self.persist_last_edited_move();
         self.last_saved_snapshot = Some(Self::snapshot_for_dirty(project));
         self.project_autosave_pending_since = None;
         self.project_autosave_error = None;
@@ -20288,6 +20315,8 @@ If you step every basis for a                          type and NONE of them mat
         self.roster.clear_edit_target();
         self.roster.params.clear();
         self.edit_history.clear();
+        self.history_before_frame = None;
+        self.last_edited_move = None;
         self.game_link.end_project_batch();
         self.game_link.send_reset_pins();
         self.publish_live_rule_union();
@@ -21642,6 +21671,7 @@ If you step every basis for a                          type and NONE of them mat
             return;
         }
 
+        self.history_before_frame = None;
         // Loading is replacement, not an undocumented merge. Clear the previous project's
         // runtime rules/carrier first, then replace every local edit store so saving immediately
         // after a load reproduces exactly the file that was opened. The project barrier covers
@@ -21846,7 +21876,13 @@ If you step every basis for a                          type and NONE of them mat
         // when the JSON was opened.
         self.normalize_effect_call_storage();
         let live_report = self.rebuild_all_saved_live_rules();
-        let resume_target = live_report.resume_target.clone();
+        self.last_edited_move = app_config_dir()
+            .and_then(|dir| load_project_resume_target(&dir, path))
+            .filter(|(fighter, slot, _)| {
+                self.state.fighters.iter().any(|entry| entry.name.eq_ignore_ascii_case(fighter))
+                    && self.acmd_binding_for_slot(fighter, *slot).is_some()
+            });
+        let resume_target = self.last_edited_move.clone().or_else(|| live_report.resume_target.clone());
         self.push_effect_aliases();
         // Rebuild merged views for every fighter with transplant ops so the eff editor and
         // viewport show them (character-centric overlays survive project reloads).
@@ -40539,6 +40575,66 @@ fn run_export(
 }
 
 // ── Persistent config ─────────────────────────────────────────────────────────
+
+type EditorResumeTarget = (String, u8, String);
+
+// Editor navigation is local to this installation, not part of the mod's data.
+fn project_resume_key(project: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf())
+}
+
+fn project_resume_targets(config_dir: &std::path::Path) -> HashMap<PathBuf, EditorResumeTarget> {
+    std::fs::read(config_dir.join("project_resume_targets.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn load_project_resume_target(
+    config_dir: &std::path::Path,
+    project: &std::path::Path,
+) -> Option<EditorResumeTarget> {
+    project_resume_targets(config_dir).remove(&project_resume_key(project))
+}
+
+fn save_project_resume_target(
+    config_dir: &std::path::Path,
+    project: &std::path::Path,
+    target: Option<&EditorResumeTarget>,
+) -> std::io::Result<()> {
+    let mut targets = project_resume_targets(config_dir);
+    let key = project_resume_key(project);
+    if targets.get(&key) == target {
+        return Ok(());
+    }
+    if let Some(target) = target {
+        targets.insert(key, target.clone());
+    } else {
+        targets.remove(&key);
+    }
+    std::fs::create_dir_all(config_dir)?;
+    let bytes = serde_json::to_vec(&targets).map_err(std::io::Error::other)?;
+    std::fs::write(config_dir.join("project_resume_targets.json"), bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn editor_resume_target_is_project_specific() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.json");
+    let second = dir.path().join("second.json");
+    let mario = ("mario".to_string(), 3, "attack_air_n".to_string());
+    let luigi = ("luigi".to_string(), 0, "attack_11".to_string());
+
+    assert_eq!(load_project_resume_target(dir.path(), &first), None);
+    save_project_resume_target(dir.path(), &first, Some(&mario)).unwrap();
+    save_project_resume_target(dir.path(), &second, Some(&luigi)).unwrap();
+    assert_eq!(load_project_resume_target(dir.path(), &first), Some(mario));
+    assert_eq!(load_project_resume_target(dir.path(), &second), Some(luigi.clone()));
+    save_project_resume_target(dir.path(), &first, None).unwrap();
+    assert_eq!(load_project_resume_target(dir.path(), &first), None);
+    assert_eq!(load_project_resume_target(dir.path(), &second), Some(luigi));
+}
 
 fn load_config_flag(key: &str) -> bool {
     config_path(key)
