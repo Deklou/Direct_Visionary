@@ -12102,7 +12102,7 @@ impl VisionaryApp {
                                         "How the attack interacts after contact: hitlag, SDI, rehit timing, facing checks, clanging, reflection, absorption, shields, and finish-camera behavior.",
                                         |ui| {
                                         if let Some(controls) = hitlag.as_mut() {
-                                            controls.draw(ui, hb);
+                                            controls.draw(ui, hb, original.number(|h| Some(h.hitlag_mult)));
                                         }
                                         if let Some(controls) = hitstun.as_mut() {
                                             controls.draw(ui, hb);
