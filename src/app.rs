@@ -1778,6 +1778,22 @@ fn set_persistent_collapsing_open(ui: &Ui, salt: impl Hash, open: bool) {
     state.store(ui.ctx());
 }
 
+fn sidebar_fighter_height(budget: f32, fraction: f32) -> f32 {
+    let budget = budget.max(2.0);
+    let minimum = 48.0_f32.min(budget / 2.0);
+    (budget * fraction).clamp(minimum, budget - minimum)
+}
+
+#[cfg(test)]
+#[test]
+fn sidebar_split_keeps_both_lists_accessible() {
+    assert_eq!(sidebar_fighter_height(400.0, 0.5), 200.0);
+    assert_eq!(sidebar_fighter_height(400.0, 0.25), 100.0);
+    assert_eq!(sidebar_fighter_height(400.0, -1.0), 48.0);
+    assert_eq!(sidebar_fighter_height(400.0, 2.0), 352.0);
+    assert_eq!(sidebar_fighter_height(20.0, 0.9), 10.0);
+}
+
 /// Allocate a scroll viewport from the space that remains in its parent rather than letting a
 /// fixed pixel height dominate small windows or leave a large unused strip in tall ones.
 fn adaptive_scroll_height(available_height: f32, fraction: f32, minimum: f32, maximum: f32) -> f32 {
@@ -3238,7 +3254,8 @@ pub struct VisionaryApp {
     /// no parameter data, while the checkbox itself is disabled for that fighter.
     show_hurtboxes: bool,
     live_collision_flags: [bool; 4],
-    live_collision_sent: Option<(u64, [bool; 4], u64)>,
+    live_collision_opacity: [u8; 4],
+    live_collision_sent: Option<(u64, [bool; 4], [u8; 4], u64)>,
     live_collision_revision: u64,
     live_collision_paths: BTreeMap<i32, PathBuf>,
     live_collision_catalog: BTreeMap<i32, Vec<crate::game_link::CollisionReferenceWire>>,
@@ -3278,6 +3295,7 @@ pub struct VisionaryApp {
     /// Fighters the user has forgotten from the sidebar. Their source files remain on disk;
     /// this is the persisted roster filter used by the right-click "Forget fighter" action.
     forgotten_fighters: BTreeSet<String>,
+    favorite_fighters: BTreeSet<String>,
     /// The selected fighter's resolved ef_*.eff — re-queued when the Eff Editor opens.
     current_eff_path: Option<PathBuf>,
     /// Effs opened from outside the game data root (most-recent first), persisted.
@@ -3385,6 +3403,8 @@ pub struct VisionaryApp {
     /// the donor (GitHub scripts, disk-cached) — not just moves already played/opened.
     use_scan: Option<UseScan>,
     fighter_search: String,
+    sidebar_fighter_fraction: f32,
+    sidebar_middle_height: f32,
     move_search: String,
     /// Open/closed move categories captured immediately before move search mode began.
     move_expansion_before_search: Option<BTreeMap<crate::move_kinds::MoveGroup, bool>>,
@@ -3430,6 +3450,7 @@ pub struct VisionaryApp {
     /// The open project's `modproject.json` path. `None` means in-memory only
     /// ("Browse without project"). Persisted so the hub can Resume last.
     project_path: Option<PathBuf>,
+    last_edited_move: Option<EditorResumeTarget>,
     /// Last saved editable snapshot (move sources cleared), for the autosave
     /// pass. `None` means "never saved this session" — dirty iff non-empty.
     last_saved_snapshot: Option<serde_json::Value>,
@@ -3822,6 +3843,7 @@ impl VisionaryApp {
             hurtbox_warnings: Vec::new(),
             show_hurtboxes: load_preferences && load_hurtbox_visibility(),
             live_collision_flags: [false; 4],
+            live_collision_opacity: if load_preferences { load_collision_opacity() } else { DEFAULT_COLLISION_OPACITY },
             live_collision_sent: None,
             live_collision_revision: 0,
             live_collision_paths: BTreeMap::new(),
@@ -3848,6 +3870,11 @@ impl VisionaryApp {
             undecodable_textures: std::collections::HashSet::new(),
             sync_report: None,
             forgotten_fighters: if load_preferences { load_forgotten_fighters() } else { Default::default() },
+            favorite_fighters: if load_preferences {
+                config_path("favorite_fighters")
+                    .map(|path| load_favorite_fighters(&path))
+                    .unwrap_or_default()
+            } else { Default::default() },
             current_eff_path: None,
             recent_effs: if load_preferences { load_recent_effs() } else { Default::default() },
             export_build: None,
@@ -3894,6 +3921,8 @@ impl VisionaryApp {
             downloaded_labels: HashMap::new(),
             use_scan: None,
             fighter_search: String::new(),
+            sidebar_fighter_fraction: if load_preferences { load_sidebar_fighter_fraction() } else { 0.5 },
+            sidebar_middle_height: 112.0,
             move_search: String::new(),
             move_expansion_before_search: None,
             move_search_opened: BTreeSet::new(),
@@ -3918,6 +3947,7 @@ impl VisionaryApp {
             carrier_push_callers: Vec::new(),
             project_name: "unnamed_mod".into(),
             project_path: None,
+            last_edited_move: None,
             last_saved_snapshot: None,
             project_autosave_pending_since: None,
             project_autosave_last_check: std::time::Instant::now(),
@@ -4501,6 +4531,8 @@ impl VisionaryApp {
             ui.menu_button("Game", |ui| self.game_menu(ui));
             ui.menu_button("View", |ui| self.view_menu(ui));
             ui.menu_button("Options", |ui| self.options_menu(ui));
+            ui.menu_button("Status", |ui| self.status_menu(ui))
+                .response.on_hover_text("Latest operation, ACMD source and project save status");
             ui.separator();
             // the two things done most, one click away
             if ui
@@ -4546,6 +4578,30 @@ impl VisionaryApp {
                     .unwrap_or_else(|| "In memory: File → Save As… to autosave".into());
                 ui.label(RichText::new(name).strong()).on_hover_text(where_);
             });
+        });
+    }
+
+    fn status_menu(&self, ui: &mut Ui) {
+        ui.set_width(420.0);
+        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+            ui.add(egui::Label::new(&self.state.status).wrap().selectable(true));
+            if !self.state.acmd_source.is_empty() {
+                ui.separator();
+                ui.add(egui::Label::new(format!("Source: {}", self.state.acmd_source)).wrap().selectable(true));
+            }
+            ui.separator();
+            if let Some(error) = &self.project_autosave_error {
+                ui.add(egui::Label::new(RichText::new(error).color(ui.visuals().warn_fg_color)).wrap());
+            } else if self.project_autosave_pending_since.is_some() {
+                ui.weak("Saving…");
+            } else if self.project_path.is_some() {
+                ui.weak("Autosaved");
+            }
+            if let Some(path) = &self.project_path {
+                ui.add(egui::Label::new(format!("Project: {}", path.display())).wrap().selectable(true));
+            } else {
+                ui.weak("Project: in memory (File → Save As… to autosave)");
+            }
         });
     }
 
@@ -4679,6 +4735,7 @@ impl VisionaryApp {
             return;
         };
         let flags = self.live_collision_flags;
+        let opacity = self.live_collision_opacity;
         // The plugin prefetches only the fighters present in training, even with the overlay off.
         let paths: BTreeMap<_, _> = self.state.fighters.iter()
             .filter_map(|fighter| {
@@ -4691,11 +4748,11 @@ impl VisionaryApp {
             self.live_collision_revision = self.live_collision_revision.wrapping_add(1);
         }
         let revision = self.live_collision_revision;
-        if self.live_collision_sent != Some((epoch, flags, revision)) {
-            if !self.game_link.send_collision_view(epoch, flags, revision) {
+        if self.live_collision_sent != Some((epoch, flags, opacity, revision)) {
+            if !self.game_link.send_collision_view(epoch, flags, opacity, revision) {
                 return;
             }
-            self.live_collision_sent = Some((epoch, flags, revision));
+            self.live_collision_sent = Some((epoch, flags, opacity, revision));
         }
         let requests = self.game_link.take_collision_requests(epoch);
         for (kind, requested_revision) in requests {
@@ -4730,13 +4787,26 @@ impl VisionaryApp {
         ui.menu_button("Live collision display (Training)", |ui| {
             ui.small("In-game markers; hurtbox shapes are parameter references, not runtime readback.");
             let old = self.live_collision_flags;
-            ui.checkbox(&mut self.live_collision_flags[0], "Hitboxes — red");
-            ui.checkbox(&mut self.live_collision_flags[1], "Normal hurtboxes — gray");
-            ui.checkbox(&mut self.live_collision_flags[2], "Intangible — blue");
-            ui.checkbox(&mut self.live_collision_flags[3], "Invincible — green");
+            let old_opacity = self.live_collision_opacity;
+            let supports_opacity = self.game_link.supports_collision_opacity();
+            egui::Grid::new("live_collision_display_settings").show(ui, |ui| {
+                for (index, label) in ["Hitboxes — red", "Normal hurtboxes — gray", "Intangible — blue", "Invincible — green"].into_iter().enumerate() {
+                    ui.checkbox(&mut self.live_collision_flags[index], label);
+                    ui.add(egui::DragValue::new(&mut self.live_collision_opacity[index])
+                        .range(0..=100).speed(1).suffix("%"))
+                        .on_hover_text("In-game opacity: 0% invisible, 100% maximum opacity");
+                    ui.end_row();
+                }
+            });
+            if !supports_opacity {
+                ui.weak("Opacity requires the updated live plugin.");
+            }
             ui.small("All loaded fighters use parameter geometry and experimental live status.");
             ui.small(format!("Hurtbox references cached: {} fighters.", self.live_collision_catalog.values().filter(|v| !v.is_empty()).count()));
-            if self.live_collision_flags != old {
+            if self.live_collision_opacity != old_opacity {
+                save_collision_opacity(self.live_collision_opacity);
+            }
+            if self.live_collision_flags != old || self.live_collision_opacity != old_opacity {
                 self.send_live_collision_view();
             }
         });
@@ -5483,7 +5553,6 @@ impl VisionaryApp {
         self.hurtbox_condition_edit_end = FIRST_GAME_FRAME;
         self.state.selected_effect_call = None;
         self.selected_command = None;
-        self.primary_tab = PrimaryEditorTab::Collisions;
         self.show_add_hitbox = false;
         // The frame count is parsed here rather than when the list was built. Reading ~460
         // `.nuanmb` files up front is what the old six-substring family filter existed to avoid,
@@ -10374,6 +10443,90 @@ impl VisionaryApp {
         }
     }
 
+    fn draw_fighter_row(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        list_width: f32,
+        forget_fighter: &mut Option<String>,
+    ) {
+        let fighter = self.state.fighters[index].clone();
+        let selected = self.state.selected_fighter == Some(index);
+        let key = fighter.name.to_ascii_lowercase();
+        let favorite = self.favorite_fighters.contains(&key);
+        let mut label = fighter.display_name.clone();
+        let slot_count = fighter.slots.len();
+        if fighter.is_modded() {
+            label.push_str("  [mod]");
+        }
+        if slot_count != crate::data::VANILLA_SLOT_COUNT as usize {
+            label.push_str(&format!("  ({slot_count} skins)"));
+        }
+        let mut hover = format!("{label}\n{slot_count} costume slot(s), base c{:02}", fighter.base_slot());
+        if fighter.is_modded() {
+            hover.push_str("\nModded character (not in the vanilla roster)");
+        }
+
+        ui.push_id(&key, |ui| {
+            ui.horizontal(|ui| {
+                let height = ui.spacing().interact_size.y;
+                let width = ui.available_width().min(list_width).max(1.0);
+                let label_width = (width - height - ui.spacing().item_spacing.x).max(1.0);
+                let response = ui.add_sized(
+                    egui::vec2(label_width, height),
+                    egui::Button::selectable(selected, &label).truncate().right_text(""),
+                ).on_hover_text(hover);
+                let clicked = response.clicked();
+                let (star_rect, star) = ui.allocate_exact_size(
+                    egui::vec2(height, height),
+                    egui::Sense::click(),
+                );
+                if favorite || response.hovered() || star.hovered() || star.has_focus() {
+                    ui.painter().text(
+                        star_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if favorite { "★" } else { "☆" },
+                        egui::FontId::proportional(14.0),
+                        if favorite { Color32::from_rgb(235, 190, 90) } else { ui.visuals().text_color() },
+                    );
+                }
+                if star.clicked() {
+                    if favorite {
+                        self.favorite_fighters.remove(&key);
+                    } else {
+                        self.favorite_fighters.insert(key.clone());
+                    }
+                    if let Some(path) = config_path("favorite_fighters") {
+                        let _ = save_favorite_fighters(&path, &self.favorite_fighters);
+                    }
+                    ui.ctx().request_repaint();
+                }
+                star.on_hover_text(if favorite { "Remove from favorites" } else { "Add to favorites" });
+                response.context_menu(|ui| {
+                    editor_subsection_heading(
+                        ui,
+                        "Cached fighter data",
+                        "Scripts, edits, and live-preview data Visionary has remembered for this fighter during editing.",
+                    );
+                    ui.label(
+                        egui::RichText::new(concat!(
+                            "Clears cached scripts, edits, and live effect previews. ",
+                            "Source files stay on disk."
+                        ))
+                        .small(),
+                    );
+                    if ui.button("Forget fighter").clicked() {
+                        *forget_fighter = Some(fighter.name.clone());
+                        ui.close();
+                    }
+                });
+                if clicked && !selected {
+                    self.select_fighter(index);
+                }
+            });
+        });
+    }
+
     fn draw_left_panel(&mut self, ui: &mut Ui) {
         if self.state.data_root.is_none() {
             if ui
@@ -10387,11 +10540,6 @@ impl VisionaryApp {
             }
             return;
         }
-
-        let available = ui.available_height();
-        // Keep both lists proportional to the panel while retaining a usable minimum when the
-        // window is compressed below its normal height.
-        let half = ((available - 80.0) / 2.0).max(1.0);
 
         let mut restore_forgotten = false;
         let mut forget_fighter: Option<String> = None;
@@ -10417,80 +10565,91 @@ impl VisionaryApp {
             "Search fighters…",
         );
         let fighter_query = self.fighter_search.trim().to_lowercase();
+        let list_budget = (ui.available_height() - self.sidebar_middle_height).max(2.0);
+        let fighter_height = sidebar_fighter_height(list_budget, self.sidebar_fighter_fraction);
         ScrollArea::both()
             .id_salt("fighters")
-            .max_height(half)
+            .min_scrolled_height(1.0)
+            .max_height(fighter_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // (index, internal name, label, modded, slot count, base slot) — modded fighters and
-                // non-vanilla skin counts are called out so an added-character mod is
-                // visibly picked up rather than silently indistinguishable from vanilla.
-                let fighters: Vec<(usize, String, String, bool, usize, u8)> = self
-                    .state
-                    .fighters
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| {
+                let fighters: Vec<usize> = self.state.fighters.iter().enumerate()
+                    .filter(|(_, fighter)| {
                         fighter_query.is_empty()
-                            || f.display_name.to_lowercase().contains(&fighter_query)
-                            || f.name.to_lowercase().contains(&fighter_query)
+                            || fighter.display_name.to_lowercase().contains(&fighter_query)
+                            || fighter.name.to_lowercase().contains(&fighter_query)
                     })
-                    .map(|(i, f)| {
-                        (
-                            i,
-                            f.name.clone(),
-                            f.display_name.clone(),
-                            f.is_modded(),
-                            f.slots.len(),
-                            f.base_slot(),
-                        )
-                    })
+                    .map(|(index, _)| index)
                     .collect();
-                if fighters.is_empty() {
-                    ui.weak("No matching fighters");
+                let favorites: Vec<usize> = fighters.iter().copied()
+                    .filter(|&index| self.favorite_fighters.contains(
+                        &self.state.fighters[index].name.to_ascii_lowercase()
+                    ))
+                    .collect();
+                let list_width = ui.available_width();
+                let searching = !fighter_query.is_empty();
+
+                if !searching || !favorites.is_empty() {
+                    egui::CollapsingHeader::new(format!("Favorites ({})", favorites.len()))
+                        .id_salt("favorite_fighters_section")
+                        .default_open(true)
+                        .open(searching.then_some(true))
+                        .show_unindented(ui, |ui| {
+                            if favorites.is_empty() {
+                                ui.weak("Hover a fighter to add it.");
+                            }
+                            for index in favorites {
+                                self.draw_fighter_row(ui, index, list_width, &mut forget_fighter);
+                            }
+                        });
+                    ui.separator();
                 }
-                for (i, fighter_name, name, modded, slot_count, base) in fighters {
-                    let selected = self.state.selected_fighter == Some(i);
-                    let mut label = name.clone();
-                    if modded {
-                        label.push_str("  [mod]");
-                    }
-                    if slot_count != crate::data::VANILLA_SLOT_COUNT as usize {
-                        label.push_str(&format!("  ({slot_count} skins)"));
-                    }
-                    let mut hover = format!("{slot_count} costume slot(s), base c{base:02}");
-                    if modded {
-                        hover.push_str("\nModded character (not in the vanilla roster)");
-                    }
-                    let response = ui.selectable_label(selected, &label).on_hover_text(hover);
-                    let clicked = response.clicked();
-                    response.context_menu(|ui| {
-                        editor_subsection_heading(
-                            ui,
-                            "Cached fighter data",
-                            "Scripts, edits, and live-preview data Visionary has remembered for this fighter during editing.",
-                        );
-                        ui.label(
-                            egui::RichText::new(concat!(
-                                "Clears cached scripts, edits, and live effect previews. ",
-                                "Source files stay on disk."
-                            ))
-                            .small(),
-                        );
-                        if ui.button("Forget fighter").clicked() {
-                            forget_fighter = Some(fighter_name.clone());
-                            ui.close();
+                egui::CollapsingHeader::new("All fighters")
+                    .id_salt("all_fighters_section")
+                    .default_open(true)
+                    .open(searching.then_some(true))
+                    .show_unindented(ui, |ui| {
+                        if fighters.is_empty() {
+                            ui.weak("No matching fighters");
+                        }
+                        for index in fighters {
+                            self.draw_fighter_row(ui, index, list_width, &mut forget_fighter);
                         }
                     });
-                    if clicked && !selected {
-                        self.select_fighter(i);
-                    }
-                }
             });
         if let Some(fighter) = forget_fighter {
             self.forget_fighter(&fighter);
         } else if restore_forgotten {
             self.restore_forgotten_fighters();
+        }
+
+        let middle_start = ui.available_rect_before_wrap().top();
+        let (handle, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.0), 8.0),
+            egui::Sense::drag(),
+        );
+        let response = response.on_hover_cursor(egui::CursorIcon::ResizeVertical)
+            .on_hover_text("Drag to resize Fighters and Moves");
+        let stroke = if response.hovered() || response.dragged() {
+            ui.visuals().widgets.hovered.fg_stroke
+        } else {
+            ui.visuals().widgets.inactive.bg_stroke
+        };
+        ui.painter().line_segment(
+            [egui::pos2(handle.left(), handle.center().y),
+             egui::pos2(handle.right(), handle.center().y)],
+            stroke,
+        );
+        if response.dragged() {
+            let height = sidebar_fighter_height(
+                list_budget,
+                (fighter_height + response.drag_delta().y) / list_budget,
+            );
+            self.sidebar_fighter_fraction = height / list_budget;
+            ui.ctx().request_repaint();
+        }
+        if response.drag_stopped() {
+            save_sidebar_fighter_fraction(self.sidebar_fighter_fraction);
         }
 
         // Costume slot picker: the viewport and move list only ever show ONE slot's data, and
@@ -10537,9 +10696,17 @@ impl VisionaryApp {
         crate::ui::search_field(ui, "move_search", &mut self.move_search, "Search moves…");
         let move_query = self.move_search.trim().to_lowercase();
         let move_searching = !move_query.trim().is_empty();
+        // Account for wrapped costume buttons and conditional ACMD warnings at the current width.
+        let middle_height = (ui.available_rect_before_wrap().top() - middle_start).max(0.0);
+        if (self.sidebar_middle_height - middle_height).abs() > 0.5 {
+            self.sidebar_middle_height = middle_height;
+            ui.ctx().request_repaint();
+        }
+        let moves_height = ui.available_height().max(1.0);
         ScrollArea::both()
             .id_salt("moves")
-            .max_height(half)
+            .min_scrolled_height(1.0)
+            .max_height(moves_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Group the (filtered) moves into the familiar move families, preserving order.
@@ -10551,11 +10718,7 @@ impl VisionaryApp {
                     .collect();
                 let mut groups: Vec<Vec<MoveEntry>> = order.iter().map(|_| Vec::new()).collect();
                 for m in self.move_list.iter().filter(|m| {
-                    move_query.is_empty()
-                        || m.name.to_lowercase().contains(&move_query)
-                        || format_move_name(&m.name)
-                            .to_lowercase()
-                            .contains(&move_query)
+                    move_matches_query(&m.name, &move_query)
                 }) {
                     let g = m.group();
                     let idx = order
@@ -19175,6 +19338,28 @@ If you step every basis for a                          type and NONE of them mat
         report
     }
 
+    fn remember_last_edited_move(&mut self) {
+        let Some(fighter) = self.state.selected_fighter
+            .and_then(|index| self.state.fighters.get(index)) else { return; };
+        let Some(motion) = self.state.selected_move.as_ref() else { return; };
+        if !self.active_acmd_binding.as_ref().is_some_and(|binding| {
+            binding.scope.matches(&fighter.name, Some(self.selected_costume_slot))
+        }) {
+            return;
+        }
+        let target = (fighter.name.clone(), self.selected_costume_slot, motion.name.clone());
+        if self.last_edited_move.as_ref() != Some(&target) {
+            self.last_edited_move = Some(target);
+            self.persist_last_edited_move();
+        }
+    }
+
+    fn persist_last_edited_move(&self) {
+        if let (Some(project), Some(config_dir)) = (&self.project_path, app_config_dir()) {
+            let _ = save_project_resume_target(&config_dir, project, self.last_edited_move.as_ref());
+        }
+    }
+
     fn queue_history_action(&mut self, action: HistoryAction) {
         self.pending_history_action = Some(action);
         self.history_suppress_frame = true;
@@ -19208,6 +19393,7 @@ If you step every basis for a                          type and NONE of them mat
                     HistoryAction::Redo => history.undo.push(entry),
                 }
             }
+            self.remember_last_edited_move();
             self.state.status = match action {
                 HistoryAction::Undo => format!("Undid {entry_label}."),
                 HistoryAction::Redo => format!("Redid {entry_label}."),
@@ -19261,6 +19447,7 @@ If you step every basis for a                          type and NONE of them mat
                 history.undo.remove(0);
             }
             history.redo.clear();
+            self.remember_last_edited_move();
         }
         self.history_suppress_frame = false;
     }
@@ -20037,6 +20224,7 @@ If you step every basis for a                          type and NONE of them mat
         project: &crate::mod_project::ModProjectFile,
     ) {
         self.project_path = Some(path.to_path_buf());
+        self.persist_last_edited_move();
         self.last_saved_snapshot = Some(Self::snapshot_for_dirty(project));
         self.project_autosave_pending_since = None;
         self.project_autosave_error = None;
@@ -20292,6 +20480,8 @@ If you step every basis for a                          type and NONE of them mat
         self.roster.clear_edit_target();
         self.roster.params.clear();
         self.edit_history.clear();
+        self.history_before_frame = None;
+        self.last_edited_move = None;
         self.game_link.end_project_batch();
         self.game_link.send_reset_pins();
         self.publish_live_rule_union();
@@ -21646,6 +21836,7 @@ If you step every basis for a                          type and NONE of them mat
             return;
         }
 
+        self.history_before_frame = None;
         // Loading is replacement, not an undocumented merge. Clear the previous project's
         // runtime rules/carrier first, then replace every local edit store so saving immediately
         // after a load reproduces exactly the file that was opened. The project barrier covers
@@ -21850,7 +22041,13 @@ If you step every basis for a                          type and NONE of them mat
         // when the JSON was opened.
         self.normalize_effect_call_storage();
         let live_report = self.rebuild_all_saved_live_rules();
-        let resume_target = live_report.resume_target.clone();
+        self.last_edited_move = app_config_dir()
+            .and_then(|dir| load_project_resume_target(&dir, path))
+            .filter(|(fighter, slot, _)| {
+                self.state.fighters.iter().any(|entry| entry.name.eq_ignore_ascii_case(fighter))
+                    && self.acmd_binding_for_slot(fighter, *slot).is_some()
+            });
+        let resume_target = self.last_edited_move.clone().or_else(|| live_report.resume_target.clone());
         self.push_effect_aliases();
         // Rebuild merged views for every fighter with transplant ops so the eff editor and
         // viewport show them (character-centric overlays survive project reloads).
@@ -36593,60 +36790,6 @@ impl eframe::App for VisionaryApp {
         egui::Panel::top("menu").show_inside(ui, |ui| self.top_bar(ui));
         self.perf.end("menu_bar", t_menu);
 
-        // Keep transient fetch/export/live-link messages out of the command row.  The narrow
-        // strip remains visible while the editor tabs and timeline resize, so the user can tell
-        // whether a value is merely staged or has reached the game without sacrificing a menu
-        // button to a long status sentence.
-        egui::Panel::bottom("status_strip")
-            .default_size(24.0)
-            .min_size(24.0)
-            .max_size(24.0)
-            .resizable(false)
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&self.state.status)
-                            .small()
-                            .color(Color32::LIGHT_GRAY),
-                    );
-                    if !self.state.acmd_source.is_empty() {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("Source: {}", self.state.acmd_source))
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    }
-                    // One current project holds every edit: always show where autosave goes.
-                    ui.separator();
-                    if let Some(err) = &self.project_autosave_error {
-                        ui.label(RichText::new(err.clone()).small().color(Color32::YELLOW));
-                        ui.separator();
-                    } else if self.project_autosave_pending_since.is_some() {
-                        ui.label(RichText::new("saving…").small().color(Color32::YELLOW));
-                        ui.separator();
-                    }
-                    if let Some(path) = &self.project_path {
-                        let suffix = if self.project_autosave_error.is_some() {
-                            ""
-                        } else {
-                            " · autosaved"
-                        };
-                        ui.label(
-                            RichText::new(format!("Project: {}{suffix}", path.display()))
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("Project: in memory (File → Save As… to autosave)")
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    }
-                });
-            });
-
         // Bottom timeline
         let t = self.perf.start();
         let total = self.timeline_total_frames();
@@ -36662,8 +36805,13 @@ impl eframe::App for VisionaryApp {
             timeline_row_count,
             (ui.available_height() * 0.55).max(100.0),
         );
-        egui::Panel::bottom("scrubber")
-            .default_size(180.0)
+        // Give the timeline the space previously reserved for the status strip, while
+        // retaining the user's previous timeline height as the starting point.
+        let timeline_default_height = egui::containers::panel::PanelState::load(
+            &ctx, egui::Id::new("scrubber"),
+        ).map_or(180.0, |state| state.size().y) + 24.0;
+        egui::Panel::bottom("scrubber_without_status")
+            .default_size(timeline_default_height)
             .min_size(72.0)
             .max_size(max_scrubber_height)
             .resizable(true)
@@ -40042,6 +40190,26 @@ fn sound_candidates(labels: &HashMap<u64, String>, fighter: &str) -> Vec<String>
     out
 }
 
+fn move_matches_query(name: &str, query: &str) -> bool {
+    let raw = name.to_lowercase();
+    let label = format_move_name(name).to_lowercase();
+    query.split_whitespace().all(|word| {
+        raw.contains(word) || label.contains(word)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn move_search_matches_separated_words() {
+    assert!(move_matches_query("attack_air_s", "air s"));
+    assert!(move_matches_query("attack_air_r_s", "air s"));
+    assert!(move_matches_query("attack_air_r_s", "r   s"));
+    assert!(move_matches_query("attack_air_r_s", "attack_air"));
+    assert!(!move_matches_query("attack_air_n", "air s"));
+    assert!(!move_matches_query("attack_air_s", "throw"));
+    assert!(move_matches_query("attack_air_s", ""));
+}
+
 fn format_move_name(name: &str) -> String {
     let stripped = if name.len() > 3 {
         let b = name.as_bytes();
@@ -40524,6 +40692,118 @@ fn run_export(
 
 // ── Persistent config ─────────────────────────────────────────────────────────
 
+type EditorResumeTarget = (String, u8, String);
+
+// Editor navigation is local to this installation, not part of the mod's data.
+fn project_resume_key(project: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf())
+}
+
+fn project_resume_targets(config_dir: &std::path::Path) -> HashMap<PathBuf, EditorResumeTarget> {
+    std::fs::read(config_dir.join("project_resume_targets.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn load_project_resume_target(
+    config_dir: &std::path::Path,
+    project: &std::path::Path,
+) -> Option<EditorResumeTarget> {
+    project_resume_targets(config_dir).remove(&project_resume_key(project))
+}
+
+fn save_project_resume_target(
+    config_dir: &std::path::Path,
+    project: &std::path::Path,
+    target: Option<&EditorResumeTarget>,
+) -> std::io::Result<()> {
+    let mut targets = project_resume_targets(config_dir);
+    let key = project_resume_key(project);
+    if targets.get(&key) == target {
+        return Ok(());
+    }
+    if let Some(target) = target {
+        targets.insert(key, target.clone());
+    } else {
+        targets.remove(&key);
+    }
+    std::fs::create_dir_all(config_dir)?;
+    let bytes = serde_json::to_vec(&targets).map_err(std::io::Error::other)?;
+    std::fs::write(config_dir.join("project_resume_targets.json"), bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn editor_resume_target_is_project_specific() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.json");
+    let second = dir.path().join("second.json");
+    let mario = ("mario".to_string(), 3, "attack_air_n".to_string());
+    let luigi = ("luigi".to_string(), 0, "attack_11".to_string());
+
+    assert_eq!(load_project_resume_target(dir.path(), &first), None);
+    save_project_resume_target(dir.path(), &first, Some(&mario)).unwrap();
+    save_project_resume_target(dir.path(), &second, Some(&luigi)).unwrap();
+    assert_eq!(load_project_resume_target(dir.path(), &first), Some(mario));
+    assert_eq!(load_project_resume_target(dir.path(), &second), Some(luigi.clone()));
+    save_project_resume_target(dir.path(), &first, None).unwrap();
+    assert_eq!(load_project_resume_target(dir.path(), &first), None);
+    assert_eq!(load_project_resume_target(dir.path(), &second), Some(luigi));
+}
+
+fn load_sidebar_fighter_fraction() -> f32 {
+    config_path("sidebar_fighter_fraction")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|body| body.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 1.0))
+        .unwrap_or(0.5)
+}
+
+fn save_sidebar_fighter_fraction(fraction: f32) {
+    if let Some(path) = config_path("sidebar_fighter_fraction") {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, fraction.to_string());
+    }
+}
+
+const DEFAULT_COLLISION_OPACITY: [u8; 4] = [55, 25, 25, 25];
+
+fn parse_collision_opacity(body: &str) -> Option<[u8; 4]> {
+    let values: [u8; 4] = serde_json::from_str(body).ok()?;
+    values.iter().all(|value| *value <= 100).then_some(values)
+}
+
+fn load_collision_opacity() -> [u8; 4] {
+    config_path("live_collision_opacity")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|body| parse_collision_opacity(&body))
+        .unwrap_or(DEFAULT_COLLISION_OPACITY)
+}
+
+fn save_collision_opacity(values: [u8; 4]) {
+    if let Some(path) = config_path("live_collision_opacity") {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(body) = serde_json::to_string(&values) {
+            let _ = std::fs::write(path, body);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn collision_opacity_preferences_validate_all_four_values() {
+    assert_eq!(parse_collision_opacity("[0,25,55,100]"), Some([0,25,55,100]));
+    assert_eq!(parse_collision_opacity("[0,25,55,101]"), None);
+    assert_eq!(parse_collision_opacity("[0,25,55]"), None);
+    assert_eq!(parse_collision_opacity("invalid"), None);
+}
+
 fn load_config_flag(key: &str) -> bool {
     config_path(key)
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -40826,6 +41106,39 @@ fn load_mod_roots() -> Vec<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_dir())
         .collect()
+}
+
+fn load_favorite_fighters(path: &std::path::Path) -> BTreeSet<String> {
+    std::fs::read_to_string(path).unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn save_favorite_fighters(path: &std::path::Path, fighters: &BTreeSet<String>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, fighters.iter().map(String::as_str).collect::<Vec<_>>().join("\n"))
+}
+
+#[cfg(test)]
+#[test]
+fn favorite_fighters_persist_by_internal_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("favorite_fighters");
+    assert!(load_favorite_fighters(&path).is_empty());
+    let mut favorites = BTreeSet::from(["mario".to_string(), "eflame".to_string()]);
+    save_favorite_fighters(&path, &favorites).unwrap();
+    assert_eq!(load_favorite_fighters(&path), favorites);
+    favorites.remove("mario");
+    save_favorite_fighters(&path, &favorites).unwrap();
+    assert_eq!(load_favorite_fighters(&path), favorites);
+    favorites.clear();
+    save_favorite_fighters(&path, &favorites).unwrap();
+    assert!(load_favorite_fighters(&path).is_empty());
 }
 
 /// Fighters hidden from the sidebar, one canonical lowercase fighter name per line.
