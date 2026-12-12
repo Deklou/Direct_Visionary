@@ -3254,7 +3254,8 @@ pub struct VisionaryApp {
     /// no parameter data, while the checkbox itself is disabled for that fighter.
     show_hurtboxes: bool,
     live_collision_flags: [bool; 4],
-    live_collision_sent: Option<(u64, [bool; 4], u64)>,
+    live_collision_opacity: [u8; 4],
+    live_collision_sent: Option<(u64, [bool; 4], [u8; 4], u64)>,
     live_collision_revision: u64,
     live_collision_paths: BTreeMap<i32, PathBuf>,
     live_collision_catalog: BTreeMap<i32, Vec<crate::game_link::CollisionReferenceWire>>,
@@ -3842,6 +3843,7 @@ impl VisionaryApp {
             hurtbox_warnings: Vec::new(),
             show_hurtboxes: load_preferences && load_hurtbox_visibility(),
             live_collision_flags: [false; 4],
+            live_collision_opacity: if load_preferences { load_collision_opacity() } else { DEFAULT_COLLISION_OPACITY },
             live_collision_sent: None,
             live_collision_revision: 0,
             live_collision_paths: BTreeMap::new(),
@@ -4733,6 +4735,7 @@ impl VisionaryApp {
             return;
         };
         let flags = self.live_collision_flags;
+        let opacity = self.live_collision_opacity;
         // The plugin prefetches only the fighters present in training, even with the overlay off.
         let paths: BTreeMap<_, _> = self.state.fighters.iter()
             .filter_map(|fighter| {
@@ -4745,11 +4748,11 @@ impl VisionaryApp {
             self.live_collision_revision = self.live_collision_revision.wrapping_add(1);
         }
         let revision = self.live_collision_revision;
-        if self.live_collision_sent != Some((epoch, flags, revision)) {
-            if !self.game_link.send_collision_view(epoch, flags, revision) {
+        if self.live_collision_sent != Some((epoch, flags, opacity, revision)) {
+            if !self.game_link.send_collision_view(epoch, flags, opacity, revision) {
                 return;
             }
-            self.live_collision_sent = Some((epoch, flags, revision));
+            self.live_collision_sent = Some((epoch, flags, opacity, revision));
         }
         let requests = self.game_link.take_collision_requests(epoch);
         for (kind, requested_revision) in requests {
@@ -4784,13 +4787,26 @@ impl VisionaryApp {
         ui.menu_button("Live collision display (Training)", |ui| {
             ui.small("In-game markers; hurtbox shapes are parameter references, not runtime readback.");
             let old = self.live_collision_flags;
-            ui.checkbox(&mut self.live_collision_flags[0], "Hitboxes — red");
-            ui.checkbox(&mut self.live_collision_flags[1], "Normal hurtboxes — gray");
-            ui.checkbox(&mut self.live_collision_flags[2], "Intangible — blue");
-            ui.checkbox(&mut self.live_collision_flags[3], "Invincible — green");
+            let old_opacity = self.live_collision_opacity;
+            let supports_opacity = self.game_link.supports_collision_opacity();
+            egui::Grid::new("live_collision_display_settings").show(ui, |ui| {
+                for (index, label) in ["Hitboxes — red", "Normal hurtboxes — gray", "Intangible — blue", "Invincible — green"].into_iter().enumerate() {
+                    ui.checkbox(&mut self.live_collision_flags[index], label);
+                    ui.add(egui::DragValue::new(&mut self.live_collision_opacity[index])
+                        .range(0..=100).speed(1).suffix("%"))
+                        .on_hover_text("In-game opacity: 0% invisible, 100% maximum opacity");
+                    ui.end_row();
+                }
+            });
+            if !supports_opacity {
+                ui.weak("Opacity requires the updated live plugin.");
+            }
             ui.small("All loaded fighters use parameter geometry and experimental live status.");
             ui.small(format!("Hurtbox references cached: {} fighters.", self.live_collision_catalog.values().filter(|v| !v.is_empty()).count()));
-            if self.live_collision_flags != old {
+            if self.live_collision_opacity != old_opacity {
+                save_collision_opacity(self.live_collision_opacity);
+            }
+            if self.live_collision_flags != old || self.live_collision_opacity != old_opacity {
                 self.send_live_collision_view();
             }
         });
@@ -40752,6 +40768,40 @@ fn save_sidebar_fighter_fraction(fraction: f32) {
         }
         let _ = std::fs::write(path, fraction.to_string());
     }
+}
+
+const DEFAULT_COLLISION_OPACITY: [u8; 4] = [55, 25, 25, 25];
+
+fn parse_collision_opacity(body: &str) -> Option<[u8; 4]> {
+    let values: [u8; 4] = serde_json::from_str(body).ok()?;
+    values.iter().all(|value| *value <= 100).then_some(values)
+}
+
+fn load_collision_opacity() -> [u8; 4] {
+    config_path("live_collision_opacity")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|body| parse_collision_opacity(&body))
+        .unwrap_or(DEFAULT_COLLISION_OPACITY)
+}
+
+fn save_collision_opacity(values: [u8; 4]) {
+    if let Some(path) = config_path("live_collision_opacity") {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(body) = serde_json::to_string(&values) {
+            let _ = std::fs::write(path, body);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn collision_opacity_preferences_validate_all_four_values() {
+    assert_eq!(parse_collision_opacity("[0,25,55,100]"), Some([0,25,55,100]));
+    assert_eq!(parse_collision_opacity("[0,25,55,101]"), None);
+    assert_eq!(parse_collision_opacity("[0,25,55]"), None);
+    assert_eq!(parse_collision_opacity("invalid"), None);
 }
 
 fn load_config_flag(key: &str) -> bool {

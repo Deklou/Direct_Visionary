@@ -1353,6 +1353,7 @@ struct Shared {
     client_id: Option<u64>,
     /// Only a matching plugin can consume the scoped-cancel wire format.
     scoped_cancels_supported: bool,
+    collision_opacity_supported: bool,
     general_cancels_supported: bool,
     scoped_recovery_supported: bool,
     wavedash_mechanics_supported: bool,
@@ -1542,6 +1543,7 @@ impl Default for Shared {
             status: LinkStatus::Disconnected,
             client_id: None,
             scoped_cancels_supported: false,
+            collision_opacity_supported: false,
             general_cancels_supported: false,
             scoped_recovery_supported: false,
             wavedash_mechanics_supported: false,
@@ -1734,8 +1736,13 @@ impl GameLink {
         self.send_scoped_acmd_payload("hurtbox_geometry_rules", rules, valid)
     }
 
-    /// Small session-only flags, independent of the hurtbox reference geometry.
-    pub fn send_collision_view(&self, epoch: u64, flags: [bool; 4], revision: u64) -> bool {
+    pub fn supports_collision_opacity(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.collision_opacity_supported)
+    }
+
+    /// Small session-only display settings, independent of the hurtbox reference geometry.
+    pub fn send_collision_view(&self, epoch: u64, flags: [bool; 4], opacity: [u8; 4], revision: u64) -> bool {
         if self.sends_suppressed() {
             return false;
         }
@@ -1744,7 +1751,7 @@ impl GameLink {
         if s.status != LinkStatus::Connected || s.connection_epoch != epoch {
             return false;
         }
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "collision_view": {
                 "client_id": client_id,
                 "revision": revision,
@@ -1754,6 +1761,9 @@ impl GameLink {
                 "invincible": flags[3],
             }
         });
+        if s.collision_opacity_supported {
+            payload["collision_view"]["opacity"] = serde_json::json!(opacity.map(|value| value.min(100)));
+        }
         queue_latest_full_replace(&mut s.outbox, format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"));
         true
     }
@@ -2605,6 +2615,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             let mut s = shared.lock().unwrap();
             s.status = LinkStatus::Connecting;
             s.client_id = None;
+            s.collision_opacity_supported = false;
             s.scoped_cancels_supported = false;
             s.general_cancels_supported = false;
             s.scoped_recovery_supported = false;
@@ -2636,6 +2647,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.status = LinkStatus::Disconnected;
                 s.last_error = reason;
                 s.client_id = None;
+                s.collision_opacity_supported = false;
                 s.scoped_cancels_supported = false;
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
@@ -2657,6 +2669,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.status = LinkStatus::Disconnected;
                 s.last_error = Some(format!("connect to {addr}: {e}{hint}"));
                 s.client_id = None;
+                s.collision_opacity_supported = false;
                 s.scoped_cancels_supported = false;
                 s.general_cancels_supported = false;
                 s.scoped_recovery_supported = false;
@@ -3224,6 +3237,9 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 s.connection_epoch = s.connection_epoch.wrapping_add(1).max(1);
             }
             s.client_id = client_id;
+            s.collision_opacity_supported = client_id.is_some()
+                && body.get("GiveClientId").and_then(|data| data.get("collision_opacity_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
             s.scoped_cancels_supported = client_id.is_some()
                 && body
                     .get("GiveClientId")
@@ -3741,6 +3757,33 @@ mod tests {
         let mut combined = vec![old, clear.clone()];
         retain_latest_full_replace(&mut combined);
         assert_eq!(combined, vec![clear]);
+    }
+
+    #[test]
+    fn collision_opacity_is_negotiated_and_coalesced() {
+        let link = GameLink::default();
+        { link.shared.lock().unwrap().status = LinkStatus::Connected; }
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4}
+        }))]);
+        let epoch = link.connection_epoch().unwrap();
+        assert!(!link.supports_collision_opacity());
+        assert!(link.send_collision_view(epoch, [true; 4], [0, 25, 50, 100], 1));
+        assert!(!link.shared.lock().unwrap().outbox.iter().any(|message| message.contains("\"opacity\"")));
+
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 5, "collision_opacity_v1": true}
+        }))]);
+        let epoch = link.connection_epoch().unwrap();
+        assert!(link.supports_collision_opacity());
+        assert!(link.send_collision_view(epoch, [true; 4], [10, 25, 50, 100], 1));
+        assert!(link.send_collision_view(epoch, [true; 4], [0, 25, 50, 100], 1));
+        let shared = link.shared.lock().unwrap();
+        let pending: Vec<_> = shared.outbox.iter()
+            .filter(|message| message.starts_with("<TCP_MESSAGE>{\"collision_view\":"))
+            .collect();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].contains("\"opacity\":[0,25,50,100]"));
     }
 
     #[test]
