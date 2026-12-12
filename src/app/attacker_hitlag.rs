@@ -146,9 +146,9 @@ pub(super) struct AttackerHitlagControls {
 }
 
 impl AttackerHitlagControls {
-    pub(super) fn draw(&mut self, ui: &mut Ui, hb: &mut Hitbox) {
+    pub(super) fn draw(&mut self, ui: &mut Ui, hb: &mut Hitbox, original: super::OriginalNumber<f32>) {
         let supported = supported_phase(hb) && self.unique_current && self.unique_source;
-        super::wide_slider_f32(ui, &mut hb.hitlag_mult, 0.0..=5.0, "Hitlag Mult (Victim / shared)")
+        super::wide_slider_f32(ui, &mut hb.hitlag_mult, 0.0..=5.0, "Hitlag Mult (Victim / shared)", original)
             .on_hover_text("Native hitlag for the victim and shield behavior. Also applies to the attacker when linked.");
         self.changed |= ui.add_enabled(
             (self.context.is_some() && supported) || self.enabled,
