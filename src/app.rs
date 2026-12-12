@@ -10551,11 +10551,7 @@ impl VisionaryApp {
                     .collect();
                 let mut groups: Vec<Vec<MoveEntry>> = order.iter().map(|_| Vec::new()).collect();
                 for m in self.move_list.iter().filter(|m| {
-                    move_query.is_empty()
-                        || m.name.to_lowercase().contains(&move_query)
-                        || format_move_name(&m.name)
-                            .to_lowercase()
-                            .contains(&move_query)
+                    move_matches_query(&m.name, &move_query)
                 }) {
                     let g = m.group();
                     let idx = order
@@ -40040,6 +40036,26 @@ fn sound_candidates(labels: &HashMap<u64, String>, fighter: &str) -> Vec<String>
     out.sort();
     out.dedup();
     out
+}
+
+fn move_matches_query(name: &str, query: &str) -> bool {
+    let raw = name.to_lowercase();
+    let label = format_move_name(name).to_lowercase();
+    query.split_whitespace().all(|word| {
+        raw.contains(word) || label.contains(word)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn move_search_matches_separated_words() {
+    assert!(move_matches_query("attack_air_s", "air s"));
+    assert!(move_matches_query("attack_air_r_s", "air s"));
+    assert!(move_matches_query("attack_air_r_s", "r   s"));
+    assert!(move_matches_query("attack_air_r_s", "attack_air"));
+    assert!(!move_matches_query("attack_air_n", "air s"));
+    assert!(!move_matches_query("attack_air_s", "throw"));
+    assert!(move_matches_query("attack_air_s", ""));
 }
 
 fn format_move_name(name: &str) -> String {
