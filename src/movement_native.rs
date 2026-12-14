@@ -230,10 +230,12 @@ pub struct ControlTuning {
 }
 impl ControlTuning {
     pub const STOCK: Self = Self { speed_mul: 1.0, accel_mul: 1.0 };
+    pub const MIN_MULTIPLIER: f32 = 0.1;
+    pub const MAX_MULTIPLIER: f32 = 20.0;
     pub fn valid(self, kind: i32, motion: u64) -> bool {
         kind == 18 && motion == MARIOD_CYCLONE
-            && (0.1..=3.0).contains(&self.speed_mul)
-            && (0.1..=3.0).contains(&self.accel_mul)
+            && (Self::MIN_MULTIPLIER..=Self::MAX_MULTIPLIER).contains(&self.speed_mul)
+            && (Self::MIN_MULTIPLIER..=Self::MAX_MULTIPLIER).contains(&self.accel_mul)
     }
 }
 
@@ -322,7 +324,7 @@ impl Route {
         if kind == 18 && motion == MARIOD_CYCLONE && self.status == 479
             && self.parent == hash40("param_special_lw") && !self.entry {
             match self.child {
-                0xbf118d6f8 => return Some(float("Cyclone end speed limit", 0.0, 5.0, 0.05)),
+                0xbf118d6f8 => return Some(float("Cyclone end speed limit", 0.0, 20.0, 0.05)),
                 0xb42ef71d6 => return Some(float("Cyclone speed limit decay", 0.0, 0.5, 0.005)),
                 _ => {}
             }
@@ -452,6 +454,17 @@ mod tests {
         assert_eq!(ControlState { limit_x: -1.0, ..stock }.tuned(t, false).unwrap().limit_x, -1.0);
         assert_eq!(stock.tuned(ControlTuning::STOCK, false), Some(stock));
         assert!(stock.tuned(ControlTuning { speed_mul: f32::NAN, ..t }, false).is_none());
+        let high = ControlTuning { speed_mul: 20.0, accel_mul: 20.0 };
+        assert!(high.valid(18, MARIOD_CYCLONE));
+        let scaled_high = stock.tuned(high, false).unwrap();
+        assert_eq!(scaled_high.stable_x, stock.stable_x * 20.0);
+        assert_eq!(scaled_high.limit_x, stock.limit_x * 20.0);
+        assert_eq!(scaled_high.accel_mul, stock.accel_mul * 20.0);
+        assert_eq!(stock.tuned(high, true).unwrap().limit_x, stock.limit_x);
+        assert!(!ControlTuning { speed_mul: 20.01, ..high }.valid(18, MARIOD_CYCLONE));
+        assert!(!ControlTuning { accel_mul: 20.01, ..high }.valid(18, MARIOD_CYCLONE));
+        assert!(route.spec(18, MARIOD_CYCLONE).unwrap().accepts(Value::Float(20.0)));
+        assert!(!route.spec(18, MARIOD_CYCLONE).unwrap().accepts(Value::Float(20.01)));
         assert!(!t.valid(0, MARIOD_CYCLONE));
         assert!(cyclone_context(18, MARIOD_CYCLONE, 479, 0x65, true, false));
         assert!(!cyclone_context(18, MARIOD_CYCLONE, 479, 0x64, true, false));

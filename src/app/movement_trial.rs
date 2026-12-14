@@ -1,4 +1,4 @@
-use super::VisionaryApp;
+use super::{draw_modified_number, OriginalNumber, VisionaryApp};
 use crate::game_link::{HitboxRuleWire, InjectRuleWire, LuaArgWire, CAT_MOVEMENT_TRIAL, CAT_MOVEMENT_NATIVE_PARAM};
 use crate::movement_native::{self as native, ParamEdit, Route, Value};
 use crate::mod_project::MovementEdit;
@@ -332,11 +332,16 @@ impl VisionaryApp {
                                 if route.entry { "status entry" } else { "native getter" }));
                             let different = baseline != original || trace.as_ref().is_some_and(|t|
                                 t.reads.iter().any(|r| Route::from_read(r) == route && r.value != baseline));
-                            let changed = match &mut value {
-                                Value::Float(v) => ui.add_enabled(!different, egui::DragValue::new(v)
-                                    .range(spec.min..=spec.max).speed(spec.step).max_decimals(4)).changed(),
-                                Value::Int(v) => ui.add_enabled(!different, egui::DragValue::new(v)
-                                    .range(spec.min as i32..=spec.max as i32).speed(1.0)).changed(),
+                            let changed = match (&mut value, baseline) {
+                                (Value::Float(v), Value::Float(original)) =>
+                                    draw_modified_number(ui, v, OriginalNumber::Value(original), |ui, v|
+                                        ui.add_enabled(!different, egui::DragValue::new(v)
+                                            .range(spec.min..=spec.max).speed(spec.step).max_decimals(4))).changed(),
+                                (Value::Int(v), Value::Int(original)) =>
+                                    draw_modified_number(ui, v, OriginalNumber::Value(original), |ui, v|
+                                        ui.add_enabled(!different, egui::DragValue::new(v)
+                                            .range(spec.min as i32..=spec.max as i32).speed(1.0))).changed(),
+                                _ => false,
                             };
                             if ui.add_enabled(edit.is_some(), egui::Button::new("Reset").small())
                                 .on_hover_text(if different { "Original differs from saved value; reset before editing again." }
@@ -379,9 +384,15 @@ impl VisionaryApp {
             ui.strong("Horizontal CONTROL (experimental)");
             let changed = ui.horizontal_wrapped(|ui| {
                 ui.label("Speed multiplier");
-                let speed = ui.add(egui::DragValue::new(&mut tuning.speed_mul).range(0.1..=3.0).speed(0.05)).changed();
+                let speed = draw_modified_number(ui, &mut tuning.speed_mul,
+                    OriginalNumber::Value(native::ControlTuning::STOCK.speed_mul), |ui, v|
+                        ui.add(egui::DragValue::new(v).range(native::ControlTuning::MIN_MULTIPLIER..=native::ControlTuning::MAX_MULTIPLIER)
+                            .speed(0.05))).changed();
                 ui.label("Acceleration multiplier");
-                let accel = ui.add(egui::DragValue::new(&mut tuning.accel_mul).range(0.1..=3.0).speed(0.05)).changed();
+                let accel = draw_modified_number(ui, &mut tuning.accel_mul,
+                    OriginalNumber::Value(native::ControlTuning::STOCK.accel_mul), |ui, v|
+                        ui.add(egui::DragValue::new(v).range(native::ControlTuning::MIN_MULTIPLIER..=native::ControlTuning::MAX_MULTIPLIER)
+                            .speed(0.05))).changed();
                 speed || accel
             }).inner;
             if changed { self.set_control_tuning(&binding, motion, tuning); }
