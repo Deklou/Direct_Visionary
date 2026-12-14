@@ -17,6 +17,7 @@ use egui::{Color32, RichText, Ui};
 use crate::mod_project::{ParamMod, ParamValue};
 
 use super::index::RosterIndex;
+use super::trait_adjustments::Audit;
 use super::traits::{self, FighterTraits};
 use super::RosterKey;
 
@@ -27,6 +28,7 @@ pub struct TraitsView {
     /// The loaded row, and which fighter it belongs to.
     loaded: Option<FighterTraits>,
     load_error: Option<String>,
+    adjustment_audit: Option<Audit>,
     /// Text being typed, per field. Held apart from the committed value so a half-typed
     /// number does not get written into the project on every keystroke.
     drafts: HashMap<String, String>,
@@ -40,6 +42,7 @@ impl TraitsView {
     pub fn invalidate(&mut self) {
         self.loaded = None;
         self.load_error = None;
+        self.adjustment_audit = None;
         self.drafts.clear();
     }
 
@@ -48,7 +51,9 @@ impl TraitsView {
     pub fn select_entry(&mut self, key: RosterKey) {
         if self.selected.as_ref() != Some(&key) {
             self.selected = Some(key);
-            self.invalidate();
+            self.loaded = None;
+            self.load_error = None;
+            self.drafts.clear();
         }
     }
 
@@ -155,6 +160,26 @@ impl TraitsView {
         let Some(loaded) = self.loaded.take() else {
             return;
         };
+
+        let rows = loaded.fighter_kinds();
+        if self.adjustment_audit.as_ref().is_none_or(|audit| !audit.matches(roots, &rows)) {
+            self.adjustment_audit = Some(Audit::scan(
+                roots,
+                rows,
+                index.entries.iter().filter_map(|entry| entry.fighter.clone()),
+            ));
+        }
+        if let Some(audit) = &self.adjustment_audit {
+            if let Some(notice) = audit.notice(&fighter) {
+                ui.label(RichText::new(notice).small().weak());
+            }
+            ui.collapsing("Native adjustment audit", |ui| {
+                ui.label(RichText::new(audit.summary()).small().weak());
+                if ui.button("Copy audit").clicked() {
+                    ui.ctx().copy_text(audit.report());
+                }
+            });
+        }
 
         let edits = params.entry(fighter.clone()).or_default();
         let count = traits::edits_for(edits).len();
@@ -464,6 +489,8 @@ impl TraitsView {
         let edited = traits::edits_for(edits).get(key).copied();
         let current = edited.unwrap_or(base);
         let is_edited = edited.is_some();
+        let multiplier = self.adjustment_audit.as_ref()
+            .and_then(|audit| audit.multiplier(&loaded.fighter, key));
 
         let bg = if is_edited {
             Color32::from_rgb(42, 40, 32)
@@ -540,6 +567,14 @@ impl TraitsView {
                             None => {
                                 *draft = render(current);
                             }
+                        }
+                    }
+                    if let (Some(multiplier), Some(ParamValue::Float(raw))) = (multiplier, parse(draft, base)) {
+                        let effective = raw * multiplier;
+                        if effective.is_finite() {
+                            ui.label(RichText::new(format!("Effective value: {}", render(ParamValue::Float(effective))))
+                                .small().color(Color32::from_rgb(120, 185, 235)))
+                                .on_hover_text(format!("Raw value × {multiplier} (native adjustment, 13.0.5). The raw value is saved."));
                         }
                     }
                     if is_edited {

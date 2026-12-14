@@ -30,6 +30,7 @@ pub mod names;
 pub mod new_character;
 pub mod reveal;
 pub mod scaffold;
+mod trait_adjustments;
 pub mod traits;
 pub mod traits_view;
 pub mod ui_images;
