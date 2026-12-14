@@ -1561,9 +1561,18 @@ unsafe fn attack_action(
 ) -> Option<(bool, Option<HbOverrides>)> {
     let target = rule_target(boma)?;
     let injected = is_injecting();
-    let rules = RULES.lock();
-    select_attack_rule(&rules, target, motion, id, frame, args, func, injected)
-        .map(|r| (r.suppress, r.overrides.clone()))
+    let result = {
+        let rules = RULES.lock();
+        select_attack_rule(&rules, target, motion, id, frame, args, func, injected)
+            .map(|r| (r.suppress, r.overrides.clone()))
+    };
+    if timing_probe_enabled(target, motion, frame) {
+        timing_probe_note(format!(
+            "ATTACK id={id} frame={frame:.5} injected={injected} matched={} suppress={}",
+            result.is_some(), result.as_ref().is_some_and(|(suppress, _)| *suppress)
+        ));
+    }
+    result
 }
 
 /// As action_for, with the exact direct-call name as a second discriminator.
@@ -4230,6 +4239,30 @@ mod native_hurt_playback_tests {
 }
 
 /// Called every frame per agent (agent_extender line callback) with the AGENT'S lua state.
+// Temporary, bounded diagnostic for Dr. Mario's up air; no gameplay writes.
+fn timing_probe_enabled(target: RuntimeTarget, motion: u64, frame: f32) -> bool {
+    target.fighter_kind == 18 && motion == 0xdde67d935 && frame.is_finite()
+        && (-1.0..=10.0).contains(&frame)
+}
+
+fn timing_probe_note(message: String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) < 800 {
+        crate::slight::diag::note(format!("TIMING_PROBE {message}"));
+    }
+}
+
+unsafe fn timing_probe_mask(boma: *mut smash::app::BattleObjectModuleAccessor) -> u8 {
+    let mut mask = 0u8;
+    for id in 0..8 {
+        if smash::app::lua_bind::AttackModule::is_attack(boma, id, false) {
+            mask |= 1u8 << id;
+        }
+    }
+    mask
+}
+
 pub unsafe fn inject_tick(lua_state: u64) {
     if !any_rules() {
         return;
@@ -4250,6 +4283,16 @@ pub unsafe fn inject_tick(lua_state: u64) {
     let frame = smash::app::lua_bind::MotionModule::frame(boma);
     let Some(target) = rule_target(boma) else { return; };
     let injections = injections_for(target, motion, frame);
+    let probe = timing_probe_enabled(target, motion, frame);
+    if probe {
+        let rate = smash::app::lua_bind::MotionModule::rate(boma);
+        let pending: Vec<_> = injections.iter().filter(|(_, category, _)| *category == CAT_ATTACK)
+            .map(|(_, _, inj)| (inj.args.first(), inj.frame)).collect();
+        timing_probe_note(format!(
+            "tick frame={frame:.5} rate={rate:.5} mask={:#04x} attack_targets={pending:?}",
+            timing_probe_mask(boma)
+        ));
+    }
     // Observe the hold motion even when it has no rules of its own.
     if HAVE_NATIVE_HURT_RANGES.load(std::sync::atomic::Ordering::Acquire) {
         tick_native_hurtbox_endpoints(boma, target, motion, frame, &injections);
@@ -4674,6 +4717,12 @@ pub unsafe fn inject_tick(lua_state: u64) {
                 }
             }
             agent.clear_lua_stack();
+            if probe && category == CAT_ATTACK {
+                timing_probe_note(format!(
+                    "inject frame={frame:.5} requested={:.5} id={:?} mask={:#04x}",
+                    inj.frame, inj.args.first(), timing_probe_mask(boma)
+                ));
+            }
             FIRED.lock().insert(key, (motion, frame));
             crate::slight::diag::note(format!(
                 "injected collision cat {category} (motion {motion:#x} frame {frame:.1})"
