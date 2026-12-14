@@ -70,11 +70,15 @@ fn raw_timing(line: &str) -> bool {
 }
 
 fn unsupported_command(stmt: &ExcuteStmt) -> bool {
-    matches!(stmt, ExcuteStmt::MotionModuleSetRate(_)
+    match stmt {
+        ExcuteStmt::Raw(line) => raw_timing(line),
+        ExcuteStmt::MotionModuleSetRate(_)
         | ExcuteStmt::MotionModuleSetHelperCalculation(_)
         | ExcuteStmt::MotionModuleSetRatePartial(_)
         | ExcuteStmt::MotionModuleSetFramePartial(_)
-        | ExcuteStmt::FtStartAdjustMotionFrame(_))
+        | ExcuteStmt::FtStartAdjustMotionFrame(_) => true,
+        _ => false,
+    }
 }
 
 fn unsupported(stmts: &[AcmdStmt], nested: bool) -> bool {
