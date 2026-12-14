@@ -2,6 +2,7 @@ use crate::data::{fighter_display_name, AppState, Hitbox, MoveEntry};
 use crate::renderer::{HitboxRenderState, ViewportCallback};
 use egui::{Color32, RichText, ScrollArea, Ui};
 mod recovery_rate;
+mod timeline_timing;
 mod recovery;
 mod self_damage;
 mod movement_trial;
@@ -35239,6 +35240,7 @@ If you step every basis for a                          type and NONE of them mat
         }
         let current = self.state.current_frame.clamp(FIRST_GAME_FRAME, total);
         let filters_before = self.timeline_filters;
+        let game_ticks = self.timeline_game_ticks(total);
         ui.horizontal_wrapped(|ui| {
             let play_label = if self.state.playing { "Pause" } else { "Play" };
             if ui.button(play_label).clicked() {
@@ -35251,7 +35253,14 @@ If you step every basis for a                          type and NONE of them mat
                 self.state.current_frame = FIRST_GAME_FRAME;
                 self.state.playing = false;
             }
-            ui.label(format!("Frame {current} / {total}"));
+            let timing_frame = self.state.current_frame.clamp(FIRST_GAME_FRAME, total);
+            ui.label(format!("ACMD F{timing_frame} / {total}"));
+            let timing = game_ticks.as_ref().and_then(|ticks| ticks.label(timing_frame))
+                .unwrap_or_else(|| "Game tick: not estimated".into());
+            ui.weak(timing).on_hover_text(
+                "Estimated simulation tick from the start of this animation. ACMD frames remain editable. \
+                 The estimate models top-level FT_MOTION_RATE, not hitstop or status-dependent timing.",
+            );
             egui::ComboBox::from_id_salt("playback_speed")
                 .width(58.0)
                 .selected_text(format!("{}x", self.playback_speed))
@@ -35378,6 +35387,17 @@ If you step every basis for a                          type and NONE of them mat
                             egui::FontId::monospace(9.0),
                             Color32::from_gray(135),
                         );
+                        if let Some(ticks) = game_ticks.as_ref().filter(|ticks| ticks.differs()) {
+                            if let Some(tick) = ticks.tick(f) {
+                                painter.text(
+                                    egui::pos2(x + 2.0, rect.top() + 11.0),
+                                    egui::Align2::LEFT_TOP,
+                                    format!("G~{tick}"),
+                                    egui::FontId::monospace(9.0),
+                                    Color32::from_rgb(160, 190, 235),
+                                );
+                            }
+                        }
                     }
                 }
                 let multi = self.timeline_multi_current();
@@ -35575,6 +35595,14 @@ If you step every basis for a                          type and NONE of them mat
                     if let Some(pos) = response.interact_pointer_pos() {
                         self.state.current_frame = frame_at(pos.x);
                         self.state.playing = false;
+                    }
+                }
+                if let Some(pos) = response.hover_pos().filter(|p| p.x >= grid_left) {
+                    if let Some(ticks) = &game_ticks {
+                        let frame = frame_at(pos.x);
+                        if let Some(label) = ticks.label(frame) {
+                            response.on_hover_text(format!("ACMD F{frame} · {label}"));
+                        }
                     }
                 }
             });
