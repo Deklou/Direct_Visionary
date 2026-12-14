@@ -128,7 +128,7 @@ fn last_edited_move_tracks_speed_edit_not_browsing() {
 fn additional_hitstun(binding: CancelBinding, motion: u64) -> AdditionalHitstunEdit {
     let hb = Hitbox::default();
     AdditionalHitstunEdit {
-        absolute: false,
+        absolute: false, injected: false,
         binding, motion, hitbox_id: 0, active_start: 4, active_end: 7,
         source_attack: [hb.damage, hb.angle as f32, hb.kb_scaling as f32, hb.fkb as f32, hb.kb_base as f32],
         frames: 10.0,
@@ -225,6 +225,7 @@ fn edit_consistency_throw_hitstun_coexists_with_attack_and_excludes_catch() {
 #[test]
 fn edit_consistency_attacker_hitlag_history() {
     history_round_trip(|app| &mut app.attacker_hitlag_edits, |binding, motion| AttackerHitlagEdit {
+        injected: false,
         binding, motion, hitbox_id: 0, active_start: 4, active_end: 7, multiplier: 0.5,
     });
 }
@@ -330,6 +331,7 @@ fn edit_consistency_speed_and_shieldstun_undo_independently() {
 
 fn independent_hitlag(binding: CancelBinding, motion: u64) -> AttackerHitlagEdit {
     AttackerHitlagEdit {
+        injected: false,
         binding, motion, hitbox_id: 0, active_start: 4, active_end: 7, multiplier: 0.5,
     }
 }
@@ -1038,4 +1040,81 @@ fn edit_consistency_added_attacks_end_after_native_clear() {
     reopened.rebuilding_project_live = true;
     assert!(reopened.push_all_saved_hitbox_rules().is_empty());
     assert_eq!(serde_json::to_value(&reopened.hitbox_rules_store[&key]).unwrap(), live);
+}
+
+
+#[test]
+fn added_attack_modifiers_survive_saved_bank_and_reject_stale_or_reused_ids() {
+    let mut app = editor();
+    let name = format!("0x{MOTION:x}");
+    app.state.selected_move.as_mut().unwrap().name = name.clone();
+    let owner = app.active_acmd_binding.clone().unwrap();
+    let mut added = app.state.hitboxes[0].clone();
+    added.id = 2;
+    added.active_start = 14;
+    added.active_end = 17;
+    app.state.hitboxes.push(added.clone());
+
+    let mut hitlag = independent_hitlag(owner.clone(), MOTION);
+    hitlag.injected = true;
+    hitlag.hitbox_id = 2;
+    hitlag.active_start = 14;
+    hitlag.active_end = 17;
+    let mut hitstun = additional_hitstun(owner.clone(), MOTION);
+    hitstun.injected = true;
+    hitstun.hitbox_id = 2;
+    hitstun.active_start = 14;
+    hitstun.active_end = 17;
+    hitstun.source_attack = [0.0; 5];
+    app.attacker_hitlag_edits.push(hitlag.clone());
+    app.additional_hitstun_edits.push(hitstun.clone());
+
+    assert_eq!(app.attacker_hitlag_wire_rules().len(), 1);
+    assert_eq!(app.additional_hitstun_wire_rules().len(), 1);
+    app.state.hitboxes[1].damage += 1.0;
+    assert_eq!(app.additional_hitstun_wire_rules().len(), 1);
+    app.state.hitboxes.push(added.clone());
+    assert!(app.attacker_hitlag_wire_rules().is_empty());
+    assert!(app.additional_hitstun_wire_rules().is_empty());
+    app.state.hitboxes.pop();
+    app.state.hitboxes_pristine.push(added);
+    assert!(app.attacker_hitlag_wire_rules().is_empty());
+    assert!(app.additional_hitstun_wire_rules().is_empty());
+    app.state.hitboxes_pristine.pop();
+
+    let json = serde_json::to_string(&app.build_project()).unwrap();
+    let mut decoded: crate::mod_project::ModProjectFile = serde_json::from_str(&json).unwrap();
+    let fighter = decoded.fighters.remove("mario").unwrap();
+    assert_eq!(fighter.attacker_hitlag, vec![hitlag]);
+    assert_eq!(fighter.additional_hitstun, vec![hitstun]);
+
+    let mut reopened = editor();
+    reopened.active_acmd_binding = None;
+    reopened.state.selected_move = None;
+    reopened.state.selected_fighter = None;
+    reopened.attacker_hitlag_edits = fighter.attacker_hitlag;
+    reopened.additional_hitstun_edits = fighter.additional_hitstun;
+    assert!(reopened.attacker_hitlag_wire_rules().is_empty());
+    assert!(reopened.additional_hitstun_wire_rules().is_empty());
+    reopened.scoped_acmd_banks.insert("mario".into(), fighter.scoped_acmd);
+    assert_eq!(reopened.attacker_hitlag_wire_rules().len(), 1);
+    assert_eq!(reopened.additional_hitstun_wire_rules().len(), 1);
+
+    reopened.open_acmd_workspace("mario", 0);
+    reopened.state.selected_fighter = Some(0);
+    reopened.state.selected_move = Some(MoveEntry {
+        name, hash: MOTION, frame_count: 30, anim_path: None,
+    });
+    assert!(reopened.apply_saved_hitbox_edits_to_current());
+    assert_eq!(reopened.attacker_hitlag_wire_rules().len(), 1);
+    assert_eq!(reopened.additional_hitstun_wire_rules().len(), 1);
+    reopened.state.hitboxes.retain(|hb| hb.id != 2);
+    reopened.commit_current_edits();
+    assert!(reopened.attacker_hitlag_wire_rules().is_empty());
+    assert!(reopened.additional_hitstun_wire_rules().is_empty());
+    reopened.park_acmd_workspace();
+    reopened.open_acmd_workspace("luigi", 0);
+    reopened.state.selected_fighter = Some(1);
+    assert!(reopened.attacker_hitlag_wire_rules().is_empty());
+    assert!(reopened.additional_hitstun_wire_rules().is_empty());
 }

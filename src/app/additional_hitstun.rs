@@ -1,4 +1,5 @@
 use super::VisionaryApp;
+use super::hitbox_lifetime::unique_added_attack_phase;
 use crate::cancel_rules::CancelBinding;
 use crate::data::Hitbox;
 use crate::game_link::HitboxRuleWire;
@@ -83,6 +84,9 @@ fn phase_for(current: &[Hitbox], pristine: &[Hitbox], id: u32, start: u32, absol
 }
 
 fn phase_matches(current: &[Hitbox], pristine: &[Hitbox], edit: &AdditionalHitstunEdit) -> bool {
+    if edit.injected {
+        return !edit.absolute && unique_added_attack_phase(current, pristine, edit.hitbox_id, edit.active_start, edit.active_end);
+    }
     phase_for(current, pristine, edit.hitbox_id, edit.active_start, edit.absolute)
         == Some((edit.active_end, edit.source_attack))
 }
@@ -93,7 +97,7 @@ fn saved_phase_matches(
 ) -> bool {
     let mut matching = records.iter().filter(|(name, _)|
         VisionaryApp::motion_hash_from_name(name) == edit.motion);
-    let Some((_, record)) = matching.next() else { return true; };
+    let Some((_, record)) = matching.next() else { return !edit.injected; };
     matching.next().is_none() && phase_matches(&record.hitboxes, &record.hitboxes_pristine, edit)
 }
 
@@ -107,9 +111,9 @@ impl VisionaryApp {
         if self.active_acmd_binding.as_ref() == Some(binding) {
             if parked.is_some() { return false; }
             return self.state.edit_log.entries.get(&binding.scope.fighter)
-                .is_none_or(|records| saved_phase_matches(records, edit));
+                .map_or(!edit.injected, |records| saved_phase_matches(records, edit));
         }
-        parked.is_none_or(|bank| saved_phase_matches(&bank.edits.acmd, edit))
+        parked.map_or(!edit.injected, |bank| saved_phase_matches(&bank.edits.acmd, edit))
     }
 
     pub(super) fn additional_hitstun_wire_rules(&self) -> Vec<(i32, &[u8], HitboxRuleWire)> {
@@ -139,7 +143,10 @@ impl VisionaryApp {
         let hb = self.state.hitboxes.get(index).filter(|hb| hb.category == 0 || throw_row(hb))?;
         let absolute = throw_row(hb);
         let (id, start, end) = (hb.id, hb.active_start, hb.active_end);
-        let source = phase_for(&self.state.hitboxes, &self.state.hitboxes_pristine, id, start, absolute);
+        let injected = !absolute && unique_added_attack_phase(
+            &self.state.hitboxes, &self.state.hitboxes_pristine, id, start, end);
+        let source = if injected { Some((end, [0.0; 5])) }
+            else { phase_for(&self.state.hitboxes, &self.state.hitboxes_pristine, id, start, absolute) };
         let unique_current = if absolute { unique_throw(&self.state.hitboxes).is_some() }
             else { unique_phase(&self.state.hitboxes, id, start, end).is_some() };
         let context = self.self_damage_context().map(|(binding, _, motion)| (binding, motion));
@@ -151,7 +158,7 @@ impl VisionaryApp {
                 && edit.active_start == start)
         });
         Some(AdditionalHitstunControls {
-            context, id, start, end, source, unique_current, absolute,
+            context, id, start, end, source, unique_current, absolute, injected,
             enabled: original.is_some(), frames: original.map_or(0.0, |edit| edit.frames),
             changed: false,
         })
@@ -159,7 +166,7 @@ impl VisionaryApp {
 
     pub(super) fn apply_additional_hitstun(&mut self, index: usize, controls: AdditionalHitstunControls) {
         if !controls.changed { return; }
-        let AdditionalHitstunControls { context, id, start, end, source, enabled, frames, absolute, .. } = controls;
+        let AdditionalHitstunControls { context, id, start, end, source, enabled, frames, absolute, injected, .. } = controls;
         let Some((binding, motion)) = context else { return; };
         let Some(hb) = self.state.hitboxes.get(index) else { return; };
         if absolute {
@@ -171,7 +178,7 @@ impl VisionaryApp {
         if enabled {
             let Some((native_end, source_attack)) = source else { return; };
             let edit = AdditionalHitstunEdit {
-                absolute, binding: binding.clone(), motion, hitbox_id: id, active_start: start, active_end: native_end,
+                absolute, injected, binding: binding.clone(), motion, hitbox_id: id, active_start: start, active_end: native_end,
                 source_attack, frames: (frames * 2.0).round() / 2.0,
             };
             if !phase_matches(&self.state.hitboxes, &self.state.hitboxes_pristine, &edit)
@@ -195,6 +202,7 @@ impl VisionaryApp {
 
 pub(super) struct AdditionalHitstunControls {
     absolute: bool,
+    injected: bool,
     context: Option<(CancelBinding, u64)>,
     id: u32,
     start: u32,
@@ -222,7 +230,7 @@ impl AdditionalHitstunControls {
             if self.absolute {
                 ui.weak("Requires one native THROW absolute (ID 0) with unchanged timing.");
             } else {
-                ui.weak("Additional hitstun requires a verified fighter and a native ATTACK spawn (ID 0–7, part 0) with an unchanged start, valid duration and unique source signature.");
+                ui.weak("Additional hitstun requires a verified fighter and an identifiable native ATTACK phase or an added ATTACK with a new, unique ID (0–7, part 0) and finite duration.");
             }
         }
     }
