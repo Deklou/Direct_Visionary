@@ -210,6 +210,7 @@ fn scan_final_animations() {
                 let mut seen = SEEN_FINAL.lock();
                 if seen.insert(boid) {
                     drop(seen);
+                    crate::slight::diag::note(format!("WIN_DETECT final_motion boid={boid:#x} motion={motion:#x}"));
                     emit(GameEvent::StartsFinalAnim { boid });
                 }
             }
@@ -219,6 +220,7 @@ fn scan_final_animations() {
                 let mut seen = SEEN_WIN.lock();
                 if seen.insert(entry) {
                     drop(seen);
+                    crate::slight::diag::note(format!("WIN_DETECT status boid={boid:#x} entry={entry} status={status:#x}"));
                     emit(GameEvent::Win { entry_id: entry });
                 }
             }

@@ -1,6 +1,7 @@
 //! Win / results screen detection — Jorge event_system final anim + win status (SD-tunable).
 
 use parking_lot::Mutex;
+use smash::lib::lua_const::{FIGHTER_STATUS_KIND_REBOUND_STOP, FIGHTER_STATUS_KIND_WIN};
 use std::sync::LazyLock;
 
 pub const WIN_DETECT_FILE: &str = "sd:/slight/user/win_detect.txt";
@@ -15,9 +16,9 @@ struct WinDetectConfig {
 impl Default for WinDetectConfig {
     fn default() -> Self {
         Self {
-            // Smash 13.0.x defaults — override via win_detect.txt per game version.
+            // 0x24 is REBOUND_STOP, not WIN. It can occur during normal combat.
             final_motions: vec![0x62, 0x63],
-            win_statuses: vec![0x24],
+            win_statuses: vec![*FIGHTER_STATUS_KIND_WIN],
             file_mtime: None,
         }
     }
@@ -91,7 +92,7 @@ pub fn poll_sd() {
         cfg.final_motions = motions;
     }
     if !statuses.is_empty() {
-        cfg.win_statuses = statuses;
+        cfg.win_statuses = normalize_win_statuses(statuses);
     }
     if crate::slight::smash_utils::debug_logging_enabled() {
         skyline::println!(
@@ -115,6 +116,19 @@ fn parse_hex_list(s: &str) -> Vec<u64> {
         .collect()
 }
 
+// Old SD overrides may still contain the mistaken default. Correct it in memory,
+// without rewriting the user's configuration or changing other explicit overrides.
+fn normalize_win_statuses(mut statuses: Vec<i32>) -> Vec<i32> {
+    for status in &mut statuses {
+        if *status == *FIGHTER_STATUS_KIND_REBOUND_STOP {
+            *status = *FIGHTER_STATUS_KIND_WIN;
+        }
+    }
+    statuses.sort_unstable();
+    statuses.dedup();
+    statuses
+}
+
 fn parse_int_list(s: &str) -> Vec<i32> {
     s.split(',')
         .filter_map(|p| {
@@ -130,4 +144,22 @@ fn parse_int_list(s: &str) -> Vec<i32> {
 
 pub fn clear() {
     *CONFIG.lock() = WinDetectConfig::default();
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebound_is_not_a_win_even_with_legacy_configuration() {
+        let rebound = *FIGHTER_STATUS_KIND_REBOUND_STOP;
+        let win = *FIGHTER_STATUS_KIND_WIN;
+        assert_eq!((rebound, win), (0x24, 0x1da));
+        let cfg = WinDetectConfig::default();
+        assert_eq!(cfg.win_statuses, vec![win]);
+        assert!(!cfg.win_statuses.contains(&rebound));
+        assert_eq!(normalize_win_statuses(vec![rebound, win]), vec![win]);
+        assert_eq!(normalize_win_statuses(vec![rebound, 0x1db]), vec![win, 0x1db]);
+    }
 }
