@@ -3,7 +3,6 @@ use crate::data::{AcmdScript, AcmdStmt, ExcuteStmt};
 
 const MAX_TICKS: u32 = 100_000;
 const MAX_FRAMES: u32 = 10_000;
-const EPSILON: f64 = 1e-8;
 
 pub(super) struct GameTicks {
     ticks: Vec<u32>,
@@ -27,24 +26,26 @@ impl GameTicks {
             }
         }
         let rates: Vec<_> = script.motion_rate_sites().into_iter()
-            .map(|(_, frame, rate)| ((frame as f64).max(1.0) - 1.0, rate as f64))
+            .map(|(_, frame, rate)| (frame.max(1.0) - 1.0, rate))
             .collect();
         if rates.iter().any(|(frame, rate)| !frame.is_finite() || !rate.is_finite() || *rate <= 0.0) {
             return None;
         }
 
         let mut ticks = vec![0; total as usize + 1];
-        let (mut tick, mut motion, mut rate, mut next) = (1, 0.0f64, 1.0f64, 0);
+        let (mut tick, mut motion, mut rate, mut next) = (1, 0.0f32, 1.0f32, 0);
         for frame in 1..=total {
-            let target = crate::data::script_to_motion_frame(frame) as f64;
-            while motion + EPSILON < target {
+            let target = crate::data::script_to_motion_frame(frame);
+            while motion < target {
                 while let Some(&(at, value)) = rates.get(next) {
-                    if at > motion + EPSILON { break; }
+                    if at > motion { break; }
                     rate = value;
                     next += 1;
                 }
                 if tick >= MAX_TICKS { return None; }
-                motion += 1.0 / rate;
+                let advanced = motion + 1.0 / rate;
+                if !advanced.is_finite() || advanced <= motion { return None; }
+                motion = advanced;
                 tick += 1;
             }
             ticks[frame as usize] = tick;
@@ -147,6 +148,8 @@ mod tests {
     #[test]
     fn normal_and_slow_rates() {
         assert_eq!(&GameTicks::estimate(&script(vec![]), 4).unwrap().ticks[1..], &[1, 2, 3, 4]);
+        let fast = script(vec![AcmdStmt::MotionRate(0.1)]);
+        assert_eq!(GameTicks::estimate(&fast, 11).unwrap().tick(11), Some(2));
         let s = script(vec![AcmdStmt::MotionRate(1.5)]);
         assert_eq!(&GameTicks::estimate(&s, 5).unwrap().ticks[1..], &[1, 3, 4, 6, 7]);
     }
