@@ -16,6 +16,16 @@ impl GameTicks {
         if total == 0 || total > MAX_FRAMES || unsupported(&script.stmts, false) {
             return None;
         }
+        // motion_rate_sites walks top-level frame/wait statements only. Do not
+        // estimate a later rate point when a nested wait may have shifted its cursor.
+        if let Some(last_rate) = script.stmts.iter().rposition(|stmt| matches!(stmt, AcmdStmt::MotionRate(_))) {
+            if script.stmts[..last_rate].iter().any(|stmt| match stmt {
+                AcmdStmt::Loop { body, .. } | AcmdStmt::RawBlock { body, .. } => has_wait(body),
+                _ => false,
+            }) {
+                return None;
+            }
+        }
         let rates: Vec<_> = script.motion_rate_sites().into_iter()
             .map(|(_, frame, rate)| ((frame as f64).max(1.0) - 1.0, rate as f64))
             .collect();
@@ -79,6 +89,14 @@ fn unsupported_command(stmt: &ExcuteStmt) -> bool {
         | ExcuteStmt::FtStartAdjustMotionFrame(_) => true,
         _ => false,
     }
+}
+
+fn has_wait(stmts: &[AcmdStmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        AcmdStmt::Frame(_) | AcmdStmt::Wait(_) => true,
+        AcmdStmt::Loop { body, .. } | AcmdStmt::RawBlock { body, .. } => has_wait(body),
+        _ => false,
+    })
 }
 
 fn unsupported(stmts: &[AcmdStmt], nested: bool) -> bool {
