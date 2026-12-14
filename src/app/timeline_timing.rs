@@ -66,7 +66,7 @@ fn raw_timing(line: &str) -> bool {
     ["FT_MOTION_RATE", "FT_START_ADJUST_MOTION_FRAME", "MotionModule::set_rate",
      "MotionModule::set_frame", "MotionModule::set_helper_calculation",
      "MotionModule::change_motion", "MotionModule::add_motion", "FT_MOTION_RATE_RANGE"]
-        .iter().any(|name| line.contains(name))
+        .iter().any(|name| line.contains(*name))
 }
 
 fn unsupported_command(stmt: &ExcuteStmt) -> bool {
