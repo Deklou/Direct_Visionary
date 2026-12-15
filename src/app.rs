@@ -25609,14 +25609,13 @@ If you step every basis for a                          type and NONE of them mat
     ///   * pristine occurrence with no current match → frame-scoped suppress (deleted/retimed),
     ///   * current occurrence with no pristine match → inject (added/retimed),
     ///     each suppress/override windowed to its own frame so the other hits are untouched.
-    fn push_hitbox_rules(&mut self) {
-        let Some(mv_key) = self.current_move_key() else {
-            return;
-        };
-        let Some(motion) = self.current_motion_hash() else {
-            return;
-        };
-        let captures = self.captures_for_selected_fighter(motion);
+    /// One collision planner for live editing, saved project replay and offline export.
+    fn collision_rules_for(
+        motion: u64,
+        pristine: &[crate::data::Hitbox],
+        current: &[crate::data::Hitbox],
+        captures: &[crate::game_link::CaptureLine],
+    ) -> (Vec<crate::game_link::HitboxRuleWire>, bool, Option<&'static str>, bool) {
         // Donor capture (for injecting added/retimed collisions) matched by family + id.
         let fam_prefix = |cat: u8| match cat {
             1 => "CATCH",
@@ -25651,8 +25650,6 @@ If you step every basis for a                          type and NONE of them mat
         // rule match two frames and could not tell adjacent hits apart.
         let win = Self::rule_frame_window;
 
-        let pristine = self.state.hitboxes_pristine.clone();
-        let current = self.state.hitboxes.clone();
         let mut cur_used = vec![false; current.len()];
         let mut pri_used = vec![false; pristine.len()];
         let mut rules: Vec<crate::game_link::HitboxRuleWire> = Vec::new();
@@ -25689,7 +25686,7 @@ If you step every basis for a                          type and NONE of them mat
                         } else {
                             win(p.active_start)
                         };
-                        let overrides = Self::scoped_attack_overrides(h, p, &pristine, &current);
+                        let overrides = Self::scoped_attack_overrides(h, p, pristine, current);
                         let func = overrides.source_attack.is_some().then(|| p.func.clone());
                         rules.push(crate::game_link::HitboxRuleWire {
                             motion,
@@ -25703,7 +25700,7 @@ If you step every basis for a                          type and NONE of them mat
                             func,
                         });
                         if p.category == 0 {
-                            match Self::attack_lifetime_rules(motion, p, h, &current) {
+                            match Self::attack_lifetime_rules(motion, p, h, current) {
                                 Ok(extra) => rules.extend(extra),
                                 Err(error) => lifetime_error = Some(error),
                             }
@@ -25715,14 +25712,14 @@ If you step every basis for a                          type and NONE of them mat
 
         // Re-injected ATTACKs need the same lifetime rules as edits at a fixed start.
         let mut retimed = Self::plan_retimed_attack_lifetimes(
-            motion, &pristine, &pri_used, &current, &cur_used,
+            motion, pristine, &pri_used, current, &cur_used,
         );
         if let Some(error) = retimed.error {
             lifetime_error = Some(error);
         }
         // Validate the replacement before generating any suppression for its source.
-        let refused_retime = retimed.block_missing_retimed_donors(&current, |h| {
-            Self::retimed_attack_args(h, &captures).is_some()
+        let refused_retime = retimed.block_missing_retimed_donors(current, |h| {
+            Self::retimed_attack_args(h, captures).is_some()
         });
 
         // Phase 2 — unmatched pristine → suppress that specific hit (deleted or retimed away).
@@ -25733,7 +25730,7 @@ If you step every basis for a                          type and NONE of them mat
             if p.category == 0 && retimed.skipped_ids.contains(&p.id) {
                 continue;
             }
-            rules.push(Self::collision_suppression_rule(motion, p, &pristine));
+            rules.push(Self::collision_suppression_rule(motion, p, pristine));
         }
 
         // Phase 3 — unmatched current → inject at its frame (added or retimed here).
@@ -25753,11 +25750,11 @@ If you step every basis for a                          type and NONE of them mat
                     Self::build_attack_fp_args(h, donor_for(crate::data::CAT_ATTACK_FP, h.id))
                 }
                 0 if !retimed.rules_by_index[ci].is_empty() => {
-                    Self::retimed_attack_args(h, &captures)
+                    Self::retimed_attack_args(h, captures)
                 }
                 0 => Self::added_attack_args(
                     h,
-                    Self::exact_attack_donor(&captures, h.id).or_else(|| donor_for(0, h.id)),
+                    Self::exact_attack_donor(captures, h.id).or_else(|| donor_for(0, h.id)),
                 ),
                 _ => Self::build_attack_args(h, donor_for(0, h.id)),
             };
@@ -25782,7 +25779,7 @@ If you step every basis for a                          type and NONE of them mat
                     if h.category == 0 {
                         let lifetime = std::mem::take(&mut retimed.rules_by_index[ci]);
                         if lifetime.is_empty() {
-                            rules.extend(Self::added_attack_lifetime_rules(motion, h, &pristine, &current));
+                            rules.extend(Self::added_attack_lifetime_rules(motion, h, pristine, current));
                         } else {
                             rules.extend(lifetime);
                         }
@@ -25804,6 +25801,21 @@ If you step every basis for a                          type and NONE of them mat
                 None => missing_donor = true,
             }
         }
+
+        (rules, missing_donor, lifetime_error, refused_retime)
+    }
+
+    fn push_hitbox_rules(&mut self) {
+        let Some(mv_key) = self.current_move_key() else {
+            return;
+        };
+        let Some(motion) = self.current_motion_hash() else {
+            return;
+        };
+        let captures = self.captures_for_selected_fighter(motion);
+        let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_for(
+            motion, &self.state.hitboxes_pristine, &self.state.hitboxes, &captures,
+        );
 
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&mv_key);
@@ -29681,178 +29693,11 @@ If you step every basis for a                          type and NONE of them mat
                         Vec::new()
                     }
                 });
-            let family_prefix = |category: u8| match category {
-                1 => "CATCH",
-                2 => "AREA_WIND",
-                crate::data::CAT_SEARCH => "SEARCH",
-                crate::data::CAT_ATTACK_FP => "ATTACK_FP",
-                _ => "ATTACK",
-            };
-            let donor_for = |category: u8, id: u32| {
-                let prefix = family_prefix(category);
-                captures
-                    .iter()
-                    .find(|capture| {
-                        (category == crate::data::CAT_ATTACK_FP && capture.func == "ATTACK_FP"
-                            || category != crate::data::CAT_ATTACK_FP
-                                && capture.func.starts_with(prefix))
-                            && capture.args.first().and_then(|arg| arg.as_i64()) == Some(id as i64)
-                    })
-                    .or_else(|| {
-                        captures.iter().find(|capture| {
-                            if category == crate::data::CAT_ATTACK_FP {
-                                capture.func == "ATTACK_FP"
-                            } else {
-                                capture.func.starts_with(prefix)
-                            }
-                        })
-                    })
-            };
-            let pristine = &record.hitboxes_pristine;
-            let current = &record.hitboxes;
-            let mut current_used = vec![false; current.len()];
-            let mut pristine_used = vec![false; pristine.len()];
-            let mut rules = Vec::new();
-
-            for (pristine_index, original) in pristine.iter().enumerate() {
-                if let Some(current_index) =
-                    current.iter().enumerate().position(|(index, hitbox)| {
-                        !current_used[index]
-                            && hitbox.category == original.category
-                            && hitbox.id == original.id
-                            && hitbox.active_start == original.active_start
-                    })
-                {
-                    current_used[current_index] = true;
-                    pristine_used[pristine_index] = true;
-                    let edited = &current[current_index];
-                    if edited != original {
-                        if original.category == 2 {
-                            if !Self::append_wind_replacement_rules(
-                                &mut rules, motion, original, edited,
-                            ) {
-                                incomplete.insert(key.clone());
-                            }
-                        } else {
-                            let unique_attack = original.category == 0
-                                && matches!(original.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
-                                && original.func == edited.func
-                                && pristine.iter().filter(|hit| hit.category == 0 && hit.id == original.id).count() == 1
-                                && current.iter().filter(|hit| hit.category == 0 && hit.id == original.id).count() == 1;
-                            let (frame_start, frame_end) = if unique_attack {
-                                (None, None)
-                            } else {
-                                Self::rule_frame_window(original.active_start)
-                            };
-                            let overrides = Self::scoped_attack_overrides(edited, original, pristine, current);
-                            let func = overrides.source_attack.is_some().then(|| original.func.clone());
-                            rules.push(crate::game_link::HitboxRuleWire {
-                                motion,
-                                category: crate::game_link::wire_category(original.category),
-                                hitbox_id: Some(original.id as u64),
-                                suppress: false,
-                                frame_start,
-                                frame_end,
-                                overrides: Some(overrides),
-                                inject: None,
-                                func,
-                            });
-                            if original.category == 0 {
-                                match Self::attack_lifetime_rules(motion, original, edited, current) {
-                                    Ok(extra) => rules.extend(extra),
-                                    Err(_) => { incomplete.insert(key.clone()); },
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let mut retimed = Self::plan_retimed_attack_lifetimes(
-                motion, pristine, &pristine_used, current, &current_used,
+            let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_for(
+                motion, &record.hitboxes_pristine, &record.hitboxes, &captures,
             );
-            if retimed.error.is_some() {
+            if missing_donor || lifetime_error.is_some() || refused_retime {
                 incomplete.insert(key.clone());
-            }
-            if retimed.block_missing_retimed_donors(current, |h| {
-                Self::retimed_attack_args(h, &captures).is_some()
-            }) {
-                incomplete.insert(key.clone());
-            }
-            for (index, original) in pristine.iter().enumerate() {
-                if pristine_used[index] {
-                    continue;
-                }
-                if original.category == 0 && retimed.skipped_ids.contains(&original.id) {
-                    continue;
-                }
-                rules.push(Self::collision_suppression_rule(motion, original, pristine));
-            }
-            for (index, edited) in current.iter().enumerate() {
-                if current_used[index] {
-                    continue;
-                }
-                if edited.category == 0 && retimed.skipped_ids.contains(&edited.id) {
-                    continue;
-                }
-                let args = match edited.category {
-                    1 => Self::build_catch_args(edited, donor_for(1, edited.id)),
-                    2 => Self::build_wind_args(edited),
-                    crate::data::CAT_SEARCH => Self::build_search_args(edited),
-                    crate::data::CAT_ATTACK_FP => Self::build_attack_fp_args(
-                        edited,
-                        donor_for(crate::data::CAT_ATTACK_FP, edited.id),
-                    ),
-                    0 if !retimed.rules_by_index[index].is_empty() => {
-                        Self::retimed_attack_args(edited, &captures)
-                    }
-                    0 => Self::added_attack_args(
-                        edited,
-                        Self::exact_attack_donor(&captures, edited.id)
-                            .or_else(|| donor_for(0, edited.id)),
-                    ),
-                    _ => Self::build_attack_args(edited, donor_for(0, edited.id)),
-                };
-                let command = Self::inject_command(edited);
-                if let Some(args) = args {
-                    rules.push(crate::game_link::HitboxRuleWire {
-                        motion,
-                        category: crate::game_link::wire_category(edited.category),
-                        hitbox_id: None,
-                        suppress: false,
-                        frame_start: None,
-                        frame_end: None,
-                        overrides: None,
-                        inject: Some(crate::game_link::InjectRuleWire {
-                            frame: Self::script_to_motion_frame(edited.active_start),
-                            args,
-                            command,
-                        }),
-                        func: None,
-                    });
-                    if edited.category == 0 {
-                        let lifetime = std::mem::take(&mut retimed.rules_by_index[index]);
-                        if lifetime.is_empty() {
-                            rules.extend(Self::added_attack_lifetime_rules(motion, edited, pristine, current));
-                        } else {
-                            rules.extend(lifetime);
-                        }
-                    }
-                    if let Some(end) = Self::collision_end_injection(edited) {
-                        rules.push(crate::game_link::HitboxRuleWire {
-                            motion,
-                            category: crate::game_link::wire_category(edited.category),
-                            hitbox_id: None,
-                            suppress: false,
-                            frame_start: None,
-                            frame_end: None,
-                            overrides: None,
-                            inject: Some(end),
-                            func: None,
-                        });
-                    }
-                } else {
-                    incomplete.insert(key.clone());
-                }
             }
             if rules.is_empty() {
                 self.hitbox_rules_store.remove(&key);

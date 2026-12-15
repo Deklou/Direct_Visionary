@@ -26,9 +26,32 @@ fn scoped_wire(kind: i32, slots: &[u8], rule: &HitboxRuleWire) -> Result<Value> 
     })?)
 }
 
-/// Accept only unambiguous damage overrides. Prove that the rest of the saved script
-/// matches the ordinary editor reconstruction from the original source.
-fn damage_rules(record: &EditRecord, source: &MoveSourceSnapshot, motion: u64) -> Result<Vec<HitboxRuleWire>> {
+// Check that every modified row is a modeled ordinary ATTACK, with a known source.
+// Other collision families may coexist but must remain unchanged in this stage.
+fn ordinary_attack(hit: &crate::data::Hitbox) -> bool {
+    hit.category == 0 && hit.func == "ATTACK" && hit.id < 8
+        && hit.wind.is_none() && hit.catch.is_none() && hit.abs.is_none()
+        && hit.search.is_none() && hit.fp.is_none()
+}
+
+fn validate_attack_fields(hit: &crate::data::Hitbox) -> Result<()> {
+    if !ordinary_attack(hit) || hit.active_start == 0 || hit.active_start > hit.active_end
+        || hit.active_end >= 9999 || hit.bone_name.trim().is_empty()
+        || ![hit.damage, hit.size, hit.offset_x, hit.offset_y, hit.offset_z,
+            hit.hitlag_mult, hit.sdi_mult, hit.hitbox_attr].iter().all(|v| v.is_finite())
+        || hit.capsule_end.is_some_and(|p| p.iter().any(|v| !v.is_finite()))
+        || hit.damage < 0.0 || hit.size < 0.0
+        || VisionaryApp::attack_args_from_hitbox(hit).is_none()
+    {
+        bail!("unsupported ATTACK fields, timing or symbolic constants");
+    }
+    Ok(())
+}
+
+fn collision_rules(
+    record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
+    captures: &[crate::game_link::CaptureLine],
+) -> Result<Vec<HitboxRuleWire>> {
     if source.body.is_empty() || record.hitboxes_pristine.is_empty() {
         bail!("missing original source or hitbox baseline");
     }
@@ -36,11 +59,10 @@ fn damage_rules(record: &EditRecord, source: &MoveSourceSnapshot, motion: u64) -
     let parsed = original.to_hitboxes();
     let pristine = &record.hitboxes_pristine;
     let current = &record.hitboxes;
-    if parsed.len() != pristine.len() || pristine.len() != current.len() {
-        bail!("added, removed or unverified hitboxes");
+    if parsed.len() != pristine.len() {
+        bail!("unverified hitbox baseline");
     }
     for (parsed, saved) in parsed.iter().zip(pristine) {
-        // The editor may normalize bone labels for the viewport; damage rules never write bones.
         let mut normalized = parsed.clone();
         normalized.bone_name = saved.bone_name.clone();
         if normalized != *saved {
@@ -52,27 +74,61 @@ fn damage_rules(record: &EditRecord, source: &MoveSourceSnapshot, motion: u64) -
     {
         bail!("non-hitbox script changes or a mismatched source");
     }
-    let mut out = Vec::new();
-    for (edited, original) in current.iter().zip(pristine) {
-        if edited == original { continue; }
-        let mut damage_only = original.clone();
-        damage_only.damage = edited.damage;
-        if damage_only != *edited || edited.category != 0 || edited.func != "ATTACK"
-            || !edited.damage.is_finite() || edited.damage < 0.0
-            || pristine.iter().filter(|hit| hit.category == 0 && hit.id == edited.id).count() != 1
-            || current.iter().filter(|hit| hit.category == 0 && hit.id == edited.id).count() != 1
-        {
-            bail!("only damage changes on unique native ATTACK ids are supported");
-        }
-        // Same sparse override builder and unique-ID matching as the live editor.
-        let overrides = VisionaryApp::scoped_attack_overrides(edited, original, pristine, current);
-        out.push(HitboxRuleWire {
-            motion, category: 0, hitbox_id: Some(edited.id as u64), suppress: false,
-            frame_start: None, frame_end: None, overrides: Some(overrides),
-            inject: None, func: None,
-        });
+    // Require stable non-ATTACK rows. Do not silently convert specialized collision families.
+    if !pristine.iter().filter(|h| !ordinary_attack(h)).eq(current.iter().filter(|h| !ordinary_attack(h))) {
+        bail!("only ordinary ATTACK changes are supported");
     }
-    Ok(out)
+    for id in 0..8 {
+        let old: Vec<_> = pristine.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
+        let new: Vec<_> = current.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
+        if old == new { continue; }
+        if pristine.iter().chain(current).any(|h| !ordinary_attack(h)
+            && matches!(h.category, 0 | crate::data::CAT_ATTACK_FP) && h.id == id)
+        {
+            bail!("ATTACK id {id} is shared with another collision family");
+        }
+        let same_starts = old.len() == new.len()
+            && old.iter().zip(&new).all(|(p,h)| p.active_start == h.active_start);
+        if (!same_starts && (old.len() > 1 || new.len() > 1))
+            || old.windows(2).any(|p| p[0].active_end >= p[1].active_start)
+            || new.windows(2).any(|p| p[0].active_end >= p[1].active_start)
+        {
+            bail!("ATTACK id {id}: ambiguous structural change or overlapping phases");
+        }
+        for h in &new {
+            if old.iter().any(|p| p == h) { continue; }
+            validate_attack_fields(h)?;
+            if let Some(p) = old.iter().find(|p| p.active_start == h.active_start) {
+                if p.hitbox_type != h.hitbox_type {
+                    bail!("ATTACK id {id}: unsupported hitbox type change");
+                }
+            } else if old.len() == 1 && old[0].hitbox_type != h.hitbox_type {
+                bail!("ATTACK id {id}: unsupported hitbox type change");
+            }
+        }
+        // A suppression also needs a finite, identifiable native source.
+        for p in &old {
+            if !new.iter().any(|h| h.active_start == p.active_start) {
+                validate_attack_fields(p)?;
+                // Never re-inject a moved source with an overlapping spawn window.
+                if new.iter().any(|h| p.active_start.abs_diff(h.active_start) <= 1) {
+                    bail!("ATTACK id {id}: retiming too close to the native spawn");
+                }
+            }
+        }
+    }
+    let (rules, missing, lifetime, refused) =
+        VisionaryApp::collision_rules_for(motion, pristine, current, captures);
+    if missing || refused || lifetime.is_some() {
+        bail!("collision planner refused a change: {}", lifetime.unwrap_or("missing or unsupported donor"));
+    }
+    // The exported snapshot must not include another family's rules.
+    if rules.iter().any(|rule| !matches!(rule.category, 0 | crate::game_link::CAT_ATTACK_LIFETIME)
+        || rule.inject.as_ref().is_some_and(|inj| rule.category == 0 && inj.args.len() != 36))
+    {
+        bail!("unsupported collision rule");
+    }
+    Ok(rules)
 }
 
 fn build_snapshot(
@@ -127,14 +183,15 @@ fn build_snapshot(
                 if !crate::movement_trial_model::valid_motion(motion) {
                     bail!("{fighter}/{name}: invalid motion");
                 }
-                let rules = damage_rules(record, source, motion)
+                for &slot in slots {
+                    if !attack_owners.insert((kind, slot, motion)) {
+                        bail!("{fighter}/{name}: overlapping move rules");
+                    }
+                }
+                let captures = crate::game_link::verified_saved_captures(&source.captures, kind, motion, slots);
+                let rules = collision_rules(record, source, motion, &captures)
                     .with_context(|| format!("{fighter}/{name}"))?;
                 for rule in &rules {
-                    for &slot in slots {
-                        if !attack_owners.insert((kind, slot, motion, rule.hitbox_id)) {
-                            bail!("{fighter}/{name}: overlapping damage rules");
-                        }
-                    }
                     hitboxes.push(scoped_wire(kind, slots, rule)?);
                 }
             }
@@ -337,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn damage_export_matches_live_sparse_override_and_refuses_other_changes() {
+    fn collision_export_matches_live_planner() {
         let source = MoveSourceSnapshot {
             body: r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
 frame(agent.lua_state_agent, 3.0);
@@ -361,11 +418,42 @@ if macros::is_excute(agent) {
             script: rebuild_script_from_hitboxes(&original, &current),
             hitboxes_pristine: pristine, hitboxes: current, slot_scope: Some(0), slot_scopes: Vec::new(),
         };
-        let rules = damage_rules(&record, &source, 0x99c52257e).unwrap();
+        let rules = collision_rules(&record, &source, 0x99c52257e, &[]).unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(serde_json::to_value(&rules[0]).unwrap()["overrides"], json!({"damage":20.0}));
         record.hitboxes[0].angle = 45;
         record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
-        assert!(damage_rules(&record, &source, 0x99c52257e).is_err());
+        let rules = collision_rules(&record, &source, 0x99c52257e, &[]).unwrap();
+        assert_eq!(serde_json::to_value(&rules[0]).unwrap()["overrides"], json!({"damage":20.0,"angle":45}));
+        let mut added = record.hitboxes[0].clone();
+        added.id = 1;
+        added.active_start = 6;
+        added.active_end = 8;
+        record.hitboxes.push(added);
+        record.hitboxes[0].active_end = 6;
+        record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        let rules = collision_rules(&record, &source, 0x99c52257e, &[]).unwrap();
+        let (live, missing, lifetime, refused) = VisionaryApp::collision_rules_for(
+            0x99c52257e, &record.hitboxes_pristine, &record.hitboxes, &[]);
+        assert!(!missing && lifetime.is_none() && !refused);
+        assert_eq!(serde_json::to_value(&rules).unwrap(), serde_json::to_value(&live).unwrap());
+        assert!(rules.iter().any(|rule| rule.category == 0 && rule.inject.is_some()));
+        assert!(rules.iter().any(|rule| rule.category == crate::game_link::CAT_ATTACK_LIFETIME));
+        record.hitboxes.clear();
+        record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        let rules = collision_rules(&record, &source, 0x99c52257e, &[]).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].suppress);
+        let mut moved = record.hitboxes_pristine[0].clone();
+        moved.active_start += 4;
+        moved.active_end += 4;
+        record.hitboxes.push(moved);
+        record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        let rules = collision_rules(&record, &source, 0x99c52257e, &[]).unwrap();
+        assert!(rules.iter().any(|rule| rule.suppress));
+        assert!(rules.iter().any(|rule| rule.category == 0 && rule.inject.is_some()));
+        record.hitboxes[0].func = "ATTACK_FP".into();
+        record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        assert!(collision_rules(&record, &source, 0x99c52257e, &[]).is_err());
     }
 }

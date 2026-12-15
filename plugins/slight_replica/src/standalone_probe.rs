@@ -3,7 +3,7 @@ use crate::slight::{hitbox_viewer, jab_cancel, smash_utils, ver};
 use crate::slight::hitbox_viewer::{
     HitboxRule, LuaArg, CAT_MOTION_MODULE_SET_RATE, CAT_SELF_DAMAGE_ACMD, CAT_SELF_DAMAGE_PARAM,
     CAT_SELF_DAMAGE_ADD, CAT_SHIELDSTUN, CAT_SHIELD_PUSHBACK, CAT_ATTACKER_HITLAG,
-    CAT_ADDITIONAL_HITSTUN, CAT_MOVEMENT_NATIVE_PARAM,
+    CAT_ADDITIONAL_HITSTUN, CAT_MOVEMENT_NATIVE_PARAM, CAT_ATTACK_LIFETIME,
 };
 use std::collections::HashSet;
 
@@ -79,6 +79,54 @@ fn validate_combat_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
     }
 }
 
+fn valid_window(rule: &HitboxRule) -> bool {
+    match (rule.frame_start, rule.frame_end) {
+        (None, None) => true,
+        (Some(start), Some(end)) => start.is_finite() && end.is_finite()
+            && start >= -0.5 && end >= start && end <= 100000.0,
+        _ => false,
+    }
+}
+
+fn valid_attack_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
+    if let Some(inj) = &rule.inject {
+        return !rule.suppress && rule.hitbox_id.is_none() && rule.overrides.is_none()
+            && rule.frame_start.is_none() && rule.frame_end.is_none() && rule.func.is_none()
+            && inj.command.as_deref() == Some("ATTACK") && inj.args.len() == 36
+            && matches!(inj.args.first(), Some(LuaArg::Int(id)) if (0..=7).contains(id))
+            && inj.frame.is_finite() && (0.0..=9998.0).contains(&inj.frame)
+            && inj.args.iter().all(|arg| !matches!(arg, LuaArg::Num(v) if !v.is_finite()));
+    }
+    if !rule.hitbox_id.is_some_and(|id| id < 8) || !valid_window(rule)
+        || rule.func.as_deref().is_some_and(|func| func != "ATTACK")
+    { return false; }
+    if rule.suppress {
+        return rule.frame_start.is_some()
+            && (rule.overrides.is_none() || exact_overrides(raw, &["source_attack"]));
+    }
+    // Only the modeled ATTACK payload, never other categories' override slots.
+    let allowed = ["source_attack", "part", "bone", "damage", "angle", "kbg", "fkb", "bkb",
+        "size", "x", "y", "z", "x2", "y2", "z2", "capsule", "hitlag", "sdi", "setoff", "lr_check",
+        "clang", "add_attack", "hitbox_attr", "ground_or_air", "mtk", "shield_disable",
+        "reflectable", "absorbable", "landing_attack", "situation_mask", "category_mask",
+        "part_mask", "no_finish_camera", "collision_attr", "sound_level", "sound_attr", "attack_region"];
+    rule.overrides.is_some() && raw["overrides"].as_object()
+        .is_some_and(|fields| fields.keys().all(|key| allowed.contains(&key.as_str())))
+}
+
+fn valid_lifetime_rule(rule: &HitboxRule) -> bool {
+    if rule.suppress || rule.overrides.is_some() || rule.func.is_some()
+        || !rule.hitbox_id.is_some_and(|id| id < 8) { return false; }
+    match &rule.inject {
+        None => rule.frame_start.is_some() && valid_window(rule),
+        Some(inj) => rule.frame_start.is_none()
+            && inj.command.as_deref() == Some("ATTACK_CLEAR_ID")
+            && matches!(inj.args.as_slice(), [LuaArg::Int(id)] if Some(*id as u64) == rule.hitbox_id)
+            && inj.frame.is_finite() && (0.0..=9999.0).contains(&inj.frame)
+            && rule.frame_end.is_none_or(|end| end.is_finite() && end >= inj.frame && end <= inj.frame + 0.5),
+    }
+}
+
 fn decode(raw: &str) -> Result<Snapshot, String> {
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
     let snapshot: Snapshot = serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
@@ -89,30 +137,18 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
         return Err("empty snapshot".into());
     }
     let raw_rules = value["hitbox_rules_scoped"].as_array().ok_or("missing hitbox rules")?;
-    let mut attacks = HashSet::new();
+    let mut seen = HashSet::new();
     for (rule, raw_rule) in snapshot.hitbox_rules_scoped.iter().zip(raw_rules) {
-        let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
-        if !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion) || rule.suppress {
-            return Err("invalid scoped hitbox or movement rule".into());
+        rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
+        if !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion)
+            || (rule.suppress && rule.category != hitbox_viewer::CAT_ATTACK)
+            || !seen.insert(raw_rule.to_string())
+        {
+            return Err("invalid or duplicate scoped rule".into());
         }
         match rule.category {
-            hitbox_viewer::CAT_ATTACK => {
-                let id = rule.hitbox_id.ok_or("missing hitbox id")?;
-                let damage_only = raw_rule["overrides"].as_object().is_some_and(|fields|
-                    fields.len() == 1 && fields.contains_key("damage"));
-                if !damage_only || !rule.overrides.as_ref().and_then(|o| o.damage)
-                    .is_some_and(|damage| damage.is_finite() && damage >= 0.0)
-                    || rule.inject.is_some() || rule.frame_start.is_some() || rule.frame_end.is_some()
-                    || rule.func.as_deref().is_some_and(|func| func != "ATTACK")
-                {
-                    return Err("only unique native ATTACK damage overrides are supported".into());
-                }
-                for &slot in rule.costume_slots.as_deref().unwrap() {
-                    if !attacks.insert((kind, slot, rule.motion, id)) {
-                        return Err("overlapping attack rules".into());
-                    }
-                }
-            }
+            hitbox_viewer::CAT_ATTACK if valid_attack_rule(rule, raw_rule) => {}
+            CAT_ATTACK_LIFETIME if valid_lifetime_rule(rule) => {}
             hitbox_viewer::CAT_MOVEMENT_TRIAL if rule.overrides.is_none()
                 && rule.frame_start.is_none() && rule.frame_end.is_none() => {}
             _ if validate_combat_rule(rule, raw_rule) => {}
