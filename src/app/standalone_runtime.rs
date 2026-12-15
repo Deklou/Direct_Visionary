@@ -311,6 +311,7 @@ fn build_snapshot(
     }
     let mut hitboxes = Vec::new();
     let mut cancels = Vec::new();
+    let mut recovery_edits = Vec::new();
     let mut attack_owners = HashSet::new();
     let mut movement_owners = HashSet::new();
     let mut fighters: Vec<_> = project.fighters.iter().collect();
@@ -320,7 +321,7 @@ fn build_snapshot(
             || !edits.effect_calls_full.is_empty() || !edits.sound_scripts.is_empty()
             || !edits.expression_scripts.is_empty() || !edits.live_tweaks.is_empty()
             || edits.eff.as_ref().is_some_and(|eff| !eff.is_empty()) || !edits.params.is_empty()
-            || !edits.recovery_rules.is_empty() || !edits.hurtbox_geometry.is_empty()
+            || !edits.hurtbox_geometry.is_empty()
         {
             bail!("{fighter}: project contains edits not supported by this runtime test");
         }
@@ -384,6 +385,10 @@ fn build_snapshot(
                 hitboxes.push(scoped_wire(kind, slots, &rule)?);
             }
         }
+        for edit in &edits.recovery_rules {
+            verify_owner(fighter, &edit.binding, &verify)?;
+            recovery_edits.push(edit.clone());
+        }
         let mut moves: Vec<_> = edits.cancel_rules.iter().collect();
         moves.sort_by(|a,b| a.0.cmp(b.0));
         for (motion, rules) in moves {
@@ -407,8 +412,14 @@ fn build_snapshot(
     if cancels.len() > 512 {
         bail!("cancel limit exceeded (512)");
     }
+    let recovery = crate::recovery_rules::resolved_wires(&recovery_edits, |binding| {
+        verify(binding).then(|| binding.clone())
+    });
+    if recovery.len() != recovery_edits.len() {
+        bail!("Recovery: invalid rule or overlapping saved owners");
+    }
     hitboxes.extend(combat_rules);
-    if hitboxes.is_empty() && cancels.is_empty() {
+    if hitboxes.is_empty() && cancels.is_empty() && recovery.is_empty() {
         bail!("no supported gameplay rules to export");
     }
     Ok(json!({
@@ -416,6 +427,7 @@ fn build_snapshot(
         "game_version": "13.0.5",
         "hitbox_rules_scoped": hitboxes,
         "cancel_rules_scoped": cancels,
+        "recovery_rules_scoped": recovery,
     }))
 }
 
@@ -803,5 +815,26 @@ if macros::is_excute(agent) {
         record.hitboxes[0].active_end += 1;
         record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
         assert!(collision_rules(&record, &source, 123, &[]).is_err());
+    }
+
+    #[test]
+    fn recovery_export_matches_resolved_live_rules() {
+        use crate::recovery_policy::{Freefall, Source, Trigger};
+        use crate::recovery_rules::{self, RecoveryEdit};
+        let edit = RecoveryEdit {
+            binding: binding(), source: Source::MarioNeutral,
+            freefall: Freefall::AddLimited(20), trigger: Trigger::NaturalEnd,
+            lock_reuse: false,
+        };
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().recovery_rules.push(edit.clone());
+        let snapshot = build_snapshot(&project, |_| true, Vec::new()).unwrap();
+        let live = recovery_rules::resolved_wires(&[edit.clone()], |binding| Some(binding.clone()));
+        assert_eq!(live.len(), 1);
+        assert_eq!(snapshot["recovery_rules_scoped"], json!(live));
+        assert_eq!(snapshot["hitbox_rules_scoped"], json!([]));
+        assert!(build_snapshot(&project, |_| false, Vec::new()).is_err());
+        project.fighters.get_mut("mario").unwrap().recovery_rules.push(edit);
+        assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
     }
 }

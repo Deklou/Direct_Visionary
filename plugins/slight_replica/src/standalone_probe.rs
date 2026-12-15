@@ -19,6 +19,8 @@ pub(crate) struct Snapshot {
     game_version: String,
     hitbox_rules_scoped: Vec<hitbox_viewer::HitboxRule>,
     cancel_rules_scoped: Vec<jab_cancel::CancelRule>,
+    #[serde(default)]
+    recovery_rules_scoped: Vec<crate::slight::recovery_trace::policy::RuleWire>,
 }
 
 fn valid_scope(slots: Option<&[u8]>) -> bool {
@@ -203,7 +205,8 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     if snapshot.format_version != 1 || snapshot.game_version != "13.0.5" {
         return Err("unsupported snapshot version".into());
     }
-    if snapshot.hitbox_rules_scoped.is_empty() && snapshot.cancel_rules_scoped.is_empty() {
+    if snapshot.hitbox_rules_scoped.is_empty() && snapshot.cancel_rules_scoped.is_empty()
+        && snapshot.recovery_rules_scoped.is_empty() {
         return Err("empty snapshot".into());
     }
     let raw_rules = value["hitbox_rules_scoped"].as_array().ok_or("missing hitbox rules")?;
@@ -276,6 +279,11 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     {
         return Err("invalid scoped cancel rules".into());
     }
+    if !crate::slight::recovery_trace::policy::valid_snapshot(&snapshot.recovery_rules_scoped)
+        || snapshot.recovery_rules_scoped.iter().any(|rule| !valid_scope(Some(&rule.costume_slots)))
+    {
+        return Err("invalid scoped recovery rules".into());
+    }
     Ok(snapshot)
 }
 
@@ -307,6 +315,7 @@ pub(crate) fn prepare() -> Result<Snapshot, String> {
     #[cfg(feature = "standalone-probe")]
     if snapshot.hitbox_rules_scoped.len() != 2
         || snapshot.cancel_rules_scoped.len() != 1
+        || !snapshot.recovery_rules_scoped.is_empty()
         || snapshot.hitbox_rules_scoped.iter().any(|rule|
             rule.fighter_kind != Some(0) || rule.costume_slots.as_deref() != Some(&[0][..]))
         || snapshot.cancel_rules_scoped.iter().any(|rule|
@@ -322,5 +331,7 @@ pub(crate) fn apply(snapshot: Snapshot) {
     let cancels = snapshot.cancel_rules_scoped.len();
     hitbox_viewer::set_rules(snapshot.hitbox_rules_scoped);
     jab_cancel::set_rules(snapshot.cancel_rules_scoped);
-    skyline::println!("[Visionary standalone] Loaded {hitboxes} hitbox/movement rules, {cancels} cancel rules; TCP disabled");
+    let recovery = snapshot.recovery_rules_scoped.len();
+    crate::slight::recovery_trace::set_standalone_rules(snapshot.recovery_rules_scoped);
+    skyline::println!("[Visionary standalone] Loaded {hitboxes} hitbox/movement rules, {cancels} cancel rules, {recovery} recovery rules; TCP disabled");
 }
