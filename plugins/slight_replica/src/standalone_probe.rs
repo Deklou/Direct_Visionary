@@ -123,6 +123,25 @@ fn valid_attack_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
         .is_some_and(|fields| fields.keys().all(|key| allowed.contains(&key.as_str())))
 }
 
+fn valid_specialized_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
+    use hitbox_viewer::{CAT_GRAB, CAT_SEARCH, CAT_ATTACK_FP};
+    if rule.suppress || rule.inject.is_some() || rule.func.is_some()
+        || !rule.hitbox_id.is_some_and(|id| id < 8)
+        || rule.frame_start.is_none() || !valid_window(rule)
+    { return false; }
+    let geometry = ["bone", "size", "x", "y", "z", "x2", "y2", "z2", "capsule"];
+    let fp = ["part", "damage", "angle", "kbg", "fkb", "bkb", "hitlag", "sdi",
+        "clang", "ground_or_air", "reflectable", "absorbable", "collision_attr",
+        "sound_level", "sound_attr", "attack_region", "lr_check"];
+    let allowed: &[&str] = match rule.category {
+        CAT_GRAB | CAT_SEARCH => &geometry,
+        CAT_ATTACK_FP => &fp,
+        _ => return false,
+    };
+    rule.overrides.is_some() && raw["overrides"].as_object().is_some_and(|fields|
+        !fields.is_empty() && fields.iter().all(|(key,value)| allowed.contains(&key.as_str()) && !value.is_null()))
+}
+
 fn valid_lifetime_rule(rule: &HitboxRule) -> bool {
     if rule.suppress || rule.overrides.is_some() || rule.func.is_some()
         || !rule.hitbox_id.is_some_and(|id| id < 8) { return false; }
@@ -149,6 +168,7 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     let mut seen = HashSet::new();
     let mut attack_windows: HashMap<(i32, u8, u64, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut attack_injections = HashSet::new();
+    let mut specialized_ids = HashSet::new();
     for (rule, raw_rule) in snapshot.hitbox_rules_scoped.iter().zip(raw_rules) {
         let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
         if !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion)
@@ -177,6 +197,14 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
                     }
                 }
             }
+            hitbox_viewer::CAT_GRAB | hitbox_viewer::CAT_SEARCH | hitbox_viewer::CAT_ATTACK_FP
+                if valid_specialized_rule(rule, raw_rule) => {
+                    for &slot in rule.costume_slots.as_deref().unwrap() {
+                        if !specialized_ids.insert((kind, slot, rule.motion, rule.category, rule.hitbox_id.unwrap())) {
+                            return Err("duplicate native specialized collision ID".into());
+                        }
+                    }
+                }
             CAT_ATTACK_LIFETIME if valid_lifetime_rule(rule) => {}
             hitbox_viewer::CAT_MOVEMENT_TRIAL if rule.overrides.is_none()
                 && rule.frame_start.is_none() && rule.frame_end.is_none() => {}
