@@ -641,6 +641,102 @@ fn collision_rules(
     Ok(rules)
 }
 
+// Native transform edits use the same hash, frame bucket and sparse spawn wire as live.
+ // Only simple, uniquely identifiable source spawns are accepted in this stage.
+fn effect_transform_rules(
+    acmd: &crate::mod_project::AcmdEdits, name: &str, kind: i32, slots: &[u8],
+) -> Result<Vec<Value>> {
+    use crate::data::{EffectCall, EffectCallOp, EffectMacro, EffectStmt};
+    let source = acmd.move_sources.get(name).context("missing saved effect source")?;
+    if acmd.capture_branch_warnings.contains_key(name)
+        || acmd.effect_dropped_lines.get(name).is_some_and(|lines| !lines.is_empty())
+    {
+        bail!("ambiguous or incomplete effect source");
+    }
+    let script = crate::acmd::parse_effect_script(&source.body);
+    for stmt in &script.stmts {
+        match stmt {
+            EffectStmt::Frame(f) | EffectStmt::Wait(f)
+                if f.is_finite() && *f >= 0.0 && *f <= 100000.0 && f.fract() == 0.0 => {}
+            EffectStmt::Excute(macros) if macros.iter().all(|m| matches!(m,
+                EffectMacro::Effect { .. } | EffectMacro::EffectOffKind { .. }
+                | EffectMacro::LastEffectSetRate { .. } | EffectMacro::LastEffectSetColor { .. }
+                | EffectMacro::LastEffectSetAlpha { .. }
+                | EffectMacro::LastEffectSetOffsetToCameraFlat { .. }
+                | EffectMacro::LastParticleSetColor { .. } | EffectMacro::LastEffectSetScaleW { .. })) => {}
+            _ => bail!("conditional, repeated or unmodeled effect script"),
+        }
+    }
+    let (original, residue) = script.to_effect_calls_and_residue();
+    if acmd.effect_frame_residue.get(name).is_some_and(|saved| saved != &residue)
+        || !residue.is_empty()
+    {
+        bail!("unmodeled effect frame residue");
+    }
+    let original: Vec<_> = original.into_iter().map(EffectCall::normalized_timing).collect();
+    let edited: Vec<_> = acmd.effect_calls_full.get(name).context("missing full effect list")?
+        .iter().cloned().map(EffectCall::normalized_timing).collect();
+    if original.len() != edited.len() {
+        bail!("added or removed effect calls are not supported");
+    }
+    if let Some(edits) = acmd.effect_calls.get(name) {
+        for edit in edits {
+            let EffectCallOp::Modify(call) = &edit.op else {
+                bail!("structural effect edit");
+            };
+            if edited.get(edit.index) != Some(&call.clone().normalized_timing())
+                || edit.pristine.as_ref().is_some_and(|p|
+                    original.get(edit.index) != Some(&p.clone().normalized_timing()))
+            {
+                bail!("effect edit disagrees with saved full list or source");
+            }
+        }
+    }
+    let motion = VisionaryApp::motion_hash_from_name(name);
+    if !crate::movement_trial_model::valid_motion(motion) { bail!("invalid effect motion"); }
+    let mut rules = Vec::new();
+    for (before, after) in original.iter().zip(&edited) {
+        if before == after { continue; }
+        let mut expected = before.clone();
+        expected.offset = after.offset;
+        expected.rotation = after.rotation;
+        expected.scale = after.scale;
+        if &expected != after || after.disabled || after.guard.is_some()
+            || after.raw_line.is_some() || after.control.is_some() || after.color.is_some()
+            || after.extra_args.is_none() || !after.leading.is_empty() || !after.trailing.is_empty()
+            || !matches!(after.spawn_func.as_str(),
+                "EFFECT" | "FOOT_EFFECT" | "LANDING_EFFECT" | "EFFECT_FOLLOW" | "EFFECT_FOLLOW_FLIP")
+            || after.active_start == 0 || after.active_start > 100000
+            || !after.offset.iter().chain(after.rotation.iter()).all(|v| v.is_finite())
+            || !after.scale.is_finite() || after.scale <= 0.0
+        {
+            bail!("only native effect position, rotation and scale are supported");
+        }
+        let hash = super::effect_name_hash(&before.effect_name);
+        if !crate::movement_trial_model::valid_motion(hash) || before.effect_name == "null"
+            || before.effect_name_alt.as_ref().is_some_and(|alt| super::effect_name_hash(alt) != hash)
+            || original.iter().filter(|other| other.active_start == before.active_start
+                && (super::effect_name_hash(&other.effect_name) == hash
+                    || other.effect_name_alt.as_ref().is_some_and(|alt| super::effect_name_hash(alt) == hash))).count() != 1
+        {
+            bail!("ambiguous native effect spawn");
+        }
+        let (start, end) = VisionaryApp::rule_frame_window(before.active_start);
+        let wire = crate::game_link::SpawnRuleWire {
+            eff_hash: hash, suppress: false, stop_func: None, motion: Some(motion),
+            frame_start: start, frame_end: end, pos: Some(after.offset),
+            rot: Some(after.rotation), scale: Some(after.scale),
+            rate: None, camera_offset: None, tint: None, particle_tint: None, alpha: None,
+            scale_w: None, color: None, transition: None, inject: None, color_inject: None,
+        };
+        let mut value = serde_json::to_value(wire)?;
+        value["fighter_kind"] = json!(kind);
+        value["costume_slots"] = json!(slots);
+        rules.push(value);
+    }
+    Ok(rules)
+}
+
 fn build_snapshot(
     project: &ModProjectFile,
     verify: impl Fn(&CancelBinding) -> bool,
@@ -650,6 +746,7 @@ fn build_snapshot(
         bail!("Roster, file edits and gameplay mechanics are not supported in this test");
     }
     let mut hitboxes = Vec::new();
+    let mut spawns = Vec::new();
     let mut cancels = Vec::new();
     let mut recovery_edits = Vec::new();
     let mut attack_owners = HashSet::new();
@@ -675,10 +772,17 @@ fn build_snapshot(
                 bail!("{fighter}: overlapping ACMD owners");
             }
             let acmd = &bank.edits;
-            if acmd.effect_calls.values().any(|v| !v.is_empty()) || !acmd.effect_calls_full.is_empty()
-                || !acmd.sound_scripts.is_empty() || !acmd.expression_scripts.is_empty()
-            {
-                bail!("{fighter}: effect, sound and expression edits are not supported in this test");
+            if !acmd.sound_scripts.is_empty() || !acmd.expression_scripts.is_empty() {
+                bail!("{fighter}: sound and expression edits are not supported in this test");
+            }
+            if acmd.effect_calls.iter().any(|(name, edits)| !edits.is_empty() && !acmd.effect_calls_full.contains_key(name)) {
+                bail!("{fighter}: legacy effect edits require a saved full list");
+            }
+            let mut effect_moves: Vec<_> = acmd.effect_calls_full.keys().collect();
+            effect_moves.sort();
+            for name in effect_moves {
+                spawns.extend(effect_transform_rules(acmd, name, kind, slots)
+                    .with_context(|| format!("{fighter}/{name}"))?);
             }
             let mut moves: Vec<_> = acmd.acmd.iter().collect();
             moves.sort_by(|a,b| a.0.cmp(b.0));
@@ -769,7 +873,8 @@ fn build_snapshot(
             bail!("native shield setoff conflicts with Shieldstun on the same move");
         }
     }
-    if hitboxes.is_empty() && cancels.is_empty() && recovery.is_empty() {
+    if spawns.len() > 4096 { bail!("effect rule limit exceeded (4096)"); }
+    if hitboxes.is_empty() && cancels.is_empty() && recovery.is_empty() && spawns.is_empty() {
         bail!("no supported gameplay rules to export");
     }
     Ok(json!({
@@ -778,6 +883,7 @@ fn build_snapshot(
         "hitbox_rules_scoped": hitboxes,
         "cancel_rules_scoped": cancels,
         "recovery_rules_scoped": recovery,
+        "spawn_rules_scoped": spawns,
     }))
 }
 
@@ -880,6 +986,38 @@ mod tests {
             scope: EditScope { key: RosterKey::fighter("mario"), fighter: "mario".into(), slots: vec![0] },
             authored_name_id: None,
         }
+    }
+
+
+    #[test]
+    fn native_effect_transform_export_is_scoped_and_rejects_retime() {
+        let source = r#"unsafe extern "C" fn effect_attacks3(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 3.0);
+    if macros::is_excute(agent) {
+        macros::EFFECT_FOLLOW(agent, Hash40::new("sys_attack_arc"), Hash40::new("top"), 1, 5, 2, 10, -39, 154, 0.95, true);
+    }
+}"#;
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        edits.move_sources.insert("attack_s3_s".into(), MoveSourceSnapshot {
+            body: source.into(), captures: Vec::new(),
+        });
+        let mut calls = crate::acmd::parse_effect_script(source).to_effect_calls();
+        assert_eq!(calls.len(), 1);
+        calls[0].scale = 3.0;
+        edits.effect_calls_full.insert("attack_s3_s".into(), calls.clone());
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().scoped_acmd.push(
+            crate::mod_project::ScopedAcmdEdits { binding: binding(), edits });
+        let snapshot = build_snapshot(&project, |_| true, Vec::new()).unwrap();
+        let rule = &snapshot["spawn_rules_scoped"][0];
+        assert_eq!(rule["scale"], json!(3.0));
+        assert_eq!(rule["fighter_kind"], json!(0));
+        assert_eq!(rule["costume_slots"], json!([0]));
+        assert_eq!(rule["eff_hash"], json!(super::super::effect_name_hash("sys_attack_arc")));
+        let edits = &mut project.fighters.get_mut("mario").unwrap().scoped_acmd[0].edits;
+        calls[0].active_start += 1;
+        edits.effect_calls_full.insert("attack_s3_s".into(), calls);
+        assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
     }
 
     #[test]

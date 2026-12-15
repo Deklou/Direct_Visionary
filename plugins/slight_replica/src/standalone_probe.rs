@@ -21,6 +21,8 @@ pub(crate) struct Snapshot {
     cancel_rules_scoped: Vec<jab_cancel::CancelRule>,
     #[serde(default)]
     recovery_rules_scoped: Vec<crate::slight::recovery_trace::policy::RuleWire>,
+    #[serde(default)]
+    spawn_rules_scoped: Vec<crate::slight::effect_viewer::spawn_rules::SpawnRule>,
 }
 
 fn valid_scope(slots: Option<&[u8]>) -> bool {
@@ -247,8 +249,38 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
         return Err("unsupported snapshot version".into());
     }
     if snapshot.hitbox_rules_scoped.is_empty() && snapshot.cancel_rules_scoped.is_empty()
-        && snapshot.recovery_rules_scoped.is_empty() {
+        && snapshot.recovery_rules_scoped.is_empty() && snapshot.spawn_rules_scoped.is_empty() {
         return Err("empty snapshot".into());
+    }
+
+    if snapshot.spawn_rules_scoped.len() > 4096 { return Err("effect rule limit exceeded".into()); }
+    let mut spawn_windows: HashMap<(i32, u8, u64, u64), Vec<(f32, f32)>> = HashMap::new();
+    if !snapshot.spawn_rules_scoped.is_empty() {
+        let raw_spawns = value["spawn_rules_scoped"].as_array().ok_or("missing effect rules")?;
+        for (rule, raw_rule) in snapshot.spawn_rules_scoped.iter().zip(raw_spawns) {
+            let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing effect fighter")?;
+            let motion = rule.motion.filter(|m| valid_motion(*m)).ok_or("invalid effect motion")?;
+            let (start, end) = rule.frame_start.zip(rule.frame_end).ok_or("missing effect window")?;
+            let allowed = ["fighter_kind", "costume_slots", "eff_hash", "suppress", "motion",
+                "frame_start", "frame_end", "pos", "rot", "scale"];
+            if !raw_rule.as_object().is_some_and(|fields| fields.keys().all(|key| allowed.contains(&key.as_str())))
+                || !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.eff_hash)
+                || rule.suppress || !start.is_finite() || !end.is_finite()
+                || start < -0.5 || end > 100000.0 || start >= end || end - start > 1.0
+                || !rule.pos.is_some_and(|v| v.iter().all(|x| x.is_finite()))
+                || !rule.rot.is_some_and(|v| v.iter().all(|x| x.is_finite()))
+                || !rule.scale.is_some_and(|v| v.is_finite() && v > 0.0)
+            {
+                return Err("invalid or unsupported native effect rule".into());
+            }
+            for &slot in rule.costume_slots.as_deref().unwrap() {
+                let windows = spawn_windows.entry((kind, slot, motion, rule.eff_hash)).or_default();
+                if windows.iter().any(|&(a, b)| start <= b && end >= a) {
+                    return Err("overlapping native effect rules".into());
+                }
+                windows.push((start, end));
+            }
+        }
     }
     let raw_rules = value["hitbox_rules_scoped"].as_array().ok_or("missing hitbox rules")?;
     let mut seen = HashSet::new();
@@ -406,6 +438,9 @@ pub(crate) fn prepare() -> Result<Snapshot, String> {
         }
     }
     let snapshot = decode(RULES_JSON)?;
+    if !snapshot.spawn_rules_scoped.is_empty() && (smash_utils::subsystem_disabled("acmd") || smash_utils::subsystem_disabled("effect")) {
+        return Err("required effect subsystem disabled".into());
+    }
     for (category, subsystem) in [
         (CAT_SELF_DAMAGE_ACMD, "selfdamage"),
         (CAT_SELF_DAMAGE_PARAM, "selfdamage"),
@@ -425,6 +460,7 @@ pub(crate) fn prepare() -> Result<Snapshot, String> {
     if snapshot.hitbox_rules_scoped.len() != 2
         || snapshot.cancel_rules_scoped.len() != 1
         || !snapshot.recovery_rules_scoped.is_empty()
+        || !snapshot.spawn_rules_scoped.is_empty()
         || snapshot.hitbox_rules_scoped.iter().any(|rule|
             rule.fighter_kind != Some(0) || rule.costume_slots.as_deref() != Some(&[0][..]))
         || snapshot.cancel_rules_scoped.iter().any(|rule|
@@ -442,5 +478,9 @@ pub(crate) fn apply(snapshot: Snapshot) {
     jab_cancel::set_rules(snapshot.cancel_rules_scoped);
     let recovery = snapshot.recovery_rules_scoped.len();
     crate::slight::recovery_trace::set_standalone_rules(snapshot.recovery_rules_scoped);
-    skyline::println!("[Visionary standalone] Loaded {hitboxes} hitbox/movement rules, {cancels} cancel rules, {recovery} recovery rules; TCP disabled");
+    let spawns = snapshot.spawn_rules_scoped.len();
+    if spawns != 0 {
+        crate::slight::effect_viewer::spawn_rules::set_rules(snapshot.spawn_rules_scoped);
+    }
+    skyline::println!("[Visionary standalone] Loaded {hitboxes} hitbox/movement rules, {cancels} cancel rules, {recovery} recovery rules, {spawns} spawn rules; TCP disabled");
 }
