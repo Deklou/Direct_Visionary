@@ -262,9 +262,11 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
             let motion = rule.motion.filter(|m| valid_motion(*m)).ok_or("invalid effect motion")?;
             let (start, end) = rule.frame_start.zip(rule.frame_end).ok_or("missing effect window")?;
             let allowed = ["fighter_kind", "costume_slots", "eff_hash", "suppress", "motion",
-                "frame_start", "frame_end", "pos", "rot", "scale", "rate", "tint", "alpha"];
+                "frame_start", "frame_end", "pos", "rot", "scale", "rate", "tint", "alpha",
+                "particle_tint", "camera_offset", "scale_w"];
             let transform = rule.pos.is_some() || rule.rot.is_some() || rule.scale.is_some();
-            let modifiers = rule.rate.is_some() || rule.tint.is_some() || rule.alpha.is_some();
+            let modifiers = rule.rate.is_some() || rule.tint.is_some() || rule.alpha.is_some()
+                || rule.particle_tint.is_some() || rule.camera_offset.is_some() || rule.scale_w.is_some();
             if !raw_rule.as_object().is_some_and(|fields| fields.keys().all(|key| allowed.contains(&key.as_str())))
                 || !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.eff_hash)
                 || rule.suppress || !start.is_finite() || !end.is_finite()
@@ -276,6 +278,9 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
                 || rule.rate.is_some_and(|v| !v.is_finite() || v <= 0.0)
                 || rule.tint.is_some_and(|v| v.iter().any(|x| !x.is_finite() || *x < 0.0))
                 || rule.alpha.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+                || rule.particle_tint.is_some_and(|v| v.iter().any(|x| !x.is_finite() || *x < 0.0))
+                || rule.camera_offset.is_some_and(|v| !v.is_finite())
+                || rule.scale_w.as_ref().is_some_and(|v| !(1..=3).contains(&v.len()) || v.iter().any(|x| !x.is_finite()))
             {
                 return Err("invalid or unsupported native effect rule".into());
             }

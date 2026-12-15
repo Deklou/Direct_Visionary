@@ -34014,7 +34014,7 @@ If you step every basis for a                          type and NONE of them mat
             let scale_w_changed = pristine
                 .map(|p| p.scale_w != ec.scale_w)
                 .unwrap_or(ec.scale_w.is_some());
-            if moved || retuned || retinted || refaded || camera_offset_changed || scale_w_changed {
+            if moved || retuned || retinted || refaded || particle_retinted || camera_offset_changed || scale_w_changed {
                 rules.push(crate::game_link::SpawnRuleWire {
                     eff_hash: hash,
                     suppress: false,

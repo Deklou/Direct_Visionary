@@ -704,6 +704,12 @@ fn effect_transform_rules(
         expected.rate = after.rate;
         expected.tint = after.tint;
         expected.alpha = after.alpha;
+        expected.particle_tint = after.particle_tint;
+        expected.camera_offset = after.camera_offset;
+        expected.scale_w = after.scale_w.clone();
+        let particle_retinted = before.particle_tint != after.particle_tint;
+        let camera_changed = before.camera_offset != after.camera_offset;
+        let scale_w_changed = before.scale_w != after.scale_w;
         let moved = before.offset != after.offset || before.rotation != after.rotation
             || before.scale != after.scale;
         let retuned = before.rate != after.rate;
@@ -714,6 +720,9 @@ fn effect_transform_rules(
         if (retuned && (after.rate.is_none() || original.iter().any(|c| c.rate.is_some())))
             || (retinted && (after.tint.is_none() || original.iter().any(|c| c.tint.is_some())))
             || (refaded && (after.alpha.is_none() || original.iter().any(|c| c.alpha.is_some())))
+            || (particle_retinted && (after.particle_tint.is_none() || original.iter().any(|c| c.particle_tint.is_some())))
+            || (camera_changed && (after.camera_offset.is_none() || original.iter().any(|c| c.camera_offset.is_some())))
+            || (scale_w_changed && (after.scale_w.is_none() || original.iter().any(|c| c.scale_w.is_some())))
         {
             bail!("native modifier replacement/removal requires the LAST_EFFECT hooks");
         }
@@ -722,6 +731,12 @@ fn effect_transform_rules(
             || after.alpha.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
         {
             bail!("invalid effect rate, tint or opacity");
+        }
+        if after.particle_tint.is_some_and(|v| v.iter().any(|x| !x.is_finite() || *x < 0.0))
+            || after.camera_offset.is_some_and(|v| !v.is_finite())
+            || after.scale_w.as_ref().is_some_and(|v| !(1..=3).contains(&v.len()) || v.iter().any(|x| !x.is_finite()))
+        {
+            bail!("invalid particle tint, camera offset or scale W");
         }
         if &expected != after || after.disabled || after.guard.is_some()
             || after.raw_line.is_some() || after.control.is_some() || after.color.is_some()
@@ -748,10 +763,13 @@ fn effect_transform_rules(
             eff_hash: hash, suppress: false, stop_func: None, motion: Some(motion),
             frame_start: start, frame_end: end, pos: moved.then_some(after.offset),
             rot: moved.then_some(after.rotation), scale: moved.then_some(after.scale),
-            rate: retuned.then_some(after.rate).flatten(), camera_offset: None,
-            tint: retinted.then_some(after.tint).flatten(), particle_tint: None,
+            rate: retuned.then_some(after.rate).flatten(),
+            camera_offset: camera_changed.then_some(after.camera_offset).flatten(),
+            tint: retinted.then_some(after.tint).flatten(),
+            particle_tint: particle_retinted.then_some(after.particle_tint).flatten(),
             alpha: refaded.then_some(after.alpha).flatten(),
-            scale_w: None, color: None, transition: None, inject: None, color_inject: None,
+            scale_w: scale_w_changed.then(|| after.scale_w.clone()).flatten(),
+            color: None, transition: None, inject: None, color_inject: None,
         };
         let mut value = serde_json::to_value(wire)?;
         value["fighter_kind"] = json!(kind);
@@ -1054,6 +1072,22 @@ mod tests {
         edits.effect_calls_full.insert("attack_s3_s".into(), calls.clone());
         assert!(effect_transform_rules(edits, "attack_s3_s", 0, &[0]).is_err());
         calls[0].alpha = Some(0.5);
+        calls[0].rate = None;
+        calls[0].tint = None;
+        calls[0].alpha = None;
+        calls[0].particle_tint = Some([0.0, 1.0, 0.0]);
+        calls[0].camera_offset = Some(2.0);
+        calls[0].scale_w = Some(vec![2.0, 3.0, 4.0]);
+        edits.effect_calls_full.insert("attack_s3_s".into(), calls.clone());
+        let rules = effect_transform_rules(edits, "attack_s3_s", 0, &[0]).unwrap();
+        assert_eq!(rules[0]["particle_tint"], json!([0.0, 1.0, 0.0]));
+        assert_eq!(rules[0]["camera_offset"], json!(2.0));
+        assert_eq!(rules[0]["scale_w"], json!([2.0, 3.0, 4.0]));
+        assert!(rules[0].get("tint").is_none());
+        calls[0].scale_w = Some(vec![]);
+        edits.effect_calls_full.insert("attack_s3_s".into(), calls.clone());
+        assert!(effect_transform_rules(edits, "attack_s3_s", 0, &[0]).is_err());
+        calls[0].scale_w = Some(vec![2.0]);
         calls[0].active_start += 1;
         edits.effect_calls_full.insert("attack_s3_s".into(), calls);
         assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());

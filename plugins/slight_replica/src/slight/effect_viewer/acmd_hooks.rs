@@ -987,6 +987,10 @@ unsafe fn apply_pending_camera_offset(lua_state: u64) {
     agent.clear_lua_stack();
     let mut value = L2CValue::new_num(offset);
     agent.push_lua_stack(&mut value);
+    // The reduced test does not install this modifier's trampoline.
+    #[cfg(feature = "effect-transform-test")]
+    smash::app::sv_animcmd::LAST_EFFECT_SET_OFFSET_TO_CAMERA_FLAT(lua_state);
+    #[cfg(not(feature = "effect-transform-test"))]
     hook_last_effect_set_offset_to_camera_flat(lua_state);
     agent.clear_lua_stack();
 }
@@ -1006,6 +1010,10 @@ unsafe fn apply_pending_particle_tint(lua_state: u64) {
         let mut value = L2CValue::new_num(value);
         agent.push_lua_stack(&mut value);
     }
+    // The reduced test does not install this modifier's trampoline.
+    #[cfg(feature = "effect-transform-test")]
+    smash::app::sv_animcmd::LAST_PARTICLE_SET_COLOR(lua_state);
+    #[cfg(not(feature = "effect-transform-test"))]
     hook_last_particle_set_color(lua_state);
     agent.clear_lua_stack();
 }
@@ -1024,6 +1032,10 @@ unsafe fn apply_pending_scale_w(lua_state: u64) {
         let mut value = L2CValue::new_num(value);
         agent.push_lua_stack(&mut value);
     }
+    // The reduced test does not install this modifier's trampoline.
+    #[cfg(feature = "effect-transform-test")]
+    smash::app::sv_animcmd::LAST_EFFECT_SET_SCALE_W(lua_state);
+    #[cfg(not(feature = "effect-transform-test"))]
     hook_last_effect_set_scale_w(lua_state);
     agent.clear_lua_stack();
 }
@@ -1403,9 +1415,17 @@ unsafe fn track(lua_state: u64, args: ParsedEffectArgs, is_follow: bool, h_befor
     // gets the editor's values. When there IS such a line, it runs after this and would win —
     // which is why each `hook_last_effect_set_*` rewrites its arguments as well.
     apply_pending_modifiers(boma, h_before, h_after);
-    apply_pending_camera_offset(lua_state);
-    apply_pending_scale_w(lua_state);
+    #[cfg(not(feature = "effect-transform-test"))]
+    {
+        apply_pending_camera_offset(lua_state);
+        apply_pending_scale_w(lua_state);
+    }
     if h_after != 0 && h_after != h_before {
+        #[cfg(feature = "effect-transform-test")]
+        {
+            apply_pending_camera_offset(lua_state);
+            apply_pending_scale_w(lua_state);
+        }
         apply_pending_particle_tint(lua_state);
     }
     super::track_spawn(
