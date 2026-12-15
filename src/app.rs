@@ -26071,17 +26071,17 @@ If you step every basis for a                          type and NONE of them mat
         })
     }
 
-    fn push_hurtbox_rules(&mut self) {
-        let Some(mv_key) = self.current_move_key() else {
-            return;
-        };
-        let Some(motion) = self.current_motion_hash() else {
-            return;
-        };
-        let (mut was_states, was_pris) = self.state.hurtboxes_pristine.clone();
-        let (mut states, pris) = self.state.script.to_hurtboxes();
-        let was_conditions = self.state.hurtbox_conditions_pristine.clone();
-        let conditions = self.state.script.to_hurtbox_conditions();
+    // Shared ACMD hurt-state planner; live keeps its existing best-effort behavior.
+    fn hurtbox_rules_for(
+        motion: u64,
+        mut was_states: Vec<crate::data::HurtboxState>,
+        was_pris: Vec<crate::data::ColPriState>,
+        was_conditions: Vec<crate::data::HurtboxConditionState>,
+        mut states: Vec<crate::data::HurtboxState>,
+        pris: Vec<crate::data::ColPriState>,
+        conditions: Vec<crate::data::HurtboxConditionState>,
+    ) -> (Vec<crate::game_link::HitboxRuleWire>, Option<&'static str>) {
+        let mut warning = None;
         let mut rules: Vec<crate::game_link::HitboxRuleWire> = Vec::new();
 
         let rule = |target_key: u64,
@@ -26191,7 +26191,7 @@ If you step every basis for a                          type and NONE of them mat
             planned_targets.insert(before.target.clone());
             match Self::native_hurtbox_range_rule(motion, &original, &edited) {
                 Ok(plan) => rules.push(plan),
-                Err(()) => self.state.status = "Ambiguous native hurtbox range: vanilla kept live.".into(),
+                Err(()) => warning = Some("Ambiguous native hurtbox range: vanilla kept live."),
             }
         }
         was_states.retain(|s| !planned_targets.contains(&s.target));
@@ -26219,9 +26219,7 @@ If you step every basis for a                          type and NONE of them mat
                     }
                     rules.push(rule);
                 } else {
-                    self.state.status =
-                        "A hurtbox edit uses an unknown status and was kept to export/source only."
-                            .into();
+                    warning = Some("A hurtbox edit uses an unknown status and was kept to export/source only.");
                 }
                 continue;
             };
@@ -26244,9 +26242,7 @@ If you step every basis for a                          type and NONE of them mat
                 if let Some(replacement) = Self::retimed_hurtbox_rules_for(motion, was, now) {
                     rules.extend(replacement);
                 } else {
-                    self.state.status =
-                        "A retimed hurtbox uses an unknown status and was kept to export/source only."
-                            .into();
+                    warning = Some("A retimed hurtbox uses an unknown status and was kept to export/source only.");
                 }
                 continue;
             }
@@ -26294,8 +26290,7 @@ If you step every basis for a                          type and NONE of them mat
                 if let Some(rule) = injected_condition(now) {
                     rules.push(rule);
                 } else {
-                    self.state.status =
-                        "An unknown damage-reaction mode was kept to export/source only.".into();
+                    warning = Some("An unknown damage-reaction mode was kept to export/source only.");
                 }
                 continue;
             };
@@ -26304,8 +26299,7 @@ If you step every basis for a                          type and NONE of them mat
                 continue;
             }
             let Some((mode, value)) = condition_wire(&now.condition) else {
-                self.state.status =
-                    "An unknown damage-reaction mode was kept to export/source only.".into();
+                warning = Some("An unknown damage-reaction mode was kept to export/source only.");
                 continue;
             };
             if was.active_start != now.active_start {
@@ -26370,6 +26364,26 @@ If you step every basis for a                          type and NONE of them mat
             ));
         }
 
+        (rules, warning)
+    }
+
+    fn push_hurtbox_rules(&mut self) {
+        let Some(mv_key) = self.current_move_key() else {
+            return;
+        };
+        let Some(motion) = self.current_motion_hash() else {
+            return;
+        };
+        let (was_states, was_pris) = self.state.hurtboxes_pristine.clone();
+        let (states, pris) = self.state.script.to_hurtboxes();
+        let was_conditions = self.state.hurtbox_conditions_pristine.clone();
+        let conditions = self.state.script.to_hurtbox_conditions();
+        let (rules, warning) = Self::hurtbox_rules_for(
+            motion, was_states, was_pris, was_conditions, states, pris, conditions,
+        );
+        if let Some(warning) = warning {
+            self.state.status = warning.into();
+        }
         let key = format!("{mv_key}#hurt");
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&key);

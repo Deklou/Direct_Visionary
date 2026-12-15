@@ -189,11 +189,112 @@ fn validate_specialized_edits(pristine: &[crate::data::Hitbox], current: &[crate
     Ok((count, wind_count))
 }
 
+// Only native, straight-line status and damage-reaction value edits in this lot.
+fn native_hurtbox_changes(
+    base: &crate::data::AcmdScript,
+    edited: &crate::data::AcmdScript,
+) -> Result<usize> {
+    use crate::data::{AcmdStmt, ExcuteStmt, HurtTarget, HurtboxCondition};
+    let mut expected = base.clone();
+    let mut count = 0;
+    for (before, after) in expected.stmts.iter_mut().zip(&edited.stmts) {
+        if let (AcmdStmt::Excute(old), AcmdStmt::Excute(new)) = (before, after) {
+            for (p, h) in old.iter_mut().zip(new) {
+                if serde_json::to_value(&*p)? == serde_json::to_value(h)? { continue; }
+                match (&*p, h) {
+                    (ExcuteStmt::HitStatus { target: a, status: old },
+                     ExcuteStmt::HitStatus { target: b, status: new }) if a == b => {
+                        let key_valid = match a {
+                            HurtTarget::Bone(bone) => !bone.trim().is_empty(),
+                            HurtTarget::Group(index) => (0..128).contains(index),
+                            HurtTarget::Whole => true,
+                        };
+                        if !key_valid || [old, new].iter().any(|status|
+                            crate::param_labels::encode_const(crate::param_labels::HIT_STATUS, status)
+                                .is_none_or(|v| !(0..=3).contains(&v)))
+                        {
+                            bail!("unknown native hurtbox target or status");
+                        }
+                    }
+                    (ExcuteStmt::DamageNoReaction(a), ExcuteStmt::DamageNoReaction(b))
+                        if a.command == b.command
+                            && !matches!(a.condition(), HurtboxCondition::Unknown { .. })
+                            && !matches!(b.condition(), HurtboxCondition::Unknown { .. }) => {}
+                    _ => continue,
+                }
+                *p = h.clone();
+                count += 1;
+            }
+        }
+    }
+    if serde_json::to_value(&expected)? != serde_json::to_value(edited)? {
+        bail!("non-hitbox script changes, retiming or mismatched source");
+    }
+    if count > 0 && base.stmts.iter().any(|stmt|
+        matches!(stmt, AcmdStmt::Loop { .. } | AcmdStmt::RawBlock { .. } | AcmdStmt::WaitLoopClear))
+    {
+        bail!("conditional or repeated native hurtbox edits are not supported");
+    }
+    Ok(count)
+}
+
+fn native_hurtbox_rules(
+    original: &crate::data::AcmdScript,
+    edited: &crate::data::AcmdScript,
+    motion: u64,
+    count: usize,
+) -> Result<Vec<HitboxRuleWire>> {
+    use crate::data::{HurtboxStatus, HurtboxCondition};
+    if count == 0 { return Ok(Vec::new()); }
+    let (old, old_pris) = original.to_hurtboxes();
+    let (new, new_pris) = edited.to_hurtboxes();
+    let old_conditions = original.to_hurtbox_conditions();
+    let new_conditions = edited.to_hurtbox_conditions();
+    if old.len() != new.len() || old_conditions.len() != new_conditions.len() || old_pris != new_pris {
+        bail!("native hurtbox schedule differs from source");
+    }
+    for (a, b) in old.iter().zip(&new) {
+        if a.target != b.target || a.active_start != b.active_start || a.active_end != b.active_end {
+            bail!("native hurtbox timing or target changed");
+        }
+        if a.status == b.status { continue; }
+        if old.iter().filter(|s| s.target == a.target && s.active_start == a.active_start).count() != 1
+            || (HurtboxStatus::from_acmd_value(&b.status) != HurtboxStatus::Normal
+                && (a.active_end >= 9999 || HurtboxStatus::from_acmd_value(&a.status) == HurtboxStatus::Normal))
+        {
+            bail!("ambiguous or unbounded native hurtbox state");
+        }
+    }
+    for (a,b) in old_conditions.iter().zip(&new_conditions) {
+        if a.active_start != b.active_start {
+            bail!("native armor timing changed");
+        }
+        if a.condition == b.condition { continue; }
+        if old_conditions.iter().filter(|s| s.active_start == a.active_start).count() != 1
+            || (!matches!(b.condition, HurtboxCondition::Normal)
+                && (a.active_end >= 9999 || matches!(a.condition, HurtboxCondition::Normal)))
+        {
+            bail!("ambiguous or unbounded native armor state");
+        }
+    }
+    let (rules, warning) = VisionaryApp::hurtbox_rules_for(
+        motion, old, old_pris, old_conditions, new, new_pris, new_conditions,
+    );
+    if warning.is_some() || rules.len() != count || rules.iter().any(|r|
+        r.category != crate::game_link::CAT_HURT || r.suppress || r.inject.is_some()
+            || r.overrides.is_none() || r.hitbox_id.is_none() || r.frame_start.is_none()
+            || !matches!(r.func.as_deref(), Some("HIT_NODE" | "HIT_NO" | "WHOLE_HIT" | "DAMAGE_NO_REACTION")))
+    {
+        bail!("native hurtbox planner omitted or changed a command");
+    }
+    Ok(rules)
+}
+
 fn collision_rules(
     record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
     captures: &[crate::game_link::CaptureLine],
 ) -> Result<Vec<HitboxRuleWire>> {
-    if source.body.is_empty() || record.hitboxes_pristine.is_empty() {
+    if source.body.is_empty() {
         bail!("missing original source or hitbox baseline");
     }
     let original = crate::acmd::parse_acmd_script(&source.body);
@@ -210,11 +311,14 @@ fn collision_rules(
             bail!("saved hitbox baseline differs from source");
         }
     }
-    if serde_json::to_value(rebuild_script_from_hitboxes(&original, current))?
-        != serde_json::to_value(&record.script)?
-    {
-        bail!("non-hitbox script changes or a mismatched source");
-    }
+    let rebuilt = rebuild_script_from_hitboxes(&original, current);
+    let hurt_count = if current == pristine {
+        native_hurtbox_changes(&original, &record.script)
+            .or_else(|_| native_hurtbox_changes(&rebuilt, &record.script))?
+    } else {
+        native_hurtbox_changes(&rebuilt, &record.script)?
+    };
+    let hurt_rules = native_hurtbox_rules(&original, &record.script, motion, hurt_count)?;
     let (specialized_count, wind_count) = validate_specialized_edits(pristine, current)?;
     for id in 0..8 {
         let mut old: Vec<_> = pristine.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
@@ -298,6 +402,8 @@ fn collision_rules(
     {
         bail!("unsupported or incomplete collision rule");
     }
+    let mut rules = rules;
+    rules.extend(hurt_rules);
     Ok(rules)
 }
 
@@ -836,5 +942,45 @@ if macros::is_excute(agent) {
         assert!(build_snapshot(&project, |_| false, Vec::new()).is_err());
         project.fighters.get_mut("mario").unwrap().recovery_rules.push(edit);
         assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn native_hurtbox_status_and_armor_use_live_planner() {
+        let source = MoveSourceSnapshot {
+            body: r#"unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
+frame(agent.lua_state_agent, 5.0);
+if macros::is_excute(agent) {
+    macros::HIT_NODE(agent, Hash40::new("head"), *HIT_STATUS_XLU);
+    damage!(agent, *MA_MSC_DAMAGE_DAMAGE_NO_REACTION, *DAMAGE_NO_REACTION_MODE_ALWAYS, 0);
+}
+frame(agent.lua_state_agent, 10.0);
+if macros::is_excute(agent) {
+    macros::HIT_NODE(agent, Hash40::new("head"), *HIT_STATUS_NORMAL);
+    damage!(agent, *MA_MSC_DAMAGE_DAMAGE_NO_REACTION, *DAMAGE_NO_REACTION_MODE_NORMAL, 0);
+}
+}
+"#.into(), captures: Vec::new(),
+        };
+        let original = crate::acmd::parse_acmd_script(&source.body);
+        assert_eq!(original.to_hurtboxes().0.len(), 2);
+        assert_eq!(original.to_hurtbox_conditions().len(), 2);
+        let edited = crate::acmd::parse_acmd_script(&source.body
+            .replace("HIT_STATUS_XLU", "HIT_STATUS_NORMAL")
+            .replace("DAMAGE_NO_REACTION_MODE_ALWAYS, 0", "DAMAGE_NO_REACTION_MODE_DAMAGE_POWER, 15.0"));
+        let mut record = EditRecord {
+            fighter: "mario".into(), fighter_display: "Mario".into(), move_name: "attack_hi4".into(),
+            script: edited, hitboxes_pristine: Vec::new(), hitboxes: Vec::new(),
+            slot_scope: Some(0), slot_scopes: Vec::new(),
+        };
+        let rules = collision_rules(&record, &source, 123, &[]).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().any(|r| r.func.as_deref() == Some("HIT_NODE")
+            && r.overrides.as_ref().unwrap().hit_status == Some(0)));
+        assert!(rules.iter().any(|r| r.func.as_deref() == Some("DAMAGE_NO_REACTION")
+            && r.overrides.as_ref().unwrap().hurt_condition_value == Some(15.0)));
+        record.script = crate::acmd::parse_acmd_script(&source.body
+            .replace("HIT_STATUS_XLU", "HIT_STATUS_NORMAL")
+            .replace("5.0);", "6.0);"));
+        assert!(collision_rules(&record, &source, 123, &[]).is_err());
     }
 }

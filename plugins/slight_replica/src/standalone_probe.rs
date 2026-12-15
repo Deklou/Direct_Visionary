@@ -186,6 +186,25 @@ fn wind_rule_part(rule: &HitboxRule) -> Option<(u64, usize, f32)> {
     }
 }
 
+fn valid_native_hurt_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
+    if rule.suppress || rule.inject.is_some() || rule.overrides.is_none()
+        || rule.frame_start.is_none() || !valid_window(rule) { return false; }
+    let Some(id) = rule.hitbox_id else { return false; };
+    let status = exact_overrides(raw, &["hit_status"])
+        && raw["overrides"]["hit_status"].as_i64().is_some_and(|v| (0..=3).contains(&v));
+    match rule.func.as_deref() {
+        Some("HIT_NODE") => valid_motion(id) && status,
+        Some("HIT_NO") => id < 128 && status,
+        Some("WHOLE_HIT") => id == u64::MAX - 1 && status,
+        Some("DAMAGE_NO_REACTION") => id == u64::MAX - 3
+            && exact_overrides(raw, &["hurt_condition_mode", "hurt_condition_value"])
+            && raw["overrides"]["hurt_condition_mode"].as_i64().is_some_and(|v| (-1..=4).contains(&v))
+            && raw["overrides"]["hurt_condition_value"].as_f64().is_some_and(|v|
+                v.is_finite() && v >= 0.0 && v <= f32::MAX as f64),
+        _ => false,
+    }
+}
+
 fn valid_lifetime_rule(rule: &HitboxRule) -> bool {
     if rule.suppress || rule.overrides.is_some() || rule.func.is_some()
         || !rule.hitbox_id.is_some_and(|id| id < 8) { return false; }
@@ -214,6 +233,7 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     let mut attack_windows: HashMap<(i32, u8, u64, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut attack_injections = HashSet::new();
     let mut specialized_ids = HashSet::new();
+    let mut hurt_windows: HashMap<(i32, u8, u64, String, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut wind_parts: HashMap<(i32, u8, u64, u64), [Option<f32>; 3]> = HashMap::new();
     for (rule, raw_rule) in snapshot.hitbox_rules_scoped.iter().zip(raw_rules) {
         let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
@@ -260,6 +280,17 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
                         }
                     }
                 }
+            hitbox_viewer::CAT_HURT if valid_native_hurt_rule(rule, raw_rule) => {
+                let (start, end) = rule.frame_start.zip(rule.frame_end).unwrap();
+                for &slot in rule.costume_slots.as_deref().unwrap() {
+                    let windows = hurt_windows.entry((kind, slot, rule.motion,
+                        rule.func.clone().unwrap(), rule.hitbox_id.unwrap())).or_default();
+                    if windows.iter().any(|&(a, b)| a <= end && start <= b) {
+                        return Err("overlapping native hurtbox rules".into());
+                    }
+                    windows.push((start,end));
+                }
+            }
             CAT_ATTACK_LIFETIME if valid_lifetime_rule(rule) => {}
             hitbox_viewer::CAT_MOVEMENT_TRIAL if rule.overrides.is_none()
                 && rule.frame_start.is_none() && rule.frame_end.is_none() => {}
