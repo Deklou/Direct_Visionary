@@ -4900,7 +4900,7 @@ impl VisionaryApp {
                 ui.close();
             }
             if ui.button("Runtime Rules (test)…")
-                .on_hover_text("Export scoped hitbox damage, custom movement and cancel rules for the experimental standalone NRO")
+                .on_hover_text("Export scoped damage, movement, cancel and combat modifier rules for the experimental standalone NRO")
                 .clicked()
             {
                 self.export_runtime_rules();

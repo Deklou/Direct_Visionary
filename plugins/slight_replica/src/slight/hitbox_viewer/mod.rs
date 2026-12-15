@@ -1416,6 +1416,15 @@ pub(crate) fn validate_standalone_movement(rules: &[HitboxRule]) -> Result<(), &
     Ok(())
 }
 
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+pub(crate) fn validate_standalone_special_rule(rule: &HitboxRule) -> bool {
+    match rule.category {
+        CAT_SELF_DAMAGE_ACMD | CAT_SELF_DAMAGE_PARAM | CAT_SELF_DAMAGE_ADD => self_damage::validate_standalone_rule(rule),
+        CAT_MOVEMENT_NATIVE_PARAM => movement_native::validate_standalone_rule(rule),
+        _ => false,
+    }
+}
+
 pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
     let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);

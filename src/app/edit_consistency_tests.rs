@@ -1118,3 +1118,37 @@ fn added_attack_modifiers_survive_saved_bank_and_reject_stale_or_reused_ids() {
     assert!(reopened.attacker_hitlag_wire_rules().is_empty());
     assert!(reopened.additional_hitstun_wire_rules().is_empty());
 }
+
+
+#[test]
+fn standalone_runtime_combat_uses_the_same_live_rules_and_refuses_omissions() {
+    let mut app = editor();
+    app.state.selected_move.as_mut().unwrap().name = format!("0x{MOTION:x}");
+    let binding = app.active_acmd_binding.clone().unwrap();
+    app.animation_speed_edits.push(speed(binding.clone(), MOTION));
+    app.shieldstun_edits.push(ShieldstunEdit { binding: binding.clone(), motion: MOTION, multiplier: 2.0 });
+    app.shield_pushback_edits.push(ShieldPushbackEdit { binding: binding.clone(), motion: MOTION, multiplier: 0.5 });
+    app.attacker_hitlag_edits.push(AttackerHitlagEdit { binding: binding.clone(), motion: MOTION, hitbox_id: 0,
+        active_start: 4, active_end: 7, multiplier: 0.5, injected: false });
+    app.additional_hitstun_edits.push(additional_hitstun(binding.clone(), MOTION));
+    app.self_damage_edits.push(SelfDamageEdit { binding, motion: MOTION, amount: 3.0,
+        source: Source::Added { id: 1, frame: 5, interval: 1, count: 1 } });
+
+    let project = app.build_project();
+    let actual = app.checked_runtime_combat_rules(&project).unwrap();
+    let mut live = app.self_damage_wire_rules();
+    live.extend(app.shieldstun_wire_rules());
+    live.extend(app.shield_pushback_wire_rules());
+    live.extend(app.attacker_hitlag_wire_rules());
+    live.extend(app.additional_hitstun_wire_rules());
+    live.extend(app.animation_speed_wire_rules());
+    assert_eq!(live.len(), 7);
+    let expected: Vec<_> = live.iter().map(|(kind, slots, rule)| serde_json::to_value(
+        crate::game_link::ScopedHitboxRuleWire { fighter_kind: *kind, costume_slots: slots, rule }
+    ).unwrap()).collect();
+    assert_eq!(actual, expected);
+    drop(live);
+    app.shieldstun_edits.push(app.shieldstun_edits[0].clone());
+    let project = app.build_project();
+    assert!(app.checked_runtime_combat_rules(&project).is_err());
+}

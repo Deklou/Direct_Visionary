@@ -1,5 +1,10 @@
 //! Load an immutable gameplay snapshot without the editor transport.
 use crate::slight::{hitbox_viewer, jab_cancel, smash_utils, ver};
+use crate::slight::hitbox_viewer::{
+    HitboxRule, LuaArg, CAT_MOTION_MODULE_SET_RATE, CAT_SELF_DAMAGE_ACMD, CAT_SELF_DAMAGE_PARAM,
+    CAT_SELF_DAMAGE_ADD, CAT_SHIELDSTUN, CAT_SHIELD_PUSHBACK, CAT_ATTACKER_HITLAG,
+    CAT_ADDITIONAL_HITSTUN, CAT_MOVEMENT_NATIVE_PARAM,
+};
 use std::collections::HashSet;
 
 #[cfg(feature = "standalone-probe")]
@@ -22,6 +27,56 @@ fn valid_scope(slots: Option<&[u8]>) -> bool {
 
 fn valid_motion(motion: u64) -> bool {
     (1..=0xff_ffff_ffff).contains(&motion)
+}
+
+fn exact_overrides(raw: &serde_json::Value, keys: &[&str]) -> bool {
+    raw["overrides"].as_object().is_some_and(|fields|
+        fields.len() == keys.len() && keys.iter().all(|key| fields.contains_key(*key)))
+}
+
+fn validate_combat_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
+    let untimed = rule.frame_start.is_none() && rule.frame_end.is_none();
+    let multiplier = rule.overrides.as_ref().and_then(|o| o.atk_mod_value);
+    let value_in = |min, max| multiplier.is_some_and(|v| v.is_finite() && v >= min && v <= max);
+    match rule.category {
+        CAT_SHIELDSTUN | CAT_SHIELD_PUSHBACK => untimed && rule.inject.is_none()
+            && rule.hitbox_id.is_none() && rule.func.is_none()
+            && exact_overrides(raw, &["atk_mod_value"])
+            && value_in(if rule.category == CAT_SHIELDSTUN { 0.1 } else { 0.0 }, 100.0),
+        CAT_ATTACKER_HITLAG => rule.hitbox_id.is_some_and(|id| id < 8)
+            && rule.inject.is_none() && rule.func.is_none()
+            && exact_overrides(raw, &["atk_mod_value"]) && value_in(0.0, 5.0)
+            && rule.frame_start.zip(rule.frame_end).is_some_and(|(start,end)|
+                start.is_finite() && end.is_finite() && start >= 0.0 && end <= 100000.0 && start < end),
+        CAT_ADDITIONAL_HITSTUN => untimed && rule.inject.is_none()
+            && rule.hitbox_id.is_some_and(|id| id < 8)
+            && matches!(rule.func.as_deref(), Some("ATTACK" | "ATTACK_ABS"))
+            && (rule.func.as_deref() != Some("ATTACK_ABS") || (rule.hitbox_id == Some(0)
+                && ["throw_lw", "throw_f", "throw_b", "throw_hi"].iter()
+                    .any(|name| smash::phx::Hash40::new(name).hash == rule.motion)))
+            && exact_overrides(raw, &["source_attack", "atk_mod_value"])
+            && rule.overrides.as_ref().and_then(|o| o.source_attack)
+                .is_some_and(|source| source.iter().all(|v| v.is_finite()))
+            && value_in(-40.0, 60.0) && multiplier.is_some_and(|v| (v * 2.0).fract() == 0.0),
+        CAT_MOTION_MODULE_SET_RATE => rule.overrides.is_none() && rule.hitbox_id.is_none()
+            && rule.func.is_none() && rule.frame_start.is_none()
+            && rule.inject.as_ref().is_some_and(|inj| {
+                let [LuaArg::Num(rate)] = inj.args.as_slice() else { return false; };
+                inj.command.as_deref() == Some("MotionModule::set_rate")
+                    && inj.frame.is_finite() && inj.frame.fract() == 0.0 && (1.0..=100001.0).contains(&inj.frame)
+                    && rate.is_finite() && (0.1..=10.0).contains(rate)
+                    && match rule.frame_end {
+                        Some(end) => end.is_finite() && end.fract() == 0.0 && inj.frame <= end && end <= 100000.0,
+                        None => *rate == 1.0,
+                    }
+            }),
+        CAT_SELF_DAMAGE_ACMD | CAT_SELF_DAMAGE_PARAM => rule.func.is_none()
+            && exact_overrides(raw, &["damage"]) && hitbox_viewer::validate_standalone_special_rule(rule),
+        CAT_SELF_DAMAGE_ADD | CAT_MOVEMENT_NATIVE_PARAM => rule.func.is_none() && rule.overrides.is_none()
+            && (rule.category != CAT_MOVEMENT_NATIVE_PARAM || untimed)
+            && hitbox_viewer::validate_standalone_special_rule(rule),
+        _ => false,
+    }
 }
 
 fn decode(raw: &str) -> Result<Snapshot, String> {
@@ -60,7 +115,8 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
             }
             hitbox_viewer::CAT_MOVEMENT_TRIAL if rule.overrides.is_none()
                 && rule.frame_start.is_none() && rule.frame_end.is_none() => {}
-            _ => return Err(format!("unsupported runtime category {}", rule.category)),
+            _ if validate_combat_rule(rule, raw_rule) => {}
+            _ => return Err(format!("invalid or unsupported runtime category {}", rule.category)),
         }
     }
     hitbox_viewer::validate_standalone_movement(&snapshot.hitbox_rules_scoped)?;
@@ -83,6 +139,21 @@ pub(crate) fn prepare() -> Result<Snapshot, String> {
         }
     }
     let snapshot = decode(RULES_JSON)?;
+    for (category, subsystem) in [
+        (CAT_SELF_DAMAGE_ACMD, "selfdamage"),
+        (CAT_SELF_DAMAGE_PARAM, "selfdamage"),
+        (CAT_SELF_DAMAGE_ADD, "selfdamage"),
+        (CAT_MOVEMENT_NATIVE_PARAM, "selfdamage"),
+        (CAT_MOVEMENT_NATIVE_PARAM, "movementnative"),
+        (CAT_ATTACKER_HITLAG, "attacker_hitlag"),
+        (CAT_ADDITIONAL_HITSTUN, "additional_hitstun"),
+    ] {
+        if snapshot.hitbox_rules_scoped.iter().any(|rule| rule.category == category)
+            && smash_utils::subsystem_disabled(subsystem)
+        {
+            return Err(format!("required subsystem disabled: {subsystem}"));
+        }
+    }
     #[cfg(feature = "standalone-probe")]
     if snapshot.hitbox_rules_scoped.len() != 2
         || snapshot.cancel_rules_scoped.len() != 1

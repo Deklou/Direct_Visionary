@@ -290,6 +290,12 @@ fn parse_edit(rule: &HitboxRule) -> Option<ParamEdit> {
     edit.valid(rule.fighter_kind?, rule.motion).then_some(edit)
 }
 
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+pub(super) fn validate_standalone_rule(rule: &HitboxRule) -> bool {
+    rule.inject.as_ref().is_some_and(|injection| injection.frame == 0.0)
+        && (parse_edit(rule).is_some() || parse_cape_timing(rule).is_some() || parse_control_tuning(rule).is_some())
+}
+
 // Existing WorkModule getter hook calls this before returning the value to the game.
 pub(super) unsafe fn replacement(boma: *mut BattleObjectModuleAccessor, parent: u64, child: u64, old: Value) -> Value {
     if !ENABLED.load(Ordering::Acquire) || !HAVE_EDITS.load(Ordering::Acquire)

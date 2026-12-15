@@ -75,7 +75,11 @@ fn damage_rules(record: &EditRecord, source: &MoveSourceSnapshot, motion: u64) -
     Ok(out)
 }
 
-fn build_snapshot(project: &ModProjectFile, verify: impl Fn(&CancelBinding) -> bool) -> Result<Value> {
+fn build_snapshot(
+    project: &ModProjectFile,
+    verify: impl Fn(&CancelBinding) -> bool,
+    combat_rules: Vec<Value>,
+) -> Result<Value> {
     if !project.roster.is_empty() {
         bail!("Roster, file edits and gameplay mechanics are not supported in this test");
     }
@@ -91,9 +95,6 @@ fn build_snapshot(project: &ModProjectFile, verify: impl Fn(&CancelBinding) -> b
             || !edits.expression_scripts.is_empty() || !edits.live_tweaks.is_empty()
             || edits.eff.as_ref().is_some_and(|eff| !eff.is_empty()) || !edits.params.is_empty()
             || !edits.recovery_rules.is_empty() || !edits.hurtbox_geometry.is_empty()
-            || !edits.self_damage.is_empty() || !edits.shieldstun.is_empty()
-            || !edits.shield_pushback.is_empty() || !edits.attacker_hitlag.is_empty()
-            || !edits.additional_hitstun.is_empty() || !edits.animation_speed.is_empty()
         {
             bail!("{fighter}: project contains edits not supported by this runtime test");
         }
@@ -141,13 +142,18 @@ fn build_snapshot(project: &ModProjectFile, verify: impl Fn(&CancelBinding) -> b
         for edit in &edits.movement {
             let kind = verify_owner(fighter, &edit.binding, &verify)?;
             let slots = &edit.binding.scope.slots;
-            if !edit.valid() || !edit.native.is_empty() || edit.cape_timing.is_some()
-                || edit.control_tuning.is_some() || edit.points.is_empty()
+            if !edit.valid()
                 || slots.iter().any(|slot| !movement_owners.insert((kind, *slot, edit.motion)))
             {
-                bail!("{fighter}: invalid or unsupported movement edit (custom events only)");
+                bail!("{fighter}: invalid or overlapping movement edit");
             }
-            for rule in edit.wire() {
+            let wires = edit.wire();
+            let expected = edit.points.len() + edit.native.len()
+                + usize::from(edit.cape_timing.is_some()) + usize::from(edit.control_tuning.is_some());
+            if wires.len() != expected {
+                bail!("{fighter}: incomplete movement rules");
+            }
+            for rule in wires {
                 hitboxes.push(scoped_wire(kind, slots, &rule)?);
             }
         }
@@ -174,6 +180,7 @@ fn build_snapshot(project: &ModProjectFile, verify: impl Fn(&CancelBinding) -> b
     if cancels.len() > 512 {
         bail!("cancel limit exceeded (512)");
     }
+    hitboxes.extend(combat_rules);
     if hitboxes.is_empty() && cancels.is_empty() {
         bail!("no supported gameplay rules to export");
     }
@@ -185,7 +192,54 @@ fn build_snapshot(project: &ModProjectFile, verify: impl Fn(&CancelBinding) -> b
     }))
 }
 
+// Each live builder may deliberately omit stale, overlapping or invalid edits.
+// The offline export must refuse the entire snapshot if even one edit was omitted.
+fn append_complete_family(
+    out: &mut Vec<Value>,
+    family: &str,
+    expected: usize,
+    rules: Vec<(i32, &[u8], HitboxRuleWire)>,
+) -> Result<()> {
+    if rules.len() != expected {
+        bail!("{family}: {} of {expected} rules could be resolved; check saved owners, phases and values", rules.len());
+    }
+    for (kind, slots, rule) in rules {
+        if kind < 0 || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1]) {
+            bail!("{family}: invalid runtime owner");
+        }
+        out.push(scoped_wire(kind, slots, &rule)?);
+    }
+    Ok(())
+}
+
 impl VisionaryApp {
+    pub(super) fn checked_runtime_combat_rules(&self, project: &ModProjectFile) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        let fighters = || project.fighters.values();
+        append_complete_family(&mut out, "Self Damage", fighters().map(|f| f.self_damage.len()).sum(),
+            self.self_damage_wire_rules())?;
+        append_complete_family(&mut out, "Shieldstun", fighters().map(|f| f.shieldstun.len()).sum(),
+            self.shieldstun_wire_rules())?;
+        append_complete_family(&mut out, "Shield Pushback", fighters().map(|f| f.shield_pushback.len()).sum(),
+            self.shield_pushback_wire_rules())?;
+        if fighters().flat_map(|f| &f.attacker_hitlag).any(|edit| edit.injected)
+            || fighters().flat_map(|f| &f.additional_hitstun).any(|edit| edit.injected)
+        {
+            bail!("Hitlag and hitstun on added hitboxes are not supported in this test");
+        }
+        append_complete_family(&mut out, "Attacker Hitlag", fighters().map(|f| f.attacker_hitlag.len()).sum(),
+            self.attacker_hitlag_wire_rules())?;
+        append_complete_family(&mut out, "Additional Hitstun", fighters().map(|f| f.additional_hitstun.len()).sum(),
+            self.additional_hitstun_wire_rules())?;
+        if fighters().flat_map(|f| &f.animation_speed).any(|edit| !edit.valid()) {
+            bail!("Animation Speed: invalid saved range");
+        }
+        append_complete_family(&mut out, "Animation Speed",
+            fighters().flat_map(|f| &f.animation_speed).map(|edit| edit.ranges.len() * 2).sum(),
+            self.animation_speed_wire_rules())?;
+        Ok(out)
+    }
+
     pub(super) fn export_runtime_rules(&mut self) {
         if self.workspace_copy_rx.is_some() || self.pending_project_move_selection.is_some()
             || self.source_mismatch_prompt.is_some()
@@ -200,7 +254,9 @@ impl VisionaryApp {
             return;
         }
         let project = self.build_project();
-        let snapshot = match build_snapshot(&project, |binding| self.verified_acmd_binding(binding)) {
+        let snapshot = match self.checked_runtime_combat_rules(&project)
+            .and_then(|rules| build_snapshot(&project, |binding| self.verified_acmd_binding(binding), rules))
+        {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.state.status = format!("Runtime export refused: {error:#}");
@@ -250,12 +306,34 @@ mod tests {
             start_frame: 10, end_frame: 20, binding: Some(binding()), ..Default::default()
         }]);
         let fixture: Value = serde_json::from_str(include_str!("../../plugins/slight_replica/src/standalone_probe.json")).unwrap();
-        let snapshot = build_snapshot(&project, |_| true).unwrap();
+        let snapshot = build_snapshot(&project, |_| true, Vec::new()).unwrap();
         assert_eq!(snapshot["hitbox_rules_scoped"][0], fixture["hitbox_rules_scoped"][1]);
         assert_eq!(snapshot["cancel_rules_scoped"], fixture["cancel_rules_scoped"]);
-        assert!(build_snapshot(&project, |_| false).is_err());
+        assert!(build_snapshot(&project, |_| false, Vec::new()).is_err());
         project.fighters.get_mut("mario").unwrap().effect_calls_full.insert("attack_air_n".into(), Vec::new());
-        assert!(build_snapshot(&project, |_| true).is_err());
+        assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn native_movement_export_matches_live_wire() {
+        let mut project = ModProjectFile::default();
+        let edit = MovementEdit {
+            binding: binding(), motion: crate::movement_native::MARIO_CAPE,
+            points: Vec::new(), native: Vec::new(),
+            cape_timing: Some(crate::movement_native::CapeTiming { start: 8, end: 26 }),
+            control_tuning: None,
+        };
+        let expected = scoped_wire(0, &[0], &edit.wire()[0]).unwrap();
+        project.fighters.entry("mario".into()).or_default().movement.push(edit.clone());
+        let snapshot = build_snapshot(&project, |_| true, Vec::new()).unwrap();
+        assert_eq!(snapshot["hitbox_rules_scoped"], json!([expected]));
+        project.fighters.get_mut("mario").unwrap().movement.push(edit);
+        assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn incomplete_live_family_is_never_exported() {
+        assert!(append_complete_family(&mut Vec::new(), "Shieldstun", 1, Vec::new()).is_err());
     }
 
     #[test]
