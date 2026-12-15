@@ -38,7 +38,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 21: optional custom horizontal CONTROL brake.
 /// 22: preserve initial vertical speed and targeted additive impulses.
 /// 23: scoped native Mario Cape stall timing.
-pub const PROJECT_VERSION: u32 = 23;
+/// 24: scoped horizontal CONTROL tuning.
+pub const PROJECT_VERSION: u32 = 24;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -331,7 +332,7 @@ impl ModProjectFile {
                         e.binding == edit.binding && e.motion == edit.motion)
                     {
                         if previous.points != edit.points || previous.native != edit.native
-                            || previous.cape_timing != edit.cape_timing {
+                            || previous.cape_timing != edit.cape_timing || previous.control_tuning != edit.control_tuning {
                             anyhow::bail!("conflicting V16 movement edits for {fighter}, motion {:#x}; resolve in V16 before upgrading", edit.motion);
                         }
                     } else {
@@ -804,11 +805,15 @@ impl AnimationSpeedEdit {
     }
 }
 
-/// Native additional reaction-frame override for an identifiable original attack phase.
+/// Additional reaction-frame override for a native or uniquely added attack phase.
+fn is_false(value: &bool) -> bool { !*value }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AdditionalHitstunEdit {
     #[serde(default)]
     pub absolute: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub injected: bool,
     pub binding: crate::cancel_rules::CancelBinding,
     pub motion: u64,
     pub hitbox_id: u32,
@@ -826,7 +831,7 @@ impl AdditionalHitstunEdit {
 
     pub fn overlaps(&self, other: &Self) -> bool {
         self.absolute == other.absolute && self.motion == other.motion && self.hitbox_id == other.hitbox_id
-            && (self.source_attack == other.source_attack
+            && ((!self.injected && !other.injected && self.source_attack == other.source_attack)
                 || (self.active_start <= other.active_end && other.active_start <= self.active_end))
     }
 
@@ -838,6 +843,7 @@ impl AdditionalHitstunEdit {
             || self.hitbox_id >= 8 || self.active_start > self.active_end || self.active_start > 100_000
             || (self.active_end > 100_000 && !(self.absolute && self.active_end == u32::MAX))
             || (self.absolute && (self.hitbox_id != 0 || !Self::supports_absolute(self.motion)))
+            || (self.injected && (self.absolute || self.active_start == 0 || self.active_end >= 9999))
             || !self.source_attack.iter().all(|value| value.is_finite())
             || !self.frames.is_finite() || !(-40.0..=60.0).contains(&self.frames)
             || (self.frames * 2.0).fract() != 0.0
@@ -845,11 +851,14 @@ impl AdditionalHitstunEdit {
         Some(HitboxRuleWire {
             motion: self.motion, category: CAT_ADDITIONAL_HITSTUN,
             hitbox_id: Some(self.hitbox_id as u64), suppress: false,
-            frame_start: None, frame_end: None,
+            frame_start: self.injected.then(|| crate::data::script_to_motion_frame(self.active_start)),
+            frame_end: self.injected.then(|| crate::data::script_to_motion_frame(self.active_end) + 1.0),
             overrides: Some(HbOverridesWire {
-                source_attack: Some(self.source_attack), atk_mod_value: Some(self.frames), ..Default::default()
+                source_attack: (!self.injected).then_some(self.source_attack),
+                atk_mod_value: Some(self.frames), ..Default::default()
             }),
-            inject: None, func: Some(if self.absolute { "ATTACK_ABS" } else { "ATTACK" }.into()),
+            inject: None, func: Some(if self.injected { "ATTACK_INJECTED" }
+                else if self.absolute { "ATTACK_ABS" } else { "ATTACK" }.into()),
         })
     }
 }
@@ -857,6 +866,8 @@ impl AdditionalHitstunEdit {
 /// Independent absolute attacker multiplier; the native ACMD hitlag remains the victim/shared value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AttackerHitlagEdit {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub injected: bool,
     pub binding: crate::cancel_rules::CancelBinding,
     pub motion: u64,
     pub hitbox_id: u32,
@@ -878,6 +889,7 @@ impl AttackerHitlagEdit {
             || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1])
             || self.hitbox_id >= 8 || self.active_start > self.active_end
             || self.active_end > 100_000
+            || (self.injected && (self.active_start == 0 || self.active_end >= 9999))
             || !self.multiplier.is_finite() || !(0.0..=5.0).contains(&self.multiplier)
         {
             return None;
@@ -885,10 +897,12 @@ impl AttackerHitlagEdit {
         Some(HitboxRuleWire {
             motion: self.motion, category: CAT_ATTACKER_HITLAG,
             hitbox_id: Some(self.hitbox_id as u64), suppress: false,
-            frame_start: Some((crate::data::script_to_motion_frame(self.active_start) - 0.5).max(0.0)),
-            frame_end: Some(crate::data::script_to_motion_frame(self.active_end) + 0.5),
+            frame_start: Some(if self.injected { crate::data::script_to_motion_frame(self.active_start) }
+                else { (crate::data::script_to_motion_frame(self.active_start) - 0.5).max(0.0) }),
+            frame_end: Some(crate::data::script_to_motion_frame(self.active_end)
+                + if self.injected { 1.0 } else { 0.5 }),
             overrides: Some(HbOverridesWire { atk_mod_value: Some(self.multiplier), ..Default::default() }),
-            inject: None, func: None,
+            inject: None, func: self.injected.then(|| "ATTACK_INJECTED".into()),
         })
     }
 }
@@ -900,6 +914,7 @@ mod additional_hitstun_tests {
     #[test]
     fn absolute_wire_is_distinct_and_legacy_edits_default_to_attack() {
         let mut edit = AdditionalHitstunEdit {
+            injected: false,
             absolute: true,
             binding: crate::cancel_rules::CancelBinding {
                 scope: crate::roster::edit_scope::EditScope {
@@ -926,7 +941,7 @@ mod additional_hitstun_tests {
         let mut json = serde_json::to_value(&edit).unwrap();
         json.as_object_mut().unwrap().remove("absolute");
         let legacy: AdditionalHitstunEdit = serde_json::from_value(json).unwrap();
-        assert!(!legacy.absolute && !legacy.overlaps(&edit));
+        assert!(!legacy.absolute && !legacy.injected && !legacy.overlaps(&edit));
         edit.hitbox_id = 1;
         assert!(edit.wire().is_none());
         edit.hitbox_id = 0;
@@ -937,6 +952,7 @@ mod additional_hitstun_tests {
     #[test]
     fn native_hitstun_values_are_scoped_bounded_and_saved() {
         let mut edit = AdditionalHitstunEdit {
+            injected: false,
             absolute: false,
             binding: crate::cancel_rules::CancelBinding {
                 scope: crate::roster::edit_scope::EditScope {
@@ -962,6 +978,17 @@ mod additional_hitstun_tests {
         let values = rule.overrides.unwrap();
         assert_eq!(values.atk_mod_value, Some(2.5));
         assert_eq!(values.source_attack, Some(edit.source_attack));
+        let mut added = edit.clone();
+        added.injected = true;
+        added.source_attack = [0.0; 5];
+        let wire = added.wire().unwrap();
+        assert_eq!(wire.func.as_deref(), Some("ATTACK_INJECTED"));
+        assert_eq!((wire.frame_start, wire.frame_end), (Some(7.0), Some(11.0)));
+        assert_eq!(wire.overrides.unwrap().source_attack, None);
+        let decoded: AdditionalHitstunEdit = serde_json::from_value(serde_json::to_value(&added).unwrap()).unwrap();
+        assert_eq!(decoded, added);
+        added.absolute = true;
+        assert!(added.wire().is_none());
         for value in [-40.0, -5.0, 0.0, 2.5, 60.0] {
             edit.frames = value;
             assert!(edit.wire().is_some());
@@ -992,6 +1019,7 @@ mod attacker_hitlag_tests {
     #[test]
     fn attacker_hitlag_is_saved_scoped_and_validated() {
         let mut edit = AttackerHitlagEdit {
+            injected: false,
             binding: crate::cancel_rules::CancelBinding {
                 scope: crate::roster::edit_scope::EditScope {
                     key: crate::roster::RosterKey::fighter("marth"),
@@ -1015,6 +1043,14 @@ mod attacker_hitlag_tests {
         assert_eq!(rule.frame_start, Some(6.5));
         assert_eq!(rule.frame_end, Some(10.5));
         assert_eq!(rule.overrides.unwrap().atk_mod_value, Some(0.0));
+        let mut added = edit.clone();
+        added.injected = true;
+        let wire = added.wire().unwrap();
+        assert_eq!(wire.func.as_deref(), Some("ATTACK_INJECTED"));
+        assert_eq!((wire.frame_start, wire.frame_end), (Some(7.0), Some(11.0)));
+        let decoded: AttackerHitlagEdit = serde_json::from_value(serde_json::to_value(&added).unwrap()).unwrap();
+        assert_eq!(decoded, added);
+        assert!(serde_json::to_value(&edit).unwrap().get("injected").is_none());
         for value in [0.5, 1.25, 5.0] {
             edit.multiplier = value;
             assert!(edit.wire().is_some());
@@ -1130,6 +1166,8 @@ pub struct MovementEdit {
     pub native: Vec<crate::movement_native::ParamEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cape_timing: Option<crate::movement_native::CapeTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_tuning: Option<crate::movement_native::ControlTuning>,
 }
 
 // V16/V17 serialized a single point. Preserve its settings as the first event.
@@ -1149,7 +1187,8 @@ fn deserialize_movement_points<'de, D: serde::Deserializer<'de>>(d: D)
 impl MovementEdit {
     pub fn valid(&self) -> bool {
         let Some(kind) = crate::app::fighter_kind_id(&self.binding.scope.fighter) else { return false; };
-        (!self.points.is_empty() || !self.native.is_empty() || self.cape_timing.is_some())
+        (!self.points.is_empty() || !self.native.is_empty() || self.cape_timing.is_some() || self.control_tuning.is_some())
+            && self.control_tuning.is_none_or(|t| t.valid(kind, self.motion) && t != crate::movement_native::ControlTuning::STOCK)
             && self.cape_timing.is_none_or(|t| t.valid(kind, self.motion)
                 && t != crate::movement_native::CapeTiming::STOCK && self.points.is_empty())
             && (self.points.is_empty() || crate::movement_trial_model::valid_points(&self.points))
@@ -2533,7 +2572,7 @@ mod movement_project_tests {
         };
         let param = ParamEdit { route: Route { status: 477, parent: 0xfea97fe73, child: 0x1632aee85c, entry: false },
             original: Value::Float(0.031), value: Value::Float(0.01) };
-        let edit = MovementEdit { binding, motion: MARIO_CAPE, points: vec![], native: vec![param], cape_timing: None };
+        let edit = MovementEdit { binding, motion: MARIO_CAPE, points: vec![], native: vec![param], cape_timing: None, control_tuning: None };
         let mut p = ModProjectFile::default();
         p.fighters.entry("mario".into()).or_default().movement.push(edit.clone());
         assert!(!p.is_empty());
@@ -2555,7 +2594,7 @@ mod movement_project_tests {
         };
         let edit = MovementEdit {
             binding, motion: hash40::hash40("attack_air_n").0,
-            native: Vec::new(), cape_timing: None,
+            native: Vec::new(), cape_timing: None, control_tuning: None,
             points: vec![Point { x: 0.5, y: 0.0, operation: Operation::Add, direction: Direction::Facing,
                 stall: true, stall_start: 5, stall_end: 14, ..Point::default() }],
         };

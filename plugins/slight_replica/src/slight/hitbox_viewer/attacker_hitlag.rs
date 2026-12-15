@@ -1,5 +1,6 @@
 //! Independent attacker hitlag on direct fighter collisions (main 13.0.5).
 use super::{rule_target, HitboxRule, CAT_ATTACKER_HITLAG, RULES};
+use super::rule_match::{injected_attack_override, INJECTED_ATTACK_FUNC};
 use parking_lot::Mutex;
 use smash::app::{lua_bind::{AttackModule, MotionModule}, sv_battle_object, BattleObjectModuleAccessor};
 use std::collections::HashMap;
@@ -32,6 +33,9 @@ fn multiplier_for(target: super::RuntimeTarget, motion: u64, id: u8, frame: f32)
     });
     let rule = matching.next()?;
     if matching.next().is_some() || rule.suppress { return None; }
+    if rule.func.as_deref() == Some(INJECTED_ATTACK_FUNC) {
+        injected_attack_override(&rules, target, motion, id, frame, CAT_ATTACKER_HITLAG)?;
+    }
     rule.overrides.as_ref()?.atk_mod_value.filter(|v| v.is_finite() && (0.0..=5.0).contains(v))
 }
 

@@ -333,6 +333,17 @@ impl FighterTraits {
             .find(|path| path.is_file())
     }
 
+    pub(super) fn fighter_kinds(&self) -> std::collections::BTreeSet<u64> {
+        table(&self.root)
+            .into_iter()
+            .flat_map(|list| list.0.iter())
+            .filter_map(|item| match item {
+                ParamKind::Struct(entry) => field(entry, ROW_KEY).and_then(param_hash),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn values(&self) -> &[TraitValue] {
         &self.values
     }

@@ -3,6 +3,7 @@
 use super::{CAT_ATTACK_LIFETIME, CAT_MOTION_MODULE_SET_RATE, RuntimeTarget};
 
 pub const CAT_ATTACK: u8 = 0;
+pub(super) const INJECTED_ATTACK_FUNC: &str = "ATTACK_INJECTED";
 
 /// One lua argument, typed — losslessly round-trips capture → editor → inject.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -223,6 +224,39 @@ pub(super) fn numeric_arg_f32(arg: &LuaArg) -> Option<f32> {
     }
 }
 
+/// Match an injected-only modifier to the unique scheduled ATTACK that owns its ID.
+/// The start is the scheduled frame, not the possibly overshot runtime frame.
+pub(super) fn injected_attack_override(
+    rules: &[HitboxRule], target: RuntimeTarget, motion: u64, id: u8,
+    frame: f32, category: u8,
+) -> Option<(&HitboxRule, &InjectRule)> {
+    if id >= 8 || !frame.is_finite() { return None; }
+    let scoped = |rule: &&HitboxRule| {
+        rule.motion == motion && target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
+    };
+    let mut spawns = rules.iter().filter(scoped)
+        .filter(|rule| rule.category == CAT_ATTACK)
+        .filter_map(|rule| rule.inject.as_ref())
+        .filter(|inj| inj.args.first().and_then(numeric_arg_f32) == Some(id as f32));
+    let spawn = spawns.next()?;
+    if spawns.next().is_some() || spawn.command.as_deref() != Some("ATTACK")
+        || spawn.args.len() != 36 || spawn.args.get(1).and_then(numeric_arg_f32) != Some(0.0)
+        || !spawn.frame.is_finite() || spawn.frame < 0.0 || frame < spawn.frame
+    { return None; }
+
+    let mut matching = rules.iter().filter(scoped).filter(|rule| {
+        rule.category == category && rule.hitbox_id == Some(id as u64)
+            && rule.func.as_deref() == Some(INJECTED_ATTACK_FUNC)
+            && rule.frame_start == Some(spawn.frame)
+            && rule.frame_end.is_some_and(|end| end.is_finite() && frame < end)
+            && !rule.suppress && rule.inject.is_none()
+            && rule.overrides.as_ref().is_some_and(|o| o.source_attack.is_none())
+    });
+    let rule = matching.next()?;
+    if matching.next().is_some() { return None; }
+    Some((rule, spawn))
+}
+
 fn attack_rule_matches(
     rule: &HitboxRule, target: RuntimeTarget, motion: u64, id: u64, frame: f32,
     args: &[LuaArg], func: &str, use_signature: bool,
@@ -380,4 +414,51 @@ pub(super) fn attack_ids_to_preserve(rules: &[HitboxRule], target: RuntimeTarget
         .filter_map(|r| r.hitbox_id.and_then(|id| i32::try_from(id).ok()))
         .filter(|id| (0..=7).contains(id))
         .collect()
+}
+
+
+#[cfg(test)]
+mod injected_attack_tests {
+    use super::*;
+
+    fn rules() -> Vec<HitboxRule> {
+        let mut spawn: HitboxRule = serde_json::from_str(
+            r#"{"fighter_kind":18,"costume_slots":[0],"motion":123,"inject":{"frame":13,"args":[],"command":"ATTACK"}}"#
+        ).unwrap();
+        let args = &mut spawn.inject.as_mut().unwrap().args;
+        args.resize(36, LuaArg::Nil);
+        args[0] = LuaArg::Int(2);
+        args[1] = LuaArg::Int(0);
+        let modifier: HitboxRule = serde_json::from_str(
+            r#"{"fighter_kind":18,"costume_slots":[0],"motion":123,"category":44,"hitbox_id":2,"func":"ATTACK_INJECTED","frame_start":13,"frame_end":17,"overrides":{"atk_mod_value":10}}"#
+        ).unwrap();
+        vec![spawn, modifier]
+    }
+
+    #[test]
+    fn new_modifier_requires_exact_scoped_spawn_and_valid_window() {
+        let target = RuntimeTarget { fighter_kind: 18, costume: 0 };
+        let mut rules = rules();
+        let matches = |rules: &[HitboxRule], frame| injected_attack_override(rules, target, 123, 2, frame, 44).is_some();
+        assert!(matches(&rules, 13.0));
+        assert!(matches(&rules, 13.75));
+        assert!(matches(&rules, 16.9));
+        assert!(!matches(&rules, 12.99));
+        assert!(!matches(&rules, 17.0));
+        assert!(!matches(&rules[1..], 13.0));
+        assert!(injected_attack_override(&rules, RuntimeTarget { fighter_kind: 18, costume: 1 }, 123, 2, 13.0, 44).is_none());
+        assert!(injected_attack_override(&rules, target, 124, 2, 13.0, 44).is_none());
+        assert!(injected_attack_override(&rules, target, 123, 1, 13.0, 44).is_none());
+        rules.push(rules[0].clone());
+        assert!(!matches(&rules, 13.0));
+        rules.pop();
+        rules.push(rules[1].clone());
+        assert!(!matches(&rules, 13.0));
+        rules.pop();
+        rules[0].inject.as_mut().unwrap().args[1] = LuaArg::Int(1);
+        assert!(!matches(&rules, 13.0));
+        rules[0].inject.as_mut().unwrap().args[1] = LuaArg::Int(0);
+        rules[0].inject.as_mut().unwrap().frame = 12.0;
+        assert!(!matches(&rules, 13.0));
+    }
 }

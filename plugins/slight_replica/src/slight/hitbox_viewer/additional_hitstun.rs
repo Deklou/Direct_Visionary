@@ -1,6 +1,7 @@
 //! Native per-source-ATTACK reaction frame override, Smash 13.0.5.
 use super::{is_injecting, numeric_arg_f32, rule_target, LuaArg, HitboxRule, RuntimeTarget, RULES, CAT_ADDITIONAL_HITSTUN};
-use smash::app::{lua_bind::AttackModule, sv_battle_object, sv_system, BattleObjectModuleAccessor};
+use super::rule_match::{injected_attack_override, INJECTED_ATTACK_FUNC};
+use smash::app::{lua_bind::{AttackModule, MotionModule}, sv_battle_object, sv_system, BattleObjectModuleAccessor};
 use std::sync::{OnceLock, atomic::{AtomicBool, Ordering::{Acquire, Release, Relaxed}}};
 
 static HAVE_RULES: AtomicBool = AtomicBool::new(false);
@@ -8,7 +9,7 @@ static UNSUPPORTED_REPORTED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
     HAVE_RULES.store(rules.iter().any(|rule| rule.category == CAT_ADDITIONAL_HITSTUN
-        && rule.func.as_deref() == Some("ATTACK")), Release);
+        && matches!(rule.func.as_deref(), Some("ATTACK" | INJECTED_ATTACK_FUNC))), Release);
 }
 
 fn matching_value(rules: &[HitboxRule], target: RuntimeTarget, motion: u64, id: i32, args: &[LuaArg]) -> Option<f32> {
@@ -27,14 +28,30 @@ fn matching_value(rules: &[HitboxRule], target: RuntimeTarget, motion: u64, id: 
         && (-40.0..=60.0).contains(v) && (*v * 2.0).fract() == 0.0)
 }
 
+fn matching_injected_value(rules: &[HitboxRule], target: RuntimeTarget, motion: u64, id: i32, frame: f32, args: &[LuaArg]) -> Option<f32> {
+    let (rule, spawn) = injected_attack_override(rules, target, motion, id as u8, frame, CAT_ADDITIONAL_HITSTUN)?;
+    // Match the replay's actual numeric payload before any stack override.
+    if args.len() != 36 || !(3..8).all(|index| {
+        args.get(index).and_then(numeric_arg_f32).is_some_and(|value|
+            spawn.args.get(index).and_then(numeric_arg_f32) == Some(value))
+    }) { return None; }
+    rule.overrides.as_ref()?.atk_mod_value.filter(|v| v.is_finite()
+        && (-40.0..=60.0).contains(v) && (*v * 2.0).fract() == 0.0)
+}
+
 pub(super) unsafe fn value_for(boma: *mut BattleObjectModuleAccessor, motion: u64, args: &[LuaArg]) -> Option<(i32, f32)> {
-    if !HAVE_RULES.load(Acquire) || is_injecting()
+    if !HAVE_RULES.load(Acquire)
         || crate::slight::smash_utils::subsystem_disabled("additional_hitstun") { return None; }
     let id = args.first().and_then(super::shieldstun_id)?;
     if args.get(1).and_then(numeric_arg_f32) != Some(0.0) { return None; }
     let target = rule_target(boma)?;
     let rules = RULES.try_lock()?;
-    matching_value(&rules, target, motion, id, args).map(|frames| (id, frames))
+    let value = if is_injecting() {
+        matching_injected_value(&rules, target, motion, id, MotionModule::frame(boma), args)
+    } else {
+        matching_value(&rules, target, motion, id, args)
+    };
+    value.map(|frames| (id, frames))
 }
 
 static TEXT_RANGE: OnceLock<Option<(usize, usize)>> = OnceLock::new();

@@ -4,6 +4,25 @@ use crate::data::Hitbox;
 use crate::game_link::{HitboxRuleWire, InjectRuleWire, LuaArgWire, CAT_ATTACK_LIFETIME};
 use std::collections::BTreeSet;
 
+/// A new ordinary ATTACK must own its ID for the entire move, with a known
+/// pristine baseline and a finite lifetime. Never treat a moved native ID as added.
+pub(super) fn unique_added_attack_phase(
+    current: &[Hitbox], pristine: &[Hitbox], id: u32, start: u32, end: u32,
+) -> bool {
+    let uses_id = |hb: &&Hitbox| {
+        matches!(hb.category, 0 | crate::data::CAT_ATTACK_FP) && hb.id == id
+    };
+    if id >= 8 || start == 0 || start > end || end >= 9999
+        || pristine.is_empty() || pristine.iter().any(|hb| uses_id(&hb))
+    {
+        return false;
+    }
+    let mut matching = current.iter().filter(uses_id);
+    let Some(hb) = matching.next() else { return false; };
+    matching.next().is_none() && hb.category == 0 && hb.part == 0 && hb.func == "ATTACK"
+        && hb.active_start == start && hb.active_end == end
+}
+
 
 /// Duration rules for moved ATTACK spawns, indexed by edited hitbox.
 /// Unsafe same-ID retimings are ignored instead of half-applied.

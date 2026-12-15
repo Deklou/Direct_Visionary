@@ -1,4 +1,5 @@
 use super::VisionaryApp;
+use super::hitbox_lifetime::unique_added_attack_phase;
 use crate::game_link::HitboxRuleWire;
 use crate::mod_project::AttackerHitlagEdit;
 use egui::Ui;
@@ -14,7 +15,10 @@ fn supported_phase(hb: &Hitbox) -> bool {
         && matches!(hb.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
 }
 
-fn phase_matches(hitboxes: &[Hitbox], edit: &AttackerHitlagEdit) -> bool {
+fn phase_matches(hitboxes: &[Hitbox], pristine: &[Hitbox], edit: &AttackerHitlagEdit) -> bool {
+    if edit.injected {
+        return unique_added_attack_phase(hitboxes, pristine, edit.hitbox_id, edit.active_start, edit.active_end);
+    }
     let mut boxes = hitboxes.iter().filter(|hb|
         overlaps(hb, edit.hitbox_id, edit.active_start, edit.active_end));
     let Some(hb) = boxes.next() else { return false; };
@@ -30,8 +34,8 @@ fn saved_phase_matches(
         VisionaryApp::motion_hash_from_name(name) == edit.motion);
     // Standalone hitlag edits need not have an ACMD edit record. Preserve their
     // existing behavior; an explicit record (including empty hitboxes) is authoritative.
-    let Some((_, record)) = matching.next() else { return true; };
-    matching.next().is_none() && phase_matches(&record.hitboxes, edit)
+    let Some((_, record)) = matching.next() else { return !edit.injected; };
+    matching.next().is_none() && phase_matches(&record.hitboxes, &record.hitboxes_pristine, edit)
 }
 
 impl VisionaryApp {
@@ -45,9 +49,9 @@ impl VisionaryApp {
         if self.active_acmd_binding.as_ref() == Some(binding) {
             if parked.is_some() { return false; }
             return self.state.edit_log.entries.get(&binding.scope.fighter)
-                .is_none_or(|records| saved_phase_matches(records, edit));
+                .map_or(!edit.injected, |records| saved_phase_matches(records, edit));
         }
-        parked.is_none_or(|bank| saved_phase_matches(&bank.edits.acmd, edit))
+        parked.map_or(!edit.injected, |bank| saved_phase_matches(&bank.edits.acmd, edit))
     }
 
     pub(super) fn attacker_hitlag_wire_rules(&self) -> Vec<(i32, &[u8], HitboxRuleWire)> {
@@ -70,7 +74,7 @@ impl VisionaryApp {
             let phase_valid = if current.as_ref().is_some_and(|(owner, _, motion)|
                 owner == binding && *motion == edit.motion)
             {
-                phase_matches(&self.state.hitboxes, edit)
+                phase_matches(&self.state.hitboxes, &self.state.hitboxes_pristine, edit)
             } else {
                 self.saved_attacker_phase_matches(edit)
             };
@@ -87,7 +91,8 @@ impl VisionaryApp {
         let hb = self.state.hitboxes.get(index).filter(|hb| hb.category == 0)?;
         let (id, start, end) = (hb.id, hb.active_start, hb.active_end);
         let unique_current = self.state.hitboxes.iter().filter(|h| overlaps(h, id, start, end)).count() == 1;
-        let unique_source = self.state.hitboxes_pristine.iter().filter(|h| overlaps(h, id, start, end)).count() == 1;
+        let injected = unique_added_attack_phase(&self.state.hitboxes, &self.state.hitboxes_pristine, id, start, end);
+        let unique_source = injected || self.state.hitboxes_pristine.iter().filter(|h| overlaps(h, id, start, end)).count() == 1;
         let context = self.self_damage_context().map(|(binding, _, motion)| (binding, motion));
         let original = context.as_ref().and_then(|(binding, motion)| {
             self.attacker_hitlag_edits.iter().find(|edit| {
@@ -99,23 +104,25 @@ impl VisionaryApp {
         let multiplier = original.map(|edit| edit.multiplier)
             .unwrap_or(hb.hitlag_mult.clamp(0.0, 5.0));
         Some(AttackerHitlagControls {
-            context, id, start, end, unique_current, unique_source, enabled, multiplier, changed: false,
+            context, id, start, end, unique_current, unique_source, injected, enabled, multiplier, changed: false,
         })
     }
 
     pub(super) fn apply_attacker_hitlag(&mut self, index: usize, controls: AttackerHitlagControls) {
         if !controls.changed { return; }
         let AttackerHitlagControls {
-            context, id, start, end, enabled, multiplier, unique_current, unique_source, ..
+            context, id, start, end, enabled, multiplier, unique_current, unique_source, injected, ..
         } = controls;
         let Some((binding, motion)) = context else { return; };
         let Some(hb) = self.state.hitboxes.get(index) else { return; };
         if (hb.id, hb.active_start, hb.active_end) != (id, start, end) { return; }
         let edit = AttackerHitlagEdit {
+            injected,
             binding: binding.clone(), motion, hitbox_id: id,
             active_start: start, active_end: end, multiplier,
         };
         if enabled && (!supported_phase(hb) || !unique_current || !unique_source
+            || (edit.injected && !phase_matches(&self.state.hitboxes, &self.state.hitboxes_pristine, &edit))
             || edit.wire().is_none() || self.attacker_hitlag_edits.iter().any(|other| {
                 other.binding == binding && other.overlaps(&edit)
                     && (other.active_start != start || other.active_end != end)
@@ -140,6 +147,7 @@ pub(super) struct AttackerHitlagControls {
     end: u32,
     unique_current: bool,
     unique_source: bool,
+    injected: bool,
     enabled: bool,
     multiplier: f32,
     changed: bool,
@@ -165,7 +173,7 @@ impl AttackerHitlagControls {
         } else if !self.unique_current {
             ui.weak("Independent attacker hitlag unavailable: overlapping active phases for this ID.");
         } else if !self.unique_source {
-            ui.weak("Independent attacker hitlag unavailable: no unique source phase for this ID and timing.");
+            ui.weak("Independent attacker hitlag requires a unique source phase or an added ATTACK with a new, unique ID and finite duration.");
         }
         if self.context.is_none() {
             ui.weak("Select a verified character and move to enable independent hitlag.");

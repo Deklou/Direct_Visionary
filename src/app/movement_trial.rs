@@ -1,4 +1,4 @@
-use super::VisionaryApp;
+use super::{draw_modified_number, OriginalNumber, VisionaryApp};
 use crate::game_link::{HitboxRuleWire, InjectRuleWire, LuaArgWire, CAT_MOVEMENT_TRIAL, CAT_MOVEMENT_NATIVE_PARAM};
 use crate::movement_native::{self as native, ParamEdit, Route, Value};
 use crate::mod_project::MovementEdit;
@@ -104,6 +104,17 @@ impl MovementEdit {
                 }),
             });
         }
+        if let Some(tuning) = self.control_tuning {
+            rules.push(HitboxRuleWire {
+                motion: self.motion, category: CAT_MOVEMENT_NATIVE_PARAM,
+                hitbox_id: Some(native::CONTROL_TUNING_ID),
+                suppress: false, frame_start: None, frame_end: None, overrides: None, func: None,
+                inject: Some(InjectRuleWire {
+                    frame: 0.0, command: Some("MOVEMENT_CONTROL_TUNING_V1".into()),
+                    args: vec![LuaArgWire::Num(tuning.speed_mul), LuaArgWire::Num(tuning.accel_mul)],
+                }),
+            });
+        }
         rules
     }
 }
@@ -162,7 +173,7 @@ mod timing_tests {
             }, authored_name_id: None,
         };
         let mut edit = MovementEdit {
-            binding, motion: 0xdde67d935, native: Vec::new(), cape_timing: None,
+            binding, motion: 0xdde67d935, native: Vec::new(), cape_timing: None, control_tuning: None,
             points: vec![Point { operation: Operation::None, x: 0.0, y: 0.0,
                 stall: true, gravity_percent: 50, ..Point::default() }],
         };
@@ -215,7 +226,7 @@ mod timing_tests {
             }, authored_name_id: None,
         };
         let mut edit = MovementEdit { binding, motion: native::MARIO_CAPE,
-            points: vec![], native: vec![], cape_timing: Some(native::CapeTiming { start: 8, end: 26 }) };
+            points: vec![], native: vec![], cape_timing: Some(native::CapeTiming { start: 8, end: 26 }), control_tuning: None };
         assert!(edit.valid());
         let restored: MovementEdit = serde_json::from_str(&serde_json::to_string(&edit).unwrap()).unwrap();
         assert_eq!(restored, edit);
@@ -229,6 +240,33 @@ mod timing_tests {
         assert!(edit.wire().is_empty());
     }
     #[test]
+    fn cyclone_control_only_is_saved_and_wired() {
+        let binding = crate::cancel_rules::CancelBinding {
+            scope: crate::roster::edit_scope::EditScope {
+                key: crate::roster::RosterKey::fighter("mariod"),
+                fighter: "mariod".into(), slots: vec![0, 2],
+            }, authored_name_id: None,
+        };
+        let mut edit = MovementEdit { binding, motion: native::MARIOD_CYCLONE, points: vec![],
+            native: vec![], cape_timing: None,
+            control_tuning: Some(native::ControlTuning { speed_mul: 1.5, accel_mul: 2.0 }) };
+        assert!(edit.valid());
+        let round: MovementEdit = serde_json::from_str(&serde_json::to_string(&edit).unwrap()).unwrap();
+        assert_eq!(round, edit);
+        let mut project = crate::mod_project::ModProjectFile::default();
+        project.fighters.entry("mariod".into()).or_default().movement.push(edit.clone());
+        crate::mod_export::validate_project(&project).unwrap();
+        assert!(crate::mod_export::source_project(&project).is_err());
+        let rules = edit.wire();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].hitbox_id, Some(native::CONTROL_TUNING_ID));
+        let injection = rules[0].inject.as_ref().unwrap();
+        assert_eq!(injection.command.as_deref(), Some("MOVEMENT_CONTROL_TUNING_V1"));
+        assert!(matches!(injection.args.as_slice(), [LuaArgWire::Num(x), LuaArgWire::Num(y)] if *x == 1.5 && *y == 2.0));
+        edit.motion = native::MARIO_CAPE;
+        assert!(edit.wire().is_empty());
+    }
+    #[test]
     fn observed_calls_include_native_flag_transitions() {
         assert!(observed_command("WorkModule::on_flag"));
         assert!(observed_command("WorkModule::off_flag"));
@@ -239,7 +277,7 @@ mod timing_tests {
     fn gravity_phases_do_not_invent_frames_or_merge_separate_phases() {
         let sample = |frame, accel, limit| native::Sample { frame, situation: 2, kinetic: 53,
             lr: None, x: None, y: None, pos_x: None, pos_y: None, energies: [None; 4],
-            gravity_accel: Some(accel), gravity_stable: None, gravity_limit: Some(limit) };
+            gravity_accel: Some(accel), gravity_stable: None, gravity_limit: Some(limit), control: None };
         let samples = [sample(10.0, -0.087, 1.5), sample(11.0, -0.087, 1.5),
             sample(12.0, -0.031, 1.0), sample(13.0, -0.031, 1.0),
             sample(20.0, -0.031, 1.0), sample(21.0, -0.087, 1.5)];
@@ -294,11 +332,16 @@ impl VisionaryApp {
                                 if route.entry { "status entry" } else { "native getter" }));
                             let different = baseline != original || trace.as_ref().is_some_and(|t|
                                 t.reads.iter().any(|r| Route::from_read(r) == route && r.value != baseline));
-                            let changed = match &mut value {
-                                Value::Float(v) => ui.add_enabled(!different, egui::DragValue::new(v)
-                                    .range(spec.min..=spec.max).speed(spec.step).max_decimals(4)).changed(),
-                                Value::Int(v) => ui.add_enabled(!different, egui::DragValue::new(v)
-                                    .range(spec.min as i32..=spec.max as i32).speed(1.0)).changed(),
+                            let changed = match (&mut value, baseline) {
+                                (Value::Float(v), Value::Float(original)) =>
+                                    draw_modified_number(ui, v, OriginalNumber::Value(original), |ui, v|
+                                        ui.add_enabled(!different, egui::DragValue::new(v)
+                                            .range(spec.min..=spec.max).speed(spec.step).max_decimals(4))).changed(),
+                                (Value::Int(v), Value::Int(original)) =>
+                                    draw_modified_number(ui, v, OriginalNumber::Value(original), |ui, v|
+                                        ui.add_enabled(!different, egui::DragValue::new(v)
+                                            .range(spec.min as i32..=spec.max as i32).speed(1.0))).changed(),
+                                _ => false,
                             };
                             if ui.add_enabled(edit.is_some(), egui::Button::new("Reset").small())
                                 .on_hover_text(if different { "Original differs from saved value; reset before editing again." }
@@ -332,6 +375,31 @@ impl VisionaryApp {
         }
         if !saved.is_empty() && ui.small_button("Reset native settings").clicked() {
             self.set_native_movement(&binding, kind, motion, Vec::new());
+        }
+        if kind == 18 && motion == native::MARIOD_CYCLONE {
+            let saved = self.movement_edits.iter().find(|e| e.binding == binding && e.motion == motion)
+                .and_then(|e| e.control_tuning);
+            let mut tuning = saved.unwrap_or(native::ControlTuning::STOCK);
+            ui.separator();
+            ui.strong("Horizontal CONTROL (experimental)");
+            let changed = ui.horizontal_wrapped(|ui| {
+                ui.label("Speed multiplier");
+                let speed = draw_modified_number(ui, &mut tuning.speed_mul,
+                    OriginalNumber::Value(native::ControlTuning::STOCK.speed_mul), |ui, v|
+                        ui.add(egui::DragValue::new(v).range(native::ControlTuning::MIN_MULTIPLIER..=native::ControlTuning::MAX_MULTIPLIER)
+                            .speed(0.05))).changed();
+                ui.label("Acceleration multiplier");
+                let accel = draw_modified_number(ui, &mut tuning.accel_mul,
+                    OriginalNumber::Value(native::ControlTuning::STOCK.accel_mul), |ui, v|
+                        ui.add(egui::DragValue::new(v).range(native::ControlTuning::MIN_MULTIPLIER..=native::ControlTuning::MAX_MULTIPLIER)
+                            .speed(0.05))).changed();
+                speed || accel
+            }).inner;
+            if changed { self.set_control_tuning(&binding, motion, tuning); }
+            if ui.add_enabled(saved.is_some(), egui::Button::new("Reset CONTROL").small()).clicked() {
+                self.set_control_tuning(&binding, motion, native::ControlTuning::STOCK);
+            }
+            ui.weak("1.0 = native. Scales stick-controlled acceleration and speed, not impulses. End speed limit/decay remain separate.");
         }
         if kind == 0 && motion == native::MARIO_CAPE {
             let edit = self.movement_edits.iter().find(|e| e.binding == binding && e.motion == motion);
@@ -441,6 +509,10 @@ impl VisionaryApp {
             });
             ui.label(format!("Gravity: accel {} · stable {} · limit {}",
                 number(sample.gravity_accel), number(sample.gravity_stable), number(sample.gravity_limit)));
+            if let Some(c) = sample.control {
+                ui.label(format!("Native CONTROL: stable X {:.4} · limit X {:.4} · accel mul {:.4} · add {:.4}",
+                    c.stable_x, c.limit_x, c.accel_mul, c.accel_add));
+            }
             ui.weak("Move the playhead to inspect another sampled frame. These are measured states, not editable source values.");
         });
         ui.collapsing("Captured movement calls", |ui| {
@@ -466,6 +538,31 @@ impl VisionaryApp {
         });
     }
 
+    fn set_control_tuning(&mut self, binding: &crate::cancel_rules::CancelBinding, motion: u64, tuning: native::ControlTuning) {
+        let kind = super::fighter_kind_id(&binding.scope.fighter).unwrap_or(-1);
+        let conflict = self.movement_edits.iter().any(|e| e.binding != *binding
+            && e.motion == motion && super::fighter_kind_id(&e.binding.scope.fighter) == Some(kind)
+            && e.binding.scope.slots.iter().any(|s| binding.scope.slots.contains(s)));
+        if !tuning.valid(kind, motion) || (conflict && tuning != native::ControlTuning::STOCK) {
+            self.state.status = "CONTROL tuning not applied: invalid or overlapping scope.".into();
+            return;
+        }
+        let mut edit = self.movement_edits.iter().find(|e| e.binding == *binding && e.motion == motion)
+            .cloned().unwrap_or_else(|| MovementEdit { binding: binding.clone(), motion,
+                points: Vec::new(), native: Vec::new(), cape_timing: None, control_tuning: None });
+        edit.control_tuning = (tuning != native::ControlTuning::STOCK).then_some(tuning);
+        let empty = edit.points.is_empty() && edit.native.is_empty() && edit.cape_timing.is_none()
+            && edit.control_tuning.is_none();
+        if !empty && !edit.valid() {
+            self.state.status = "CONTROL tuning not applied: invalid movement edit.".into();
+            return;
+        }
+        self.movement_edits.retain(|e| !(e.binding == *binding && e.motion == motion));
+        if !empty { self.movement_edits.push(edit); }
+        self.send_live_hitbox_rules();
+        self.state.status = "CONTROL tuning updated — replay the move.".into();
+    }
+
     fn set_cape_timing(&mut self, binding: &crate::cancel_rules::CancelBinding, motion: u64, timing: native::CapeTiming) {
         let conflict = self.movement_edits.iter().any(|e| e.binding != *binding
             && e.motion == motion && super::fighter_kind_id(&e.binding.scope.fighter) == Some(0)
@@ -481,7 +578,7 @@ impl VisionaryApp {
         }
         self.movement_edits.retain(|e| !(e.binding == *binding && e.motion == motion));
         if cape_timing.is_some() || !points.is_empty() || !native_edits.is_empty() {
-            self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native: native_edits, cape_timing });
+            self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native: native_edits, cape_timing, control_tuning: None });
         }
         self.send_live_hitbox_rules();
         self.state.status = "Native stall timing updated — replay the move.".into();
@@ -498,9 +595,10 @@ impl VisionaryApp {
         let old = self.movement_edits.iter().find(|e| e.binding == *binding && e.motion == motion);
         let points = old.map(|e| e.points.clone()).unwrap_or_default();
         let cape_timing = old.and_then(|e| e.cape_timing);
+        let control_tuning = old.and_then(|e| e.control_tuning);
         self.movement_edits.retain(|e| !(e.binding == *binding && e.motion == motion));
-        if !native.is_empty() || !points.is_empty() || cape_timing.is_some() {
-            self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native, cape_timing });
+        if !native.is_empty() || !points.is_empty() || cape_timing.is_some() || control_tuning.is_some() {
+            self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native, cape_timing, control_tuning });
         }
         self.send_live_hitbox_rules();
         self.state.status = "Native movement updated — replay the move.".into();
@@ -532,6 +630,7 @@ impl VisionaryApp {
             let old = self.movement_edits.iter().find(|e| e.binding == binding && e.motion == motion);
             let saved = old.map(|e| e.points.clone()).unwrap_or_default();
             let cape_timing = old.and_then(|e| e.cape_timing);
+            let control_tuning = old.and_then(|e| e.control_tuning);
             if self.movement_trial_draft_key.as_ref() != Some(&key) {
                 self.movement_trial_draft = Draft { points: saved.clone(), selected: 0 };
                 self.movement_trial_draft_key = Some(key);
@@ -625,8 +724,8 @@ impl VisionaryApp {
                     let native = self.movement_edits.iter().find(|e| e.binding == binding && e.motion == motion)
                         .map(|e| e.native.clone()).unwrap_or_default();
                     self.movement_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-                    if !points.is_empty() || !native.is_empty() || cape_timing.is_some() {
-                        self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native, cape_timing });
+                    if !points.is_empty() || !native.is_empty() || cape_timing.is_some() || control_tuning.is_some() {
+                        self.movement_edits.push(MovementEdit { binding: binding.clone(), motion, points, native, cape_timing, control_tuning });
                     }
                     self.send_live_hitbox_rules();
                     self.state.status = "Movement updated — replay the move.".into();

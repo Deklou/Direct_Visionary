@@ -43,7 +43,8 @@ pub fn candidate(parent: u64, child: u64) -> bool {
 }
 
 pub fn known_name(hash: u64) -> Option<&'static str> {
-    TABLES.iter().chain(PHYSICS).find(|(h, _)| *h == hash).map(|(_, name)| *name)
+    TABLES.iter().chain(PHYSICS).chain(names!["air_limit_x", "limit_x_dec", "buoyancy"].iter())
+        .find(|(h, _)| *h == hash).map(|(_, name)| *name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +105,8 @@ pub struct Sample {
     pub gravity_accel: Option<f32>,
     pub gravity_stable: Option<f32>,
     pub gravity_limit: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<ControlState>,
 }
 
 fn valid_frame(frame: f32) -> bool { frame.is_finite() && (0.0..=10000.0).contains(&frame) }
@@ -114,6 +117,7 @@ impl Sample {
             && [self.lr, self.x, self.y, self.pos_x, self.pos_y,
                 self.gravity_accel, self.gravity_stable, self.gravity_limit]
                 .iter().flatten().all(|v| v.is_finite())
+            && self.control.is_none_or(ControlState::valid)
             && self.energies.iter().flatten().all(|e|
                 [e.x, e.y].iter().flatten().all(|v| v.is_finite()))
     }
@@ -211,6 +215,56 @@ fn float(label: &'static str, min: f32, max: f32, step: f32) -> Spec {
 pub const MARIO_CAPE: u64 = hash40("special_air_s");
 pub const GW_BUCKET_START: u64 = hash40("special_air_lw_start");
 pub const GW_BUCKET: u64 = hash40("special_air_lw");
+pub const MARIOD_CYCLONE: u64 = hash40("special_air_lw");
+pub const CONTROL_TUNING_ID: u64 = MAX_NATIVE_EDITS as u64 + 2;
+
+pub fn cyclone_context(kind: i32, motion: u64, status: i32, kinetic: i32, airborne: bool, changing: bool) -> bool {
+    kind == 18 && motion == MARIOD_CYCLONE && status == 479 && kinetic == 0x65
+        && airborne && !changing
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ControlTuning {
+    pub speed_mul: f32,
+    pub accel_mul: f32,
+}
+impl ControlTuning {
+    pub const STOCK: Self = Self { speed_mul: 1.0, accel_mul: 1.0 };
+    pub const MIN_MULTIPLIER: f32 = 0.1;
+    pub const MAX_MULTIPLIER: f32 = 20.0;
+    pub fn valid(self, kind: i32, motion: u64) -> bool {
+        kind == 18 && motion == MARIOD_CYCLONE
+            && (Self::MIN_MULTIPLIER..=Self::MAX_MULTIPLIER).contains(&self.speed_mul)
+            && (Self::MIN_MULTIPLIER..=Self::MAX_MULTIPLIER).contains(&self.accel_mul)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ControlState {
+    pub stable_x: f32,
+    pub limit_x: f32,
+    pub accel_mul: f32,
+    pub accel_add: f32,
+}
+impl ControlState {
+    pub fn valid(self) -> bool {
+        [self.stable_x, self.limit_x, self.accel_mul, self.accel_add]
+            .iter().all(|v| v.is_finite() && v.abs() <= 10000.0)
+    }
+    pub fn tuned(self, tuning: ControlTuning, decelerating: bool) -> Option<Self> {
+        if !self.valid() || !tuning.valid(18, MARIOD_CYCLONE)
+            || self.accel_mul < 0.0 || self.accel_add < 0.0 { return None; }
+        // Negative speed values are native unlimited sentinels. Do not scale them,
+        // or the explicitly authored/native shrinking hard cap during the end phase.
+        let scaled = Self {
+            stable_x: if self.stable_x >= 0.0 { self.stable_x * tuning.speed_mul } else { self.stable_x },
+            limit_x: if !decelerating && self.limit_x >= 0.0 { self.limit_x * tuning.speed_mul } else { self.limit_x },
+            accel_mul: self.accel_mul * tuning.accel_mul,
+            accel_add: self.accel_add * tuning.accel_mul,
+        };
+        scaled.valid().then_some(scaled)
+    }
+}
 
 /// The Cape's SPECIAL_FALL branch is confirmed in 13.0.5's Mario NRO.
 pub const MARIO_CAPE_FALL_FLAG: i32 = 0x2100000d;
@@ -267,6 +321,14 @@ impl Route {
                 _ => {}
             }
         }
+        if kind == 18 && motion == MARIOD_CYCLONE && self.status == 479
+            && self.parent == hash40("param_special_lw") && !self.entry {
+            match self.child {
+                0xbf118d6f8 => return Some(float("Cyclone end speed limit", 0.0, 20.0, 0.05)),
+                0xb42ef71d6 => return Some(float("Cyclone speed limit decay", 0.0, 0.5, 0.005)),
+                _ => {}
+            }
+        }
         // Common physics parameters are scoped to the exact observed status and motion.
         // Never allow an arbitrary hash, a transition, or an unknown table.
         if self.entry || self.child != 0 { return None; }
@@ -284,6 +346,9 @@ impl Route {
     pub fn matches(self, kind: i32, selected: u64, motion: u64, status: i32,
         changing: bool, airborne: bool) -> bool {
         if self.status != status || self.entry != changing || self.spec(kind, selected).is_none() {
+            return false;
+        }
+        if kind == 18 && selected == MARIOD_CYCLONE && self.parent == hash40("param_special_lw") && !airborne {
             return false;
         }
         if self.entry {
@@ -368,6 +433,42 @@ mod tests {
         assert!(e.replacement(28, GW_BUCKET, GW_BUCKET_START, 484, true, false, e.original).is_none());
         assert!(e.replacement(28, GW_BUCKET, GW_BUCKET, 484, true, true, e.original).is_none());
         assert!(e.replacement(28, GW_BUCKET, GW_BUCKET_START, 484, false, true, e.original).is_none());
+    }
+    #[test]
+    fn cyclone_routes_and_control_are_scoped() {
+        let route = Route { status: 479, parent: hash40("param_special_lw"), child: hash40("air_limit_x"), entry: false };
+        let edit = ParamEdit { route, original: Value::Float(0.9), value: Value::Float(1.5) };
+        assert_eq!(edit.replacement(18, MARIOD_CYCLONE, MARIOD_CYCLONE, 479, false, true, edit.original), Some(edit.value));
+        assert!(edit.replacement(18, MARIOD_CYCLONE, MARIOD_CYCLONE, 479, false, false, edit.original).is_none());
+        assert!(edit.replacement(0, MARIOD_CYCLONE, MARIOD_CYCLONE, 479, false, true, edit.original).is_none());
+        assert!(edit.replacement(18, MARIOD_CYCLONE, MARIOD_CYCLONE, 479, true, true, edit.original).is_none());
+        assert!(Route { child: hash40("limit_x_dec"), ..route }.spec(18, MARIOD_CYCLONE).is_some());
+        assert!(Route { child: hash40("limit_x"), ..route }.spec(18, MARIOD_CYCLONE).is_none());
+        let t = ControlTuning { speed_mul: 2.0, accel_mul: 1.5 };
+        let stock = ControlState { stable_x: 0.8, limit_x: 0.9, accel_mul: 0.04, accel_add: 0.01 };
+        let scaled = stock.tuned(t, false).unwrap();
+        assert_eq!(scaled.stable_x, 1.6);
+        assert_eq!(scaled.limit_x, 1.8);
+        assert_eq!(scaled.accel_add, 0.01 * 1.5);
+        assert_eq!(stock.tuned(t, true).unwrap().limit_x, 0.9);
+        assert_eq!(ControlState { limit_x: -1.0, ..stock }.tuned(t, false).unwrap().limit_x, -1.0);
+        assert_eq!(stock.tuned(ControlTuning::STOCK, false), Some(stock));
+        assert!(stock.tuned(ControlTuning { speed_mul: f32::NAN, ..t }, false).is_none());
+        let high = ControlTuning { speed_mul: 20.0, accel_mul: 20.0 };
+        assert!(high.valid(18, MARIOD_CYCLONE));
+        let scaled_high = stock.tuned(high, false).unwrap();
+        assert_eq!(scaled_high.stable_x, stock.stable_x * 20.0);
+        assert_eq!(scaled_high.limit_x, stock.limit_x * 20.0);
+        assert_eq!(scaled_high.accel_mul, stock.accel_mul * 20.0);
+        assert_eq!(stock.tuned(high, true).unwrap().limit_x, stock.limit_x);
+        assert!(!ControlTuning { speed_mul: 20.01, ..high }.valid(18, MARIOD_CYCLONE));
+        assert!(!ControlTuning { accel_mul: 20.01, ..high }.valid(18, MARIOD_CYCLONE));
+        assert!(route.spec(18, MARIOD_CYCLONE).unwrap().accepts(Value::Float(20.0)));
+        assert!(!route.spec(18, MARIOD_CYCLONE).unwrap().accepts(Value::Float(20.01)));
+        assert!(!t.valid(0, MARIOD_CYCLONE));
+        assert!(cyclone_context(18, MARIOD_CYCLONE, 479, 0x65, true, false));
+        assert!(!cyclone_context(18, MARIOD_CYCLONE, 479, 0x64, true, false));
+        assert!(!cyclone_context(18, MARIOD_CYCLONE, 479, 0x65, true, true));
     }
     #[test]
     fn exact_parameter_hashes() {

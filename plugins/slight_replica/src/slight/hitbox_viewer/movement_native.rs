@@ -5,6 +5,7 @@ use super::{is_injecting, rule_target, RuntimeTarget, RULES, HitboxRule, LuaArg,
     CAT_KINETIC_RESUME_ENERGY, CAT_KINETIC_ENABLE_ENERGY, CAT_KINETIC_UNABLE_ENERGY,
     CAT_SET_AIR, CAT_KINETIC_SET_CONSIDER_GROUND_FRICTION, CAT_WORK_FLAG};
 use smash::app::{self, BattleObjectModuleAccessor, lua_bind::{FighterKineticEnergyGravity,
+    FighterKineticEnergyController, KineticEnergyNormal,
     KineticEnergy, KineticModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule}};
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::{LazyLock, atomic::{AtomicBool, Ordering}}};
 use parking_lot::Mutex;
@@ -14,12 +15,14 @@ use crate::rust_extender::net::simple_server as net;
 mod model { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/movement_native.rs")); }
 pub(super) use model::Value;
 pub use model::Trace;
-use model::{Read, Sample, Energy, MAX_SAMPLES, ParamEdit, Route, CapeTiming};
+use model::{Read, Sample, Energy, MAX_SAMPLES, ParamEdit, Route, CapeTiming, ControlTuning, ControlState};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static CLEAR: AtomicBool = AtomicBool::new(false);
 static HAVE_EDITS: AtomicBool = AtomicBool::new(false);
 static HAVE_CAPE_TIMING: AtomicBool = AtomicBool::new(false);
+static HAVE_CONTROL_TUNING: AtomicBool = AtomicBool::new(false);
+static CONTROL_LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TIMING_LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TRACED: LazyLock<Mutex<HashSet<(i32, i32, u64, Route, u32)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -54,13 +57,15 @@ pub(super) fn install() {
     let enabled = crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("movementnative");
     ENABLED.store(enabled, Ordering::Release);
-    if enabled { skyline::install_hooks!(hook_cape_flag); }
-    crate::slight::diag::note(format!("MOVEMENT_NATIVE version=3 enabled={enabled}"));
+    if enabled { skyline::install_hooks!(hook_cape_flag, hook_control_update); }
+    crate::slight::diag::note(format!("MOVEMENT_NATIVE version=4 enabled={enabled}"));
 }
 
 pub(super) fn note_rules(rules: &[HitboxRule]) {
     HAVE_EDITS.store(rules.iter().any(|r| r.category == CAT_MOVEMENT_NATIVE_PARAM), Ordering::Release);
     HAVE_CAPE_TIMING.store(rules.iter().any(|r| parse_cape_timing(r).is_some()), Ordering::Release);
+    HAVE_CONTROL_TUNING.store(rules.iter().any(|r| parse_control_tuning(r).is_some()), Ordering::Release);
+    CONTROL_LOG_COUNT.store(0, Ordering::Relaxed);
 }
 
 fn parse_cape_timing(rule: &HitboxRule) -> Option<CapeTiming> {
@@ -121,6 +126,144 @@ unsafe fn hook_cape_flag(boma: *mut BattleObjectModuleAccessor, flag: i32) -> bo
             target.costume, timing.start, timing.end));
     }
     value
+}
+
+
+fn parse_control_tuning(rule: &HitboxRule) -> Option<ControlTuning> {
+    let injection = rule.inject.as_ref()?;
+    if rule.category != CAT_MOVEMENT_NATIVE_PARAM || rule.fighter_kind != Some(18)
+        || rule.motion != model::MARIOD_CYCLONE || rule.suppress
+        || rule.costume_slots.as_ref().is_none_or(|s| s.is_empty())
+        || rule.hitbox_id != Some(model::CONTROL_TUNING_ID)
+        || injection.command.as_deref() != Some("MOVEMENT_CONTROL_TUNING_V1")
+        || injection.frame != 0.0 { return None; }
+    let [LuaArg::Num(speed), LuaArg::Num(accel)] = injection.args.as_slice() else { return None; };
+    let tuning = ControlTuning { speed_mul: *speed, accel_mul: *accel };
+    (tuning.valid(18, rule.motion) && tuning != ControlTuning::STOCK).then_some(tuning)
+}
+
+// 13.0.5 getters return pointers (normal energy vectors) and s0 (controller
+// scalars), unlike the pinned bindings. Vector setters copy all 16 bytes.
+extern "C" {
+    #[link_name = "\u{1}_ZN3app8lua_bind42KineticEnergyNormal__get_stable_speed_implEPNS_19KineticEnergyNormalE"]
+    fn stable_ptr(p: *mut app::KineticEnergyNormal) -> *const [u32; 4];
+    #[link_name = "\u{1}_ZN3app8lua_bind41KineticEnergyNormal__get_limit_speed_implEPNS_19KineticEnergyNormalE"]
+    fn limit_ptr(p: *mut app::KineticEnergyNormal) -> *const [u32; 4];
+    #[link_name = "\u{1}_ZN3app8lua_bind52FighterKineticEnergyController__get_accel_x_mul_implEPNS_30FighterKineticEnergyControllerE"]
+    fn accel_mul(p: *mut app::FighterKineticEnergyController) -> f32;
+    #[link_name = "\u{1}_ZN3app8lua_bind52FighterKineticEnergyController__get_accel_x_add_implEPNS_30FighterKineticEnergyControllerE"]
+    fn accel_add(p: *mut app::FighterKineticEnergyController) -> f32;
+}
+
+unsafe fn control_state(p: *mut app::KineticEnergy) -> Option<ControlState> {
+    if p.is_null() { return None; }
+    let s = stable_ptr(p.cast());
+    let l = limit_ptr(p.cast());
+    if s.is_null() || l.is_null() { return None; }
+    let state = ControlState {
+        stable_x: f32::from_bits(s.read_unaligned()[0]),
+        limit_x: f32::from_bits(l.read_unaligned()[0]),
+        accel_mul: accel_mul(p.cast()),
+        accel_add: accel_add(p.cast()),
+    };
+    state.valid().then_some(state)
+}
+
+unsafe fn set_speed_x(p: *mut app::KineticEnergy, x: f32, limit: bool) {
+    let ptr = if limit { limit_ptr(p.cast()) } else { stable_ptr(p.cast()) };
+    if ptr.is_null() { return; }
+    let raw = ptr.read_unaligned();
+    #[repr(C, align(16))]
+    struct Vector(smash::phx::Vector2f, [u32; 2]);
+    let value = Vector(smash::phx::Vector2f { x, y: f32::from_bits(raw[1]) }, [raw[2], raw[3]]);
+    if limit { KineticEnergyNormal::set_limit_speed(p.cast(), &value.0); }
+    else { KineticEnergyNormal::set_stable_speed(p.cast(), &value.0); }
+}
+
+unsafe fn apply_control(p: *mut app::KineticEnergy, old: ControlState, new: ControlState) {
+    if old.stable_x.to_bits() != new.stable_x.to_bits() { set_speed_x(p, new.stable_x, false); }
+    if old.limit_x.to_bits() != new.limit_x.to_bits() { set_speed_x(p, new.limit_x, true); }
+    if old.accel_mul.to_bits() != new.accel_mul.to_bits() {
+        FighterKineticEnergyController::set_accel_x_mul(p.cast(), new.accel_mul);
+    }
+    if old.accel_add.to_bits() != new.accel_add.to_bits() {
+        FighterKineticEnergyController::set_accel_x_add(p.cast(), new.accel_add);
+    }
+}
+
+unsafe fn real_cyclone_control(p: *mut app::KineticEnergy, boma: *mut BattleObjectModuleAccessor, kind: i32) -> bool {
+    use smash::lib::lua_const::*;
+    kind == 18 && !p.is_null() && model::cyclone_context(kind, MotionModule::motion_kind(boma),
+        StatusModule::status_kind(boma), KineticModule::get_kinetic_type(boma),
+        StatusModule::situation_kind(boma) == *SITUATION_KIND_AIR, StatusModule::is_changing(boma))
+        && KineticModule::get_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL) as *mut app::KineticEnergy == p
+        && KineticEnergy::is_enable(p)
+        && !KineticModule::is_suspend_energy(boma, *FIGHTER_KINETIC_ENERGY_ID_CONTROL)
+}
+
+unsafe fn control_override(p: *mut app::KineticEnergy, boma: *mut BattleObjectModuleAccessor)
+    -> Option<(RuntimeTarget, u32, ControlState, ControlState, bool)>
+{
+    if !ENABLED.load(Ordering::Acquire) || !HAVE_CONTROL_TUNING.load(Ordering::Acquire)
+        || crate::slight::frame_context::is_after_win()
+        || is_injecting() || boma.is_null() || p.is_null() { return None; }
+    let target = rule_target(boma)?;
+    if target.fighter_kind != 18 { return None; }
+    let boid = (*boma).battle_object_id;
+    if !app::sv_battle_object::is_active(boid) || app::sv_battle_object::module_accessor(boid) != boma
+        || StopModule::is_stop(boma) || !real_cyclone_control(p, boma, target.fighter_kind) { return None; }
+    let tuning = {
+        let rules = RULES.try_lock()?;
+        let mut matched = None;
+        for rule in rules.iter().filter(|r| r.motion == model::MARIOD_CYCLONE
+            && target.matches(r.fighter_kind, r.costume_slots.as_deref())) {
+            if matches!(rule.category, CAT_CHANGE_KINETIC | CAT_KINETIC_SUSPEND_ENERGY
+                | CAT_KINETIC_RESUME_ENERGY | CAT_KINETIC_ENABLE_ENERGY | CAT_KINETIC_UNABLE_ENERGY
+                | CAT_SET_AIR | CAT_WORK_FLAG) { return None; }
+            if let Some(tuning) = parse_control_tuning(rule) {
+                if matched.replace(tuning).is_some() { return None; }
+            }
+        }
+        matched?
+    };
+    let old = control_state(p)?;
+    let decelerating = WorkModule::is_flag(boma, *smash::lib::lua_const::FIGHTER_MARIOD_STATUS_SPECIAL_LW_FLAG_LIMIT_X_DEC);
+    let new = old.tuned(tuning, decelerating)?;
+    Some((target, boid, old, new, decelerating))
+}
+
+// main+0x6d3630: CONTROL update, vtable 0x7104f88760 + 0x18.
+// Scale the native coefficients only for this call, preserving the game's
+// stick input, vertical energy and late cyclone limit. Never scale cumulatively.
+#[skyline::hook(offset = 0x6d3630)]
+unsafe fn hook_control_update(p: *mut app::KineticEnergy, boma: *mut BattleObjectModuleAccessor) {
+    let Some((target, boid, old, new, decelerating)) = control_override(p, boma) else {
+        original!()(p, boma);
+        return;
+    };
+    let frame = MotionModule::frame(boma);
+    let before = KineticEnergy::get_speed_x(p);
+    apply_control(p, old, new);
+    original!()(p, boma);
+    if !app::sv_battle_object::is_active(boid) || app::sv_battle_object::module_accessor(boid) != boma
+        || !real_cyclone_control(p, boma, target.fighter_kind) { return; }
+    let after = KineticEnergy::get_speed_x(p);
+    if let Some(current) = control_state(p) {
+        // Only restore fields still owned by this invocation; native updates win.
+        let restore = ControlState {
+            stable_x: if current.stable_x.to_bits() == new.stable_x.to_bits() { old.stable_x } else { current.stable_x },
+            limit_x: if current.limit_x.to_bits() == new.limit_x.to_bits() { old.limit_x } else { current.limit_x },
+            accel_mul: if current.accel_mul.to_bits() == new.accel_mul.to_bits() { old.accel_mul } else { current.accel_mul },
+            accel_add: if current.accel_add.to_bits() == new.accel_add.to_bits() { old.accel_add } else { current.accel_add },
+        };
+        apply_control(p, current, restore);
+        if (frame <= 3.0 || (decelerating && (33.0..=36.0).contains(&frame)))
+            && CONTROL_LOG_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+                |n| (n < 96).then_some(n + 1)).is_ok() {
+            crate::slight::diag::note(format!("MOVEMENT_CONTROL boid={boid} costume={} raw={frame} decel={decelerating} native={old:?} applied={new:?} restored={:?} vx={before}->{after}",
+                target.costume, control_state(p)));
+        }
+    }
 }
 
 fn parse_value(arg: &LuaArg) -> Option<Value> {
@@ -306,6 +449,7 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     let all = *smash::lib::lua_const::KINETIC_ENERGY_RESERVE_ATTRIBUTE_ALL;
     let mut energies = [None; 4];
     let (mut accel, mut stable, mut limit) = (None, None, None);
+    let mut control = None;
     for id in 0..4 {
         let p = KineticModule::get_energy(boma, id) as *mut app::KineticEnergy;
         if p.is_null() { continue; }
@@ -320,13 +464,16 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
             stable = finite(FighterKineticEnergyGravity::get_stable_speed(p.cast()));
             limit = finite(FighterKineticEnergyGravity::get_limit_speed(p.cast()));
         }
+        if id == 2 && enabled && real_cyclone_control(p, boma, c.target.fighter_kind) {
+            control = control_state(p);
+        }
     }
     let pos = PostureModule::pos(boma).as_ref();
     let sample = Sample { frame: c.frame, situation: StatusModule::situation_kind(boma),
         kinetic: KineticModule::get_kinetic_type(boma), lr: finite(PostureModule::lr(boma)),
         x: finite(KineticModule::get_sum_speed_x(boma, all)), y: finite(KineticModule::get_sum_speed_y(boma, all)),
         pos_x: pos.and_then(|p| finite(p.x)), pos_y: pos.and_then(|p| finite(p.y)),
-        energies, gravity_accel: accel, gravity_stable: stable, gravity_limit: limit };
+        energies, gravity_accel: accel, gravity_stable: stable, gravity_limit: limit, control };
     let Some(mut state) = STATE.try_lock() else { return; };
     if state.client != c.client || CLEAR.load(Ordering::Acquire) { return; }
     let Some(v) = state.visits.get_mut(&c.boid) else { return; };

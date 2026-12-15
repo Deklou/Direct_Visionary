@@ -37295,13 +37295,22 @@ impl eframe::App for VisionaryApp {
         let cancel_roster_before = self.roster.project.authored.clone();
         self.roster.mechanics_live = self.game_link.supports_wavedash_mechanics();
         self.roster.ledge_hogging_live = self.game_link.supports_ledge_hogging();
+        let favorites_before = self.roster.open.then(|| self.favorite_fighters.clone());
         self.roster.show(
             &ctx,
             &self.state.fighters,
             self.state.data_root.as_ref(),
             &self.state.labels,
             current_fighter.as_deref(),
+            &mut self.favorite_fighters,
         );
+        if favorites_before.is_some_and(|before| before != self.favorite_fighters) {
+            if let Some(path) = config_path("favorite_fighters") {
+                let _ = save_favorite_fighters(&path, &self.favorite_fighters);
+            }
+            ctx.request_repaint();
+        }
+        let roster_fighter_request = self.roster.take_fighter_request();
         self.sync_live_traits();
         self.sync_live_mechanics();
         // Deploy stages from in-memory state, so flush the project alongside
@@ -37746,6 +37755,23 @@ impl eframe::App for VisionaryApp {
             // for — the answer is to say so, not to rebuild the carrier behind the user.
             self.eff_editor.mark_unsent();
             self.preview_transplant_result(&fighter);
+        }
+
+        // Apply roster navigation after draining EFF edits for the previous fighter.
+        if let Some(fighter) = roster_fighter_request {
+            if let Some(index) = self.state.fighters.iter().position(|entry| entry.name == fighter) {
+                if self.state.selected_fighter != Some(index) {
+                    self.select_fighter(index);
+                }
+            }
+            let actual = self.state.selected_fighter
+                .and_then(|index| self.state.fighters.get(index))
+                .map(|entry| entry.name.as_str());
+            self.roster.finish_fighter_request(&fighter, actual);
+            if actual != Some(fighter.as_str()) {
+                self.state.status = format!("Could not select {fighter} from Roster in the main editor.");
+            }
+            ctx.request_repaint();
         }
 
         // Left panel
