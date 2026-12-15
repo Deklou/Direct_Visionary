@@ -397,8 +397,16 @@ fn structural_hurtbox_rules(
             |candidate| candidate == target || *candidate == HurtTarget::Whole)
             .map_err(anyhow::Error::msg)?;
     }
-    if serde_json::to_value(&expected)? != serde_json::to_value(edited)? {
-        bail!("structural hurtbox edit differs from the native editor operation");
+    // Saving a project rebuilds collisions into their own execute blocks. An
+    // inserted status at a native ATTACK frame can therefore move out of the
+    // shared block without changing the hurtbox schedule or any collision.
+    // Accept only the exact editor operation or its existing save normalization.
+    let saved = serde_json::to_value(edited)?;
+    if serde_json::to_value(&expected)? != saved {
+        let normalized = rebuild_script_from_hitboxes(&expected, &base.to_hitboxes());
+        if serde_json::to_value(&normalized)? != saved {
+            bail!("structural hurtbox edit differs from the native editor operation");
+        }
     }
     let was_new = old.is_empty();
     let (rules, warning) = VisionaryApp::hurtbox_rules_for(
@@ -467,6 +475,9 @@ fn collision_rules(
             }) {
                 bail!("structural range changes collision timeline");
             }
+            // Do not let the collision rebuild hide a source loop or branch
+            // that the structural range planner cannot safely model.
+            non_status_timeline(&original, !original.to_hurtboxes().0.is_empty())?;
             structural_hurtbox_rules(&original, &record.script, motion, &record.fighter)
                 .or_else(|_| structural_hurtbox_rules(&rebuilt, &record.script, motion, &record.fighter))
                 .with_context(|| format!("unsupported hurtbox change ({native_error})"))?
@@ -1176,5 +1187,62 @@ if macros::is_excute(agent) {
         assert_eq!(rules[1].inject.as_ref().unwrap().frame, 5.0);
         edited.remove_hurtbox(1);
         assert!(structural_hurtbox_rules(&base, &edited, 123, "mario").is_err());
+    }
+
+    #[test]
+    fn saved_structural_ranges_at_native_attack_frames() {
+        use crate::data::{HurtTarget, HurtboxStatus};
+        let attack = r#"macros::ATTACK(agent, 0, 0, Hash40::new("top"), 2.2, 361, 30, 0, 20, 1.2, 0.0, 6.3, 6.0, None, None, None, 1.8, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_F, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_PUNCH, *ATTACK_REGION_PUNCH);"#;
+        for native in [false, true] {
+            let (start, end, frame, extra, reset, target, move_name) = if native {
+                (5, 12, 9, r#"macros::HIT_NODE(agent, Hash40::new("head"), *HIT_STATUS_XLU);"#,
+                    "HitModule::set_status_all(agent.module_accessor, HitStatus(*HIT_STATUS_NORMAL), 0);",
+                    HurtTarget::Bone("head".into()), "attack_hi4")
+            } else {
+                (2, 5, 2, "", "", HurtTarget::Group(1), "attack_11")
+            };
+            let duration = if native { 4 } else { 2 };
+            let source = MoveSourceSnapshot {
+                body: format!(r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {{
+frame(agent.lua_state_agent, {frame}.0);
+if macros::is_excute(agent) {{
+    {attack}
+    {extra}
+}}
+wait(agent.lua_state_agent, {duration}.0);
+if macros::is_excute(agent) {{
+    AttackModule::clear_all(agent.module_accessor);
+    {reset}
+    WorkModule::on_flag(agent.module_accessor, *FIGHTER_STATUS_ATTACK_FLAG_ENABLE_COMBO);
+}}
+frame(agent.lua_state_agent, 20.0);
+if macros::is_excute(agent) {{
+    WorkModule::on_flag(agent.module_accessor, *FIGHTER_STATUS_ATTACK_FLAG_ENABLE_RESTART);
+}}
+}}"#), captures: Vec::new(),
+            };
+            let original = crate::acmd::parse_acmd_script(&source.body);
+            let hitboxes = original.to_hitboxes();
+            assert_eq!(hitboxes.len(), 1);
+            let baseline = original.to_hurtboxes().0;
+            let mut edited = rebuild_script_from_hitboxes(&original, &hitboxes);
+            if native {
+                edited.replace_native_hurtbox_range_matching(&baseline, start, end, HurtboxStatus::Xlu,
+                    |candidate| candidate == &target).unwrap();
+            } else {
+                edited.replace_hurtbox_range(&baseline, target, start, end,
+                    "HIT_STATUS_XLU".into(), "HIT_STATUS_NORMAL".into());
+            }
+            let saved = rebuild_script_from_hitboxes(&edited, &hitboxes);
+            let mut record = EditRecord {
+                fighter: "mario".into(), fighter_display: "Mario".into(),
+                move_name: move_name.into(), script: saved,
+                hitboxes_pristine: hitboxes.clone(), hitboxes, slot_scope: Some(0), slot_scopes: Vec::new(),
+            };
+            let rules = collision_rules(&record, &source, 123, &[]).unwrap();
+            assert_eq!(rules.len(), if native { 1 } else { 2 });
+            record.script.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
+            assert!(collision_rules(&record, &source, 123, &[]).is_err());
+        }
     }
 }
