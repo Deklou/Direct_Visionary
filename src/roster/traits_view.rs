@@ -508,88 +508,73 @@ impl TraitsView {
             .inner_margin(egui::Margin::symmetric(8, 5))
             .stroke(egui::Stroke::new(1.0, stroke))
             .show(ui, |ui| {
-                // One layout that wraps: label row on top at any width, value
-                // row below. The old narrow/wide split duplicated this whole
-                // body for a 420px breakpoint.
+                let original_effective = multiplier.and_then(|m| effective_value(base, m));
                 ui.horizontal_wrapped(|ui| {
-                    let name =
-                        ui.label(RichText::new(label).small().strong().color(if is_edited {
-                            Color32::from_rgb(240, 200, 120)
-                        } else {
-                            ui.visuals().text_color()
-                        }));
-                    if let Some(description) = description {
-                        name.on_hover_text(description);
-                    }
-                    if is_edited {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(68, 55, 20))
-                            .corner_radius(8)
-                            .inner_margin(egui::Margin::symmetric(5, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("edited")
-                                        .small()
-                                        .strong()
-                                        .color(Color32::from_rgb(240, 200, 120)),
-                                );
-                            });
-                    }
-                    if let Some(desc) = description {
-                        ui.label(
-                            RichText::new("ⓘ")
-                                .small()
-                                .weak()
-                                .color(Color32::from_rgb(120, 140, 170)),
-                        )
-                        .on_hover_text(desc);
-                    }
-                });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    let draft = self
-                        .drafts
-                        .entry(key.to_string())
-                        .or_insert_with(|| render(current));
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(draft)
-                            .desired_width(96.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    if resp.lost_focus() || resp.ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        match parse(draft, base) {
-                            Some(value) if Some(value) != edited.or(Some(base)) => {
-                                pending.push((key.to_string(), Some(value)));
+                    let draft_value = trait_column(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let name = ui.label(RichText::new(label).small().strong().color(if is_edited {
+                                Color32::from_rgb(240, 200, 120)
+                            } else {
+                                ui.visuals().text_color()
+                            }));
+                            if let Some(description) = description {
+                                name.on_hover_text(description);
                             }
-                            Some(_) => {
-                                *draft = render(current);
+                            if let Some(desc) = description {
+                                ui.label(RichText::new("ⓘ").small().weak()
+                                    .color(Color32::from_rgb(120, 140, 170)))
+                                    .on_hover_text(desc);
                             }
-                            None => {
-                                *draft = render(current);
-                            }
-                        }
-                    }
-                    if let (Some(multiplier), Some(ParamValue::Float(raw))) = (multiplier, parse(draft, base)) {
-                        let effective = raw * multiplier;
-                        if effective.is_finite() {
-                            ui.label(RichText::new(format!("Effective value: {}", render(ParamValue::Float(effective))))
-                                .small().color(Color32::from_rgb(120, 185, 235)))
-                                .on_hover_text(format!("Raw value × {multiplier} (native adjustment, 13.0.5). The raw value is saved."));
-                        }
-                    }
-                    if is_edited {
-                        if ui
-                            .small_button(RichText::new(" ↺ ").small())
-                            .on_hover_text("Return to the game's value")
-                            .clicked()
-                        {
-                            pending.push((key.to_string(), None));
-                        }
-                        ui.label(
-                            RichText::new(format!("was {}", render(base)))
-                                .small()
-                                .weak(),
+                        });
+                        ui.add_space(4.0);
+                        let draft = self.drafts.entry(key.to_string())
+                            .or_insert_with(|| render(current));
+                        let resp = ui.add_sized(
+                            [TRAIT_VALUE_WIDTH, ui.spacing().interact_size.y],
+                            egui::TextEdit::singleline(draft)
+                                .desired_width(TRAIT_VALUE_WIDTH)
+                                .font(egui::TextStyle::Monospace),
                         );
+                        if resp.lost_focus() || resp.ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            match parse(draft, base) {
+                                Some(value) if Some(value) != edited.or(Some(base)) => {
+                                    pending.push((key.to_string(), Some(value)));
+                                }
+                                _ => *draft = render(current),
+                            }
+                        }
+                        parse(draft, base)
+                    }).inner;
+
+                    let effective_color = Color32::from_rgb(120, 185, 235);
+                    let original_color = ui.visuals().weak_text_color();
+                    if let Some(m) = multiplier.filter(|_| original_effective.is_some()) {
+                        draw_readonly_value(
+                            ui, "Effective value",
+                            draft_value.and_then(|raw| effective_value(raw, m)),
+                            effective_color,
+                            &format!("Current raw value × {m} (native adjustment, 13.0.5). The raw value is saved."),
+                        );
+                    }
+                    if is_edited {
+                        draw_readonly_value(ui, "Original value", Some(base), original_color,
+                            "Raw value from the game's parameter file before the project override.");
+                        if let (Some(m), Some(value)) = (multiplier, original_effective) {
+                            draw_readonly_value(ui, "Original effective value", Some(value),
+                                effective_color,
+                                &format!("Original raw value × {m} (native adjustment, 13.0.5)."));
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("edited").small().strong()
+                                .color(Color32::from_rgb(240, 200, 120)));
+                            ui.add_space(4.0);
+                            if ui.small_button(RichText::new(" ↺ ").small())
+                                .on_hover_text("Return to the game's value")
+                                .clicked()
+                            {
+                                pending.push((key.to_string(), None));
+                            }
+                        });
                     }
                 });
             });
@@ -629,6 +614,46 @@ impl TraitsView {
                 }
             });
     }
+}
+
+const TRAIT_VALUE_WIDTH: f32 = 124.0;
+
+fn trait_column<R>(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let height = 2.0 * ui.spacing().interact_size.y + ui.spacing().item_spacing.y + 4.0;
+    ui.allocate_ui_with_layout(
+        egui::vec2(TRAIT_VALUE_WIDTH, height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(TRAIT_VALUE_WIDTH);
+            draw(ui)
+        },
+    )
+}
+
+fn effective_value(raw: ParamValue, multiplier: f32) -> Option<ParamValue> {
+    let ParamValue::Float(raw) = raw else { return None; };
+    let effective = raw * multiplier;
+    effective.is_finite().then_some(ParamValue::Float(effective))
+}
+
+/// Read-only counterpart of the editable value, with the same field geometry.
+fn draw_readonly_value(ui: &mut Ui, label: &str, value: Option<ParamValue>, color: Color32, tooltip: &str) {
+    trait_column(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(label).small().strong().color(color))
+                .on_hover_text(tooltip);
+        });
+        ui.add_space(4.0);
+        let mut text = value.map(render).unwrap_or_else(|| "—".into());
+        ui.add_sized(
+            [TRAIT_VALUE_WIDTH, ui.spacing().interact_size.y],
+            egui::TextEdit::singleline(&mut text)
+                .desired_width(TRAIT_VALUE_WIDTH)
+                .font(egui::TextStyle::Monospace)
+                .text_color(color)
+                .interactive(false),
+        ).on_hover_text(tooltip);
+    });
 }
 
 /// How a value is shown and typed.
@@ -681,6 +706,20 @@ fn parse(text: &str, base: ParamValue) -> Option<ParamValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_and_original_effective_values_use_their_own_raw_value() {
+        let factor = 0.7942;
+        let base = ParamValue::Float(1.155);
+        let draft = parse("1.11", base).unwrap();
+        let Some(ParamValue::Float(current)) = effective_value(draft, factor) else { panic!("missing current value"); };
+        let Some(ParamValue::Float(original)) = effective_value(base, factor) else { panic!("missing original value"); };
+        assert!((current - 0.881562).abs() < 1e-6);
+        assert!((original - 0.917301).abs() < 1e-6);
+        assert_eq!(effective_value(ParamValue::I32(1), factor), None);
+        assert_eq!(effective_value(ParamValue::Float(f32::NAN), factor), None);
+        assert_eq!(effective_value(base, f32::INFINITY), None);
+    }
 
     #[test]
     fn external_selection_keeps_drafts_for_the_same_fighter() {
