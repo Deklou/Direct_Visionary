@@ -701,6 +701,28 @@ fn effect_transform_rules(
         expected.offset = after.offset;
         expected.rotation = after.rotation;
         expected.scale = after.scale;
+        expected.rate = after.rate;
+        expected.tint = after.tint;
+        expected.alpha = after.alpha;
+        let moved = before.offset != after.offset || before.rotation != after.rotation
+            || before.scale != after.scale;
+        let retuned = before.rate != after.rate;
+        let retinted = before.tint != after.tint;
+        let refaded = before.alpha != after.alpha;
+        // The reduced Ryujinx hook set applies modifiers at spawn time only.
+        // Authored LAST_* commands can overwrite them; do not export such edits yet.
+        if (retuned && (after.rate.is_none() || original.iter().any(|c| c.rate.is_some())))
+            || (retinted && (after.tint.is_none() || original.iter().any(|c| c.tint.is_some())))
+            || (refaded && (after.alpha.is_none() || original.iter().any(|c| c.alpha.is_some())))
+        {
+            bail!("native modifier replacement/removal requires the LAST_EFFECT hooks");
+        }
+        if after.rate.is_some_and(|v| !v.is_finite() || v <= 0.0)
+            || after.tint.is_some_and(|v| v.iter().any(|x| !x.is_finite() || *x < 0.0))
+            || after.alpha.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+        {
+            bail!("invalid effect rate, tint or opacity");
+        }
         if &expected != after || after.disabled || after.guard.is_some()
             || after.raw_line.is_some() || after.control.is_some() || after.color.is_some()
             || after.extra_args.is_none() || !after.leading.is_empty() || !after.trailing.is_empty()
@@ -710,7 +732,7 @@ fn effect_transform_rules(
             || !after.offset.iter().chain(after.rotation.iter()).all(|v| v.is_finite())
             || !after.scale.is_finite() || after.scale <= 0.0
         {
-            bail!("only native effect position, rotation and scale are supported");
+            bail!("only native effect transforms and supported spawn modifiers are supported");
         }
         let hash = super::effect_name_hash(&before.effect_name);
         if !crate::movement_trial_model::valid_motion(hash) || before.effect_name == "null"
@@ -724,9 +746,11 @@ fn effect_transform_rules(
         let (start, end) = VisionaryApp::rule_frame_window(before.active_start);
         let wire = crate::game_link::SpawnRuleWire {
             eff_hash: hash, suppress: false, stop_func: None, motion: Some(motion),
-            frame_start: start, frame_end: end, pos: Some(after.offset),
-            rot: Some(after.rotation), scale: Some(after.scale),
-            rate: None, camera_offset: None, tint: None, particle_tint: None, alpha: None,
+            frame_start: start, frame_end: end, pos: moved.then_some(after.offset),
+            rot: moved.then_some(after.rotation), scale: moved.then_some(after.scale),
+            rate: retuned.then_some(after.rate).flatten(), camera_offset: None,
+            tint: retinted.then_some(after.tint).flatten(), particle_tint: None,
+            alpha: refaded.then_some(after.alpha).flatten(),
             scale_w: None, color: None, transition: None, inject: None, color_inject: None,
         };
         let mut value = serde_json::to_value(wire)?;
@@ -1015,6 +1039,21 @@ mod tests {
         assert_eq!(rule["costume_slots"], json!([0]));
         assert_eq!(rule["eff_hash"], json!(super::super::effect_name_hash("sys_attack_arc")));
         let edits = &mut project.fighters.get_mut("mario").unwrap().scoped_acmd[0].edits;
+        calls[0].scale = 0.95;
+        calls[0].rate = Some(0.25);
+        calls[0].tint = Some([1.0, 0.0, 0.0]);
+        calls[0].alpha = Some(0.5);
+        edits.effect_calls_full.insert("attack_s3_s".into(), calls.clone());
+        let rules = effect_transform_rules(edits, "attack_s3_s", 0, &[0]).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].get("scale").is_none());
+        assert_eq!(rules[0]["rate"], json!(0.25));
+        assert_eq!(rules[0]["tint"], json!([1.0, 0.0, 0.0]));
+        assert_eq!(rules[0]["alpha"], json!(0.5));
+        calls[0].alpha = Some(1.5);
+        edits.effect_calls_full.insert("attack_s3_s".into(), calls.clone());
+        assert!(effect_transform_rules(edits, "attack_s3_s", 0, &[0]).is_err());
+        calls[0].alpha = Some(0.5);
         calls[0].active_start += 1;
         edits.effect_calls_full.insert("attack_s3_s".into(), calls);
         assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
