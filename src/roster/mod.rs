@@ -32,6 +32,7 @@ pub mod reveal;
 pub mod scaffold;
 mod trait_adjustments;
 pub mod traits;
+mod fighter_picker;
 pub mod traits_view;
 pub mod ui_images;
 pub mod window;

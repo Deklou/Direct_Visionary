@@ -176,6 +176,8 @@ pub struct RosterWindow {
     /// The trait tab.
     traits: TraitsView,
     mechanics_fighter: Option<String>,
+    mechanics_fighter_search: String,
+    mechanics_fighter_request: Option<String>,
     pub mechanics_live: bool,
     pub ledge_hogging_live: bool,
     /// Previous main-editor selection, to avoid overriding a manual Traits choice every frame.
@@ -228,6 +230,8 @@ impl Default for RosterWindow {
             css: CssView::default(),
             traits: TraitsView::default(),
             mechanics_fighter: None,
+            mechanics_fighter_search: String::new(),
+            mechanics_fighter_request: None,
             mechanics_live: false,
             ledge_hogging_live: false,
             last_main_fighter: None,
@@ -525,28 +529,7 @@ impl RosterWindow {
         self.poll_import(ctx);
         self.refresh(fighters, data_root);
 
-        // Pick the main editor's fighter on open or when it changes. Do not
-        // reset a fighter chosen manually in Traits on every redraw.
-        if !self.was_open_last_frame || self.last_main_fighter.as_deref() != main_fighter {
-            if let Some(fighter) = main_fighter {
-                let key = super::RosterKey::fighter(fighter);
-                let target = self.index.by_key(&key)
-                    .filter(|entry| entry.fighter.as_deref() == Some(fighter))
-                    .or_else(|| self.index.entries.iter().find(|entry| {
-                        entry.fighter.as_deref() == Some(fighter)
-                            && !entry.backing.shares_engine_fighter()
-                    }))
-                    .or_else(|| self.index.entries.iter().find(|entry| {
-                        entry.fighter.as_deref() == Some(fighter)
-                    }))
-                    .map(|entry| entry.key.clone());
-                if let Some(target) = target {
-                    self.traits.select_entry(target);
-                }
-            }
-        }
-        self.last_main_fighter = main_fighter.map(str::to_owned);
-        self.was_open_last_frame = true;
+        self.follow_main_fighter(main_fighter);
 
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("roster"),
@@ -635,7 +618,7 @@ impl RosterWindow {
                                 };
                                 self.handle_new_character(action);
                             }
-                            RosterTab::Mechanics => self.draw_mechanics(ui, fighters),
+                            RosterTab::Mechanics => self.draw_mechanics(ui, fighters, favorites),
                             RosterTab::Traits => {
                                 let roots = self.roots.clone();
                                 let labels = std::mem::take(&mut self.labels);
@@ -656,17 +639,49 @@ impl RosterWindow {
         }
     }
 
-    pub fn take_traits_fighter_request(&mut self) -> Option<String> {
-        self.traits.take_main_fighter_request()
+    fn follow_main_fighter(&mut self, main_fighter: Option<&str>) {
+        // Follow changes, not redraws: Global can be selected independently.
+        if !self.was_open_last_frame || self.last_main_fighter.as_deref() != main_fighter {
+            if let Some(fighter) = main_fighter {
+                self.sync_fighter_selection(fighter, false);
+            }
+        }
+        self.last_main_fighter = main_fighter.map(str::to_owned);
+        self.was_open_last_frame = true;
     }
 
-    pub fn finish_traits_fighter_request(&mut self, requested: &str, actual: Option<&str>) {
+    fn sync_fighter_selection(&mut self, fighter: &str, preserve_traits_alias: bool) {
+        self.mechanics_fighter = Some(fighter.to_owned());
+        if preserve_traits_alias && self.traits.selected_fighter(&self.index) == Some(fighter) {
+            return;
+        }
+        let key = super::RosterKey::fighter(fighter);
+        let target = self.index.by_key(&key)
+            .filter(|entry| entry.fighter.as_deref() == Some(fighter))
+            .or_else(|| self.index.entries.iter().find(|entry| {
+                entry.fighter.as_deref() == Some(fighter)
+                    && !entry.backing.shares_engine_fighter()
+            }))
+            .or_else(|| self.index.entries.iter().find(|entry| {
+                entry.fighter.as_deref() == Some(fighter)
+            }))
+            .map(|entry| entry.key.clone());
+        if let Some(target) = target {
+            self.traits.select_entry(target);
+        }
+    }
+
+    pub fn take_fighter_request(&mut self) -> Option<String> {
+        let traits = self.traits.take_main_fighter_request();
+        self.mechanics_fighter_request.take().or(traits)
+    }
+
+    pub fn finish_fighter_request(&mut self, requested: &str, actual: Option<&str>) {
         if actual == Some(requested) {
-            // Acknowledge the manual pick rather than echoing it back as a new
-            // main-editor selection (which could replace a selected roster alias).
+            self.sync_fighter_selection(requested, true);
             self.last_main_fighter = actual.map(str::to_owned);
         } else {
-            // A rejected navigation must not leave the two windows out of sync.
+            // A rejected navigation must not leave the windows out of sync.
             self.was_open_last_frame = false;
         }
     }
@@ -753,7 +768,8 @@ impl RosterWindow {
         );
     }
 
-    fn draw_mechanics(&mut self, ui: &mut Ui, fighters: &[FighterEntry]) {
+    fn draw_mechanics(&mut self, ui: &mut Ui, fighters: &[FighterEntry],
+        favorites: &mut std::collections::BTreeSet<String>) {
         ui.heading("Ledges");
         ui.checkbox(&mut self.project.mechanics.ledge_hogging, "Ledge Hogging")
             .on_hover_text("Prevent taking an occupied ledge. Tethers can attach and wait until it is free.");
@@ -768,26 +784,38 @@ impl RosterWindow {
         if !self.mechanics_live {
             ui.label("Connect the updated 13.0.5 plugin to apply changes.");
         }
-        let mut choices: Vec<_> = fighters.iter()
-            .filter(|f| crate::app::fighter_kind_id(&f.name).is_some())
-            .collect();
-        choices.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-        choices.dedup_by(|a, b| a.name == b.name);
-        let selected = self.mechanics_fighter.as_ref()
-            .map(|name| choices.iter().find(|f| &f.name == name)
-                .map(|f| f.display_name.as_str()).unwrap_or(name.as_str()).to_owned())
-            .unwrap_or_else(|| "Global".into());
-        egui::ComboBox::from_id_salt("mechanics_fighter")
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.mechanics_fighter, None, "Global");
-                for f in choices {
-                    ui.selectable_value(&mut self.mechanics_fighter, Some(f.name.clone()), &f.display_name);
+        use super::fighter_picker::{self, Choice, Selection};
+        let mut seen = std::collections::BTreeSet::new();
+        let choices: Vec<_> = fighters.iter()
+            .filter(|f| crate::app::fighter_kind_id(&f.name).is_some() && seen.insert(f.name.clone()))
+            .map(|f| Choice {
+                key: RosterKey::fighter(&f.name), fighter: f.name.clone(), label: f.display_name.clone(),
+            }).collect();
+        let selected_key = self.mechanics_fighter.as_deref().map(RosterKey::fighter);
+        let selected = self.mechanics_fighter.as_deref().map(|name| {
+            choices.iter().find(|f| f.fighter == name)
+                .map(|f| f.label.as_str()).unwrap_or(name)
+        }).unwrap_or("Global");
+        match fighter_picker::draw(
+            ui, "mechanics_character_picker", &mut self.mechanics_fighter_search, selected,
+            selected_key.as_ref(), &choices, favorites, true,
+        ) {
+            Some(Selection::Global) => self.mechanics_fighter = None,
+            Some(Selection::Fighter(key)) => {
+                if let Some(choice) = choices.iter().find(|choice| choice.key == key) {
+                    self.mechanics_fighter = Some(choice.fighter.clone());
+                    self.mechanics_fighter_request = Some(choice.fighter.clone());
                 }
-            });
+            }
+            None => {}
+        }
+        let unavailable = self.mechanics_fighter.as_ref()
+            .is_some_and(|name| !choices.iter().any(|choice| &choice.fighter == name));
         ui.separator();
         let config = &mut self.project.mechanics;
-        if let Some(name) = self.mechanics_fighter.as_ref() {
+        if unavailable {
+            ui.weak("Mechanics unavailable for this fighter. Select a supported fighter or Global.");
+        } else if let Some(name) = self.mechanics_fighter.as_ref() {
             let mut custom = config.fighters.contains_key(name);
             if ui.checkbox(&mut custom, "Override global settings").changed() {
                 if custom {
@@ -1756,4 +1784,49 @@ fn import_worker(paths: Vec<PathBuf>, sender: Sender<ImportMsg>) {
         }
     }
     let _ = sender.send(ImportMsg::Finished);
+}
+
+#[cfg(test)]
+mod fighter_selection_tests {
+    use super::*;
+
+    #[test]
+    fn fighter_navigation_updates_mechanics_without_a_return_request() {
+        let mut roster = RosterWindow::default();
+        assert_eq!(roster.mechanics_fighter, None);
+        for (i, fighter) in ["mario", "mariod"].into_iter().enumerate() {
+            roster.index.entries.push(super::super::RosterEntry {
+                id: super::super::RosterEntryId(i as u32),
+                key: RosterKey::fighter(fighter),
+                name_id: None,
+                backing: super::super::RosterBacking::Fighter,
+                fighter: Some(fighter.into()),
+                display_name: fighter.into(),
+                css_order: None,
+                providers: vec![],
+                origin: super::super::EntryOrigin::Vanilla,
+                hidden: false,
+                on_roster: true,
+            });
+        }
+        roster.follow_main_fighter(Some("mario"));
+        assert_eq!(roster.mechanics_fighter.as_deref(), Some("mario"));
+        assert_eq!(roster.traits.selected_fighter(&roster.index), Some("mario"));
+        assert_eq!(roster.take_fighter_request(), None);
+        roster.mechanics_fighter = None;
+        roster.follow_main_fighter(Some("mario"));
+        assert_eq!(roster.mechanics_fighter, None);
+        assert_eq!(roster.take_fighter_request(), None);
+        roster.follow_main_fighter(Some("mariod"));
+        assert_eq!(roster.mechanics_fighter.as_deref(), Some("mariod"));
+        assert_eq!(roster.traits.selected_fighter(&roster.index), Some("mariod"));
+        roster.mechanics_fighter_request = Some("mario".into());
+        assert_eq!(roster.take_fighter_request().as_deref(), Some("mario"));
+        assert_eq!(roster.take_fighter_request(), None);
+        roster.finish_fighter_request("mario", Some("mario"));
+        assert_eq!(roster.mechanics_fighter.as_deref(), Some("mario"));
+        assert_eq!(roster.traits.selected_fighter(&roster.index), Some("mario"));
+        assert_eq!(roster.last_main_fighter.as_deref(), Some("mario"));
+        assert_eq!(roster.take_fighter_request(), None);
+    }
 }

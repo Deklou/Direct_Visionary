@@ -593,126 +593,32 @@ impl TraitsView {
             });
     }
 
+    pub(super) fn selected_fighter<'a>(&self, index: &'a RosterIndex) -> Option<&'a str> {
+        self.selected.as_ref().and_then(|key| index.by_key(key))
+            .and_then(|entry| entry.fighter.as_deref())
+    }
+
     fn draw_picker(&mut self, ui: &mut Ui, index: &RosterIndex, favorites: &mut BTreeSet<String>) {
+        use super::fighter_picker::{self, Choice, Selection};
         let current = self.selected.as_ref().and_then(|key| index.by_key(key))
             .map(|entry| entry.display_name.as_str()).unwrap_or("Select a character");
-        let picker_w = (ui.available_width() - 200.0).clamp(140.0, 260.0);
-        let button = ui.add_sized(
-            [picker_w, ui.spacing().interact_size.y],
-            egui::Button::new(RichText::new(format!("{current}  ▾")).strong()).truncate(),
-        );
-        if button.clicked() {
-            self.fighter_search.clear();
-        }
-        let mut picked = None;
-        egui::Popup::from_toggle_button_response(&button)
-            .id(ui.make_persistent_id("traits_character_picker"))
-            .width(280.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .layout(egui::Layout::top_down(egui::Align::Min))
-            .show(|ui| {
-                ui.set_width(280.0);
-                let before = self.fighter_search.clone();
-                crate::ui::search_field(ui, "traits_fighter_search", &mut self.fighter_search, "Search fighters…");
-                let query = self.fighter_search.trim().to_lowercase();
-                let searching = !query.is_empty();
-                let mut entries: Vec<_> = index.sorted().into_iter()
-                    .filter(|entry| entry.fighter.as_deref().is_some_and(|fighter|
-                        matches_fighter(&entry.display_name, fighter, &query)))
-                    .collect();
-                entries.sort_by_cached_key(|entry| (entry.display_name.to_lowercase(), entry.key.clone()));
-                let starred: Vec<_> = entries.iter().copied().filter(|entry|
-                    entry.fighter.as_deref().is_some_and(|fighter| favorites.contains(&fighter.to_ascii_lowercase())))
-                    .collect();
-
-                let mut scroll = egui::ScrollArea::vertical()
-                    .id_salt("traits_fighter_list")
-                    .max_height(380.0)
-                    .auto_shrink([false, true]);
-                if button.clicked() || before != self.fighter_search {
-                    scroll = scroll.vertical_scroll_offset(0.0);
-                }
-                scroll.show(ui, |ui| {
-                    if !searching || !starred.is_empty() {
-                        egui::CollapsingHeader::new(format!("Favorites ({})", starred.len()))
-                            .id_salt("traits_favorites")
-                            .default_open(true)
-                            .open(searching.then_some(true))
-                            .show_unindented(ui, |ui| {
-                                if starred.is_empty() { ui.weak("Hover a fighter to add it."); }
-                                for entry in starred {
-                                    if draw_picker_row(ui, entry, self.selected.as_ref(), favorites) {
-                                        picked = Some(entry.key.clone());
-                                    }
-                                }
-                            });
-                        ui.separator();
-                    }
-                    egui::CollapsingHeader::new("All fighters")
-                        .id_salt("traits_all_fighters")
-                        .default_open(true)
-                        .open(searching.then_some(true))
-                        .show_unindented(ui, |ui| {
-                            if entries.is_empty() { ui.weak("No matching fighters"); }
-                            for entry in entries {
-                                if draw_picker_row(ui, entry, self.selected.as_ref(), favorites) {
-                                    picked = Some(entry.key.clone());
-                                }
-                            }
-                        });
-                });
-                if picked.is_some() {
-                    ui.close();
-                }
-            });
-        if let Some(key) = picked {
+        let choices: Vec<_> = index.sorted().into_iter().filter_map(|entry| {
+            let fighter = entry.fighter.clone()?;
+            let mut label = entry.display_name.clone();
+            if entry.backing.shares_engine_fighter() {
+                label.push_str("  ◈ costume");
+            }
+            Some(Choice { key: entry.key.clone(), fighter, label })
+        }).collect();
+        if let Some(Selection::Fighter(key)) = fighter_picker::draw(
+            ui, "traits_character_picker", &mut self.fighter_search, current,
+            self.selected.as_ref(), &choices, favorites, false,
+        ) {
             if let Some(fighter) = index.by_key(&key).and_then(|entry| entry.fighter.as_deref()) {
                 self.pick_entry(key, fighter);
             }
         }
     }
-}
-
-fn matches_fighter(display_name: &str, fighter: &str, query: &str) -> bool {
-    query.is_empty() || display_name.to_lowercase().contains(query)
-        || fighter.to_lowercase().contains(query)
-}
-
-fn draw_picker_row(
-    ui: &mut Ui,
-    entry: &super::RosterEntry,
-    selected: Option<&RosterKey>,
-    favorites: &mut BTreeSet<String>,
-) -> bool {
-    let Some(fighter) = entry.fighter.as_deref() else { return false; };
-    let key = fighter.to_ascii_lowercase();
-    let favorite = favorites.contains(&key);
-    let mut label = entry.display_name.clone();
-    if entry.backing.shares_engine_fighter() {
-        label.push_str("  ◈ costume");
-    }
-    ui.push_id(&entry.key, |ui| {
-        ui.horizontal(|ui| {
-            let height = ui.spacing().interact_size.y;
-            let width = (ui.available_width() - height - ui.spacing().item_spacing.x).max(1.0);
-            let response = ui.add_sized(
-                [width, height],
-                egui::Button::selectable(selected == Some(&entry.key), &label).truncate(),
-            ).on_hover_text(&label);
-            let (rect, star) = ui.allocate_exact_size(egui::vec2(height, height), egui::Sense::click());
-            if favorite || response.hovered() || star.hovered() || star.has_focus() {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER,
-                    if favorite { "★" } else { "☆" }, egui::FontId::proportional(14.0),
-                    if favorite { Color32::from_rgb(235, 190, 90) } else { ui.visuals().text_color() });
-            }
-            if star.clicked() {
-                if favorite { favorites.remove(&key); } else { favorites.insert(key); }
-                ui.ctx().request_repaint();
-            }
-            star.on_hover_text(if favorite { "Remove from favorites" } else { "Add to favorites" });
-            response.clicked()
-        }).inner
-    }).inner
 }
 
 const TRAIT_VALUE_WIDTH: f32 = 124.0;
@@ -819,15 +725,6 @@ mod tests {
         assert_eq!(view.take_main_fighter_request(), None);
         view.pick_entry(RosterKey::fighter("koopa"), "koopa");
         assert_eq!(view.take_main_fighter_request().as_deref(), Some("koopa"));
-    }
-
-    #[test]
-    fn fighter_search_matches_display_and_internal_names() {
-        assert!(matches_fighter("Dr. Mario", "mariod", "dr. mario"));
-        assert!(matches_fighter("Dr. Mario", "mariod", "mariod"));
-        assert!(matches_fighter("Dr. Mario", "mariod", "mario"));
-        assert!(matches_fighter("Dr. Mario", "mariod", ""));
-        assert!(!matches_fighter("Dr. Mario", "mariod", "luigi"));
     }
 
     #[test]
