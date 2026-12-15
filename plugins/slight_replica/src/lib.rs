@@ -5,6 +5,8 @@
 
 mod rust_extender;
 mod slight;
+#[cfg(feature = "standalone-probe")]
+mod standalone_probe;
 
 pub const PLUGIN_VERSION: &str = "0.1.0-slight-replica";
 
@@ -14,6 +16,14 @@ pub fn smashline_install() {
     skyline::println!("[SLight] Start preinstall");
     slight::smash_utils::ensure_slight_dirs();
     slight::diag::start_session();
+    #[cfg(feature = "standalone-probe")]
+    let snapshot = match standalone_probe::prepare() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            skyline::println!("[Visionary standalone] Refused: {error}");
+            return;
+        }
+    };
     // The disabled set belongs in the boot log, not diag.txt: diag only flushes from the
     // per-frame driver, so a boot that never reaches a match leaves no other record of which
     // subsystems this run actually installed.
@@ -39,6 +49,9 @@ pub fn smashline_install() {
             slight::fighter_traits::install();
         }
     }
+
+    #[cfg(feature = "standalone-probe")]
+    standalone_probe::apply(snapshot);
 
     skyline::println!(
         "[SLight] Mod powered using the SLight framework by Jorge Rico Vivas (replica v{PLUGIN_VERSION})"

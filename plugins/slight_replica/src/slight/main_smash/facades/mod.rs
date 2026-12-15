@@ -63,6 +63,7 @@ pub fn build_registry() -> Vec<Box<dyn Facade>> {
         Box::new(event_system::EventSystemFacade),
         Box::new(excommand::ExcommandFacade),
         Box::new(effect_manager::EffectManagerFacade),
+        #[cfg(not(feature = "standalone-probe"))]
         Box::new(debuggable_server::DebuggableServerFacade),
         Box::new(damage_manager::DamageManagerFacade),
         Box::new(main_module::MainModuleFacade),

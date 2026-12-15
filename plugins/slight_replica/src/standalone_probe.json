@@ -1,0 +1,49 @@
+{
+  "hitbox_rules_scoped": [
+    {
+      "fighter_kind": 0,
+      "costume_slots": [0],
+      "motion": 41277334910,
+      "hitbox_id": 0,
+      "suppress": false,
+      "func": "ATTACK",
+      "overrides": {"damage": 20.0}
+    },
+    {
+      "fighter_kind": 0,
+      "costume_slots": [0],
+      "motion": 59565922613,
+      "category": 45,
+      "hitbox_id": 1,
+      "suppress": false,
+      "inject": {
+        "frame": 9.0,
+        "command": "MOVEMENT_TRIAL_V3",
+        "args": [
+          {"t": "i", "v": 0},
+          {"t": "n", "v": 0.0},
+          {"t": "n", "v": 2.0},
+          {"t": "i", "v": 0},
+          {"t": "i", "v": 0},
+          {"t": "i", "v": 0},
+          {"t": "i", "v": 0},
+          {"t": "n", "v": 0.0},
+          {"t": "i", "v": 0}
+        ]
+      }
+    }
+  ],
+  "cancel_rules_scoped": [
+    {
+      "fighter": "mario",
+      "costume_slots": [0],
+      "motion": 52517807511,
+      "enabled": true,
+      "target": "jump",
+      "condition": "anytime",
+      "start_frame": 10,
+      "end_frame": 20,
+      "sync_combo": false
+    }
+  ]
+}
