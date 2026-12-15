@@ -10,6 +10,7 @@ mod attacker_hitlag;
 mod additional_hitstun;
 mod cancels;
 mod acmd_banks;
+mod standalone_runtime;
 mod hitbox_lifetime;
 #[cfg(test)]
 mod edit_consistency_tests;
@@ -4896,6 +4897,13 @@ impl VisionaryApp {
                 .clicked()
             {
                 self.export_full_mod();
+                ui.close();
+            }
+            if ui.button("Runtime Rules (test)…")
+                .on_hover_text("Export scoped hitbox damage, custom movement and cancel rules for the experimental standalone NRO")
+                .clicked()
+            {
+                self.export_runtime_rules();
                 ui.close();
             }
             if ui.button("Developer Files…")

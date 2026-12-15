@@ -233,7 +233,7 @@ impl CancelRule {
         })
     }
 
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.enabled
             && !self.fighter.is_empty()
             && self.fighter.len() <= 40
@@ -247,7 +247,7 @@ impl CancelRule {
     }
 }
 
-const MAX_RULES: usize = 512;
+pub(crate) const MAX_RULES: usize = 512;
 static RULES: parking_lot::RwLock<Vec<CancelRule>> = parking_lot::RwLock::new(Vec::new());
 static HAS_RULES: AtomicBool = AtomicBool::new(false);
 static RULES_EPOCH: AtomicU64 = AtomicU64::new(0);

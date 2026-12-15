@@ -3,9 +3,12 @@
 // does not call directly. They are documented and audited in AUDIT.md.
 #![allow(dead_code)]
 
+#[cfg(all(feature = "standalone-probe", feature = "standalone-runtime"))]
+compile_error!("choose one standalone mode");
+
 mod rust_extender;
 mod slight;
-#[cfg(feature = "standalone-probe")]
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
 mod standalone_probe;
 
 pub const PLUGIN_VERSION: &str = "0.1.0-slight-replica";
@@ -16,7 +19,7 @@ pub fn smashline_install() {
     skyline::println!("[SLight] Start preinstall");
     slight::smash_utils::ensure_slight_dirs();
     slight::diag::start_session();
-    #[cfg(feature = "standalone-probe")]
+    #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
     let snapshot = match standalone_probe::prepare() {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -50,7 +53,7 @@ pub fn smashline_install() {
         }
     }
 
-    #[cfg(feature = "standalone-probe")]
+    #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
     standalone_probe::apply(snapshot);
 
     skyline::println!(

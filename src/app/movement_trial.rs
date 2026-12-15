@@ -47,7 +47,7 @@ fn wire_value(value: Value) -> LuaArgWire {
 }
 
 impl MovementEdit {
-    fn wire(&self) -> Vec<HitboxRuleWire> {
+    pub(super) fn wire(&self) -> Vec<HitboxRuleWire> {
         if !self.valid() { return Vec::new(); }
         let mut rules: Vec<_> = self.points.iter().enumerate().map(|(i, p)| HitboxRuleWire {
             motion: self.motion,

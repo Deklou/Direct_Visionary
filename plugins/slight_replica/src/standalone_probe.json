@@ -1,4 +1,6 @@
 {
+  "format_version": 1,
+  "game_version": "13.0.5",
   "hitbox_rules_scoped": [
     {
       "fighter_kind": 0,

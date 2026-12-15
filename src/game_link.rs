@@ -1077,11 +1077,11 @@ struct ScopedEffectControlRuleWire<'a> {
 }
 
 #[derive(Serialize)]
-struct ScopedHitboxRuleWire<'a> {
-    fighter_kind: i32,
-    costume_slots: &'a [u8],
+pub(crate) struct ScopedHitboxRuleWire<'a> {
+    pub(crate) fighter_kind: i32,
+    pub(crate) costume_slots: &'a [u8],
     #[serde(flatten)]
-    rule: &'a HitboxRuleWire,
+    pub(crate) rule: &'a HitboxRuleWire,
 }
 
 // ── Shared live-override store ───────────────────────────────────────────────

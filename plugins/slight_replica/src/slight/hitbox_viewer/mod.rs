@@ -1402,6 +1402,20 @@ static HAVE_NATIVE_HURT_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Full-list replace (same semantics as effect spawn rules).
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+pub(crate) fn validate_standalone_movement(rules: &[HitboxRule]) -> Result<(), &'static str> {
+    for rule in rules.iter().filter(|rule| rule.category == CAT_MOVEMENT_TRIAL) {
+        let kind = rule.fighter_kind.ok_or("missing fighter")?;
+        let slots = rule.costume_slots.as_deref().ok_or("missing costumes")?;
+        for &slot in slots {
+            movement_trial::events_from_rules(rules, RuntimeTarget {
+                fighter_kind: kind, costume: i32::from(slot),
+            }, rule.motion)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
     let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);
