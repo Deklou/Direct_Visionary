@@ -656,6 +656,21 @@ impl RosterWindow {
         }
     }
 
+    pub fn take_traits_fighter_request(&mut self) -> Option<String> {
+        self.traits.take_main_fighter_request()
+    }
+
+    pub fn finish_traits_fighter_request(&mut self, requested: &str, actual: Option<&str>) {
+        if actual == Some(requested) {
+            // Acknowledge the manual pick rather than echoing it back as a new
+            // main-editor selection (which could replace a selected roster alias).
+            self.last_main_fighter = actual.map(str::to_owned);
+        } else {
+            // A rejected navigation must not leave the two windows out of sync.
+            self.was_open_last_frame = false;
+        }
+    }
+
     /// Take a pending "persist the project as part of deploying" request.
     ///
     /// Deploy stages from in-memory state; without a write alongside it, the

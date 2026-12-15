@@ -37310,6 +37310,7 @@ impl eframe::App for VisionaryApp {
             }
             ctx.request_repaint();
         }
+        let traits_fighter_request = self.roster.take_traits_fighter_request();
         self.sync_live_traits();
         self.sync_live_mechanics();
         // Deploy stages from in-memory state, so flush the project alongside
@@ -37754,6 +37755,23 @@ impl eframe::App for VisionaryApp {
             // for — the answer is to say so, not to rebuild the carrier behind the user.
             self.eff_editor.mark_unsent();
             self.preview_transplant_result(&fighter);
+        }
+
+        // Apply Traits navigation after draining EFF edits for the previous fighter.
+        if let Some(fighter) = traits_fighter_request {
+            if let Some(index) = self.state.fighters.iter().position(|entry| entry.name == fighter) {
+                if self.state.selected_fighter != Some(index) {
+                    self.select_fighter(index);
+                }
+            }
+            let actual = self.state.selected_fighter
+                .and_then(|index| self.state.fighters.get(index))
+                .map(|entry| entry.name.as_str());
+            self.roster.finish_traits_fighter_request(&fighter, actual);
+            if actual != Some(fighter.as_str()) {
+                self.state.status = format!("Could not select {fighter} from Traits in the main editor.");
+            }
+            ctx.request_repaint();
         }
 
         // Left panel

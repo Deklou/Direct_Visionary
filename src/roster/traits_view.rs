@@ -25,6 +25,7 @@ use super::RosterKey;
 pub struct TraitsView {
     /// The entry whose traits are shown.
     selected: Option<RosterKey>,
+    main_fighter_request: Option<String>,
     /// The loaded row, and which fighter it belongs to.
     loaded: Option<FighterTraits>,
     load_error: Option<String>,
@@ -56,6 +57,15 @@ impl TraitsView {
             self.load_error = None;
             self.drafts.clear();
         }
+    }
+
+    fn pick_entry(&mut self, key: RosterKey, fighter: &str) {
+        self.select_entry(key);
+        self.main_fighter_request = Some(fighter.to_owned());
+    }
+
+    pub(super) fn take_main_fighter_request(&mut self) -> Option<String> {
+        self.main_fighter_request.take()
     }
 
     pub fn ui(
@@ -656,7 +666,9 @@ impl TraitsView {
                 }
             });
         if let Some(key) = picked {
-            self.select_entry(key);
+            if let Some(fighter) = index.by_key(&key).and_then(|entry| entry.fighter.as_deref()) {
+                self.pick_entry(key, fighter);
+            }
         }
     }
 }
@@ -793,6 +805,21 @@ fn parse(text: &str, base: ParamValue) -> Option<ParamValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_manual_picks_request_main_editor_navigation() {
+        let mut view = TraitsView::default();
+        view.select_entry(RosterKey::fighter("mario"));
+        assert_eq!(view.take_main_fighter_request(), None);
+        view.pick_entry(RosterKey::fighter("mariod"), "mariod");
+        assert_eq!(view.selected, Some(RosterKey::fighter("mariod")));
+        assert_eq!(view.take_main_fighter_request().as_deref(), Some("mariod"));
+        assert_eq!(view.take_main_fighter_request(), None);
+        view.select_entry(RosterKey::fighter("koopa"));
+        assert_eq!(view.take_main_fighter_request(), None);
+        view.pick_entry(RosterKey::fighter("koopa"), "koopa");
+        assert_eq!(view.take_main_fighter_request().as_deref(), Some("koopa"));
+    }
 
     #[test]
     fn fighter_search_matches_display_and_internal_names() {
