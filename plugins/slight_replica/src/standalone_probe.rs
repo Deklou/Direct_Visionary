@@ -438,7 +438,14 @@ pub(crate) fn prepare() -> Result<Snapshot, String> {
         }
     }
     let snapshot = decode(RULES_JSON)?;
-    if !snapshot.spawn_rules_scoped.is_empty() && (smash_utils::subsystem_disabled("acmd") || smash_utils::subsystem_disabled("effect")) {
+    let spawn_hooks_disabled = if cfg!(feature = "effect-transform-test") {
+        smash_utils::subsystem_disabled("acmdtransform")
+    } else {
+        smash_utils::subsystem_disabled("acmd")
+    };
+    if !snapshot.spawn_rules_scoped.is_empty()
+        && (spawn_hooks_disabled || smash_utils::subsystem_disabled("effect"))
+    {
         return Err("required effect subsystem disabled".into());
     }
     for (category, subsystem) in [

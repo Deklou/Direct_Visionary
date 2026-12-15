@@ -3647,6 +3647,24 @@ unsafe fn hook_common_effect_agent_ctor(
     }
 }
 
+// Opt-in Ryujinx bisect: native transforms need no coroutine injection hooks.
+#[cfg(feature = "effect-transform-test")]
+pub fn install_transform_test() {
+    macro_rules! install_spawn {
+        ($hook:ident) => {
+            skyline::println!(concat!("[SLight] Transform test installing ", stringify!($hook)));
+            skyline::install_hook!($hook);
+        };
+    }
+    install_spawn!(hook_eff);
+    install_spawn!(hook_eff_follow);
+    install_spawn!(hook_eff_follow_flip);
+    install_spawn!(hook_foot_eff);
+    install_spawn!(hook_landing_eff);
+    skyline::println!("[SLight] ACMD transform test hooks installed");
+    crate::slight::diag::note("ACMD transform test hooks installed (5 spawns)");
+}
+
 pub fn install() {
     install_effect_detach_kind_import_hook();
     skyline::install_hooks!(

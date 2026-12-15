@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 [features]
 standalone-probe = []
 standalone-runtime = []
+effect-transform-test = []
 
 [dependencies]
 skyline = { version = "0.6", features = ["std"] }
