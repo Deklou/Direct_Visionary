@@ -29,7 +29,7 @@ fn scoped_wire(kind: i32, slots: &[u8], rule: &HitboxRuleWire) -> Result<Value> 
 // Check that every modified row is a modeled ordinary ATTACK, with a known source.
 // Other collision families may coexist but must remain unchanged in this stage.
 fn ordinary_attack(hit: &crate::data::Hitbox) -> bool {
-    hit.category == 0 && hit.func == "ATTACK" && hit.id < 8
+    hit.category == 0 && matches!(hit.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW") && hit.id < 8
         && hit.wind.is_none() && hit.catch.is_none() && hit.abs.is_none()
         && hit.search.is_none() && hit.fp.is_none()
 }
@@ -64,7 +64,7 @@ fn validate_sparse_edit(original: &crate::data::Hitbox, edited: &crate::data::Hi
     ] {
         if changed && !encoded { bail!("unresolved edited ATTACK constant"); }
     }
-    if original.hitbox_type != edited.hitbox_type {
+    if original.hitbox_type != edited.hitbox_type || original.func != edited.func {
         bail!("unsupported hitbox type change");
     }
     Ok(())
@@ -72,13 +72,13 @@ fn validate_sparse_edit(original: &crate::data::Hitbox, edited: &crate::data::Hi
 
 // Stage 5a: native, fixed-lifetime collisions only. The shared planner already
 // emits sparse overrides; never authorize fields the receiving hook ignores.
-fn specialized_geometry_or_fp(hit: &crate::data::Hitbox) -> bool {
-    use crate::data::{CAT_SEARCH, CAT_ATTACK_FP};
-    matches!(hit.category, 1 | CAT_SEARCH | CAT_ATTACK_FP)
+fn specialized_native(hit: &crate::data::Hitbox) -> bool {
+    use crate::data::{CAT_ABS, CAT_SEARCH, CAT_ATTACK_FP};
+    matches!(hit.category, 1 | 2 | CAT_ABS | CAT_SEARCH | CAT_ATTACK_FP)
 }
 
 fn validate_specialized_edit(p: &crate::data::Hitbox, h: &crate::data::Hitbox) -> Result<()> {
-    use crate::data::{CAT_SEARCH, CAT_ATTACK_FP, ATTACK_FP_ARGC};
+    use crate::data::{CAT_ABS, CAT_SEARCH, CAT_ATTACK_FP, ATTACK_FP_ARGC};
     let mut expected = p.clone();
     if p.category != h.category || p.id != h.id || p.id >= 8
         || p.active_start != h.active_start || p.active_end != h.active_end
@@ -100,6 +100,35 @@ fn validate_specialized_edit(p: &crate::data::Hitbox, h: &crate::data::Hitbox) -
                 bail!("unsupported CATCH/SEARCH geometry or source");
             }
             copy_fields!(bone_name, size, offset_x, offset_y, offset_z, capsule_end);
+        }
+        2 => {
+            let (Some(before), Some(after)) = (&p.wind, &h.wind) else {
+                bail!("missing WIND payload");
+            };
+            if !before.is_valid() || !after.is_valid() || before.command != after.command
+                || before.args[0] != p.id as f32 || after.args[0] != h.id as f32
+                || !after.args.iter().all(|v| v.is_finite())
+                || (before.has_lifetime() && before.args.last() != after.args.last())
+            {
+                bail!("unsupported WIND command, ID or lifetime change");
+            }
+            let derived = after.to_hitbox(h.active_start);
+            if h.size != derived.size || h.offset_x != derived.offset_x || h.offset_y != derived.offset_y {
+                bail!("WIND geometry differs from payload");
+            }
+            copy_fields!(wind, size, offset_x, offset_y);
+        }
+        CAT_ABS => {
+            if p.func != "ATTACK_ABS" || p.id != 0
+                || VisionaryApp::absolute_rule_key(p).is_none()
+                || ![h.damage, h.hitlag_mult].iter().all(|v| v.is_finite())
+                || h.damage < 0.0
+            {
+                bail!("unsupported ATTACK_ABS kind or payload");
+            }
+            copy_fields!(damage, angle, kb_scaling, fkb, kb_base, hitlag_mult,
+                lr_check, collision_attr, sound_level, sound_attr, attack_region);
+            validate_sparse_edit(p, h)?;
         }
         CAT_ATTACK_FP => {
             if p.func != "ATTACK_FP" || p.fp.as_ref().is_none_or(|fp| fp.args.len() != ATTACK_FP_ARGC)
@@ -128,30 +157,36 @@ fn validate_specialized_edit(p: &crate::data::Hitbox, h: &crate::data::Hitbox) -
     Ok(())
 }
 
-fn validate_specialized_edits(pristine: &[crate::data::Hitbox], current: &[crate::data::Hitbox]) -> Result<usize> {
-    let unsupported = |h: &&crate::data::Hitbox| !ordinary_attack(h) && !specialized_geometry_or_fp(h);
+fn validate_specialized_edits(pristine: &[crate::data::Hitbox], current: &[crate::data::Hitbox]) -> Result<(usize, usize)> {
+    let unsupported = |h: &&crate::data::Hitbox| !ordinary_attack(h) && !specialized_native(h);
     if !pristine.iter().filter(unsupported).eq(current.iter().filter(unsupported)) {
         bail!("unsupported collision family change");
     }
-    let mut old: Vec<_> = pristine.iter().filter(|h| specialized_geometry_or_fp(h)).collect();
-    let mut new: Vec<_> = current.iter().filter(|h| specialized_geometry_or_fp(h)).collect();
-    let key = |h: &&crate::data::Hitbox| (h.category, h.id, h.active_start);
+    let mut old: Vec<_> = pristine.iter().filter(|h| specialized_native(h)).collect();
+    let mut new: Vec<_> = current.iter().filter(|h| specialized_native(h)).collect();
+    let identity = |h: &crate::data::Hitbox| (h.category, h.id, h.abs.as_ref().map(|a| a.kind.clone()));
+    let key = |h: &&crate::data::Hitbox| (identity(h), h.active_start);
     old.sort_by_key(key);
     new.sort_by_key(key);
     if old.len() != new.len() { bail!("specialized collision addition/removal not supported"); }
     let mut count = 0;
+    let mut wind_count = 0;
     for (&p, &h) in old.iter().zip(&new) {
         if key(&p) != key(&h) { bail!("specialized collision retiming or ID change"); }
         if p == h { continue; }
-        if old.iter().filter(|other| other.category == p.category && other.id == p.id).count() != 1
-            || new.iter().filter(|other| other.category == p.category && other.id == p.id).count() != 1
+        if old.iter().filter(|other| identity(other) == identity(p)).count() != 1
+            || new.iter().filter(|other| identity(other) == identity(p)).count() != 1
         {
             bail!("specialized collision requires a unique native ID");
         }
         validate_specialized_edit(p, h)?;
-        count += 1;
+        if p.category == 2 {
+            wind_count += if h.active_end < 9999 { 3 } else { 2 };
+        } else {
+            count += 1;
+        }
     }
-    Ok(count)
+    Ok((count, wind_count))
 }
 
 fn collision_rules(
@@ -180,13 +215,21 @@ fn collision_rules(
     {
         bail!("non-hitbox script changes or a mismatched source");
     }
-    let specialized_count = validate_specialized_edits(pristine, current)?;
+    let (specialized_count, wind_count) = validate_specialized_edits(pristine, current)?;
     for id in 0..8 {
         let mut old: Vec<_> = pristine.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
         let mut new: Vec<_> = current.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
         old.sort_by_key(|h| h.active_start);
         new.sort_by_key(|h| h.active_start);
         if old == new { continue; }
+        if old.iter().chain(&new).any(|h| h.func == "ATTACK_IGNORE_THROW")
+            && (old.len() != 1 || new.len() != 1
+                || old[0].func != new[0].func
+                || old[0].active_start != new[0].active_start
+                || old[0].active_end != new[0].active_end)
+        {
+            bail!("ATTACK_IGNORE_THROW requires one unchanged native phase");
+        }
         if pristine.iter().chain(current).any(|h| !ordinary_attack(h)
             && matches!(h.category, 0 | crate::data::CAT_ATTACK_FP) && h.id == id)
         {
@@ -240,9 +283,13 @@ fn collision_rules(
         bail!("collision planner refused a change: {}", lifetime.unwrap_or("missing or unsupported donor"));
     }
     // Each supported native specialized edit must have exactly one sparse override.
-    let specialized = |category| matches!(category, 1 | crate::game_link::CAT_SEARCH | crate::game_link::CAT_ATTACK_FP);
+    let specialized = |category| matches!(category, 1 | crate::game_link::CAT_ABS | crate::game_link::CAT_SEARCH | crate::game_link::CAT_ATTACK_FP);
     if rules.iter().filter(|r| specialized(r.category)).count() != specialized_count
-        || rules.iter().any(|r| if specialized(r.category) {
+        || rules.iter().filter(|r| r.category == 2).count() != wind_count
+        || rules.iter().any(|r| if r.category == 2 {
+            r.overrides.is_some() || r.func.is_some()
+                || (r.suppress == r.inject.is_some())
+        } else if specialized(r.category) {
             r.suppress || r.inject.is_some() || r.overrides.is_none() || r.hitbox_id.is_none()
         } else {
             !matches!(r.category, 0 | crate::game_link::CAT_ATTACK_LIFETIME)
@@ -668,5 +715,58 @@ if macros::is_excute(agent) {
         record.hitboxes[0].active_end += 1;
         record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
         assert!(collision_rules(&record, &source, 123, &[]).is_err());
+    }
+
+    #[test]
+    fn native_absolute_damage_targets_kind_not_id() {
+        let source = MoveSourceSnapshot {
+            body: r#"unsafe extern "C" fn game_throwf(agent: &mut L2CAgentBase) {
+if macros::is_excute(agent) {
+    macros::ATTACK_ABS(agent, *FIGHTER_ATTACK_ABSOLUTE_KIND_THROW, 0, 7.0, 45, 80, 0, 40, 0.0, 1.0, *ATTACK_LR_CHECK_F, 0.0, true, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_NONE, *ATTACK_REGION_THROW);
+    macros::ATTACK_ABS(agent, *FIGHTER_ATTACK_ABSOLUTE_KIND_CATCH, 0, 3.0, 361, 100, 0, 0, 0.0, 1.0, *ATTACK_LR_CHECK_F, 0.0, true, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_NONE, *ATTACK_REGION_THROW);
+}
+}
+"#.into(), captures: Vec::new(),
+        };
+        let original = crate::acmd::parse_acmd_script(&source.body);
+        let pristine = original.to_hitboxes();
+        assert_eq!(pristine.len(), 2);
+        let mut current = pristine.clone();
+        let catch = current.iter_mut().find(|h| VisionaryApp::absolute_rule_key(h) == Some(1)).unwrap();
+        catch.damage = 12.0;
+        let mut record = EditRecord {
+            fighter: "mario".into(), fighter_display: "Mario".into(), move_name: "throw_f".into(),
+            script: rebuild_script_from_hitboxes(&original, &current),
+            hitboxes_pristine: pristine, hitboxes: current, slot_scope: Some(0), slot_scopes: Vec::new(),
+        };
+        let rules = collision_rules(&record, &source, 123, &[]).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].category, crate::game_link::CAT_ABS);
+        assert_eq!(rules[0].hitbox_id, Some(1));
+        assert_eq!(rules[0].overrides.as_ref().unwrap().damage, Some(12.0));
+        record.hitboxes.iter_mut().find(|h| VisionaryApp::absolute_rule_key(h) == Some(0)).unwrap().damage = 20.0;
+        record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        let rules = collision_rules(&record, &source, 123, &[]).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().any(|r| r.hitbox_id == Some(0) && r.overrides.as_ref().unwrap().damage == Some(20.0)));
+    }
+
+    #[test]
+    fn native_wind_replacement_and_fixed_lifetime() {
+        let wind = crate::data::WindboxData {
+            command: "AREA_WIND_2ND_RAD_arg9".into(),
+            args: vec![0.0, 1.0, 80.0, 300.0, 0.8, 4.0, 12.0, 24.0, 50.0],
+        };
+        let original = wind.to_hitbox(10);
+        let mut edited = original.clone();
+        edited.wind.as_mut().unwrap().args[1] = 2.5;
+        assert_eq!(validate_specialized_edits(&[original.clone()], &[edited.clone()]).unwrap(), (0, 3));
+        let (rules, missing, lifetime, refused) = VisionaryApp::collision_rules_for(123, &[original.clone()], &[edited.clone()], &[]);
+        assert!(!missing && lifetime.is_none() && !refused);
+        assert_eq!(rules.len(), 3);
+        assert!(rules[0].suppress);
+        assert_eq!(rules[1].inject.as_ref().unwrap().command.as_deref(), Some("AREA_WIND_2ND_RAD_arg9"));
+        edited.wind.as_mut().unwrap().args[8] = 60.0;
+        assert!(validate_specialized_edits(&[original], &[edited]).is_err());
     }
 }

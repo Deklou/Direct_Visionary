@@ -25610,6 +25610,14 @@ If you step every basis for a                          type and NONE of them mat
     ///   * current occurrence with no pristine match → inject (added/retimed),
     ///     each suppress/override windowed to its own frame so the other hits are untouched.
     /// One collision planner for live editing, saved project replay and offline export.
+    fn absolute_rule_key(hit: &crate::data::Hitbox) -> Option<u64> {
+        match hit.abs.as_ref()?.kind.trim().trim_start_matches('*') {
+            "FIGHTER_ATTACK_ABSOLUTE_KIND_THROW" => Some(0),
+            "FIGHTER_ATTACK_ABSOLUTE_KIND_CATCH" => Some(1),
+            _ => None,
+        }
+    }
+
     fn collision_rules_for(
         motion: u64,
         pristine: &[crate::data::Hitbox],
@@ -25663,6 +25671,8 @@ If you step every basis for a                          type and NONE of them mat
                     && h.category == p.category
                     && h.id == p.id
                     && h.active_start == p.active_start
+                    && (p.category != crate::data::CAT_ABS
+                        || h.abs.as_ref().map(|a| &a.kind) == p.abs.as_ref().map(|a| &a.kind))
             }) {
                 cur_used[ci] = true;
                 pri_used[pi] = true;
@@ -25688,10 +25698,19 @@ If you step every basis for a                          type and NONE of them mat
                         };
                         let overrides = Self::scoped_attack_overrides(h, p, pristine, current);
                         let func = overrides.source_attack.is_some().then(|| p.func.clone());
+                        let target_id = if p.category == crate::data::CAT_ABS {
+                            let Some(kind) = Self::absolute_rule_key(p) else {
+                                missing_donor = true;
+                                continue;
+                            };
+                            kind
+                        } else {
+                            p.id as u64
+                        };
                         rules.push(crate::game_link::HitboxRuleWire {
                             motion,
                             category: crate::game_link::wire_category(p.category),
-                            hitbox_id: Some(p.id as u64),
+                            hitbox_id: Some(target_id),
                             suppress: false,
                             frame_start: fs,
                             frame_end: fe,
@@ -25730,6 +25749,10 @@ If you step every basis for a                          type and NONE of them mat
             if p.category == 0 && retimed.skipped_ids.contains(&p.id) {
                 continue;
             }
+            if p.category == crate::data::CAT_ABS {
+                missing_donor = true;
+                continue;
+            }
             rules.push(Self::collision_suppression_rule(motion, p, pristine));
             if let Some(clear) = Self::deleted_attack_phase_clear_rule(motion, p, pristine, current) {
                 rules.push(clear);
@@ -25742,6 +25765,10 @@ If you step every basis for a                          type and NONE of them mat
                 continue;
             }
             if h.category == 0 && retimed.skipped_ids.contains(&h.id) {
+                continue;
+            }
+            if h.category == crate::data::CAT_ABS {
+                missing_donor = true;
                 continue;
             }
             // Build the inject arg vector for this collision family.

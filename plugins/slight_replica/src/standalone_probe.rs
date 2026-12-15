@@ -107,7 +107,7 @@ fn valid_attack_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
             && inj.args.iter().all(|arg| !matches!(arg, LuaArg::Num(v) if !v.is_finite()));
     }
     if !rule.hitbox_id.is_some_and(|id| id < 8) || !valid_window(rule)
-        || rule.func.as_deref().is_some_and(|func| func != "ATTACK")
+        || rule.func.as_deref().is_some_and(|func| !matches!(func, "ATTACK" | "ATTACK_IGNORE_THROW"))
     { return false; }
     if rule.suppress {
         return rule.frame_start.is_some()
@@ -124,7 +124,7 @@ fn valid_attack_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
 }
 
 fn valid_specialized_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
-    use hitbox_viewer::{CAT_GRAB, CAT_SEARCH, CAT_ATTACK_FP};
+    use hitbox_viewer::{CAT_ABS, CAT_GRAB, CAT_SEARCH, CAT_ATTACK_FP};
     if rule.suppress || rule.inject.is_some() || rule.func.is_some()
         || !rule.hitbox_id.is_some_and(|id| id < 8)
         || rule.frame_start.is_none() || !valid_window(rule)
@@ -133,13 +133,55 @@ fn valid_specialized_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
     let fp = ["part", "damage", "angle", "kbg", "fkb", "bkb", "hitlag", "sdi",
         "clang", "ground_or_air", "reflectable", "absorbable", "collision_attr",
         "sound_level", "sound_attr", "attack_region", "lr_check"];
+    let abs = ["damage", "angle", "kbg", "fkb", "bkb", "hitlag", "lr_check",
+        "collision_attr", "sound_level", "sound_attr", "attack_region"];
     let allowed: &[&str] = match rule.category {
+        CAT_ABS if matches!(rule.hitbox_id, Some(0 | 1)) => &abs,
         CAT_GRAB | CAT_SEARCH => &geometry,
         CAT_ATTACK_FP => &fp,
         _ => return false,
     };
     rule.overrides.is_some() && raw["overrides"].as_object().is_some_and(|fields|
         !fields.is_empty() && fields.iter().all(|(key,value)| allowed.contains(&key.as_str()) && !value.is_null()))
+}
+
+// Wind replacement uses the existing live suppression, injection and optional erase.
+fn wind_rule_part(rule: &HitboxRule) -> Option<(u64, usize, f32)> {
+    if rule.func.is_some() || rule.overrides.is_some() { return None; }
+    if rule.suppress {
+        if rule.inject.is_some() || !valid_window(rule) { return None; }
+        let (start, end) = rule.frame_start.zip(rule.frame_end)?;
+        let frame = start + 0.5;
+        if frame.fract() != 0.0 || !(0.0..=9998.0).contains(&frame)
+            || end < frame || end > frame + 0.5 { return None; }
+        return rule.hitbox_id.filter(|id| *id < 8).map(|id| (id, 0, frame));
+    }
+    if rule.hitbox_id.is_some() || rule.frame_start.is_some() || rule.frame_end.is_some() {
+        return None;
+    }
+    let inj = rule.inject.as_ref()?;
+    if !inj.frame.is_finite() || !(0.0..=9999.0).contains(&inj.frame) || inj.frame.fract() != 0.0 {
+        return None;
+    }
+    if inj.command.as_deref() == Some("AREA_WIND_ERASE") {
+        return match inj.args.as_slice() {
+            [LuaArg::Int(id)] if (0..=7).contains(id) => Some((*id as u64, 2, inj.frame)),
+            _ => None,
+        };
+    }
+    let arity = match inj.command.as_deref()? {
+        "AREA_WIND_2ND_RAD" => 8,
+        "AREA_WIND_2ND" | "AREA_WIND_2ND_RAD_arg9" => 9,
+        "AREA_WIND_2ND_arg10" => 10,
+        _ => return None,
+    };
+    if inj.args.len() != arity || !inj.args.iter().all(|arg| matches!(arg, LuaArg::Num(v) if v.is_finite())) {
+        return None;
+    }
+    match inj.args.first()? {
+        LuaArg::Num(id) if (0.0..=7.0).contains(id) && id.fract() == 0.0 => Some((*id as u64, 1, inj.frame)),
+        _ => None,
+    }
 }
 
 fn valid_lifetime_rule(rule: &HitboxRule) -> bool {
@@ -169,10 +211,11 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     let mut attack_windows: HashMap<(i32, u8, u64, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut attack_injections = HashSet::new();
     let mut specialized_ids = HashSet::new();
+    let mut wind_parts: HashMap<(i32, u8, u64, u64), [Option<f32>; 3]> = HashMap::new();
     for (rule, raw_rule) in snapshot.hitbox_rules_scoped.iter().zip(raw_rules) {
         let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
         if !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion)
-            || (rule.suppress && rule.category != hitbox_viewer::CAT_ATTACK)
+            || (rule.suppress && !matches!(rule.category, hitbox_viewer::CAT_ATTACK | hitbox_viewer::CAT_WIND))
             || !seen.insert(raw_rule.to_string())
         {
             return Err("invalid or duplicate scoped rule".into());
@@ -197,7 +240,16 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
                     }
                 }
             }
-            hitbox_viewer::CAT_GRAB | hitbox_viewer::CAT_SEARCH | hitbox_viewer::CAT_ATTACK_FP
+            hitbox_viewer::CAT_WIND => {
+                let (id, part, frame) = wind_rule_part(rule).ok_or("invalid WIND replacement rule")?;
+                for &slot in rule.costume_slots.as_deref().unwrap() {
+                    let parts = wind_parts.entry((kind, slot, rule.motion, id)).or_default();
+                    if parts[part].replace(frame).is_some() {
+                        return Err("duplicate WIND replacement part".into());
+                    }
+                }
+            }
+            hitbox_viewer::CAT_ABS | hitbox_viewer::CAT_GRAB | hitbox_viewer::CAT_SEARCH | hitbox_viewer::CAT_ATTACK_FP
                 if valid_specialized_rule(rule, raw_rule) => {
                     for &slot in rule.costume_slots.as_deref().unwrap() {
                         if !specialized_ids.insert((kind, slot, rule.motion, rule.category, rule.hitbox_id.unwrap())) {
@@ -210,6 +262,11 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
                 && rule.frame_start.is_none() && rule.frame_end.is_none() => {}
             _ if validate_combat_rule(rule, raw_rule) => {}
             _ => return Err(format!("invalid or unsupported runtime category {}", rule.category)),
+        }
+    }
+    for [native, spawn, erase] in wind_parts.values() {
+        if native.is_none() || native != spawn || erase.is_some_and(|end| end <= spawn.unwrap_or(f32::INFINITY)) {
+            return Err("unpaired WIND replacement".into());
         }
     }
     hitbox_viewer::validate_standalone_movement(&snapshot.hitbox_rules_scoped)?;
