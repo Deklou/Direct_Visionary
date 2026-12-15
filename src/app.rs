@@ -25731,6 +25731,9 @@ If you step every basis for a                          type and NONE of them mat
                 continue;
             }
             rules.push(Self::collision_suppression_rule(motion, p, pristine));
+            if let Some(clear) = Self::deleted_attack_phase_clear_rule(motion, p, pristine, current) {
+                rules.push(clear);
+            }
         }
 
         // Phase 3 — unmatched current → inject at its frame (added or retimed here).

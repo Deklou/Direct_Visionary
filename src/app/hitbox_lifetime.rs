@@ -83,6 +83,39 @@ impl VisionaryApp {
         }
     }
 
+    /// Removing a native replacement must also end the retained previous phase.
+    /// Restrict this to deletion-only timelines; retiming and duration edits have
+    /// their own lifetime planning and must not receive an extra clear.
+    pub(super) fn deleted_attack_phase_clear_rule(
+        motion: u64,
+        removed: &Hitbox,
+        pristine: &[Hitbox],
+        current: &[Hitbox],
+    ) -> Option<HitboxRuleWire> {
+        if removed.category != 0 || removed.func != "ATTACK" || removed.id > 7
+            || removed.active_start <= 1
+        {
+            return None;
+        }
+        let same_id = |h: &Hitbox| h.category == 0 && h.id == removed.id;
+        let native: Vec<_> = pristine.iter().filter(|h| same_id(h)).collect();
+        let retained: Vec<_> = current.iter().filter(|h| same_id(h)).collect();
+        if retained.iter().any(|h| h.func != "ATTACK" || !native.iter().any(|p|
+            p.func == h.func && p.active_start == h.active_start && p.active_end == h.active_end))
+            || retained.iter().any(|h| h.active_start <= removed.active_start
+                && h.active_end >= removed.active_start)
+            || pristine.iter().chain(current).any(|h|
+                h.category == crate::data::CAT_ATTACK_FP && h.id == removed.id)
+        {
+            return None;
+        }
+        let mut previous = retained.iter().filter(|h|
+            h.active_end.checked_add(1) == Some(removed.active_start));
+        let phase = previous.next()?;
+        if previous.next().is_some() { return None; }
+        Some(Self::attack_clear_id_rule(motion, removed.id, phase.active_end, current))
+    }
+
     // A genuinely new ID has no native lifetime to inherit. Keep it through
     // native clear_all calls inside its window and clear only its own slot at end+1.
     pub(super) fn added_attack_lifetime_rules(

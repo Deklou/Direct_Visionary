@@ -525,10 +525,24 @@ if macros::is_excute(agent) {
         record.hitboxes = vec![pristine[0].clone()];
         record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
         let rules = collision_rules(&record, &source, 0xc3a4e2597, &[]).unwrap();
-        assert_eq!(rules.len(), 1);
+        assert_eq!(rules.len(), 2);
         assert!(rules[0].suppress);
         assert_eq!(rules[0].hitbox_id, Some(1));
         assert_eq!(rules[0].overrides.as_ref().unwrap().source_attack, Some([5.0, 361.0, 100.0, 0.0, 30.0]));
+        let clear = &rules[1];
+        assert_eq!(clear.category, crate::game_link::CAT_ATTACK_LIFETIME);
+        assert_eq!(clear.hitbox_id, Some(1));
+        assert_eq!(clear.inject.as_ref().unwrap().command.as_deref(), Some("ATTACK_CLEAR_ID"));
+        assert_eq!(clear.inject.as_ref().unwrap().frame, 5.0);
+
+        // Deleting the first phase must not clear the remaining late phase.
+        record.hitboxes = vec![pristine[1].clone()];
+        record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        let rules = collision_rules(&record, &source, 0xc3a4e2597, &[]).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].suppress);
+
+        record.hitboxes = vec![pristine[0].clone()];
         record.hitboxes[0].active_end = 10;
         record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
         assert!(collision_rules(&record, &source, 0xc3a4e2597, &[]).is_err());
