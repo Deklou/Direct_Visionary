@@ -37295,13 +37295,21 @@ impl eframe::App for VisionaryApp {
         let cancel_roster_before = self.roster.project.authored.clone();
         self.roster.mechanics_live = self.game_link.supports_wavedash_mechanics();
         self.roster.ledge_hogging_live = self.game_link.supports_ledge_hogging();
+        let favorites_before = self.roster.open.then(|| self.favorite_fighters.clone());
         self.roster.show(
             &ctx,
             &self.state.fighters,
             self.state.data_root.as_ref(),
             &self.state.labels,
             current_fighter.as_deref(),
+            &mut self.favorite_fighters,
         );
+        if favorites_before.is_some_and(|before| before != self.favorite_fighters) {
+            if let Some(path) = config_path("favorite_fighters") {
+                let _ = save_favorite_fighters(&path, &self.favorite_fighters);
+            }
+            ctx.request_repaint();
+        }
         self.sync_live_traits();
         self.sync_live_mechanics();
         // Deploy stages from in-memory state, so flush the project alongside

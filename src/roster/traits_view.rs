@@ -9,7 +9,7 @@
 //!    prominently rather than as a per-field badge, because a badge on some fields would imply
 //!    the unbadged ones are safe. None are.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use egui::{Color32, RichText, Ui};
@@ -33,6 +33,7 @@ pub struct TraitsView {
     /// number does not get written into the project on every keystroke.
     drafts: HashMap<String, String>,
     show_all_fields: bool,
+    fighter_search: String,
     filter: String,
     status: String,
 }
@@ -65,6 +66,7 @@ impl TraitsView {
         index: &RosterIndex,
         params: &mut BTreeMap<String, ParamMod>,
         data_root: Option<&PathBuf>,
+        favorites: &mut BTreeSet<String>,
     ) {
         let Some(path) = FighterTraits::locate(roots) else {
             self.draw_missing_file(ui);
@@ -72,7 +74,7 @@ impl TraitsView {
         };
 
         // Header with picker and global controls — same group styling as the main editor
-        self.draw_traits_header(ui, index, params);
+        self.draw_traits_header(ui, index, params, favorites);
         let Some(key) = self.selected.clone() else {
             egui::Frame::group(ui.style())
                 .inner_margin(egui::Margin::symmetric(16, 14))
@@ -284,13 +286,14 @@ impl TraitsView {
         ui: &mut Ui,
         index: &RosterIndex,
         params: &BTreeMap<String, ParamMod>,
+        favorites: &mut BTreeSet<String>,
     ) {
         // Header card — uses group frame like the main sidebar headings
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    self.draw_picker(ui, index);
+                    self.draw_picker(ui, index, favorites);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let total: usize = params.values().map(|p| p.field_count()).sum();
                         if total > 0 {
@@ -580,40 +583,124 @@ impl TraitsView {
             });
     }
 
-    fn draw_picker(&mut self, ui: &mut Ui, index: &RosterIndex) {
-        let entries: Vec<&super::RosterEntry> = index
-            .sorted()
-            .into_iter()
-            .filter(|entry| entry.fighter.is_some())
-            .collect();
-        let current = self
-            .selected
-            .as_ref()
-            .and_then(|key| index.by_key(key))
-            .map(|entry| entry.display_name.clone())
-            .unwrap_or_else(|| "Select a character".to_string());
-        let current_key = self.selected.clone();
-        let picker_w = (ui.available_width() - 200.0).clamp(140.0, 220.0);
-        egui::ComboBox::from_id_salt("traits_character_picker")
-            .selected_text(RichText::new(current).strong())
-            .width(picker_w)
-            .show_ui(ui, |ui| {
-                for entry in entries {
-                    let is_selected = current_key.as_ref() == Some(&entry.key);
-                    let mut label = entry.display_name.clone();
-                    if entry.backing.shares_engine_fighter() {
-                        label.push_str("  ◈ costume");
+    fn draw_picker(&mut self, ui: &mut Ui, index: &RosterIndex, favorites: &mut BTreeSet<String>) {
+        let current = self.selected.as_ref().and_then(|key| index.by_key(key))
+            .map(|entry| entry.display_name.as_str()).unwrap_or("Select a character");
+        let picker_w = (ui.available_width() - 200.0).clamp(140.0, 260.0);
+        let button = ui.add_sized(
+            [picker_w, ui.spacing().interact_size.y],
+            egui::Button::new(RichText::new(format!("{current}  ▾")).strong()).truncate(),
+        );
+        if button.clicked() {
+            self.fighter_search.clear();
+        }
+        let mut picked = None;
+        egui::Popup::from_toggle_button_response(&button)
+            .id(ui.make_persistent_id("traits_character_picker"))
+            .width(280.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .layout(egui::Layout::top_down(egui::Align::Min))
+            .show(|ui| {
+                ui.set_width(280.0);
+                let before = self.fighter_search.clone();
+                crate::ui::search_field(ui, "traits_fighter_search", &mut self.fighter_search, "Search fighters…");
+                let query = self.fighter_search.trim().to_lowercase();
+                let searching = !query.is_empty();
+                let mut entries: Vec<_> = index.sorted().into_iter()
+                    .filter(|entry| entry.fighter.as_deref().is_some_and(|fighter|
+                        matches_fighter(&entry.display_name, fighter, &query)))
+                    .collect();
+                entries.sort_by_cached_key(|entry| (entry.display_name.to_lowercase(), entry.key.clone()));
+                let starred: Vec<_> = entries.iter().copied().filter(|entry|
+                    entry.fighter.as_deref().is_some_and(|fighter| favorites.contains(&fighter.to_ascii_lowercase())))
+                    .collect();
+
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt("traits_fighter_list")
+                    .max_height(380.0)
+                    .auto_shrink([false, true]);
+                if button.clicked() || before != self.fighter_search {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                scroll.show(ui, |ui| {
+                    if !searching || !starred.is_empty() {
+                        egui::CollapsingHeader::new(format!("Favorites ({})", starred.len()))
+                            .id_salt("traits_favorites")
+                            .default_open(true)
+                            .open(searching.then_some(true))
+                            .show_unindented(ui, |ui| {
+                                if starred.is_empty() { ui.weak("Hover a fighter to add it."); }
+                                for entry in starred {
+                                    if draw_picker_row(ui, entry, self.selected.as_ref(), favorites) {
+                                        picked = Some(entry.key.clone());
+                                    }
+                                }
+                            });
+                        ui.separator();
                     }
-                    let resp = ui.selectable_label(is_selected, label);
-                    if resp.clicked() {
-                        self.selected = Some(entry.key.clone());
-                    }
-                    if is_selected {
-                        resp.scroll_to_me(Some(egui::Align::Center));
-                    }
+                    egui::CollapsingHeader::new("All fighters")
+                        .id_salt("traits_all_fighters")
+                        .default_open(true)
+                        .open(searching.then_some(true))
+                        .show_unindented(ui, |ui| {
+                            if entries.is_empty() { ui.weak("No matching fighters"); }
+                            for entry in entries {
+                                if draw_picker_row(ui, entry, self.selected.as_ref(), favorites) {
+                                    picked = Some(entry.key.clone());
+                                }
+                            }
+                        });
+                });
+                if picked.is_some() {
+                    ui.close();
                 }
             });
+        if let Some(key) = picked {
+            self.select_entry(key);
+        }
     }
+}
+
+fn matches_fighter(display_name: &str, fighter: &str, query: &str) -> bool {
+    query.is_empty() || display_name.to_lowercase().contains(query)
+        || fighter.to_lowercase().contains(query)
+}
+
+fn draw_picker_row(
+    ui: &mut Ui,
+    entry: &super::RosterEntry,
+    selected: Option<&RosterKey>,
+    favorites: &mut BTreeSet<String>,
+) -> bool {
+    let Some(fighter) = entry.fighter.as_deref() else { return false; };
+    let key = fighter.to_ascii_lowercase();
+    let favorite = favorites.contains(&key);
+    let mut label = entry.display_name.clone();
+    if entry.backing.shares_engine_fighter() {
+        label.push_str("  ◈ costume");
+    }
+    ui.push_id(&entry.key, |ui| {
+        ui.horizontal(|ui| {
+            let height = ui.spacing().interact_size.y;
+            let width = (ui.available_width() - height - ui.spacing().item_spacing.x).max(1.0);
+            let response = ui.add_sized(
+                [width, height],
+                egui::Button::selectable(selected == Some(&entry.key), &label).truncate(),
+            ).on_hover_text(&label);
+            let (rect, star) = ui.allocate_exact_size(egui::vec2(height, height), egui::Sense::click());
+            if favorite || response.hovered() || star.hovered() || star.has_focus() {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER,
+                    if favorite { "★" } else { "☆" }, egui::FontId::proportional(14.0),
+                    if favorite { Color32::from_rgb(235, 190, 90) } else { ui.visuals().text_color() });
+            }
+            if star.clicked() {
+                if favorite { favorites.remove(&key); } else { favorites.insert(key); }
+                ui.ctx().request_repaint();
+            }
+            star.on_hover_text(if favorite { "Remove from favorites" } else { "Add to favorites" });
+            response.clicked()
+        }).inner
+    }).inner
 }
 
 const TRAIT_VALUE_WIDTH: f32 = 124.0;
@@ -706,6 +793,15 @@ fn parse(text: &str, base: ParamValue) -> Option<ParamValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fighter_search_matches_display_and_internal_names() {
+        assert!(matches_fighter("Dr. Mario", "mariod", "dr. mario"));
+        assert!(matches_fighter("Dr. Mario", "mariod", "mariod"));
+        assert!(matches_fighter("Dr. Mario", "mariod", "mario"));
+        assert!(matches_fighter("Dr. Mario", "mariod", ""));
+        assert!(!matches_fighter("Dr. Mario", "mariod", "luigi"));
+    }
 
     #[test]
     fn current_and_original_effective_values_use_their_own_raw_value() {

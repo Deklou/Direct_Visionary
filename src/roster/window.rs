@@ -508,6 +508,7 @@ impl RosterWindow {
         data_root: Option<&PathBuf>,
         labels: &std::collections::HashMap<u64, String>,
         main_fighter: Option<&str>,
+        favorites: &mut std::collections::BTreeSet<String>,
     ) {
         if !self.open {
             self.was_open_last_frame = false;
@@ -557,7 +558,7 @@ impl RosterWindow {
                 .with_min_inner_size([860.0, 520.0]),
             |ui, class| {
                 egui::CentralPanel::default().show_inside(ui, |ui| {
-                    self.ui_contents(ui, fighters, data_root);
+                    self.ui_contents(ui, fighters, data_root, favorites);
                 });
                 if class != egui::ViewportClass::EmbeddedWindow
                     && ui.ctx().input(|i| i.viewport().close_requested())
@@ -568,7 +569,8 @@ impl RosterWindow {
         );
     }
 
-    fn ui_contents(&mut self, ui: &mut Ui, fighters: &[FighterEntry], data_root: Option<&PathBuf>) {
+    fn ui_contents(&mut self, ui: &mut Ui, fighters: &[FighterEntry], data_root: Option<&PathBuf>,
+        favorites: &mut std::collections::BTreeSet<String>) {
         // Larger type for the whole roster workspace, applied once here so
         // every tab inherits it without touching each label. `.small()` stays
         // relative — it still reads as secondary text, just legibly so.
@@ -638,7 +640,7 @@ impl RosterWindow {
                                 let roots = self.roots.clone();
                                 let labels = std::mem::take(&mut self.labels);
                                 self.traits
-                                    .ui(ui, &roots, &labels, &self.index, &mut self.params, data_root);
+                                    .ui(ui, &roots, &labels, &self.index, &mut self.params, data_root, favorites);
                                 self.labels = labels;
                             }
                         }
