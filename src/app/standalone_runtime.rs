@@ -101,8 +101,10 @@ fn collision_rules(
         bail!("only ordinary ATTACK changes are supported");
     }
     for id in 0..8 {
-        let old: Vec<_> = pristine.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
-        let new: Vec<_> = current.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
+        let mut old: Vec<_> = pristine.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
+        let mut new: Vec<_> = current.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
+        old.sort_by_key(|h| h.active_start);
+        new.sort_by_key(|h| h.active_start);
         if old == new { continue; }
         if pristine.iter().chain(current).any(|h| !ordinary_attack(h)
             && matches!(h.category, 0 | crate::data::CAT_ATTACK_FP) && h.id == id)
@@ -111,7 +113,16 @@ fn collision_rules(
         }
         let same_starts = old.len() == new.len()
             && old.iter().zip(&new).all(|(p,h)| p.active_start == h.active_start);
-        if (!same_starts && (old.len() > 1 || new.len() > 1))
+        // Removing a distinguishable native phase does not require re-injecting
+        // or changing the remaining phases. Keep other structural changes guarded.
+        let deletion_only = new.len() < old.len()
+            && new.iter().all(|h| old.contains(h))
+            && old.iter().filter(|h| !new.contains(h)).all(|h| {
+                let signature = VisionaryApp::attack_source_signature(h);
+                signature.iter().all(|v| v.is_finite())
+                    && old.iter().filter(|other| VisionaryApp::attack_source_signature(other) == signature).count() == 1
+            });
+        if (!same_starts && !deletion_only && (old.len() > 1 || new.len() > 1))
             || old.windows(2).any(|p| p[0].active_end >= p[1].active_start)
             || new.windows(2).any(|p| p[0].active_end >= p[1].active_start)
         {
@@ -485,5 +496,41 @@ if macros::is_excute(agent) {
         record.hitboxes[0].func = "ATTACK_FP".into();
         record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
         assert!(collision_rules(&record, &source, 0x99c52257e, &[]).is_err());
+    }
+
+    #[test]
+    fn repeated_attack_phases_can_be_reordered_or_individually_removed() {
+        let attack = |damage: f32| format!(
+            "macros::ATTACK(agent, 1, 0, Hash40::new(\"top\"), {damage:.1}, 361, 100, 0, 30, 4.0, 0.0, 8.0, 0.0, None, None, None, 1.0, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_F, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new(\"collision_attr_normal\"), *ATTACK_SOUND_LEVEL_M, *COLLISION_SOUND_ATTR_PUNCH, *ATTACK_REGION_PUNCH);"
+        );
+        let source = MoveSourceSnapshot {
+            body: format!("unsafe extern \"C\" fn game_attackairn(agent: &mut L2CAgentBase) {{\nframe(agent.lua_state_agent, 3.0);\nif macros::is_excute(agent) {{\n{}\n}}\nframe(agent.lua_state_agent, 6.0);\nif macros::is_excute(agent) {{\n{}\n}}\nframe(agent.lua_state_agent, 12.0);\nif macros::is_excute(agent) {{\nAttackModule::clear_all(agent.module_accessor);\n}}\n}}\n", attack(8.0), attack(5.0)),
+            captures: Vec::new(),
+        };
+        let original = crate::acmd::parse_acmd_script(&source.body);
+        let pristine = original.to_hitboxes();
+        assert_eq!(pristine.len(), 2);
+        let mut record = EditRecord {
+            fighter: "mario".into(), fighter_display: "Mario".into(), move_name: "attack_air_n".into(),
+            script: rebuild_script_from_hitboxes(&original, &pristine),
+            hitboxes_pristine: pristine.clone(), hitboxes: pristine.clone(),
+            slot_scope: Some(0), slot_scopes: Vec::new(),
+        };
+        record.hitboxes.swap(0, 1);
+        record.hitboxes[0].size = 7.0;
+        record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        let rules = collision_rules(&record, &source, 0xc3a4e2597, &[]).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].overrides.as_ref().unwrap().size, Some(7.0));
+        record.hitboxes = vec![pristine[0].clone()];
+        record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        let rules = collision_rules(&record, &source, 0xc3a4e2597, &[]).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].suppress);
+        assert_eq!(rules[0].hitbox_id, Some(1));
+        assert_eq!(rules[0].overrides.as_ref().unwrap().source_attack, Some([5.0, 361.0, 100.0, 0.0, 30.0]));
+        record.hitboxes[0].active_end = 10;
+        record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        assert!(collision_rules(&record, &source, 0xc3a4e2597, &[]).is_err());
     }
 }
