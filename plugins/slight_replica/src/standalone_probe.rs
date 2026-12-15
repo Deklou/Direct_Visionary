@@ -5,7 +5,7 @@ use crate::slight::hitbox_viewer::{
     CAT_SELF_DAMAGE_ADD, CAT_SHIELDSTUN, CAT_SHIELD_PUSHBACK, CAT_ATTACKER_HITLAG,
     CAT_ADDITIONAL_HITSTUN, CAT_MOVEMENT_NATIVE_PARAM, CAT_ATTACK_LIFETIME,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(feature = "standalone-probe")]
 const RULES_JSON: &str = include_str!("standalone_probe.json");
@@ -95,6 +95,15 @@ fn valid_attack_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
             && inj.command.as_deref() == Some("ATTACK") && inj.args.len() == 36
             && matches!(inj.args.first(), Some(LuaArg::Int(id)) if (0..=7).contains(id))
             && inj.frame.is_finite() && (0.0..=9998.0).contains(&inj.frame)
+            && matches!(inj.args.get(1), Some(LuaArg::Int(_)))
+            && matches!(inj.args.get(2), Some(LuaArg::Hash(_)))
+            && matches!(inj.args.get(32), Some(LuaArg::Hash(_)))
+            && inj.args[3..12].iter().chain(&inj.args[15..17])
+                .all(|arg| matches!(arg, LuaArg::Num(_) | LuaArg::Int(_)))
+            && (inj.args[12..15].iter().all(|arg| matches!(arg, LuaArg::Nil))
+                || inj.args[12..15].iter().all(|arg| matches!(arg, LuaArg::Num(_) | LuaArg::Int(_))))
+            && inj.args[17..32].iter().chain(&inj.args[33..36])
+                .all(|arg| matches!(arg, LuaArg::Num(_) | LuaArg::Int(_) | LuaArg::Bool(_)))
             && inj.args.iter().all(|arg| !matches!(arg, LuaArg::Num(v) if !v.is_finite()));
     }
     if !rule.hitbox_id.is_some_and(|id| id < 8) || !valid_window(rule)
@@ -138,8 +147,10 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     }
     let raw_rules = value["hitbox_rules_scoped"].as_array().ok_or("missing hitbox rules")?;
     let mut seen = HashSet::new();
+    let mut attack_windows: HashMap<(i32, u8, u64, u64), Vec<(f32, f32)>> = HashMap::new();
+    let mut attack_injections = HashSet::new();
     for (rule, raw_rule) in snapshot.hitbox_rules_scoped.iter().zip(raw_rules) {
-        rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
+        let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
         if !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion)
             || (rule.suppress && rule.category != hitbox_viewer::CAT_ATTACK)
             || !seen.insert(raw_rule.to_string())
@@ -147,7 +158,25 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
             return Err("invalid or duplicate scoped rule".into());
         }
         match rule.category {
-            hitbox_viewer::CAT_ATTACK if valid_attack_rule(rule, raw_rule) => {}
+            hitbox_viewer::CAT_ATTACK if valid_attack_rule(rule, raw_rule) => {
+                for &slot in rule.costume_slots.as_deref().unwrap() {
+                    if let Some(inj) = &rule.inject {
+                        let LuaArg::Int(id) = &inj.args[0] else { unreachable!() };
+                        if !attack_injections.insert((kind, slot, rule.motion, *id as u64)) {
+                            return Err("multiple injected ATTACK phases for one ID".into());
+                        }
+                    } else {
+                        let id = rule.hitbox_id.unwrap();
+                        let start = rule.frame_start.unwrap_or(f32::NEG_INFINITY);
+                        let end = rule.frame_end.unwrap_or(f32::INFINITY);
+                        let windows = attack_windows.entry((kind, slot, rule.motion, id)).or_default();
+                        if windows.iter().any(|&(a, b)| a <= end && start <= b) {
+                            return Err("overlapping native ATTACK rules".into());
+                        }
+                        windows.push((start, end));
+                    }
+                }
+            }
             CAT_ATTACK_LIFETIME if valid_lifetime_rule(rule) => {}
             hitbox_viewer::CAT_MOVEMENT_TRIAL if rule.overrides.is_none()
                 && rule.frame_start.is_none() && rule.frame_end.is_none() => {}

@@ -36,14 +36,36 @@ fn ordinary_attack(hit: &crate::data::Hitbox) -> bool {
 
 fn validate_attack_fields(hit: &crate::data::Hitbox) -> Result<()> {
     if !ordinary_attack(hit) || hit.active_start == 0 || hit.active_start > hit.active_end
-        || hit.active_end >= 9999 || hit.bone_name.trim().is_empty()
         || ![hit.damage, hit.size, hit.offset_x, hit.offset_y, hit.offset_z,
             hit.hitlag_mult, hit.sdi_mult, hit.hitbox_attr].iter().all(|v| v.is_finite())
         || hit.capsule_end.is_some_and(|p| p.iter().any(|v| !v.is_finite()))
         || hit.damage < 0.0 || hit.size < 0.0
-        || VisionaryApp::attack_args_from_hitbox(hit).is_none()
     {
-        bail!("unsupported ATTACK fields, timing or symbolic constants");
+        bail!("unsupported ATTACK fields or timing");
+    }
+    Ok(())
+}
+
+// The live sparse encoder deliberately leaves unknown constants untouched. That is
+// correct for unchanged fields, but a newly authored unknown value must block export.
+fn validate_sparse_edit(original: &crate::data::Hitbox, edited: &crate::data::Hitbox) -> Result<()> {
+    let overrides = VisionaryApp::hitbox_overrides(edited, original);
+    for (changed, encoded) in [
+        (original.setoff_kind != edited.setoff_kind, overrides.setoff.is_some()),
+        (original.lr_check != edited.lr_check, overrides.lr_check.is_some()),
+        (original.situation_mask != edited.situation_mask, overrides.situation_mask.is_some()),
+        (original.category_mask != edited.category_mask, overrides.category_mask.is_some()),
+        (original.part_mask != edited.part_mask, overrides.part_mask.is_some()),
+        (original.collision_attr != edited.collision_attr, overrides.collision_attr.is_some()),
+        (original.sound_level != edited.sound_level, overrides.sound_level.is_some()),
+        (original.sound_attr != edited.sound_attr, overrides.sound_attr.is_some()),
+        (original.attack_region != edited.attack_region, overrides.attack_region.is_some()),
+        (original.bone_name != edited.bone_name, !edited.bone_name.trim().is_empty()),
+    ] {
+        if changed && !encoded { bail!("unresolved edited ATTACK constant"); }
+    }
+    if original.hitbox_type != edited.hitbox_type {
+        bail!("unsupported hitbox type change");
     }
     Ok(())
 }
@@ -99,14 +121,17 @@ fn collision_rules(
             if old.iter().any(|p| p == h) { continue; }
             validate_attack_fields(h)?;
             if let Some(p) = old.iter().find(|p| p.active_start == h.active_start) {
-                if p.hitbox_type != h.hitbox_type {
+                validate_sparse_edit(p, h)?;
+            } else {
+                if h.active_end >= 9999 || VisionaryApp::attack_args_from_hitbox(h).is_none() {
+                    bail!("ATTACK id {id}: injected hitbox needs a finite lifetime and all known arguments");
+                }
+                if old.len() == 1 && old[0].hitbox_type != h.hitbox_type {
                     bail!("ATTACK id {id}: unsupported hitbox type change");
                 }
-            } else if old.len() == 1 && old[0].hitbox_type != h.hitbox_type {
-                bail!("ATTACK id {id}: unsupported hitbox type change");
             }
         }
-        // A suppression also needs a finite, identifiable native source.
+        // A suppression also needs an identifiable native source.
         for p in &old {
             if !new.iter().any(|h| h.active_start == p.active_start) {
                 validate_attack_fields(p)?;
@@ -425,6 +450,11 @@ if macros::is_excute(agent) {
         record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
         let rules = collision_rules(&record, &source, 0x99c52257e, &[]).unwrap();
         assert_eq!(serde_json::to_value(&rules[0]).unwrap()["overrides"], json!({"damage":20.0,"angle":45}));
+        let saved = record.hitboxes[0].clone();
+        record.hitboxes[0].setoff_kind = "UNKNOWN_SETOFF_CONSTANT".into();
+        record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        assert!(collision_rules(&record, &source, 0x99c52257e, &[]).is_err());
+        record.hitboxes[0] = saved;
         let mut added = record.hitboxes[0].clone();
         added.id = 1;
         added.active_start = 6;
