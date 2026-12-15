@@ -305,10 +305,12 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     let mut hurt_endpoints: HashMap<(i32, u8, u64), (u64, Vec<(f32, i64)>)> = HashMap::new();
     let mut hurt_windows: HashMap<(i32, u8, u64, String, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut wind_parts: HashMap<(i32, u8, u64, u64), [Option<f32>; 3]> = HashMap::new();
+    let mut sound_windows: HashMap<(i32, u8, u64, String, u64), Vec<(f32, f32)>> = HashMap::new();
+    let mut sound_injections = HashSet::new();
     for (rule, raw_rule) in snapshot.hitbox_rules_scoped.iter().zip(raw_rules) {
         let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
         if !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion)
-            || (rule.suppress && !matches!(rule.category, hitbox_viewer::CAT_ATTACK | hitbox_viewer::CAT_WIND))
+            || (rule.suppress && !matches!(rule.category, hitbox_viewer::CAT_ATTACK | hitbox_viewer::CAT_WIND | hitbox_viewer::CAT_SOUND))
             || !seen.insert(raw_rule.to_string())
         {
             return Err("invalid or duplicate scoped rule".into());
@@ -330,6 +332,46 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
                             return Err("overlapping native ATTACK rules".into());
                         }
                         windows.push((start, end));
+                    }
+                }
+            }
+            hitbox_viewer::CAT_SOUND => {
+                let func = rule.func.as_deref().ok_or("missing sound command")?;
+                let count = hitbox_viewer::sound_hooks::injection_arg_count(func).ok_or("unknown sound command")?;
+                let id = rule.hitbox_id.ok_or("missing sound key")?;
+                if let Some(inj) = &rule.inject {
+                    if rule.suppress || rule.overrides.is_some() || rule.frame_start.is_some()
+                        || rule.frame_end.is_some() || inj.command.as_deref() != Some(func)
+                        || func == "SET_PLAY_INHIVIT" || !inj.frame.is_finite()
+                        || !(0.0..=99999.0).contains(&inj.frame) || inj.frame.fract() != 0.0
+                        || inj.args.len() != count
+                        || !inj.args.iter().all(|arg| matches!(arg, LuaArg::Hash(h) if valid_motion(*h)))
+                        || !(0x5355_4e44_0000_0000..0x5355_4e44_0000_0200).contains(&id)
+                    { return Err("invalid sound injection".into()); }
+                    for &slot in rule.costume_slots.as_deref().unwrap() {
+                        if !sound_injections.insert((kind, slot, rule.motion, id)) {
+                            return Err("duplicate sound injection".into());
+                        }
+                    }
+                } else {
+                    let (start, end) = rule.frame_start.zip(rule.frame_end).ok_or("missing sound window")?;
+                    let valid_payload = if rule.suppress {
+                        rule.overrides.is_none() && func != "SET_PLAY_INHIVIT"
+                    } else {
+                        exact_overrides(raw_rule, &["sound_hashes"])
+                            && rule.overrides.as_ref().and_then(|o| o.sound_hashes.as_ref())
+                                .is_some_and(|hashes| hashes.len() == count - usize::from(func == "SET_PLAY_INHIVIT")
+                                    && hashes.iter().all(|h| valid_motion(*h)))
+                    };
+                    if !valid_motion(id) || !start.is_finite() || !end.is_finite()
+                        || start < -0.5 || end > 100000.0 || start >= end || end - start > 1.0
+                        || !valid_payload { return Err("invalid native sound rule".into()); }
+                    for &slot in rule.costume_slots.as_deref().unwrap() {
+                        let windows = sound_windows.entry((kind, slot, rule.motion, func.to_owned(), id)).or_default();
+                        if windows.iter().any(|&(a,b)| a <= end && start <= b) {
+                            return Err("overlapping sound rules".into());
+                        }
+                        windows.push((start,end));
                     }
                 }
             }

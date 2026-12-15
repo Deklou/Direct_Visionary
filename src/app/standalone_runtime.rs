@@ -779,6 +779,77 @@ fn effect_transform_rules(
     Ok(rules)
 }
 
+// Reuse the live sound planner, but refuse source shapes whose flattened events
+// cannot prove complete replay or whose key could match more than one native call.
+fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
+    edited: &crate::data::AcmdScript) -> Result<Vec<HitboxRuleWire>>
+{
+    use crate::data::{AcmdScript, AcmdStmt, ExcuteStmt};
+    fn flat(script: &AcmdScript) -> bool {
+        script.stmts.iter().all(|stmt| match stmt {
+            AcmdStmt::Frame(f) | AcmdStmt::Wait(f) =>
+                f.is_finite() && *f >= 0.0 && *f <= 100000.0 && f.fract() == 0.0,
+            AcmdStmt::Excute(calls) => calls.iter().all(|c| matches!(c, ExcuteStmt::Sound(_))),
+            _ => false,
+        })
+    }
+    let source = acmd.move_sources.get(name).context("missing saved sound source")?;
+    if acmd.capture_branch_warnings.contains_key(name)
+        || crate::acmd::extract_function(&source.body, "sound_").is_none() {
+        bail!("missing or ambiguous sound source");
+    }
+    let original = crate::acmd::parse_sound_script(&source.body);
+    if !flat(&original) || !flat(edited) {
+        bail!("only flat executed sound scripts are supported");
+    }
+    let before = original.to_sound_events();
+    let after = edited.to_sound_events();
+    for events in [&before, &after] {
+        let mut keys = HashSet::new();
+        if events.len() > 512 { bail!("sound event limit exceeded"); }
+        for event in events {
+            let call = &event.call;
+            let (_, count, tail) = crate::acmd::SOUND_FUNCS.iter()
+                .find(|(func, _, _)| *func == call.func.as_str()).context("unknown sound macro")?;
+            if event.frame == 0 || event.frame > 100000
+                || call.sounds.len() != *count || call.tail.is_some() != *tail
+                || call.sounds.iter().any(|name| name.is_empty()
+                    || !crate::movement_trial_model::valid_motion(super::effect_name_hash(name)))
+                || !keys.insert((event.frame, call.func.as_str(), super::effect_name_hash(&call.sounds[0])))
+            { bail!("invalid or ambiguous sound event"); }
+        }
+    }
+    let structural = VisionaryApp::sound_structure_changed(&before, &after);
+    if structural {
+        // Per-frame replay does not guarantee ordering relative to other native
+        // commands on the same frame. Keep those cases source-only.
+        for events in [&before, &after] {
+            let mut frames = HashSet::new();
+            if events.iter().any(|event| !frames.insert(event.frame)) {
+                bail!("structural sound edits with simultaneous calls are not supported");
+            }
+        }
+        // Inhibition tails are not replayed until the exact numeric domain is verified.
+        if before.iter().chain(&after).any(|event| event.call.tail.is_some()) {
+            bail!("structural sound inhibition edits are not supported");
+        }
+    } else if before.iter().zip(&after).any(|(a,b)| a.call.tail != b.call.tail) {
+        bail!("sound inhibition tail edits are not supported");
+    }
+    let motion = VisionaryApp::motion_hash_from_name(name);
+    if !crate::movement_trial_model::valid_motion(motion) { bail!("invalid sound motion"); }
+    let rules = if structural {
+        VisionaryApp::sound_structural_rules_for(motion, &before, &after)
+            .context("unresolved structural sound edit")?
+    } else {
+        VisionaryApp::sound_rules_for(motion, &before, &after)
+    };
+    if rules.is_empty() && (before.len() != after.len()
+        || before.iter().zip(&after).any(|(a,b)| a.frame != b.frame || a.call != b.call))
+    { bail!("sound changes produced no runtime rule"); }
+    Ok(rules)
+}
+
 fn build_snapshot(
     project: &ModProjectFile,
     verify: impl Fn(&CancelBinding) -> bool,
@@ -814,8 +885,16 @@ fn build_snapshot(
                 bail!("{fighter}: overlapping ACMD owners");
             }
             let acmd = &bank.edits;
-            if !acmd.sound_scripts.is_empty() || !acmd.expression_scripts.is_empty() {
-                bail!("{fighter}: sound and expression edits are not supported in this test");
+            if !acmd.expression_scripts.is_empty() {
+                bail!("{fighter}: expression edits are not supported in this test");
+            }
+            let mut sound_moves: Vec<_> = acmd.sound_scripts.iter().collect();
+            sound_moves.sort_by(|a,b| a.0.cmp(b.0));
+            for (name, script) in sound_moves {
+                for rule in sound_runtime_rules(acmd, name, script)
+                    .with_context(|| format!("{fighter}/{name}: sound"))? {
+                    hitboxes.push(scoped_wire(kind, slots, &rule)?);
+                }
             }
             if acmd.effect_calls.iter().any(|(name, edits)| !edits.is_empty() && !acmd.effect_calls_full.contains_key(name)) {
                 bail!("{fighter}: legacy effect edits require a saved full list");
@@ -1030,6 +1109,29 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn sound_runtime_export_reuses_live_rules() {
+        let source = r#"unsafe extern "C" fn sound_attacks3(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 5.0);
+    if macros::is_excute(agent) {
+        macros::PLAY_SE(agent, Hash40::new("se_common_punch_kick_swing_m"));
+    }
+}"#;
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        edits.move_sources.insert("attack_s3_s".into(), MoveSourceSnapshot {
+            body: source.into(), captures: Vec::new(),
+        });
+        let renamed = crate::acmd::parse_sound_script(&source.replace("se_common_punch_kick_swing_m", "se_common_punch_kick_swing_l"));
+        let rules = sound_runtime_rules(&edits, "attack_s3_s", &renamed).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].category, crate::game_link::CAT_SOUND);
+        assert_eq!(rules[0].hitbox_id, Some(super::super::effect_name_hash("se_common_punch_kick_swing_m")));
+        let retimed = crate::acmd::parse_sound_script(&source.replace("5.0", "9.0"));
+        let rules = sound_runtime_rules(&edits, "attack_s3_s", &retimed).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules[0].suppress && rules[1].inject.is_some());
+    }
 
     #[test]
     fn native_effect_transform_export_is_scoped_and_rejects_retime() {

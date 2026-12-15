@@ -34,7 +34,7 @@ use smash::lib::{L2CValue, L2CValueType};
 
 mod capture_archive;
 mod rate_hooks;
-mod sound_hooks;
+pub(crate) mod sound_hooks;
 mod self_damage;
 mod movement_trial;
 mod movement_native;
