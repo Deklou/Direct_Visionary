@@ -3448,7 +3448,8 @@ macro_rules! wind_hook {
             let args = read_args_typed(lua_state, WIND_ARGC_MAX);
             if !args.is_empty() {
                 record(lua_state, $func, &args);
-                if any_rules() {
+                // A replacement replay must not match its own native suppression.
+                if any_rules() && !is_injecting() {
                     let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
                         as *mut smash::app::BattleObjectModuleAccessor;
                     if !boma.is_null() {

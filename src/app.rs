@@ -25697,7 +25697,8 @@ If you step every basis for a                          type and NONE of them mat
                             win(p.active_start)
                         };
                         let overrides = Self::scoped_attack_overrides(h, p, pristine, current);
-                        let func = overrides.source_attack.is_some().then(|| p.func.clone());
+                        let func = (overrides.source_attack.is_some() || p.func == "ATTACK_IGNORE_THROW")
+                            .then(|| p.func.clone());
                         let target_id = if p.category == crate::data::CAT_ABS {
                             let Some(kind) = Self::absolute_rule_key(p) else {
                                 missing_donor = true;

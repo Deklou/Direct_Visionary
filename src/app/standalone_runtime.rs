@@ -769,4 +769,39 @@ if macros::is_excute(agent) {
         edited.wind.as_mut().unwrap().args[8] = 60.0;
         assert!(validate_specialized_edits(&[original], &[edited]).is_err());
     }
+
+    #[test]
+    fn native_ignore_throw_preserves_macro_and_rejects_retiming() {
+        let source = MoveSourceSnapshot {
+            body: r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
+frame(agent.lua_state_agent, 3.0);
+if macros::is_excute(agent) {
+    macros::ATTACK_IGNORE_THROW(agent, 0, 0, Hash40::new("top"), 2.0, 361, 100, 0, 30, 4.0, 0.0, 8.0, 0.0, None, None, None, 1.0, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_F, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_M, *COLLISION_SOUND_ATTR_PUNCH, *ATTACK_REGION_PUNCH);
+}
+frame(agent.lua_state_agent, 5.0);
+if macros::is_excute(agent) {
+    AttackModule::clear_all(agent.module_accessor);
+}
+}
+"#.into(), captures: Vec::new(),
+        };
+        let original = crate::acmd::parse_acmd_script(&source.body);
+        let pristine = original.to_hitboxes();
+        assert_eq!(pristine.len(), 1);
+        assert_eq!(pristine[0].func, "ATTACK_IGNORE_THROW");
+        let mut current = pristine.clone();
+        current[0].damage = 30.0;
+        let mut record = EditRecord {
+            fighter: "mario".into(), fighter_display: "Mario".into(), move_name: "attack_11".into(),
+            script: rebuild_script_from_hitboxes(&original, &current),
+            hitboxes_pristine: pristine, hitboxes: current, slot_scope: Some(0), slot_scopes: Vec::new(),
+        };
+        let rules = collision_rules(&record, &source, 123, &[]).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].func.as_deref(), Some("ATTACK_IGNORE_THROW"));
+        assert_eq!(rules[0].overrides.as_ref().unwrap().damage, Some(30.0));
+        record.hitboxes[0].active_end += 1;
+        record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        assert!(collision_rules(&record, &source, 123, &[]).is_err());
+    }
 }
