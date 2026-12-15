@@ -261,13 +261,16 @@ mod tests {
     #[test]
     fn damage_export_matches_live_sparse_override_and_refuses_other_changes() {
         let source = MoveSourceSnapshot {
-            body: r#"
+            body: r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
 frame(agent.lua_state_agent, 3.0);
 if macros::is_excute(agent) {
     macros::ATTACK(agent, 0, 0, Hash40::new("top"), 2.0, 361, 100, 0, 30, 4.0, 0.0, 8.0, 0.0, None, None, None, 1.0, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_F, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_M, *COLLISION_SOUND_ATTR_PUNCH, *ATTACK_REGION_PUNCH);
 }
 frame(agent.lua_state_agent, 5.0);
-if macros::is_excute(agent) { AttackModule::clear_all(agent.module_accessor); }
+if macros::is_excute(agent) {
+    AttackModule::clear_all(agent.module_accessor);
+}
+}
 "#.into(), captures: Vec::new(),
         };
         let original = crate::acmd::parse_acmd_script(&source.body);
