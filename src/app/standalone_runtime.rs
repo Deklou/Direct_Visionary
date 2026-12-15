@@ -1365,4 +1365,28 @@ if macros::is_excute(agent) {
             .replace("ATK_POWER(agent, 0, 4.0)", "ATK_POWER(agent, 1, 20.0)"));
         assert!(collision_rules(&record, &source, 123, &[]).is_err());
     }
+
+    #[test]
+    fn native_attack_mod_only_edit_is_committed() {
+        let mut state = crate::data::AppState::default();
+        state.set_script(crate::acmd::parse_acmd_script(r#"unsafe extern "C" fn game_attacklw4(agent: &mut L2CAgentBase) {
+frame(agent.lua_state_agent, 15.0);
+if macros::is_excute(agent) {
+    macros::ATK_POWER(agent, 0, 10);
+}
+}"#));
+        assert_eq!(state.attack_mods_pristine.len(), 1);
+        assert!(!VisionaryApp::should_commit_game_edits(&state, false));
+        *state.script.attack_mod_stmt_mut(0).unwrap() = crate::data::ExcuteStmt::AttackMod {
+            kind: crate::data::AttackModKind::Power, id: 0, value: 40.0,
+        };
+        assert_eq!(state.hitboxes, state.hitboxes_pristine);
+        assert!(VisionaryApp::should_commit_game_edits(&state, false));
+        let saved = rebuild_script_from_hitboxes(&state.script, &state.hitboxes);
+        assert_eq!(saved.to_attack_mods()[0].value, 40.0);
+        let rules = VisionaryApp::attack_mod_rules_for(123, &state.attack_mods_pristine,
+            &saved.to_attack_mods());
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].overrides.as_ref().unwrap().atk_mod_value, Some(40.0));
+    }
 }

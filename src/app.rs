@@ -10541,6 +10541,57 @@ impl VisionaryApp {
     /// Snapshot the current hitboxes/script into the edit log for the active fighter+move —
     /// but only when they actually DIFFER from the pristine load (the log is an edit tree,
     /// not a browsing history).
+    fn should_commit_game_edits(state: &crate::data::AppState, already_logged: bool) -> bool {
+        let hurtbox_states_edited = state.script.to_hurtboxes()
+            != state.hurtboxes_pristine
+            || state.script.to_hurtbox_conditions() != state.hurtbox_conditions_pristine;
+        let script_points_edited = state.script.to_attack_mods() != state.attack_mods_pristine
+            || state.script.motion_rate_events()
+            != state.motion_rate_pristine
+            || state.script.to_reverse_lr_events() != state.reverse_lr_pristine
+            || state.script.to_speed_ex_events() != state.speed_ex_pristine
+            || state.script.to_speed_events() != state.speed_pristine
+            || state.script.to_add_speed_no_limit_events()
+                != state.add_speed_no_limit_pristine
+            || state.script.to_correct_events() != state.correct_pristine
+            || state.script.to_ft_catch_stop_events() != state.ft_catch_stop_pristine
+            || state.script.to_ft_start_adjust_motion_frame_events()
+                != state.ft_start_adjust_motion_frame_pristine
+            || state.script.to_motion_module_set_rate_events()
+                != state.motion_module_set_rate_pristine
+            || state
+                .script
+                .to_motion_module_set_helper_calculation_events()
+                != state.motion_module_set_helper_calculation_pristine
+            || state.script.to_motion_module_set_rate_partial_events()
+                != state.motion_module_set_rate_partial_pristine
+            || state
+                .script
+                .to_motion_module_set_frame_partial_events()
+                != state.motion_module_set_frame_partial_pristine
+            || state.script.to_clr_speed_events() != state.clr_speed_pristine
+            || state.script.to_set_air_events() != state.set_air_pristine
+            || state.script.to_change_kinetic_events() != state.change_kinetic_pristine
+            || state.script.to_kinetic_add_speed_events()
+                != state.kinetic_add_speed_pristine
+            || state.script.to_work_flag_events() != state.work_flag_pristine
+            || state.script.to_work_transition_term_events()
+                != state.work_transition_term_pristine
+            || state.script.to_work_module_inc_int_events()
+                != state.work_module_inc_int_pristine
+            || state.script.to_work_module_set_events() != state.work_module_set_pristine
+            || state.script.to_kinetic_clear_speed_all_events()
+                != state.kinetic_clear_speed_all_pristine
+            || state
+                .script
+                .to_kinetic_set_consider_ground_friction_events()
+                != state.kinetic_set_consider_ground_friction_pristine;
+        state.hitboxes != state.hitboxes_pristine
+            || hurtbox_states_edited
+            || script_points_edited
+            || already_logged
+    }
+
     fn commit_current_edits(&mut self) {
         let fighter = match self
             .state
@@ -10566,57 +10617,7 @@ impl VisionaryApp {
             .get(&fighter.name)
             .map(|m| m.contains_key(&move_name))
             .unwrap_or(false);
-        let hurtbox_states_edited = self.state.script.to_hurtboxes()
-            != self.state.hurtboxes_pristine
-            || self.state.script.to_hurtbox_conditions() != self.state.hurtbox_conditions_pristine;
-        let script_points_edited = self.state.script.motion_rate_events()
-            != self.state.motion_rate_pristine
-            || self.state.script.to_reverse_lr_events() != self.state.reverse_lr_pristine
-            || self.state.script.to_speed_ex_events() != self.state.speed_ex_pristine
-            || self.state.script.to_speed_events() != self.state.speed_pristine
-            || self.state.script.to_add_speed_no_limit_events()
-                != self.state.add_speed_no_limit_pristine
-            || self.state.script.to_correct_events() != self.state.correct_pristine
-            || self.state.script.to_ft_catch_stop_events() != self.state.ft_catch_stop_pristine
-            || self.state.script.to_ft_start_adjust_motion_frame_events()
-                != self.state.ft_start_adjust_motion_frame_pristine
-            || self.state.script.to_motion_module_set_rate_events()
-                != self.state.motion_module_set_rate_pristine
-            || self
-                .state
-                .script
-                .to_motion_module_set_helper_calculation_events()
-                != self.state.motion_module_set_helper_calculation_pristine
-            || self.state.script.to_motion_module_set_rate_partial_events()
-                != self.state.motion_module_set_rate_partial_pristine
-            || self
-                .state
-                .script
-                .to_motion_module_set_frame_partial_events()
-                != self.state.motion_module_set_frame_partial_pristine
-            || self.state.script.to_clr_speed_events() != self.state.clr_speed_pristine
-            || self.state.script.to_set_air_events() != self.state.set_air_pristine
-            || self.state.script.to_change_kinetic_events() != self.state.change_kinetic_pristine
-            || self.state.script.to_kinetic_add_speed_events()
-                != self.state.kinetic_add_speed_pristine
-            || self.state.script.to_work_flag_events() != self.state.work_flag_pristine
-            || self.state.script.to_work_transition_term_events()
-                != self.state.work_transition_term_pristine
-            || self.state.script.to_work_module_inc_int_events()
-                != self.state.work_module_inc_int_pristine
-            || self.state.script.to_work_module_set_events() != self.state.work_module_set_pristine
-            || self.state.script.to_kinetic_clear_speed_all_events()
-                != self.state.kinetic_clear_speed_all_pristine
-            || self
-                .state
-                .script
-                .to_kinetic_set_consider_ground_friction_events()
-                != self.state.kinetic_set_consider_ground_friction_pristine;
-        if self.state.hitboxes == self.state.hitboxes_pristine
-            && !hurtbox_states_edited
-            && !script_points_edited
-            && !already_logged
-        {
+        if !Self::should_commit_game_edits(&self.state, already_logged) {
             return;
         }
         // Capture-sourced moves have no base script text — synthesize one from the hitboxes
@@ -20156,6 +20157,7 @@ If you step every basis for a                          type and NONE of them mat
         if self.state.hitboxes_pristine.is_empty() && !record.hitboxes_pristine.is_empty() {
             self.state.hitboxes_pristine = record.hitboxes_pristine;
         }
+        let source_attack_mods = self.state.script.to_attack_mods();
         let source_reverse = self.state.script.to_reverse_lr_events();
         let source_hurtboxes = self.state.script.to_hurtboxes();
         let source_hurtbox_conditions = self.state.script.to_hurtbox_conditions();
@@ -20203,6 +20205,7 @@ If you step every basis for a                          type and NONE of them mat
             // represented as live injections instead of being mistaken for pristine calls.
             self.state.hurtboxes_pristine = source_hurtboxes;
             self.state.hurtbox_conditions_pristine = source_hurtbox_conditions;
+            self.state.attack_mods_pristine = source_attack_mods;
             self.state.reverse_lr_pristine = source_reverse;
             self.state.speed_ex_pristine = source_speed_ex;
             self.state.speed_pristine = source_speed;
