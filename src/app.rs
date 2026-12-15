@@ -29649,11 +29649,24 @@ If you step every basis for a                          type and NONE of them mat
         let Some(motion) = self.current_motion_hash() else {
             return;
         };
-        let was_mods = self.state.attack_mods_pristine.clone();
-        let mods = self.state.script.to_attack_mods();
-        let mut rules: Vec<crate::game_link::HitboxRuleWire> = Vec::new();
+        let rules = Self::attack_mod_rules_for(motion,
+            &self.state.attack_mods_pristine, &self.state.script.to_attack_mods());
+        let key = format!("{mv_key}#atkmod");
+        if rules.is_empty() {
+            self.hitbox_rules_store.remove(&key);
+        } else {
+            self.hitbox_rules_store.insert(key, rules);
+        }
+        self.send_live_hitbox_rules();
+    }
 
-        for now in &mods {
+    fn attack_mod_rules_for(
+        motion: u64,
+        was_mods: &[crate::data::AttackModState],
+        mods: &[crate::data::AttackModState],
+    ) -> Vec<crate::game_link::HitboxRuleWire> {
+        let mut rules = Vec::new();
+        for now in mods {
             let Some(was) = was_mods.iter().find(|m| m.site == now.site) else {
                 // No baseline for this site: the list changed shape under us. The export path
                 // can add a call; this one only retunes, so it says nothing rather than
@@ -29688,13 +29701,7 @@ If you step every basis for a                          type and NONE of them mat
             });
         }
 
-        let key = format!("{mv_key}#atkmod");
-        if rules.is_empty() {
-            self.hitbox_rules_store.remove(&key);
-        } else {
-            self.hitbox_rules_store.insert(key, rules);
-        }
-        self.send_live_hitbox_rules();
+        rules
     }
 
     /// Rebuild live hitbox rules for every move in a loaded project, not just the move currently

@@ -186,6 +186,15 @@ fn wind_rule_part(rule: &HitboxRule) -> Option<(u64, usize, f32)> {
     }
 }
 
+fn valid_native_attack_mod_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
+    !rule.suppress && rule.inject.is_none() && rule.func.is_none()
+        && rule.hitbox_id.is_some_and(|id| id < 8)
+        && rule.frame_start.is_some() && valid_window(rule)
+        && exact_overrides(raw, &["atk_mod_value"])
+        && rule.overrides.as_ref().and_then(|o| o.atk_mod_value)
+            .is_some_and(|v| v.is_finite() && v >= 0.0)
+}
+
 fn valid_native_hurt_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
     if rule.suppress || rule.inject.is_some() || rule.overrides.is_none()
         || rule.frame_start.is_none() || !valid_window(rule) { return false; }
@@ -246,6 +255,9 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     let mut attack_windows: HashMap<(i32, u8, u64, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut attack_injections = HashSet::new();
     let mut specialized_ids = HashSet::new();
+    let mut attack_mod_windows: HashMap<(i32, u8, u64, u8, u64), Vec<(f32, f32)>> = HashMap::new();
+    let mut shieldstun_scopes = HashSet::new();
+    let mut setoff_scopes = HashSet::new();
     let mut hurt_structural = HashSet::new();
     let mut hurt_endpoints: HashMap<(i32, u8, u64), (u64, Vec<(f32, i64)>)> = HashMap::new();
     let mut hurt_windows: HashMap<(i32, u8, u64, String, u64), Vec<(f32, f32)>> = HashMap::new();
@@ -295,6 +307,26 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
                         }
                     }
                 }
+            hitbox_viewer::CAT_ATK_POWER | hitbox_viewer::CAT_ATK_SETOFF_MUL
+                if valid_native_attack_mod_rule(rule, raw_rule) => {
+                    let (start, end) = rule.frame_start.zip(rule.frame_end).unwrap();
+                    for &slot in rule.costume_slots.as_deref().unwrap() {
+                        let windows = attack_mod_windows.entry((kind, slot, rule.motion,
+                            rule.category, rule.hitbox_id.unwrap())).or_default();
+                        if windows.iter().any(|&(a, b)| a <= end && start <= b) {
+                            return Err("overlapping attack modifier rules".into());
+                        }
+                        windows.push((start, end));
+                        if rule.category == hitbox_viewer::CAT_ATK_SETOFF_MUL {
+                            setoff_scopes.insert((kind, slot, rule.motion));
+                        }
+                    }
+                }
+            CAT_SHIELDSTUN if validate_combat_rule(rule, raw_rule) => {
+                for &slot in rule.costume_slots.as_deref().unwrap() {
+                    shieldstun_scopes.insert((kind, slot, rule.motion));
+                }
+            }
             hitbox_viewer::CAT_HURT if hitbox_viewer::valid_standalone_hurt_range(rule) => {
                 for &slot in rule.costume_slots.as_deref().unwrap() {
                     if !hurt_structural.insert((kind, slot, rule.motion)) {
@@ -330,6 +362,9 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
             _ if validate_combat_rule(rule, raw_rule) => {}
             _ => return Err(format!("invalid or unsupported runtime category {}", rule.category)),
         }
+    }
+    if !shieldstun_scopes.is_disjoint(&setoff_scopes) {
+        return Err("native shield setoff conflicts with Shieldstun".into());
     }
     for (key, (_, endpoints)) in &hurt_endpoints {
         if !matches!(endpoints.as_slice(), [(start, 1..=3), (end, 0)] if start < end)

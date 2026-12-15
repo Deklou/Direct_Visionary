@@ -436,6 +436,69 @@ fn structural_hurtbox_rules(
     Ok(rules)
 }
 
+// Retune only existing calls with unambiguous (macro, id, frame) keys.
+fn native_attack_mod_rules(
+    original: &crate::data::AcmdScript,
+    base: &crate::data::AcmdScript,
+    edited: &crate::data::AcmdScript,
+    motion: u64,
+    hitboxes: &[crate::data::Hitbox],
+) -> Result<Vec<HitboxRuleWire>> {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    // A rebuild can flatten a loop: inspect the original before comparing.
+    for script in [original, base, edited] {
+        if script.stmts.iter().any(|s| matches!(s,
+            AcmdStmt::Loop { .. } | AcmdStmt::RawBlock { .. } | AcmdStmt::WaitLoopClear
+            | AcmdStmt::Bare(_))) {
+            bail!("conditional or repeated attack modifiers are unsupported");
+        }
+    }
+    let old = original.to_attack_mods();
+    let new = edited.to_attack_mods();
+    if old.len() != new.len() || old.is_empty() {
+        bail!("attack modifier calls must already exist");
+    }
+    let mut expected = base.clone();
+    let mut count = 0;
+    for (before, after) in expected.stmts.iter_mut().zip(&edited.stmts) {
+        if let (AcmdStmt::Excute(old), AcmdStmt::Excute(new)) = (before, after) {
+            for (p, h) in old.iter_mut().zip(new) {
+                if let (ExcuteStmt::AttackMod { kind: a, id: x, value: v },
+                        ExcuteStmt::AttackMod { kind: b, id: y, value: w }) = (&*p, h) {
+                    if a == b && x == y && v != w {
+                        *p = h.clone();
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    if count == 0 || serde_json::to_value(&expected)? != serde_json::to_value(edited)? {
+        bail!("not a native attack modifier value edit");
+    }
+    let mut changes = 0;
+    for (a, b) in old.iter().zip(&new) {
+        if a.kind != b.kind || a.site != b.site || a.id != b.id || a.frame != b.frame {
+            bail!("attack modifier target or timing changed");
+        }
+        if a.value == b.value { continue; }
+        if !(0..8).contains(&a.id) || a.frame == 0 || a.frame >= 9999
+            || !a.value.is_finite() || !b.value.is_finite() || b.value < 0.0
+            || old.iter().filter(|s| s.kind == a.kind && s.id == a.id && s.frame == a.frame).count() != 1
+            || hitboxes.iter().filter(|h| ordinary_attack(h) && h.id as i64 == a.id
+                && h.active_start <= a.frame && a.frame <= h.active_end).count() != 1
+        {
+            bail!("invalid or ambiguous native attack modifier");
+        }
+        changes += 1;
+    }
+    let rules = VisionaryApp::attack_mod_rules_for(motion, &old, &new);
+    if changes != count || rules.len() != changes {
+        bail!("attack modifier planner omitted a change");
+    }
+    Ok(rules)
+}
+
 fn collision_rules(
     record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
     captures: &[crate::game_link::CaptureLine],
@@ -478,9 +541,15 @@ fn collision_rules(
             // Do not let the collision rebuild hide a source loop or branch
             // that the structural range planner cannot safely model.
             non_status_timeline(&original, !original.to_hurtboxes().0.is_empty())?;
-            structural_hurtbox_rules(&original, &record.script, motion, &record.fighter)
-                .or_else(|_| structural_hurtbox_rules(&rebuilt, &record.script, motion, &record.fighter))
-                .with_context(|| format!("unsupported hurtbox change ({native_error})"))?
+            if original.to_attack_mods() != record.script.to_attack_mods() {
+                native_attack_mod_rules(&original, &original, &record.script, motion, current)
+                    .or_else(|_| native_attack_mod_rules(&original, &rebuilt, &record.script, motion, current))
+                    .context("unsupported native attack modifier edit")?
+            } else {
+                structural_hurtbox_rules(&original, &record.script, motion, &record.fighter)
+                    .or_else(|_| structural_hurtbox_rules(&rebuilt, &record.script, motion, &record.fighter))
+                    .with_context(|| format!("unsupported hurtbox change ({native_error})"))?
+            }
         }
         Err(error) => return Err(error),
     };
@@ -690,6 +759,16 @@ fn build_snapshot(
         bail!("Recovery: invalid rule or overlapping saved owners");
     }
     hitboxes.extend(combat_rules);
+    // Shieldstun takes priority over the two-argument setoff macro in the live hook.
+    for rule in hitboxes.iter().filter(|r| r["category"].as_u64() == Some(crate::game_link::CAT_ATK_SETOFF_MUL as u64)) {
+        if hitboxes.iter().any(|other| other["category"].as_u64() == Some(crate::game_link::CAT_SHIELDSTUN as u64)
+            && other["fighter_kind"] == rule["fighter_kind"] && other["motion"] == rule["motion"]
+            && rule["costume_slots"].as_array().is_some_and(|slots|
+                other["costume_slots"].as_array().is_some_and(|scope| slots.iter().any(|slot| scope.contains(slot)))))
+        {
+            bail!("native shield setoff conflicts with Shieldstun on the same move");
+        }
+    }
     if hitboxes.is_empty() && cancels.is_empty() && recovery.is_empty() {
         bail!("no supported gameplay rules to export");
     }
@@ -1244,5 +1323,46 @@ if macros::is_excute(agent) {{
             record.script.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
             assert!(collision_rules(&record, &source, 123, &[]).is_err());
         }
+    }
+
+    #[test]
+    fn native_attack_mod_values_use_live_planner() {
+        let source = MoveSourceSnapshot {
+            body: r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
+frame(agent.lua_state_agent, 2.0);
+if macros::is_excute(agent) {
+    macros::ATTACK(agent, 0, 0, Hash40::new("top"), 2.2, 361, 30, 0, 20, 1.2, 0.0, 6.3, 6.0, None, None, None, 1.8, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_F, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_PUNCH, *ATTACK_REGION_PUNCH);
+}
+frame(agent.lua_state_agent, 3.0);
+if macros::is_excute(agent) {
+    macros::ATK_POWER(agent, 0, 4.0);
+    macros::ATK_SET_SHIELD_SETOFF_MUL(agent, 0, 1.5);
+}
+frame(agent.lua_state_agent, 5.0);
+if macros::is_excute(agent) {
+    AttackModule::clear_all(agent.module_accessor);
+}
+}"#.into(), captures: Vec::new(),
+        };
+        let original = crate::acmd::parse_acmd_script(&source.body);
+        let hitboxes = original.to_hitboxes();
+        assert_eq!(original.to_attack_mods().len(), 2);
+        let changed = crate::acmd::parse_acmd_script(&source.body
+            .replace("ATK_POWER(agent, 0, 4.0)", "ATK_POWER(agent, 0, 20.0)")
+            .replace("ATK_SET_SHIELD_SETOFF_MUL(agent, 0, 1.5)", "ATK_SET_SHIELD_SETOFF_MUL(agent, 0, 3.0)"));
+        let mut record = EditRecord {
+            fighter: "mario".into(), fighter_display: "Mario".into(), move_name: "attack_11".into(),
+            script: rebuild_script_from_hitboxes(&changed, &hitboxes),
+            hitboxes_pristine: hitboxes.clone(), hitboxes, slot_scope: Some(0), slot_scopes: Vec::new(),
+        };
+        let rules = collision_rules(&record, &source, 123, &[]).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().any(|r| r.category == crate::game_link::CAT_ATK_POWER
+            && r.overrides.as_ref().unwrap().atk_mod_value == Some(20.0)));
+        assert!(rules.iter().any(|r| r.category == crate::game_link::CAT_ATK_SETOFF_MUL
+            && r.overrides.as_ref().unwrap().atk_mod_value == Some(3.0)));
+        record.script = crate::acmd::parse_acmd_script(&source.body
+            .replace("ATK_POWER(agent, 0, 4.0)", "ATK_POWER(agent, 1, 20.0)"));
+        assert!(collision_rules(&record, &source, 123, &[]).is_err());
     }
 }
