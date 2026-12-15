@@ -11495,6 +11495,7 @@ impl VisionaryApp {
                     .min_scrolled_height(1.0)
                     .max_height(detail_height)
                     .show(ui, |ui| {
+                        self.draw_attack_mod_section(ui);
                         // Property editor for selected hitbox — fields shown depend on the collision
                         // family. Its detail scroll stays independent from the master list above.
                         if let Some(idx) = self.selected_hitbox {
@@ -12266,7 +12267,6 @@ impl VisionaryApp {
                         }
                     });
             });
-            self.draw_attack_mod_section(ui);
         }
         if matches!(self.primary_tab, PrimaryEditorTab::MotionState) {
             egui::ScrollArea::vertical()
