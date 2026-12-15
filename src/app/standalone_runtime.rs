@@ -290,6 +290,144 @@ fn native_hurtbox_rules(
     Ok(rules)
 }
 
+fn non_status_timeline(
+    script: &crate::data::AcmdScript,
+    native: bool,
+) -> Result<Vec<(u32, Value)>> {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    let mut at = 0.0_f32;
+    let mut out = Vec::new();
+    let raw_ok = |line: &str| {
+        let compact: String = line.split_whitespace().collect();
+        if compact.contains("HitModule::") || compact.contains("HIT_NODE")
+            || compact.contains("HIT_NO") || compact.contains("WHOLE_HIT")
+            || compact.contains("HIT_RESET_ALL")
+        {
+            native && compact == "HitModule::set_status_all(agent.module_accessor,HitStatus(*HIT_STATUS_NORMAL),0);"
+        } else { true }
+    };
+    for stmt in &script.stmts {
+        match stmt {
+            AcmdStmt::Frame(frame) if frame.is_finite() && *frame >= at
+                && frame.fract() == 0.0 && *frame < 9999.0 => at = *frame,
+            AcmdStmt::Wait(wait) if wait.is_finite() && *wait > 0.0
+                && wait.fract() == 0.0 && at + *wait < 9999.0 => at += *wait,
+            AcmdStmt::Excute(calls) => {
+                for call in calls {
+                    match call {
+                        ExcuteStmt::HitStatus { .. } => continue,
+                        ExcuteStmt::HitResetAll if !native => bail!("native reset overlaps new range"),
+                        ExcuteStmt::Raw(line) if !raw_ok(line) => bail!("unknown native hurtbox command"),
+                        _ => out.push((at as u32, json!(["execute", call]))),
+                    }
+                }
+            }
+            AcmdStmt::Raw(line) if raw_ok(line) && !line.contains("HitModule::") =>
+                out.push((at as u32, serde_json::to_value(stmt)?)),
+            AcmdStmt::MotionRate(_) => out.push((at as u32, serde_json::to_value(stmt)?)),
+            _ => bail!("unsupported conditional, bare or fractional range script"),
+        }
+    }
+    Ok(out)
+}
+
+// Structural support is deliberately limited to one bounded target per move:
+// either a new group range, or the native range editor's moved-start plan.
+fn structural_hurtbox_rules(
+    base: &crate::data::AcmdScript,
+    edited: &crate::data::AcmdScript,
+    motion: u64,
+    fighter: &str,
+) -> Result<Vec<HitboxRuleWire>> {
+    use crate::data::{HurtTarget, HurtboxStatus};
+    use crate::game_link::LuaArgWire as A;
+    let (old, old_pris) = base.to_hurtboxes();
+    let (new, new_pris) = edited.to_hurtboxes();
+    let old_conditions = base.to_hurtbox_conditions();
+    let new_conditions = edited.to_hurtbox_conditions();
+    if new.is_empty() || old_pris != new_pris || old_conditions != new_conditions {
+        bail!("unsupported structural hurtbox or armor edit");
+    }
+    let target_owned = new[0].target.clone();
+    let target = &target_owned;
+    if old.iter().chain(&new).any(|s| &s.target != target
+        || s.active_start == 0 || s.active_start >= 9999
+        || s.active_end < s.active_start
+        || HurtboxStatus::from_acmd_value(&s.status).source_token().is_none())
+    {
+        bail!("structural range requires one known target");
+    }
+    match target {
+        HurtTarget::Group(index) if (0..128).contains(index) => {}
+        HurtTarget::Bone(bone) if !old.is_empty() && fighter != "kirby"
+            && !bone.trim().is_empty() => {}
+        _ => bail!("unsupported structural hurtbox target"),
+    }
+    let mut spans: Vec<_> = new.iter().filter(|s|
+        HurtboxStatus::from_acmd_value(&s.status) != HurtboxStatus::Normal).collect();
+    spans.sort_by_key(|s| s.active_start);
+    let Some(first) = spans.first() else { bail!("no non-normal range"); };
+    let status = HurtboxStatus::from_acmd_value(&first.status);
+    let start = first.active_start;
+    let mut end = first.active_end;
+    for s in spans.iter().skip(1) {
+        if s.active_start != end.saturating_add(1)
+            || HurtboxStatus::from_acmd_value(&s.status) != status {
+            bail!("overlapping or disjoint structural ranges");
+        }
+        end = s.active_end;
+    }
+    if end >= 9999 || non_status_timeline(base, !old.is_empty())?
+        != non_status_timeline(edited, !old.is_empty())?
+    {
+        bail!("unbounded range or unrelated ACMD timing changed");
+    }
+    let mut expected = base.clone();
+    if old.is_empty() {
+        if new.len() != 2 || spans.len() != 1
+            || !new.iter().any(|s| s.active_start == end + 1
+                && HurtboxStatus::from_acmd_value(&s.status) == HurtboxStatus::Normal)
+        {
+            bail!("new range requires an explicit normal reset");
+        }
+        expected.replace_hurtbox_range(&old, target.clone(), start, end,
+            status.source_token().unwrap().into(), "HIT_STATUS_NORMAL".into());
+    } else {
+        expected.replace_native_hurtbox_range_matching(&old, start, end, status,
+            |candidate| candidate == target || *candidate == HurtTarget::Whole)
+            .map_err(anyhow::Error::msg)?;
+    }
+    if serde_json::to_value(&expected)? != serde_json::to_value(edited)? {
+        bail!("structural hurtbox edit differs from the native editor operation");
+    }
+    let was_new = old.is_empty();
+    let (rules, warning) = VisionaryApp::hurtbox_rules_for(
+        motion, old, old_pris, old_conditions, new, new_pris, new_conditions,
+    );
+    let status_value = crate::param_labels::encode_const(crate::param_labels::HIT_STATUS,
+        status.source_token().unwrap()).context("unknown status")?;
+    if warning.is_some() || rules.iter().any(|r| r.category != crate::game_link::CAT_HURT
+        || r.suppress || r.overrides.is_some() || r.frame_start.is_some()
+        || r.frame_end.is_some() || r.inject.is_none())
+    {
+        bail!("unsupported structural hurtbox plan");
+    }
+    if was_new {
+        let HurtTarget::Group(index) = target else { bail!("new range requires a group"); };
+        if rules.len() != 2 || rules.iter().zip([(start - 1, status_value), (end, 0)]).any(|(r,(f,v))| {
+            let inj = r.inject.as_ref().unwrap();
+            r.func.as_deref() != Some("HIT_NO") || r.hitbox_id != Some(*index as u64)
+                || inj.command.as_deref() != Some("HIT_NO") || inj.frame != f as f32
+                || inj.args != vec![A::Int(*index), A::Int(v)]
+        }) {
+            bail!("new range planner omitted or reordered endpoints");
+        }
+    } else if rules.len() != 1 || rules[0].inject.as_ref().unwrap().command.as_deref() != Some("HURT_RANGE_NATIVE") {
+        bail!("native range requires the shared moved-start plan");
+    }
+    Ok(rules)
+}
+
 fn collision_rules(
     record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
     captures: &[crate::game_link::CaptureLine],
@@ -312,13 +450,29 @@ fn collision_rules(
         }
     }
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
-    let hurt_count = if current == pristine {
+    let native_count = if current == pristine {
         native_hurtbox_changes(&original, &record.script)
-            .or_else(|_| native_hurtbox_changes(&rebuilt, &record.script))?
+            .or_else(|_| native_hurtbox_changes(&rebuilt, &record.script))
     } else {
-        native_hurtbox_changes(&rebuilt, &record.script)?
+        native_hurtbox_changes(&rebuilt, &record.script)
     };
-    let hurt_rules = native_hurtbox_rules(&original, &record.script, motion, hurt_count)?;
+    let hurt_rules = match native_count {
+        Ok(count) => native_hurtbox_rules(&original, &record.script, motion, count)?,
+        Err(native_error) if current == pristine => {
+            let parsed = record.script.to_hitboxes();
+            if parsed.len() != current.len() || parsed.iter().zip(current).any(|(p, h)| {
+                let mut p = p.clone();
+                p.bone_name = h.bone_name.clone();
+                p != *h
+            }) {
+                bail!("structural range changes collision timeline");
+            }
+            structural_hurtbox_rules(&original, &record.script, motion, &record.fighter)
+                .or_else(|_| structural_hurtbox_rules(&rebuilt, &record.script, motion, &record.fighter))
+                .with_context(|| format!("unsupported hurtbox change ({native_error})"))?
+        }
+        Err(error) => return Err(error),
+    };
     let (specialized_count, wind_count) = validate_specialized_edits(pristine, current)?;
     for id in 0..8 {
         let mut old: Vec<_> = pristine.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
@@ -982,5 +1136,45 @@ if macros::is_excute(agent) {
             .replace("HIT_STATUS_XLU", "HIT_STATUS_NORMAL")
             .replace("5.0);", "6.0);"));
         assert!(collision_rules(&record, &source, 123, &[]).is_err());
+    }
+
+    #[test]
+    fn bounded_structural_hurtbox_ranges_use_existing_planner() {
+        use crate::data::{HurtTarget, HurtboxStatus};
+        let native = crate::acmd::parse_acmd_script(r#"unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
+frame(agent.lua_state_agent, 9.0);
+if macros::is_excute(agent) {
+    macros::HIT_NODE(agent, Hash40::new("head"), *HIT_STATUS_XLU);
+}
+wait(agent.lua_state_agent, 4.0);
+if macros::is_excute(agent) {
+    HitModule::set_status_all(agent.module_accessor, HitStatus(*HIT_STATUS_NORMAL), 0);
+}
+}"#);
+        let baseline = native.to_hurtboxes().0;
+        let mut edited = native.clone();
+        let target = HurtTarget::Bone("head".into());
+        edited.replace_native_hurtbox_range_matching(&baseline, 5, 12, HurtboxStatus::Xlu,
+            |candidate| candidate == &target).unwrap();
+        let rules = structural_hurtbox_rules(&native, &edited, 123, "mario").unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].inject.as_ref().unwrap().command.as_deref(), Some("HURT_RANGE_NATIVE"));
+        assert!(structural_hurtbox_rules(&native, &edited, 123, "kirby").is_err());
+
+        let base = crate::acmd::parse_acmd_script(r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
+frame(agent.lua_state_agent, 3.0);
+if macros::is_excute(agent) {
+    AttackModule::clear_all(agent.module_accessor);
+}
+}"#);
+        let mut edited = base.clone();
+        edited.replace_hurtbox_range(&[], HurtTarget::Group(1), 2, 5,
+            "HIT_STATUS_XLU".into(), "HIT_STATUS_NORMAL".into());
+        let rules = structural_hurtbox_rules(&base, &edited, 123, "mario").unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].inject.as_ref().unwrap().frame, 1.0);
+        assert_eq!(rules[1].inject.as_ref().unwrap().frame, 5.0);
+        edited.remove_hurtbox(1);
+        assert!(structural_hurtbox_rules(&base, &edited, 123, "mario").is_err());
     }
 }

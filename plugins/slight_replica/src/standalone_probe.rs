@@ -205,6 +205,19 @@ fn valid_native_hurt_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
     }
 }
 
+fn new_hurt_endpoint(rule: &HitboxRule) -> Option<(f32, i64)> {
+    if rule.suppress || rule.overrides.is_some() || rule.frame_start.is_some()
+        || rule.frame_end.is_some() || rule.func.as_deref() != Some("HIT_NO") { return None; }
+    let inj = rule.inject.as_ref()?;
+    if inj.command.as_deref() != Some("HIT_NO") || !inj.frame.is_finite()
+        || !(0.0..=9998.0).contains(&inj.frame) || inj.frame.fract() != 0.0 { return None; }
+    match inj.args.as_slice() {
+        [LuaArg::Int(index), LuaArg::Int(status)] if (0..128).contains(index)
+            && (0..=3).contains(status) && rule.hitbox_id == Some(*index as u64) => Some((inj.frame, *status)),
+        _ => None,
+    }
+}
+
 fn valid_lifetime_rule(rule: &HitboxRule) -> bool {
     if rule.suppress || rule.overrides.is_some() || rule.func.is_some()
         || !rule.hitbox_id.is_some_and(|id| id < 8) { return false; }
@@ -233,6 +246,8 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     let mut attack_windows: HashMap<(i32, u8, u64, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut attack_injections = HashSet::new();
     let mut specialized_ids = HashSet::new();
+    let mut hurt_structural = HashSet::new();
+    let mut hurt_endpoints: HashMap<(i32, u8, u64), (u64, Vec<(f32, i64)>)> = HashMap::new();
     let mut hurt_windows: HashMap<(i32, u8, u64, String, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut wind_parts: HashMap<(i32, u8, u64, u64), [Option<f32>; 3]> = HashMap::new();
     for (rule, raw_rule) in snapshot.hitbox_rules_scoped.iter().zip(raw_rules) {
@@ -280,6 +295,24 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
                         }
                     }
                 }
+            hitbox_viewer::CAT_HURT if hitbox_viewer::valid_standalone_hurt_range(rule) => {
+                for &slot in rule.costume_slots.as_deref().unwrap() {
+                    if !hurt_structural.insert((kind, slot, rule.motion)) {
+                        return Err("multiple structural hurtbox ranges".into());
+                    }
+                }
+            }
+            hitbox_viewer::CAT_HURT if rule.inject.is_some() => {
+                let endpoint = new_hurt_endpoint(rule).ok_or("invalid hurtbox endpoint")?;
+                for &slot in rule.costume_slots.as_deref().unwrap() {
+                    let entry = hurt_endpoints.entry((kind, slot, rule.motion))
+                        .or_insert_with(|| (rule.hitbox_id.unwrap(), Vec::new()));
+                    if entry.0 != rule.hitbox_id.unwrap() || entry.1.len() >= 2 {
+                        return Err("multiple new hurtbox targets or endpoints".into());
+                    }
+                    entry.1.push(endpoint);
+                }
+            }
             hitbox_viewer::CAT_HURT if valid_native_hurt_rule(rule, raw_rule) => {
                 let (start, end) = rule.frame_start.zip(rule.frame_end).unwrap();
                 for &slot in rule.costume_slots.as_deref().unwrap() {
@@ -297,6 +330,16 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
             _ if validate_combat_rule(rule, raw_rule) => {}
             _ => return Err(format!("invalid or unsupported runtime category {}", rule.category)),
         }
+    }
+    for (key, (_, endpoints)) in &hurt_endpoints {
+        if !matches!(endpoints.as_slice(), [(start, 1..=3), (end, 0)] if start < end)
+            || !hurt_structural.insert(*key) {
+            return Err("unpaired or conflicting hurtbox endpoints".into());
+        }
+    }
+    if hurt_windows.keys().any(|(kind, slot, motion, _, _)|
+        hurt_structural.contains(&(*kind, *slot, *motion))) {
+        return Err("mixed structural and native hurtbox rules".into());
     }
     for [native, spawn, erase] in wind_parts.values() {
         if native.is_none() || native != spawn || erase.is_some_and(|end| end <= spawn.unwrap_or(f32::INFINITY)) {

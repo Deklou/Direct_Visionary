@@ -3974,6 +3974,19 @@ struct NativeHurtRange {
     last: f32,
 }
 
+pub(crate) fn valid_standalone_hurt_range(rule: &HitboxRule) -> bool {
+    if rule.category != CAT_HURT || rule.suppress || rule.overrides.is_some()
+        || rule.frame_start.is_some() || rule.frame_end.is_some() { return false; }
+    let Some(inj) = rule.inject.as_ref() else { return false; };
+    let Some(plan) = NativeHurtRange::from_injection(inj) else { return false; };
+    match (plan.bone, plan.index, rule.func.as_deref()) {
+        (Some(bone), None, Some("HIT_NODE")) =>
+            rule.fighter_kind != Some(6) && rule.hitbox_id == Some(bone),
+        (None, Some(index), Some("HIT_NO")) => rule.hitbox_id == Some(index as u64),
+        _ => false,
+    }
+}
+
 impl NativeHurtRange {
     fn from_injection(inj: &InjectRule) -> Option<Self> {
         if inj.command.as_deref() != Some("HURT_RANGE_NATIVE") {
@@ -4308,6 +4321,15 @@ pub unsafe fn inject_tick(lua_state: u64) {
                 .unwrap_or(false)
         };
         if due && !already {
+            #[cfg(feature = "standalone-runtime")]
+            if category == CAT_HURT && inj.command.as_deref() == Some("HIT_NO") {
+                let [LuaArg::Int(index), LuaArg::Int(_)] = inj.args.as_slice() else { continue; };
+                if !(0..128).contains(index)
+                    || crate::slight::hurtbox_geometry::native_range_index(boma, None, Some(*index as u32)).is_none()
+                {
+                    continue;
+                }
+            }
             let lifecycle_command = match (category, inj.command.as_deref()) {
                 (CAT_ATTACK_LIFETIME, Some("ATTACK_CLEAR_ID")) => {
                     let Some(LuaArg::Int(id)) = inj.args.first() else {
