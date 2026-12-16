@@ -1227,7 +1227,8 @@ fn shell_quote(s: &str) -> String {
 }
 
 fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, dest: &std::path::Path) -> Result<()> {
-    let expected = std::fs::read(rules)?;
+    let expected = std::fs::read(rules)
+        .with_context(|| format!("reading staged runtime rules {}", rules.display()))?;
     #[cfg(windows)]
     let mut command = {
         let root = shell_quote(&wsl_path(plugin_root)?);
@@ -1254,7 +1255,8 @@ fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, des
         bail!("Skyline build failed:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
     }
     let built = plugin_root.join("target-runtime-sound/aarch64-skyline-switch/release/lib_effect_viewer.nro");
-    let bytes = std::fs::read(&built).context("reading compiled NRO")?;
+    let bytes = std::fs::read(&built)
+        .with_context(|| format!("reading compiled NRO {}", built.display()))?;
     if bytes.get(16..20) != Some(b"NRO0".as_slice())
         || expected.is_empty() || !bytes.windows(expected.len()).any(|window| window == expected.as_slice())
     {
@@ -1263,7 +1265,8 @@ fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, des
     if dest.exists() {
         bail!("resource export already contains plugin.nro");
     }
-    std::fs::write(dest, bytes)?;
+    std::fs::write(dest, bytes)
+        .with_context(|| format!("writing staged NRO {}", dest.display()))?;
     Ok(())
 }
 
@@ -1601,7 +1604,8 @@ impl VisionaryApp {
                 if dest.exists() {
                     bail!("export destination appeared during compilation");
                 }
-                std::fs::rename(&mod_dir, &dest)?;
+                std::fs::rename(&mod_dir, &dest)
+                    .with_context(|| format!("publishing standalone mod from {} to {}", mod_dir.display(), dest.display()))?;
                 Ok(())
             });
             drop(stage);
