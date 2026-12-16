@@ -57,6 +57,10 @@ fn valid_expression_payload(func: &str, args: &[LuaArg]) -> bool {
 fn validate_combat_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
     let untimed = rule.frame_start.is_none() && rule.frame_end.is_none();
     let multiplier = rule.overrides.as_ref().and_then(|o| o.atk_mod_value);
+    let injected = rule.func.as_deref() == Some("ATTACK_INJECTED");
+    let injected_window = || rule.frame_start.zip(rule.frame_end).is_some_and(|(start,end)|
+        start.is_finite() && end.is_finite() && start >= 0.0 && end <= 9998.0
+            && start.fract() == 0.0 && end.fract() == 0.0 && start < end);
     let value_in = |min, max| multiplier.is_some_and(|v| v.is_finite() && v >= min && v <= max);
     match rule.category {
         CAT_SHIELDSTUN | CAT_SHIELD_PUSHBACK => untimed && rule.inject.is_none()
@@ -64,10 +68,16 @@ fn validate_combat_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
             && exact_overrides(raw, &["atk_mod_value"])
             && value_in(if rule.category == CAT_SHIELDSTUN { 0.1 } else { 0.0 }, 100.0),
         CAT_ATTACKER_HITLAG => rule.hitbox_id.is_some_and(|id| id < 8)
-            && rule.inject.is_none() && rule.func.is_none()
+            && rule.inject.is_none() && (rule.func.is_none() || injected)
             && exact_overrides(raw, &["atk_mod_value"]) && value_in(0.0, 5.0)
-            && rule.frame_start.zip(rule.frame_end).is_some_and(|(start,end)|
-                start.is_finite() && end.is_finite() && start >= 0.0 && end <= 100000.0 && start < end),
+            && if injected { injected_window() } else {
+                rule.frame_start.zip(rule.frame_end).is_some_and(|(start,end)|
+                    start.is_finite() && end.is_finite() && start >= 0.0 && end <= 100000.0 && start < end)
+            },
+        CAT_ADDITIONAL_HITSTUN if injected => rule.hitbox_id.is_some_and(|id| id < 8)
+            && rule.inject.is_none() && injected_window()
+            && exact_overrides(raw, &["atk_mod_value"])
+            && value_in(-40.0, 60.0) && multiplier.is_some_and(|v| (v * 2.0).fract() == 0.0),
         CAT_ADDITIONAL_HITSTUN => untimed && rule.inject.is_none()
             && rule.hitbox_id.is_some_and(|id| id < 8)
             && matches!(rule.func.as_deref(), Some("ATTACK" | "ATTACK_ABS"))
@@ -101,7 +111,35 @@ fn validate_combat_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
 
 fn valid_native_point_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
     use hitbox_viewer::*;
+    if rule.category == CAT_MOTION_RATE {
+        return !rule.suppress && rule.inject.is_none() && rule.func.is_none()
+            && rule.hitbox_id.is_none() && exact_overrides(raw, &["motion_rate"])
+            && rule.frame_start.zip(rule.frame_end).is_some_and(|(start,end)|
+                valid_window(rule) && start < end && end - start <= 1.0)
+            && raw["overrides"]["motion_rate"].as_f64().is_some_and(|v|
+                v.is_finite() && v > 0.0 && v <= 100000.0);
+    }
+    let actual = rule.func.as_deref().unwrap_or("");
     let (func, fields, keyed): (&str, &[&str], bool) = match rule.category {
+        CAT_CORRECT => ("CORRECT", &["correct_kind"], true),
+        CAT_CLR_SPEED => ("CLR_SPEED", &["clr_speed_kinetic_kind"], true),
+        CAT_CHANGE_KINETIC => ("KineticModule::change_kinetic", &["change_kinetic_type"], true),
+        CAT_KINETIC_SUSPEND_ENERGY => ("KineticModule::suspend_energy", &["kinetic_energy_id"], true),
+        CAT_KINETIC_RESUME_ENERGY => ("KineticModule::resume_energy", &["kinetic_energy_id"], true),
+        CAT_KINETIC_ENABLE_ENERGY => ("KineticModule::enable_energy", &["kinetic_energy_id"], true),
+        CAT_KINETIC_UNABLE_ENERGY => ("KineticModule::unable_energy", &["kinetic_energy_id"], true),
+        CAT_WORK_FLAG if matches!(actual, "WorkModule::on_flag" | "WorkModule::off_flag") =>
+            (actual, &["work_flag"], true),
+        CAT_WORK_TRANSITION_TERM if matches!(actual, "WorkModule::enable_transition_term"
+            | "WorkModule::unable_transition_term" | "WorkModule::enable_transition_term_group"
+            | "WorkModule::unable_transition_term_group_ex") => (actual, &["work_transition_term"], true),
+        CAT_WORK_MODULE_INC_INT => ("WorkModule::inc_int", &["work_module_inc_int_slot"], true),
+        CAT_WORK_MODULE_SET if actual == "WorkModule::set_int" =>
+            (actual, &["work_module_set_int_value", "work_module_set_slot"], true),
+        CAT_WORK_MODULE_SET if actual == "WorkModule::set_int64" =>
+            (actual, &["work_module_set_int64_value", "work_module_set_slot"], true),
+        CAT_WORK_MODULE_SET if actual == "WorkModule::set_float" =>
+            (actual, &["work_module_set_float_value", "work_module_set_slot"], true),
         CAT_SPEED => ("SET_SPEED", &["speed_x", "speed_y"], false),
         CAT_SPEED_EX => ("SET_SPEED_EX", &["speed_x", "speed_y"], true),
         CAT_ADD_SPEED_NO_LIMIT => ("ADD_SPEED_NO_LIMIT", &["speed_x", "speed_y"], false),
@@ -120,10 +158,17 @@ fn valid_native_point_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
         || !valid_window(rule) || start >= end || end - start > 1.0 {
         return false;
     }
+    if rule.category == CAT_WORK_MODULE_SET && !exact_overrides(raw, fields) { return false; }
     raw["overrides"].as_object().is_some_and(|values| !values.is_empty()
         && values.iter().all(|(field,value)| {
             if !fields.contains(&field.as_str()) { return false; }
             match field.as_str() {
+                "correct_kind" | "clr_speed_kinetic_kind" | "change_kinetic_type" | "kinetic_energy_id"
+                | "work_flag" | "work_transition_term" | "work_module_set_slot"
+                | "work_module_set_int_value" | "work_module_inc_int_slot" =>
+                    value.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
+                "work_module_set_int64_value" => value.as_i64().is_some(),
+                "work_module_set_float_value" => value.as_f64().is_some_and(|v| (v as f32).is_finite()),
                 "motion_module_helper_calculation" | "motion_module_frame_partial_sync" => value.is_boolean(),
                 "motion_module_rate" | "motion_module_rate_partial" =>
                     value.as_f64().is_some_and(|v| v.is_finite() && v > 0.0 && v <= 100000.0),
@@ -293,6 +338,57 @@ fn valid_lifetime_rule(rule: &HitboxRule) -> bool {
     }
 }
 
+fn structural_point_frame(rule: &HitboxRule) -> Option<f32> {
+    use hitbox_viewer::{CAT_REVERSE_LR, CAT_SET_AIR, CAT_KINETIC_CLEAR_SPEED_ALL};
+    let (command, key, func) = match rule.category {
+        CAT_REVERSE_LR => ("REVERSE_LR", 0, None),
+        CAT_SET_AIR => ("SET_AIR", u64::MAX - 2, Some("SET_AIR")),
+        CAT_KINETIC_CLEAR_SPEED_ALL => ("KineticModule::clear_speed_all", u64::MAX - 3,
+            Some("KineticModule::clear_speed_all")),
+        _ => return None,
+    };
+    if rule.func.as_deref() != func || rule.overrides.is_some() { return None; }
+    if rule.suppress {
+        let (start, end) = rule.frame_start.zip(rule.frame_end)?;
+        let frame = start + 0.5;
+        (rule.inject.is_none() && rule.hitbox_id == Some(key) && valid_window(rule)
+            && (0.0..=99999.0).contains(&frame) && frame.fract() == 0.0
+            && end > frame && end <= frame + 0.5).then_some(frame)
+    } else {
+        let inj = rule.inject.as_ref()?;
+        (rule.hitbox_id.is_none() && rule.frame_start.is_none() && rule.frame_end.is_none()
+            && inj.command.as_deref() == Some(command) && inj.args.is_empty()
+            && (0.0..=99999.0).contains(&inj.frame) && inj.frame.fract() == 0.0)
+            .then_some(inj.frame)
+    }
+}
+
+fn friction_point_frame(rule: &HitboxRule, raw: &serde_json::Value) -> Option<f32> {
+    let func = "KineticModule::set_consider_ground_friction";
+    if rule.func.as_deref() != Some(func) { return None; }
+    if let Some(inj) = &rule.inject {
+        return (!rule.suppress && rule.overrides.is_none() && rule.hitbox_id.is_none()
+            && rule.frame_start.is_none() && rule.frame_end.is_none()
+            && inj.command.as_deref() == Some(func)
+            && matches!(inj.args.as_slice(), [LuaArg::Bool(_), LuaArg::Int(attribute)]
+                if i32::try_from(*attribute).is_ok())
+            && (0.0..=99999.0).contains(&inj.frame) && inj.frame.fract() == 0.0)
+            .then_some(inj.frame);
+    }
+    let (start, end) = rule.frame_start.zip(rule.frame_end)?;
+    let frame = start + 0.5;
+    let payload_valid = if rule.suppress { rule.overrides.is_none() } else {
+        raw["overrides"].as_object().is_some_and(|fields| !fields.is_empty()
+            && fields.iter().all(|(field,value)| match field.as_str() {
+                "kinetic_ground_friction" => value.is_boolean(),
+                "kinetic_ground_friction_energy" => value.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
+                _ => false,
+            }))
+    };
+    (rule.hitbox_id.is_some() && valid_window(rule) && (0.0..=99999.0).contains(&frame)
+        && frame.fract() == 0.0 && end > frame && end <= frame + 0.5 && payload_valid).then_some(frame)
+}
+
 fn decode(raw: &str) -> Result<Snapshot, String> {
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
     let snapshot: Snapshot = serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
@@ -366,10 +462,13 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     let mut expression_windows: HashMap<(i32, u8, u64, String, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut expression_injections = HashSet::new();
     let mut point_windows: HashMap<(i32, u8, u64, u8, u64), Vec<(f32, f32)>> = HashMap::new();
+    let mut structural_points = HashSet::new();
     for (rule, raw_rule) in snapshot.hitbox_rules_scoped.iter().zip(raw_rules) {
         let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
         if !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion)
-            || (rule.suppress && !matches!(rule.category, hitbox_viewer::CAT_ATTACK | hitbox_viewer::CAT_WIND | hitbox_viewer::CAT_SOUND | hitbox_viewer::CAT_EXPRESSION))
+            || (rule.suppress && !matches!(rule.category, hitbox_viewer::CAT_ATTACK | hitbox_viewer::CAT_WIND | hitbox_viewer::CAT_SOUND | hitbox_viewer::CAT_EXPRESSION
+                | hitbox_viewer::CAT_REVERSE_LR | hitbox_viewer::CAT_SET_AIR | hitbox_viewer::CAT_KINETIC_CLEAR_SPEED_ALL
+                | hitbox_viewer::CAT_KINETIC_SET_CONSIDER_GROUND_FRICTION))
             || !seen.insert(raw_rule.to_string())
         {
             return Err("invalid or duplicate scoped rule".into());
@@ -542,6 +641,22 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
             CAT_ATTACK_LIFETIME if valid_lifetime_rule(rule) => {}
             hitbox_viewer::CAT_MOVEMENT_TRIAL if rule.overrides.is_none()
                 && rule.frame_start.is_none() && rule.frame_end.is_none() => {}
+            hitbox_viewer::CAT_REVERSE_LR | hitbox_viewer::CAT_SET_AIR | hitbox_viewer::CAT_KINETIC_CLEAR_SPEED_ALL => {
+                let frame = structural_point_frame(rule).ok_or("invalid structural point rule")?;
+                for &slot in rule.costume_slots.as_deref().unwrap() {
+                    if !structural_points.insert((kind, slot, rule.motion, rule.category, frame as u32)) {
+                        return Err("duplicate or conflicting structural point rule".into());
+                    }
+                }
+            }
+            hitbox_viewer::CAT_KINETIC_SET_CONSIDER_GROUND_FRICTION => {
+                let frame = friction_point_frame(rule, raw_rule).ok_or("invalid ground friction rule")?;
+                for &slot in rule.costume_slots.as_deref().unwrap() {
+                    if !structural_points.insert((kind, slot, rule.motion, rule.category, frame as u32)) {
+                        return Err("duplicate or conflicting ground friction rule".into());
+                    }
+                }
+            }
             _ if valid_native_point_rule(rule, raw_rule) => {
                 let (start,end) = rule.frame_start.zip(rule.frame_end).unwrap();
                 for &slot in rule.costume_slots.as_deref().unwrap() {
@@ -580,6 +695,34 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     for [native, spawn, erase] in wind_parts.values() {
         if native.is_none() || native != spawn || erase.is_some_and(|end| end <= spawn.unwrap_or(f32::INFINITY)) {
             return Err("unpaired WIND replacement".into());
+        }
+    }
+    // Added-hitbox modifiers must refer to the same scoped runtime spawn and
+    // its actual clear, never a native ATTACK or an ACMD source replacement.
+    for rule in snapshot.hitbox_rules_scoped.iter().filter(|r| r.func.as_deref() == Some("ATTACK_INJECTED")) {
+        let id = rule.hitbox_id.ok_or("missing injected combat ID")?;
+        let (start, end) = rule.frame_start.zip(rule.frame_end).ok_or("missing injected combat window")?;
+        for slot in rule.costume_slots.as_deref().ok_or("missing injected combat owner")? {
+            let same_scope = |other: &&HitboxRule| other.fighter_kind == rule.fighter_kind
+                && other.motion == rule.motion
+                && other.costume_slots.as_ref().is_some_and(|slots| slots.contains(slot));
+            let mut spawns = snapshot.hitbox_rules_scoped.iter().filter(same_scope)
+                .filter(|other| other.category == hitbox_viewer::CAT_ATTACK)
+                .filter_map(|other| other.inject.as_ref())
+                .filter(|inj| matches!(inj.args.first(), Some(LuaArg::Int(value)) if *value == id as i64));
+            let spawn = spawns.next().ok_or("missing injected combat ATTACK")?;
+            if spawns.next().is_some() || spawn.frame != start
+                || !matches!(spawn.args.get(1), Some(LuaArg::Int(0)))
+            {
+                return Err("ambiguous injected combat ATTACK".into());
+            }
+            let clears = snapshot.hitbox_rules_scoped.iter().filter(same_scope).filter(|other|
+                other.category == CAT_ATTACK_LIFETIME && other.hitbox_id == Some(id)
+                    && other.inject.as_ref().is_some_and(|inj|
+                        inj.command.as_deref() == Some("ATTACK_CLEAR_ID") && inj.frame == end)).count();
+            if clears != 1 {
+                return Err("missing or ambiguous injected combat clear".into());
+            }
         }
     }
     hitbox_viewer::validate_standalone_movement(&snapshot.hitbox_rules_scoped)?;

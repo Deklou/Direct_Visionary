@@ -332,7 +332,7 @@ fn non_status_timeline(
 }
 
 // Structural support is deliberately limited to one bounded target per move:
-// either a new group range, or the native range editor's moved-start plan.
+// either a new group range, or a verified edit of one native range.
 fn structural_hurtbox_rules(
     base: &crate::data::AcmdScript,
     edited: &crate::data::AcmdScript,
@@ -409,9 +409,25 @@ fn structural_hurtbox_rules(
         }
     }
     let was_new = old.is_empty();
-    let (rules, warning) = VisionaryApp::hurtbox_rules_for(
-        motion, old, old_pris, old_conditions, new, new_pris, new_conditions,
-    );
+    let native: Vec<_> = old.iter().filter(|s|
+        HurtboxStatus::from_acmd_value(&s.status) != HurtboxStatus::Normal).collect();
+    // Live retains its older endpoint-only path when the start is unchanged.
+    // The autonomous validator already supports the atomic native range
+    // plan, which also handles an unchanged start and a changed end.
+    // Reuse it only after the exact range-editor reconstruction above.
+    let (rules, warning) = if matches!(native.as_slice(), [before]
+        if before.active_start == start && before.active_end != end)
+    {
+        let original: Vec<_> = old.iter().collect();
+        let edited: Vec<_> = new.iter().collect();
+        let plan = VisionaryApp::native_hurtbox_range_rule(motion, &original, &edited)
+            .map_err(|_| anyhow::anyhow!("ambiguous native hurtbox end edit"))?;
+        (vec![plan], None)
+    } else {
+        VisionaryApp::hurtbox_rules_for(
+            motion, old, old_pris, old_conditions, new, new_pris, new_conditions,
+        )
+    };
     let status_value = crate::param_labels::encode_const(crate::param_labels::HIT_STATUS,
         status.source_token().unwrap()).context("unknown status")?;
     if warning.is_some() || rules.iter().any(|r| r.category != crate::game_link::CAT_HURT
@@ -431,7 +447,7 @@ fn structural_hurtbox_rules(
             bail!("new range planner omitted or reordered endpoints");
         }
     } else if rules.len() != 1 || rules[0].inject.as_ref().unwrap().command.as_deref() != Some("HURT_RANGE_NATIVE") {
-        bail!("native range requires the shared moved-start plan");
+        bail!("native range requires the shared atomic plan");
     }
     Ok(rules)
 }
@@ -516,6 +532,14 @@ fn native_point_layout(script: &crate::data::AcmdScript, expression: bool) -> Re
             ExcuteStmt::MotionModuleSetHelperCalculation(call) if !expression => { call.enabled = false; }
             ExcuteStmt::MotionModuleSetRatePartial(call) => { call.rate = 1.0; }
             ExcuteStmt::MotionModuleSetFramePartial(call) => { call.frame = 0.0; call.sync = None; }
+            ExcuteStmt::Correct(call) if !expression => call.kind.clear(),
+            ExcuteStmt::ClrSpeed(call) if !expression => call.kinetic_kind.clear(),
+            ExcuteStmt::ChangeKinetic(call) if !expression => call.kinetic_type.clear(),
+            ExcuteStmt::KineticEnergy(call) if !expression => call.kinetic_energy_id.clear(),
+            ExcuteStmt::WorkFlag(call) if !expression => call.flag.clear(),
+            ExcuteStmt::WorkTransitionTerm(call) if !expression => call.transition_term.clear(),
+            ExcuteStmt::WorkModuleIncInt(call) if !expression => call.slot.clear(),
+            ExcuteStmt::WorkModuleSet(call) if !expression => { call.value.clear(); call.slot.clear(); }
             _ => {}
         }
     }
@@ -561,6 +585,58 @@ fn native_point_capture_matches(func: &str, call: &Value, args: &[crate::game_li
         "MotionModule::set_rate_partial" => args.len() == 2 && integer(0) && number(1,"rate"),
         "MotionModule::set_frame_partial" => args.len() == 3 && integer(0) && number(1,"frame")
             && matches!(args.get(2), Some(A::Bool(v)) if *v == call["sync"].as_bool().unwrap_or(true)),
+        _ => false,
+    }
+}
+
+// A saved donor is already scoped to a verified fighter, costume, move and
+// capture run. The caller also proves a unique flat source call at this frame.
+fn native_integer_token_matches(token: &str, arg: &crate::game_link::LuaArgWire, wide: bool) -> bool {
+    use crate::game_link::LuaArgWire as A;
+    let actual = match arg {
+        A::Int(value) => *value,
+        A::Num(value) if !wide && value.is_finite() && value.fract() == 0.0
+            && (*value as f64) >= i32::MIN as f64 && (*value as f64) <= i32::MAX as f64 => *value as i64,
+        _ => return false,
+    };
+    if !wide && i32::try_from(actual).is_err() { return false; }
+    let token = token.trim();
+    if let Ok(value) = token.parse::<i64>() { return value == actual; }
+    if let Some(hex) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok().is_some_and(|value| value as i64 == actual);
+    }
+    if wide {
+        if let Some(name) = token.strip_prefix("hash40(\"").and_then(|v| v.strip_suffix("\") as i64")) {
+            return hash40::hash40(name).0 as i64 == actual;
+        }
+    }
+    // Symbolic lua constants are identified by their uniquely captured site,
+    // just as in the live planner. Arbitrary expressions are not accepted.
+    token.strip_prefix('*').is_some_and(|name| !name.is_empty()
+        && name.as_bytes()[0].is_ascii_uppercase()
+        && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'))
+}
+
+fn native_token_capture_matches(func: &str, call: &Value, args: &[crate::game_link::LuaArgWire]) -> bool {
+    let token = |field: &str, index: usize, wide: bool| call[field].as_str()
+        .zip(args.get(index)).is_some_and(|(source,arg)| native_integer_token_matches(source,arg,wide));
+    match func {
+        "CORRECT" => args.len() == 1 && token("kind",0,false),
+        "CLR_SPEED" => args.len() == 1 && token("kinetic_kind",0,false),
+        "KineticModule::change_kinetic" => args.len() == 1 && token("kinetic_type",0,false),
+        "KineticModule::suspend_energy" | "KineticModule::resume_energy"
+        | "KineticModule::enable_energy" | "KineticModule::unable_energy" =>
+            args.len() == 1 && token("kinetic_energy_id",0,false),
+        "WorkModule::on_flag" | "WorkModule::off_flag" => args.len() == 1 && token("flag",0,false),
+        "WorkModule::enable_transition_term" | "WorkModule::unable_transition_term"
+        | "WorkModule::enable_transition_term_group" | "WorkModule::unable_transition_term_group_ex" =>
+            args.len() == 1 && token("transition_term",0,false),
+        "WorkModule::inc_int" => args.len() == 1 && token("slot",0,false),
+        "WorkModule::set_int" => args.len() == 2 && token("value",0,false) && token("slot",1,false),
+        "WorkModule::set_int64" => args.len() == 2 && token("value",0,true) && token("slot",1,false),
+        "WorkModule::set_float" => args.len() == 2 && token("slot",1,false)
+            && call["value"].as_str().and_then(|v| v.trim().parse::<f32>().ok())
+                .zip(args[0].as_f32()).is_some_and(|(a,b)| a.is_finite() && a.to_bits() == b.to_bits()),
         _ => false,
     }
 }
@@ -612,6 +688,50 @@ fn native_point_rules(
             }
         }};
     }
+    macro_rules! collect_token {
+        ($method:ident, $func:expr, $planner:path) => {{
+            let old = original.$method();
+            let mut new = edited.$method();
+            if old.len() != new.len() { bail!("native token count changed"); }
+            let mut changes = 0;
+            for (was, now) in old.iter().zip(&mut new) {
+                let func = $func(&was.call);
+                if was.frame != now.frame || func != $func(&now.call) {
+                    bail!("native token timing or command changed");
+                }
+                now.site = was.site;
+                if was == &*now { continue; }
+                if !(1..=100000).contains(&was.frame)
+                    || old.iter().filter(|event| event.frame == was.frame && $func(&event.call) == func).count() != 1
+                { bail!("ambiguous native token source"); }
+                let mut donors = captures.iter().filter(|line| line.func == func
+                    && VisionaryApp::motion_to_script_frame(line.frame) == was.frame);
+                let donor = donors.next().with_context(|| format!("missing native capture for {func}"))?;
+                if donors.next().is_some() || !native_token_capture_matches(func,
+                    &serde_json::to_value(&was.call)?, &donor.args)
+                { bail!("ambiguous or mismatched native capture for {func}"); }
+                changes += 1;
+            }
+            if changes > 0 {
+                let (planned, missing) = $planner(motion, &captures, &old, &new);
+                if missing != 0 || planned.len() != changes {
+                    bail!("native token planner omitted a change");
+                }
+                rules.extend(planned);
+            }
+        }};
+    }
+    if !expression {
+        use crate::data::*;
+        collect_token!(to_correct_events, (|_: &CorrectCall| CorrectCall::FUNC), VisionaryApp::correct_rules_for);
+        collect_token!(to_clr_speed_events, (|_: &ClrSpeedCall| ClrSpeedCall::FUNC), VisionaryApp::clr_speed_rules_for);
+        collect_token!(to_change_kinetic_events, (|_: &ChangeKineticCall| ChangeKineticCall::FUNC), VisionaryApp::change_kinetic_rules_for);
+        collect_token!(to_kinetic_energy_events, (|call: &KineticEnergyCall| call.func()), VisionaryApp::kinetic_energy_rules_for);
+        collect_token!(to_work_flag_events, (|call: &WorkFlagCall| call.func()), VisionaryApp::work_flag_rules_for);
+        collect_token!(to_work_transition_term_events, (|call: &WorkTransitionTermCall| call.func()), VisionaryApp::work_transition_term_rules_for);
+        collect_token!(to_work_module_inc_int_events, (|call: &WorkModuleIncIntCall| call.func()), VisionaryApp::work_module_inc_int_rules_for);
+        collect_token!(to_work_module_set_events, (|call: &WorkModuleSetCall| call.func()), VisionaryApp::work_module_set_rules_for);
+    }
     if !expression { collect!(to_speed_events, "SET_SPEED", VisionaryApp::speed_rules_for); }
     if !expression { collect!(to_speed_ex_events, "SET_SPEED_EX", VisionaryApp::speed_ex_rules_for); }
     if !expression { collect!(to_add_speed_no_limit_events, "ADD_SPEED_NO_LIMIT", VisionaryApp::add_speed_no_limit_rules_for); }
@@ -630,8 +750,15 @@ fn native_point_rules(
         }
         let raw = serde_json::to_value(rule)?;
         let fields = raw["overrides"].as_object().context("missing native point payload")?;
-        if fields.is_empty() || fields.values().any(|v| !v.is_boolean()
-            && !v.as_f64().is_some_and(|x| x.is_finite() && x.abs() <= 100000.0)) {
+        if fields.is_empty() || fields.iter().any(|(field,v)| !match field.as_str() {
+            "correct_kind" | "clr_speed_kinetic_kind" | "change_kinetic_type" | "kinetic_energy_id"
+            | "work_flag" | "work_transition_term" | "work_module_set_slot"
+            | "work_module_set_int_value" | "work_module_inc_int_slot" =>
+                v.as_i64().is_some_and(|value| i32::try_from(value).is_ok()),
+            "work_module_set_int64_value" => v.as_i64().is_some(),
+            "work_module_set_float_value" => v.as_f64().is_some_and(|x| (x as f32).is_finite()),
+            _ => v.is_boolean() || v.as_f64().is_some_and(|x| x.is_finite() && x.abs() <= 100000.0),
+        }) {
             bail!("invalid native point value");
         }
         if raw["category"].as_u64() == Some(crate::game_link::CAT_ADD_SPEED_NO_LIMIT as u64) {
@@ -681,6 +808,163 @@ fn native_point_collisions_unchanged(
     })
 }
 
+// FT_MOTION_RATE is already hooked in both modes. Keep the original value
+// in the validation copy so it composes with independently verified edits.
+fn motion_rate_edits(
+    original: &crate::data::AcmdScript,
+    edited: &mut crate::data::AcmdScript,
+    motion: u64,
+) -> Result<Vec<HitboxRuleWire>> {
+    let old = original.motion_rate_sites();
+    let new = edited.motion_rate_sites();
+    if original.motion_rate_events() == edited.motion_rate_events() { return Ok(Vec::new()); }
+    if old.len() != new.len() { bail!("motion rate calls must already exist"); }
+    let mut rules = Vec::new();
+    for ((_, before_frame, before), (site, frame, rate)) in old.iter().zip(new) {
+        if *before_frame != frame { bail!("motion rate timing changed"); }
+        if *before == rate { continue; }
+        if !frame.is_finite() || !(0.0..=100000.0).contains(&frame) || frame.fract() != 0.0
+            || old.iter().filter(|(_, other, _)| VisionaryApp::script_to_motion_frame(*other as u32)
+                == VisionaryApp::script_to_motion_frame(frame as u32)).count() != 1
+            || !rate.is_finite() || rate <= 0.0 || rate > 100000.0
+        { bail!("invalid or ambiguous motion rate"); }
+        let (frame_start, frame_end) = VisionaryApp::rule_frame_window(frame as u32);
+        rules.push(HitboxRuleWire {
+            motion, category: crate::game_link::CAT_MOTION_RATE,
+            hitbox_id: None, suppress: false, frame_start, frame_end,
+            overrides: Some(crate::game_link::HbOverridesWire {
+                motion_rate: Some(rate), ..Default::default()
+            }),
+            inject: None, func: None,
+        });
+        *edited.motion_rate_mut(site).context("missing edited rate site")? = *before;
+    }
+    Ok(rules)
+}
+
+// Preserve every other command and its absolute frame while allowing the
+// structural live point families to be added, removed or moved.
+fn structural_point_layout(script: &crate::data::AcmdScript) -> Result<Vec<(u32, Value)>> {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    let point = |call: &ExcuteStmt| matches!(call,
+        ExcuteStmt::ReverseLr | ExcuteStmt::SetAir | ExcuteStmt::KineticClearSpeedAll
+        | ExcuteStmt::KineticSetConsiderGroundFriction(_));
+    let mut at = 0.0_f32;
+    let mut out = Vec::new();
+    for stmt in &script.stmts {
+        match stmt {
+            AcmdStmt::Frame(frame) if frame.is_finite() && *frame >= at
+                && frame.fract() == 0.0 && *frame <= 100000.0 => at = *frame,
+            AcmdStmt::Wait(wait) if wait.is_finite() && *wait >= 0.0
+                && wait.fract() == 0.0 && at + *wait <= 100000.0 => at += *wait,
+            AcmdStmt::Excute(calls) => {
+                for call in calls.iter().filter(|call| !point(call)) {
+                    out.push((at as u32, json!(["execute", call])));
+                }
+            }
+            AcmdStmt::Bare(call) if point(call) => bail!("bare structural point command"),
+            AcmdStmt::Bare(_) | AcmdStmt::MotionRate(_) | AcmdStmt::Raw(_) =>
+                out.push((at as u32, serde_json::to_value(stmt)?)),
+            _ => bail!("conditional or unsupported structural point timing"),
+        }
+    }
+    Ok(out)
+}
+
+fn structural_point_edits(
+    original: &crate::data::AcmdScript,
+    rebuilt: &crate::data::AcmdScript,
+    edited: &crate::data::AcmdScript,
+    motion: u64,
+    unchanged_collisions: bool,
+    captures: &[crate::game_link::CaptureLine],
+) -> Result<(Vec<HitboxRuleWire>, bool)> {
+    let mut rules = Vec::new();
+    let mut changed = false;
+    macro_rules! plan {
+        ($events:ident, $planner:path) => {{
+            let old = original.$events();
+            let new = edited.$events();
+            let old_frames: Vec<_> = old.iter().map(|event| event.frame).collect();
+            let new_frames: Vec<_> = new.iter().map(|event| event.frame).collect();
+            if old_frames != new_frames {
+                changed = true;
+                for frames in [&old_frames, &new_frames] {
+                    if frames.iter().any(|frame| !(1..=100000).contains(frame))
+                        || !frames.windows(2).all(|pair| pair[0] < pair[1])
+                    {
+                        bail!("ambiguous or invalid structural point frames");
+                    }
+                }
+                let expected = old_frames.iter().filter(|frame| !new_frames.contains(frame)).count()
+                    + new_frames.iter().filter(|frame| !old_frames.contains(frame)).count();
+                let planned = $planner(motion, &old, &new);
+                if planned.len() != expected { bail!("incomplete structural point plan"); }
+                rules.extend(planned);
+            }
+        }};
+    }
+    plan!(to_reverse_lr_events, VisionaryApp::reverse_lr_rules_for);
+    plan!(to_set_air_events, VisionaryApp::set_air_rules_for);
+    plan!(to_kinetic_clear_speed_all_events, VisionaryApp::kinetic_clear_speed_all_rules_for);
+    let old = original.to_kinetic_set_consider_ground_friction_events();
+    let mut new = edited.to_kinetic_set_consider_ground_friction_events();
+    for event in &mut new {
+        if let Some(before) = old.iter().find(|before| before.frame == event.frame) {
+            event.site = before.site;
+        }
+    }
+    if old != new {
+        use crate::game_link::LuaArgWire as A;
+        let func = crate::data::KineticSetConsiderGroundFrictionCall::FUNC;
+        changed = true;
+        for events in [&old, &new] {
+            if events.iter().any(|e| !(1..=100000).contains(&e.frame))
+                || !events.windows(2).all(|pair| pair[0].frame < pair[1].frame)
+            { bail!("ambiguous ground friction frames"); }
+        }
+        let mut expected = 0;
+        for before in &old {
+            if new.iter().any(|after| after == before) { continue; }
+            let mut donors = captures.iter().filter(|line| !line.common && line.func == func
+                && VisionaryApp::motion_to_script_frame(line.frame) == before.frame);
+            let donor = donors.next().context("missing ground friction capture")?;
+            if donors.next().is_some() || donor.args.len() != 2
+                || donor.args[0] != A::Bool(before.call.consider_ground_friction)
+                || !native_integer_token_matches(&before.call.kinetic_energy_attribute, &donor.args[1], false)
+            { bail!("ambiguous or mismatched ground friction capture"); }
+            expected += 1;
+        }
+        for after in &new {
+            if old.iter().any(|before| before == after) { continue; }
+            if after.call.kinetic_energy_attribute.trim().parse::<i32>().is_err() {
+                bail!("ground friction requires a numeric replacement attribute");
+            }
+            if !old.iter().any(|before| before.frame == after.frame) { expected += 1; }
+        }
+        let captures: Vec<_> = captures.iter().filter(|line| !line.common).cloned().collect();
+        let (planned, missing) = VisionaryApp::kinetic_set_consider_ground_friction_rules_for(motion, &captures, &old, &new);
+        if missing != 0 || planned.len() != expected { bail!("incomplete ground friction plan"); }
+        for rule in planned {
+            // A captured symbolic token rewritten to its same numeric value is a no-op.
+            if rule.overrides.as_ref().is_some_and(|o|
+                o.kinetic_ground_friction.is_none() && o.kinetic_ground_friction_energy.is_none())
+            { continue; }
+            rules.push(rule);
+        }
+    }
+    if changed {
+        let baseline = structural_point_layout(original)?;
+        let current = structural_point_layout(edited)?;
+        if !(unchanged_collisions && baseline == current)
+            && structural_point_layout(rebuilt)? != current
+        {
+            bail!("structural point changes combined with unsupported script edits");
+        }
+    }
+    Ok((rules, changed))
+}
+
 fn collision_rules(
     record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
     captures: &[crate::game_link::CaptureLine],
@@ -702,32 +986,48 @@ fn collision_rules(
             bail!("saved hitbox baseline differs from source");
         }
     }
+    let mut script = record.script.clone();
+    let rate_rules = motion_rate_edits(&original, &mut script, motion)?;
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
-    if native_point_collisions_unchanged(pristine, current) {
-        if let Ok(edited_shape) = native_point_layout(&record.script, false) {
-            if let Ok(original_shape) = native_point_layout(&original, false) {
-                if edited_shape == original_shape
-                    || native_point_layout(&rebuilt, false).is_ok_and(|shape| shape == edited_shape)
-                {
-                    let expression = crate::acmd::parse_expression_script(&source.body);
-                    let rules = native_point_rules(&original, &record.script, &expression, motion, captures, false)?;
-                    if !rules.is_empty() {
-                        return Ok(rules);
+    let (structural_rules, structural_changed) =
+        structural_point_edits(&original, &rebuilt, &script, motion, current == pristine, captures)?;
+    if structural_changed {
+        // The entire non-point timeline has been verified above. Continue
+        // through the existing collision checks, rather than skipping them.
+        script = rebuilt.clone();
+    }
+    let mut point_rules = Vec::new();
+    if let Ok(edited_shape) = native_point_layout(&script, false) {
+        if let Ok(original_shape) = native_point_layout(&original, false) {
+            let unchanged = native_point_collisions_unchanged(pristine, current);
+            let matches_original = unchanged && edited_shape == original_shape;
+            let matches_rebuilt = native_point_layout(&rebuilt, false).is_ok_and(|shape| shape == edited_shape);
+            if matches_original || matches_rebuilt {
+                let expression = crate::acmd::parse_expression_script(&source.body);
+                point_rules = native_point_rules(&original, &script, &expression, motion, captures, false)?;
+                if !point_rules.is_empty() {
+                    if unchanged {
+                        point_rules.extend(rate_rules);
+                        point_rules.extend(structural_rules);
+                        return Ok(point_rules);
                     }
+                    // Every other statement matches the verified collision rebuild.
+                    // Keep the collision planner active and append the point rules.
+                    script = rebuilt.clone();
                 }
             }
         }
     }
     let native_count = if current == pristine {
-        native_hurtbox_changes(&original, &record.script)
-            .or_else(|_| native_hurtbox_changes(&rebuilt, &record.script))
+        native_hurtbox_changes(&original, &script)
+            .or_else(|_| native_hurtbox_changes(&rebuilt, &script))
     } else {
-        native_hurtbox_changes(&rebuilt, &record.script)
+        native_hurtbox_changes(&rebuilt, &script)
     };
     let hurt_rules = match native_count {
-        Ok(count) => native_hurtbox_rules(&original, &record.script, motion, count)?,
+        Ok(count) => native_hurtbox_rules(&original, &script, motion, count)?,
         Err(native_error) if current == pristine => {
-            let parsed = record.script.to_hitboxes();
+            let parsed = script.to_hitboxes();
             if parsed.len() != current.len() || parsed.iter().zip(current).any(|(p, h)| {
                 let mut p = p.clone();
                 p.bone_name = h.bone_name.clone();
@@ -738,17 +1038,30 @@ fn collision_rules(
             // Do not let the collision rebuild hide a source loop or branch
             // that the structural range planner cannot safely model.
             non_status_timeline(&original, !original.to_hurtboxes().0.is_empty())?;
-            if original.to_attack_mods() != record.script.to_attack_mods() {
-                native_attack_mod_rules(&original, &original, &record.script, motion, current)
-                    .or_else(|_| native_attack_mod_rules(&original, &rebuilt, &record.script, motion, current))
+            if original.to_attack_mods() != script.to_attack_mods() {
+                native_attack_mod_rules(&original, &original, &script, motion, current)
+                    .or_else(|_| native_attack_mod_rules(&original, &rebuilt, &script, motion, current))
                     .context("unsupported native attack modifier edit")?
             } else {
-                structural_hurtbox_rules(&original, &record.script, motion, &record.fighter)
-                    .or_else(|_| structural_hurtbox_rules(&rebuilt, &record.script, motion, &record.fighter))
+                structural_hurtbox_rules(&original, &script, motion, &record.fighter)
+                    .or_else(|_| structural_hurtbox_rules(&rebuilt, &script, motion, &record.fighter))
                     .with_context(|| format!("unsupported hurtbox change ({native_error})"))?
             }
         }
-        Err(error) => return Err(error),
+        Err(native_error) => {
+            // Collision lifetime edits and the native hurtbox range editor can be
+            // combined. Verify the range against the collision-only rebuild,
+            // without treating the rebuilt script as an unverified new source.
+            let (old, old_pris) = original.to_hurtboxes();
+            non_status_timeline(&original, !old.is_empty())?;
+            if rebuilt.to_hurtboxes() != (old, old_pris)
+                || rebuilt.to_hurtbox_conditions() != original.to_hurtbox_conditions()
+            {
+                return Err(native_error);
+            }
+            structural_hurtbox_rules(&rebuilt, &script, motion, &record.fighter)
+                .with_context(|| format!("unsupported combined collision and hurtbox change ({native_error})"))?
+        }
     };
     let (specialized_count, wind_count) = validate_specialized_edits(pristine, current)?;
     for id in 0..8 {
@@ -843,6 +1156,9 @@ fn collision_rules(
     }
     let mut rules = rules;
     rules.extend(hurt_rules);
+    rules.extend(rate_rules);
+    rules.extend(structural_rules);
+    rules.extend(point_rules);
     Ok(rules)
 }
 
@@ -1010,6 +1326,44 @@ fn effect_transform_rules(
 
 // Reuse the live sound planner, but refuse source shapes whose flattened events
 // cannot prove complete replay or whose key could match more than one native call.
+// A looped or bare sound can be renamed in live mode without replacing
+// its control flow. Accept that same operation only when the entire source
+// tree is unchanged apart from the hash arguments.
+fn sound_rename_shape(script: &crate::data::AcmdScript) -> Result<Value> {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    fn mask(call: &mut ExcuteStmt) -> Result<()> {
+        let ExcuteStmt::Sound(call) = call else { bail!("non-sound command"); };
+        for sound in &mut call.sounds { sound.clear(); }
+        Ok(())
+    }
+    fn walk(stmts: &mut [AcmdStmt], multiplier: usize, depth: usize, budget: &mut usize) -> Result<()> {
+        if depth > 8 { bail!("nested sound loop limit exceeded"); }
+        for stmt in stmts {
+            *budget = budget.checked_sub(multiplier).context("expanded sound script limit exceeded")?;
+            match stmt {
+                AcmdStmt::Frame(f) | AcmdStmt::Wait(f)
+                    if f.is_finite() && *f >= 0.0 && *f <= 100000.0 && f.fract() == 0.0 => {}
+                AcmdStmt::Excute(calls) => {
+                    let cost = calls.len().checked_mul(multiplier).context("sound script size overflow")?;
+                    *budget = budget.checked_sub(cost).context("expanded sound script limit exceeded")?;
+                    for call in calls { mask(call)?; }
+                }
+                AcmdStmt::Bare(call) => mask(call)?,
+                AcmdStmt::Loop { count, body } if (1..=512).contains(count) => {
+                    let expanded = multiplier.checked_mul(*count).context("sound loop size overflow")?;
+                    if expanded > 4096 { bail!("expanded sound loop limit exceeded"); }
+                    walk(body, expanded, depth + 1, budget)?;
+                }
+                _ => bail!("conditional or unsupported sound script"),
+            }
+        }
+        Ok(())
+    }
+    let mut masked = script.clone();
+    walk(&mut masked.stmts, 1, 0, &mut 4096)?;
+    Ok(serde_json::to_value(masked)?)
+}
+
 fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
     edited: &crate::data::AcmdScript) -> Result<Vec<HitboxRuleWire>>
 {
@@ -1028,8 +1382,9 @@ fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
         bail!("missing or ambiguous sound source");
     }
     let original = crate::acmd::parse_sound_script(&source.body);
-    if !flat(&original) || !flat(edited) {
-        bail!("only flat executed sound scripts are supported");
+    let flat_edit = flat(&original) && flat(edited);
+    if !flat_edit && sound_rename_shape(&original)? != sound_rename_shape(edited)? {
+        bail!("looped or bare sound edits must preserve the source timeline");
     }
     let before = original.to_sound_events();
     let after = edited.to_sound_events();
@@ -1049,6 +1404,9 @@ fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
         }
     }
     let structural = VisionaryApp::sound_structure_changed(&before, &after);
+    if !flat_edit && structural {
+        bail!("looped or bare sound structure changed");
+    }
     if structural {
         // A swing sound and a voice sequence commonly share a frame (e.g. Mario
         // jab 3). They are independent play commands with distinct native keys.
@@ -1077,7 +1435,12 @@ fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
         VisionaryApp::sound_structural_rules_for(motion, &before, &after)
             .context("unresolved structural sound edit")?
     } else {
-        VisionaryApp::sound_rules_for(motion, &before, &after)
+        // The live planner covers a loop site with a single wide interval.
+        // Narrow it to its individual executions in the exported snapshot so
+        // unrelated calls between two iterations cannot be replaced.
+        before.iter().zip(&after).flat_map(|(was, now)|
+            VisionaryApp::sound_rules_for(motion, std::slice::from_ref(was), std::slice::from_ref(now)))
+            .collect()
     };
     if rules.is_empty() && (before.len() != after.len()
         || before.iter().zip(&after).any(|(a,b)| a.frame != b.frame || a.call != b.call))
@@ -1087,7 +1450,7 @@ fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
 
 // Compare the non-expression commands at their original frames, including
 // source-owned raw calls. Do not flatten branches or loops for runtime replay.
-fn expression_residue(script: &crate::data::AcmdScript) -> Result<Vec<(u32, bool, Value)>> {
+fn expression_residue(script: &crate::data::AcmdScript, mask_partial: bool) -> Result<Vec<(u32, bool, Value)>> {
     use crate::data::{AcmdStmt, ExcuteStmt};
     let mut frame = 0.0f32;
     let mut residue = Vec::new();
@@ -1100,6 +1463,17 @@ fn expression_residue(script: &crate::data::AcmdScript) -> Result<Vec<(u32, bool
             AcmdStmt::Excute(calls) => {
                 for call in calls {
                     if !matches!(call, ExcuteStmt::Expression(_)) {
+                        let mut call = call.clone();
+                        if mask_partial {
+                            match &mut call {
+                                ExcuteStmt::MotionModuleSetRatePartial(call) => call.rate = 1.0,
+                                ExcuteStmt::MotionModuleSetFramePartial(call) => {
+                                    call.frame = 0.0;
+                                    call.sync = None;
+                                }
+                                _ => {}
+                            }
+                        }
                         residue.push((frame as u32, true, serde_json::to_value(call)?));
                     }
                 }
@@ -1135,21 +1509,21 @@ fn expression_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
         bail!("missing or ambiguous expression source");
     }
     let original = crate::acmd::parse_expression_script(&source.body);
-    let same_residue = expression_residue(&original).ok().zip(expression_residue(edited).ok())
-        .is_some_and(|(a,b)| a == b);
+    let motion = VisionaryApp::motion_hash_from_name(name);
+    if !crate::movement_trial_model::valid_motion(motion) { bail!("invalid expression motion"); }
+    let captures = crate::game_link::verified_saved_captures(&source.captures, kind, motion, slots);
+    let same_residue = expression_residue(&original, false)? == expression_residue(edited, false)?;
+    let mut partial_rules = Vec::new();
     if !same_residue {
-        // Partial animation edits have their own category-free native identity.
-        // Keep ordinary expression commands and all other statements unchanged.
-        if native_point_layout(&original, true)? != native_point_layout(edited, true)? {
+        // Partial animation edits use category-free native keys. Compare every
+        // other source-owned command at its original frame before combining
+        // their plan with the independent camera and rumble rules.
+        if expression_residue(&original, true)? != expression_residue(edited, true)? {
             bail!("expression edits also change source-owned commands");
         }
-        let motion = VisionaryApp::motion_hash_from_name(name);
-        if !crate::movement_trial_model::valid_motion(motion) { bail!("invalid expression motion"); }
-        let captures = crate::game_link::verified_saved_captures(&source.captures, kind, motion, slots);
         let game = crate::acmd::parse_acmd_script(&source.body);
-        let rules = native_point_rules(&original, edited, &game, motion, &captures, true)?;
-        if rules.is_empty() { bail!("no supported partial animation change"); }
-        return Ok(rules);
+        partial_rules = native_point_rules(&original, edited, &game, motion, &captures, true)?;
+        if partial_rules.is_empty() { bail!("no supported partial animation change"); }
     }
     let before = original.to_expression_events();
     let after = edited.to_expression_events();
@@ -1167,10 +1541,7 @@ fn expression_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
             }
         }
     }
-    let motion = VisionaryApp::motion_hash_from_name(name);
-    if !crate::movement_trial_model::valid_motion(motion) { bail!("invalid expression motion"); }
-    let captures = crate::game_link::verified_saved_captures(&source.captures, kind, motion, slots);
-    let (rules, missing) = VisionaryApp::expression_rules_for(motion, &captures, &before, &after);
+    let (mut rules, missing) = VisionaryApp::expression_rules_for(motion, &captures, &before, &after);
     if missing != 0 || (rules.is_empty() && before != after) {
         bail!("expression edits require verified native captures or typed arguments");
     }
@@ -1186,11 +1557,34 @@ fn expression_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
             bail!("unsupported native expression payload");
         }
     }
+    rules.extend(partial_rules);
     Ok(rules)
 }
 
 // Split only file-backed edits. Every other edit stays subject to the existing
 // strict runtime validation; do not silently fall back to generated ACMD.
+// A resource-only package needs neither Skyline compilation nor an empty
+// runtime snapshot. Keep the explicit runtime-rules export strict.
+fn snapshot_has_runtime_rules(snapshot: &Value) -> bool {
+    ["hitbox_rules_scoped", "cancel_rules_scoped", "recovery_rules_scoped", "spawn_rules_scoped"]
+        .iter().any(|key| snapshot[*key].as_array().is_some_and(|rules| !rules.is_empty()))
+        || snapshot.get("mechanics").is_some_and(|value| !value.is_null())
+}
+
+fn package_has_resources(path: &std::path::Path) -> Result<bool> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if package_has_resources(&entry.path())? { return Ok(true); }
+        } else if kind.is_file() {
+            let name = entry.file_name();
+            if name != "info.toml" && name != "README.md" { return Ok(true); }
+        }
+    }
+    Ok(false)
+}
+
 fn split_package_project(project: &ModProjectFile) -> (ModProjectFile, ModProjectFile) {
     let mut runtime = project.clone();
     let mut resources = ModProjectFile {
@@ -1223,6 +1617,13 @@ fn split_package_project(project: &ModProjectFile) -> (ModProjectFile, ModProjec
 fn exclude_inactive_legacy(project: &mut ModProjectFile) -> Vec<String> {
     let mut notes = Vec::new();
     for (fighter, edits) in &mut project.fighters {
+        // The live loader parks these ownerless global overrides when global
+        // effects are disabled. They must not block an export of active edits.
+        if !crate::game_link::LEGACY_GLOBAL_EFFECTS_ENABLED {
+            for tweak in std::mem::take(&mut edits.live_tweaks) {
+                notes.push(format!("{fighter}/{}: inactive legacy global effect tweak", tweak.effect_name));
+            }
+        }
         for (motion, rules) in &mut edits.cancel_rules {
             for (index, rule) in rules.iter().enumerate() {
                 if rule.enabled && rule.binding.is_none() {
@@ -1409,6 +1810,65 @@ fn preserved_random_effect_lines(
     Ok(verified)
 }
 
+// Older scoped saves may contain only the effect deltas. Reconstruct the
+// complete list from the saved source, as live replay does, but refuse stale
+// indices or provenance rather than guessing which effect an edit belongs to.
+fn materialize_scoped_effect_lists(
+    project: &mut ModProjectFile,
+    verify: &impl Fn(&CancelBinding) -> bool,
+) -> Result<()> {
+    use crate::data::{EffectCall, EffectCallOp};
+    for (fighter, data) in &mut project.fighters {
+        for bank in &mut data.scoped_acmd {
+            let names: Vec<_> = bank.edits.effect_calls.iter()
+                .filter(|(name, deltas)| !deltas.is_empty() && !bank.edits.effect_calls_full.contains_key(*name))
+                .map(|(name, _)| name.clone()).collect();
+            if names.is_empty() { continue; }
+            verify_owner(fighter, &bank.binding, verify)?;
+            for name in names {
+                let e = &mut bank.edits;
+                let source = e.move_sources.get(&name)
+                    .with_context(|| format!("{fighter}/{name}: missing saved effect source"))?;
+                if e.capture_branch_warnings.contains_key(&name)
+                    || crate::acmd::extract_function(&source.body, "effect_").is_none()
+                { bail!("{fighter}/{name}: unverified effect source"); }
+                let script = crate::acmd::parse_effect_script(&source.body);
+                let (original, residue) = script.to_effect_calls_and_residue();
+                let dropped = crate::acmd::unexportable_effect_lines(&script);
+                if e.effect_frame_residue.get(&name).is_some_and(|saved| saved != &residue)
+                    || e.effect_dropped_lines.get(&name).is_some_and(|saved| saved != &dropped)
+                { bail!("{fighter}/{name}: saved effect source metadata changed"); }
+                let original: Vec<_> = original.into_iter().map(EffectCall::normalized_timing).collect();
+                let deltas = &e.effect_calls[&name];
+                let mut claimed = HashSet::new();
+                let mut length = original.len();
+                for delta in deltas {
+                    match &delta.op {
+                        EffectCallOp::Modify(_) | EffectCallOp::Remove => {
+                            let before = original.get(delta.index)
+                                .with_context(|| format!("{fighter}/{name}: stale effect edit index"))?;
+                            if !claimed.insert(delta.index) || delta.pristine.as_ref()
+                                .is_none_or(|saved| before != &saved.clone().normalized_timing())
+                            { bail!("{fighter}/{name}: effect edit has no unique verified baseline"); }
+                        }
+                        EffectCallOp::Add(_) => {
+                            if delta.index != length || delta.pristine.is_some() {
+                                bail!("{fighter}/{name}: ambiguous added effect index");
+                            }
+                            length += 1;
+                        }
+                    }
+                }
+                let full = super::materialize_effect_calls(&original, Some(deltas));
+                e.effect_calls_full.insert(name.clone(), full);
+                e.effect_frame_residue.insert(name.clone(), residue);
+                e.effect_dropped_lines.insert(name, dropped);
+            }
+        }
+    }
+    Ok(())
+}
+
 // Structural ACMD that cannot be represented by the deliberately limited
 // runtime planners uses the existing verified Smashline source exporter.
 // Each category has exactly one route. Combat modifiers, cancels and movement
@@ -1456,7 +1916,8 @@ fn hybrid_acmd_source(
                             if use_game && data.animation_speed.iter().any(|edit| edit.motion == motion
                                 && edit.binding.scope.slots.iter().any(|slot| slots.contains(slot))) {
                                 let original = crate::acmd::parse_acmd_script(&source.body);
-                                if original.to_motion_module_set_rate_events() != record.script.to_motion_module_set_rate_events() {
+                                if original.to_motion_module_set_rate_events() != record.script.to_motion_module_set_rate_events()
+                                    || original.motion_rate_events() != record.script.motion_rate_events() {
                                     bail!("{fighter}/{name}: source rate conflicts with Animation Speed");
                                 }
                             }
@@ -1798,6 +2259,7 @@ fn build_snapshot_inner(
         bail!("Recovery: invalid rule or overlapping saved owners");
     }
     hitboxes.extend(combat_rules);
+    validate_injected_combat_pairs(&hitboxes)?;
     // A custom animation speed range takes priority over direct native rate setters.
     for rule in hitboxes.iter().filter(|r| r["category"].as_u64() == Some(crate::game_link::CAT_MOTION_MODULE_SET_RATE as u64) && r.get("overrides").is_some_and(|v| !v.is_null())) {
         if hitboxes.iter().any(|other| other["category"] == rule["category"]
@@ -1929,6 +2391,40 @@ fn runtime_preflight_issues(
 
 // Each live builder may deliberately omit stale, overlapping or invalid edits.
 // The offline export must refuse the entire snapshot if even one edit was omitted.
+fn validate_injected_combat_pairs(rules: &[Value]) -> Result<()> {
+    for rule in rules.iter().filter(|rule| rule["func"] == "ATTACK_INJECTED") {
+        let kind = &rule["fighter_kind"];
+        let motion = &rule["motion"];
+        let id = &rule["hitbox_id"];
+        let start = &rule["frame_start"];
+        let end = &rule["frame_end"];
+        let slots = rule["costume_slots"].as_array().context("missing injected combat owner")?;
+        for slot in slots {
+            let same_scope = |other: &&Value| other["fighter_kind"] == *kind
+                && other["motion"] == *motion
+                && other["costume_slots"].as_array().is_some_and(|scope| scope.contains(slot));
+            let mut spawns = rules.iter().filter(same_scope).filter(|other|
+                other["category"].as_u64().unwrap_or(0) == 0
+                    && other["inject"]["command"] == "ATTACK"
+                    && other["inject"]["args"][0]["v"] == *id);
+            let spawn = spawns.next().context("added hitbox combat modifier has no runtime ATTACK")?;
+            if spawns.next().is_some() || spawn["inject"]["frame"] != *start
+                || spawn["inject"]["args"][1]["v"].as_i64() != Some(0)
+            {
+                bail!("added hitbox combat modifier has an ambiguous runtime ATTACK");
+            }
+            let clears = rules.iter().filter(same_scope).filter(|other|
+                other["category"].as_u64() == Some(crate::game_link::CAT_ATTACK_LIFETIME as u64)
+                    && other["hitbox_id"] == *id && other["inject"]["command"] == "ATTACK_CLEAR_ID"
+                    && other["inject"]["frame"] == *end).count();
+            if clears != 1 {
+                bail!("added hitbox combat modifier has no unique runtime clear");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn append_complete_family(
     out: &mut Vec<Value>,
     family: &str,
@@ -1965,11 +2461,6 @@ impl VisionaryApp {
             self.shieldstun_wire_rules());
         check_family!("Shield Pushback", fighters().map(|f| f.shield_pushback.len()).sum(),
             self.shield_pushback_wire_rules());
-        if fighters().flat_map(|f| &f.attacker_hitlag).any(|edit| edit.injected)
-            || fighters().flat_map(|f| &f.additional_hitstun).any(|edit| edit.injected)
-        {
-            errors.push("Hitlag and hitstun on added hitboxes are not supported in this test".into());
-        }
         check_family!("Attacker Hitlag", fighters().map(|f| f.attacker_hitlag.len()).sum(),
             self.attacker_hitlag_wire_rules());
         check_family!("Additional Hitstun", fighters().map(|f| f.additional_hitstun.len()).sum(),
@@ -2054,6 +2545,9 @@ impl VisionaryApp {
             }
         }
         let verify = |binding: &CancelBinding| self.verified_acmd_binding(binding);
+        if let Err(error) = materialize_scoped_effect_lists(&mut runtime, &verify) {
+            issues.push(format!("Saved effect edits: {error:#}"));
+        }
         let effect_source = match hybrid_acmd_source(&mut runtime, &project.roster, &verify) {
             Ok(source) => source,
             Err(error) => { issues.push(format!("Structural ACMD: {error:#}")); None }
@@ -2065,7 +2559,7 @@ impl VisionaryApp {
                 Vec::new()
             }
         };
-        let snapshot = match build_snapshot_inner(&runtime, &verify, combat, effect_source.is_none()) {
+        let snapshot = match build_snapshot_inner(&runtime, &verify, combat, false) {
             Ok(snapshot) => Some(snapshot),
             Err(error) => {
                 issues.push(format!("Full runtime: {error:#}"));
@@ -2082,6 +2576,7 @@ impl VisionaryApp {
             bail!("preflight failed:\n{}{inactive_note}", issues.join("\n"));
         }
         let snapshot = snapshot.context("missing validated runtime snapshot")?;
+        let needs_plugin = snapshot_has_runtime_rules(&snapshot) || effect_source.is_some();
         if !inactive.is_empty() && rfd::MessageDialog::new()
             .set_title("Inactive historical edits")
             .set_description(format!("These saved entries have no confirmed owner and are inactive in live mode. Export active edits only? The original project will be preserved.\n\n{}", inactive.join("\n")))
@@ -2090,7 +2585,7 @@ impl VisionaryApp {
             return Ok(());
         }
         let plugin_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/slight_replica");
-        if !plugin_root.join("Cargo.toml").is_file() {
+        if needs_plugin && !plugin_root.join("Cargo.toml").is_file() {
             bail!("Standalone test requires the matching Visionary source checkout");
         }
         let Some(parent) = rfd::FileDialog::new()
@@ -2147,13 +2642,23 @@ impl VisionaryApp {
                 bail!("workspace conflicts with generated {reserved}");
             }
         }
+        if !needs_plugin && !package_has_resources(&mod_dir)? {
+            bail!("no active gameplay rules or resource files to export");
+        }
         let rules = mod_dir.join("runtime_rules.json");
-        std::fs::write(&rules, serde_json::to_string_pretty(&snapshot)?)?;
+        if needs_plugin {
+            std::fs::write(&rules, serde_json::to_string_pretty(&snapshot)?)?;
+        }
         let name = serde_json::to_string(&project.name)?;
         if !mod_dir.join("info.toml").exists() {
             std::fs::write(mod_dir.join("info.toml"), format!("display_name = {name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Exported by Visionary\"\ncategory = \"Misc\"\n"))?;
         }
-        std::fs::write(mod_dir.join("README.md"), format!("# {}\n\nExperimental standalone export for Smash 13.0.5.\n\nContains an embedded-rule Skyline NRO and project resources. Test ARCropolis plugin loading without another Visionary/SLight NRO loaded; never install both. Runtime rules are included for inspection only.\n", project.name))?;
+        let description = if needs_plugin {
+            "Contains an embedded-rule Skyline NRO and project resources. Test ARCropolis plugin loading without another Visionary/SLight NRO loaded; never install both. Runtime rules are included for inspection only."
+        } else {
+            "Contains project resources only. No Visionary runtime plugin is required."
+        };
+        std::fs::write(mod_dir.join("README.md"), format!("# {}\n\nExperimental standalone export for Smash 13.0.5.\n\n{description}\n", project.name))?;
         let effect_path = if let Some(source) = effect_source {
             let path = stage.path().join("standalone_effects.rs");
             std::fs::write(&path, source)?;
@@ -2169,6 +2674,18 @@ impl VisionaryApp {
             readme.push_str("\nInactive historical entries excluded with confirmation (original project unchanged):\n");
             for note in inactive { readme.push_str(&format!("- {note}\n")); }
             std::fs::write(mod_dir.join("README.md"), readme)?;
+        }
+        if !needs_plugin {
+            if dest.exists() { bail!("export destination appeared during staging"); }
+            std::fs::rename(&mod_dir, &dest)
+                .with_context(|| format!("publishing resource mod from {} to {}", mod_dir.display(), dest.display()))?;
+            self.state.status = format!("Standalone mod folder ready → {}", dest.display());
+            let report = crate::scratch_dirs::app_storage_root().join("standalone_export_report.txt");
+            if let Some(parent) = report.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&report, &self.state.status);
+            return Ok(());
         }
         let state = std::sync::Arc::new(std::sync::Mutex::new(super::ExportBuildState {
             done: false,
@@ -2336,6 +2853,76 @@ mod tests {
     }
 
     #[test]
+    fn native_point_and_attack_edits_are_both_preserved() {
+        use crate::game_link::{CaptureLine, LuaArgWire as A};
+        let source = r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
+frame(agent.lua_state_agent, 2.0);
+if macros::is_excute(agent) {
+    WorkModule::on_flag(agent.module_accessor, 123);
+}
+frame(agent.lua_state_agent, 3.0);
+if macros::is_excute(agent) {
+    macros::ATTACK(agent, 0, 0, Hash40::new("top"), 2.2, 361, 30, 0, 20, 1.2, 0.0, 6.3, 6.0, None, None, None, 1.8, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_F, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_PUNCH, *ATTACK_REGION_PUNCH);
+}
+frame(agent.lua_state_agent, 5.0);
+if macros::is_excute(agent) {
+    AttackModule::clear_all(agent.module_accessor);
+}
+}"#;
+        let old = crate::acmd::parse_acmd_script(source);
+        let pristine = old.to_hitboxes();
+        let mut current = pristine.clone();
+        current[0].damage = 15.0;
+        let edited = crate::acmd::parse_acmd_script(&source.replace("123", "124"));
+        let record = EditRecord {
+            fighter: "mario".into(), fighter_display: "Mario".into(),
+            move_name: "attack_11".into(), script: rebuild_script_from_hitboxes(&edited, &current),
+            hitboxes_pristine: pristine, hitboxes: current, slot_scope: Some(0), slot_scopes: vec![],
+        };
+        let motion = VisionaryApp::motion_hash_from_name("attack_11");
+        let captures = vec![CaptureLine { kind: 0, costume: Some(0), motion, frame: 1.0,
+            func: "WorkModule::on_flag".into(), args: vec![A::Int(123)], run: 1, common: false }];
+        let source = MoveSourceSnapshot { body: source.into(), captures: captures.clone() };
+        let rules = collision_rules(&record, &source, motion, &captures).unwrap();
+        assert!(rules.iter().any(|r| r.category == 0 && r.overrides.as_ref().is_some_and(|o| o.damage == Some(15.0))));
+        assert!(rules.iter().any(|r| r.category == crate::game_link::CAT_WORK_FLAG
+            && r.overrides.as_ref().is_some_and(|o| o.work_flag == Some(124))));
+        assert!(collision_rules(&record, &source, motion, &[]).is_err());
+    }
+
+    #[test]
+    fn native_token_edits_reuse_live_planners_with_verified_source_sites() {
+        use crate::game_link::{CaptureLine, LuaArgWire as A};
+        let source = r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 5.0);
+    if macros::is_excute(agent) {
+        WorkModule::on_flag(agent.module_accessor, 123);
+        WorkModule::inc_int(agent.module_accessor, 456);
+        KineticModule::change_kinetic(agent.module_accessor, 2);
+    }
+}"#;
+        let old = crate::acmd::parse_acmd_script(source);
+        let new = crate::acmd::parse_acmd_script(&source.replace("123", "124").replace("456", "457").replace("accessor, 2", "accessor, 3"));
+        let motion = VisionaryApp::motion_hash_from_name("attack_11");
+        let capture = |func: &str, value| CaptureLine {
+            kind: 0, costume: Some(0), motion, frame: 4.0, run: 1,
+            common: false, func: func.into(), args: vec![A::Int(value)],
+        };
+        let captures = vec![capture("WorkModule::on_flag", 123), capture("WorkModule::inc_int", 456),
+            capture("KineticModule::change_kinetic", 2)];
+        assert_eq!(native_point_layout(&old, false).unwrap(), native_point_layout(&new, false).unwrap());
+        let rules = native_point_rules(&old, &new, &Default::default(), motion, &captures, false).unwrap();
+        assert_eq!(rules.len(), 3);
+        assert!(rules.iter().any(|r| r.overrides.as_ref().unwrap().work_flag == Some(124)));
+        let mut wrong = captures.clone();
+        wrong[0].args[0] = A::Int(321);
+        assert!(native_point_rules(&old, &new, &Default::default(), motion, &wrong, false).is_err());
+        assert!(!native_integer_token_matches("123", &A::Num(123.5), false));
+        assert!(native_integer_token_matches("*FIGHTER_STATUS_ATTACK_FLAG_ENABLE_COMBO", &A::Int(123), false));
+        assert!(!native_integer_token_matches("arbitrary()", &A::Int(123), false));
+    }
+
+    #[test]
     fn expression_runtime_reuses_measured_native_identity_and_retiming() {
         use crate::game_link::{CaptureLine, LuaArgWire};
         let source = r#"unsafe extern "C" fn expression_attacks3(agent: &mut L2CAgentBase) {
@@ -2383,6 +2970,44 @@ mod tests {
     }
 
     #[test]
+    fn expression_partial_animation_and_camera_edits_are_combined() {
+        use crate::game_link::{CaptureLine, LuaArgWire as A, CAT_EXPRESSION, CAT_MOTION_MODULE_SET_RATE_PARTIAL};
+        let source = r#"unsafe extern "C" fn expression_attacks3(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 5.0);
+    if macros::is_excute(agent) {
+        macros::QUAKE(agent, *CAMERA_QUAKE_KIND_M);
+        MotionModule::set_rate_partial(agent.module_accessor, 1, 0.5);
+    }
+}"#;
+        let motion = VisionaryApp::motion_hash_from_name("attack_s3_s");
+        let capture = |func: &str, args| CaptureLine {
+            kind: 0, costume: Some(0), motion, frame: 4.0, run: 1,
+            common: false, func: func.into(), args,
+        };
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        edits.move_sources.insert("attack_s3_s".into(), MoveSourceSnapshot {
+            body: source.into(),
+            captures: vec![capture("QUAKE", vec![A::Int(5)]),
+                capture("MotionModule::set_rate_partial", vec![A::Int(1), A::Num(0.5)])],
+        });
+        let changed = crate::acmd::parse_expression_script(&source.replace("KIND_M", "KIND_L")
+            .replace("1, 0.5", "1, 0.75"));
+        let rules = expression_runtime_rules(&edits, "attack_s3_s", &changed, 0, &[0]).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().any(|r| r.category == CAT_EXPRESSION &&
+            r.overrides.as_ref().unwrap().expression_args == Some(vec![A::Int(7)])));
+        assert!(rules.iter().any(|r| r.category == CAT_MOTION_MODULE_SET_RATE_PARTIAL &&
+            r.overrides.as_ref().unwrap().motion_module_rate_partial == Some(0.75)));
+        let wrong_part = crate::acmd::parse_expression_script(&source.replace("1, 0.5", "2, 0.75"));
+        assert!(expression_runtime_rules(&edits, "attack_s3_s", &wrong_part, 0, &[0]).is_err());
+        let mut unrelated = changed.clone();
+        unrelated.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
+        assert!(expression_runtime_rules(&edits, "attack_s3_s", &unrelated, 0, &[0]).is_err());
+        edits.move_sources.get_mut("attack_s3_s").unwrap().captures.pop();
+        assert!(expression_runtime_rules(&edits, "attack_s3_s", &changed, 0, &[0]).is_err());
+    }
+
+    #[test]
     fn sound_runtime_export_reuses_live_rules() {
         let source = r#"unsafe extern "C" fn sound_attacks3(agent: &mut L2CAgentBase) {
     frame(agent.lua_state_agent, 5.0);
@@ -2403,6 +3028,34 @@ mod tests {
         let rules = sound_runtime_rules(&edits, "attack_s3_s", &retimed).unwrap();
         assert_eq!(rules.len(), 2);
         assert!(rules[0].suppress && rules[1].inject.is_some());
+    }
+
+    #[test]
+    fn sound_rename_preserves_loop_and_bare_source_calls() {
+        let source = r#"unsafe extern "C" fn sound_attack13(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 3.0);
+    for _ in 0..3 {
+        if macros::is_excute(agent) {
+            macros::PLAY_SE(agent, Hash40::new("se_common_punch_kick_swing_l"));
+        }
+        wait(agent.lua_state_agent, 4.0);
+    }
+    macros::PLAY_SE(agent, Hash40::new("se_common_punch_kick_swing_l"));
+}"#;
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        edits.move_sources.insert("attack_13".into(), MoveSourceSnapshot {
+            body: source.into(), captures: Vec::new(),
+        });
+        let renamed = crate::acmd::parse_sound_script(&source.replace("swing_l", "swing_m"));
+        assert_eq!(renamed.to_sound_events().len(), 4);
+        let rules = sound_runtime_rules(&edits, "attack_13", &renamed).unwrap();
+        assert_eq!(rules.len(), 4);
+        assert!(rules.iter().all(|rule| !rule.suppress && rule.inject.is_none()
+            && rule.frame_start.zip(rule.frame_end).is_some_and(|(a,b)| b-a <= 1.0)));
+        let frames: Vec<_> = rules.iter().map(|rule| rule.frame_start).collect();
+        assert_eq!(frames, vec![Some(1.5), Some(5.5), Some(9.5), Some(13.5)]);
+        let moved = crate::acmd::parse_sound_script(&source.replace("4.0", "5.0"));
+        assert!(sound_runtime_rules(&edits, "attack_13", &moved).is_err());
     }
 
     #[test]
@@ -2429,6 +3082,24 @@ mod tests {
         edits.move_sources.get_mut("attack_13").unwrap().body = ambiguous.clone();
         let retimed = crate::acmd::parse_sound_script(&ambiguous.replace("3.0", "10.0"));
         assert!(sound_runtime_rules(&edits, "attack_13", &retimed).is_err());
+    }
+
+    #[test]
+    fn resource_only_packages_do_not_need_runtime_rules() {
+        let project = ModProjectFile::default();
+        assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
+        let snapshot = build_snapshot_inner(&project, |_| true, Vec::new(), false).unwrap();
+        assert!(!snapshot_has_runtime_rules(&snapshot));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README.md"), "test").unwrap();
+        std::fs::write(dir.path().join("info.toml"), "test").unwrap();
+        std::fs::create_dir(dir.path().join("fighter")).unwrap();
+        assert!(!package_has_resources(dir.path()).unwrap());
+        std::fs::write(dir.path().join("fighter/fighter_param.prc"), [0u8]).unwrap();
+        assert!(package_has_resources(dir.path()).unwrap());
+        let mut project = project;
+        project.roster.mechanics.ledge_hogging = true;
+        assert!(snapshot_has_runtime_rules(&build_snapshot(&project, |_| true, Vec::new()).unwrap()));
     }
 
     #[test]
@@ -2561,6 +3232,37 @@ mod tests {
     }
 
     #[test]
+    fn scoped_effect_deltas_rebuild_only_from_matching_saved_baselines() {
+        use crate::data::{EffectCallEdit, EffectCallOp};
+        let name = "attack_s3_s";
+        let source = r#"unsafe extern "C" fn effect_attacks3(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 3.0);
+    if macros::is_excute(agent) {
+        macros::EFFECT_FOLLOW(agent, Hash40::new("sys_attack_arc"), Hash40::new("top"), 1, 5, 2, 10, -39, 154, 0.95, true);
+    }
+}"#;
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        edits.move_sources.insert(name.into(), MoveSourceSnapshot { body: source.into(), captures: Vec::new() });
+        let original = crate::acmd::parse_effect_script(source).to_effect_calls()[0].clone();
+        let mut modified = original.clone();
+        modified.scale = 2.0;
+        edits.effect_calls.insert(name.into(), vec![EffectCallEdit {
+            index: 0, op: EffectCallOp::Modify(modified), pristine: Some(original.clone()),
+        }]);
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().scoped_acmd.push(
+            crate::mod_project::ScopedAcmdEdits { binding: binding(), edits });
+        let mut stale = project.clone();
+        stale.fighters.get_mut("mario").unwrap().scoped_acmd[0].edits
+            .effect_calls.get_mut(name).unwrap()[0].pristine = None;
+        assert!(materialize_scoped_effect_lists(&mut stale, &|_| true).is_err());
+        assert!(materialize_scoped_effect_lists(&mut project.clone(), &|_| false).is_err());
+        materialize_scoped_effect_lists(&mut project, &|_| true).unwrap();
+        let snapshot = build_snapshot(&project, |_| true, Vec::new()).unwrap();
+        assert_eq!(snapshot["spawn_rules_scoped"][0]["scale"], json!(2.0));
+    }
+
+    #[test]
     fn native_effect_transform_export_is_scoped_and_rejects_retime() {
         let source = r#"unsafe extern "C" fn effect_attacks3(agent: &mut L2CAgentBase) {
     frame(agent.lua_state_agent, 3.0);
@@ -2679,6 +3381,21 @@ mod tests {
         assert_eq!(project.fighters["mario"].cancel_rules["attack_11"].len(), 2);
         assert_eq!(runtime.fighters["mario"].cancel_rules["attack_11"].len(), 1);
         assert!(runtime.fighters["mario"].cancel_rules["attack_11"][0].binding.is_some());
+    }
+
+    #[test]
+    fn parked_global_effect_tweaks_are_not_reactivated_by_export() {
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().live_tweaks.push(
+            crate::mod_project::LiveTweak {
+                effect_name: "sys_smash_flash".into(), color: Some([1.0, 0.5, 0.5, 1.0]),
+                speed: Some(2.0),
+            });
+        let mut runtime = project.clone();
+        let notes = exclude_inactive_legacy(&mut runtime);
+        assert!(notes.iter().any(|note| note.contains("sys_smash_flash")));
+        assert!(runtime.fighters["mario"].live_tweaks.is_empty());
+        assert_eq!(project.fighters["mario"].live_tweaks.len(), 1);
     }
 
     #[test]
@@ -3017,6 +3734,171 @@ if macros::is_excute(agent) {
     }
 
     #[test]
+    fn combined_attack_lifetime_and_native_hurtbox_range() {
+        use crate::data::{HurtTarget, HurtboxStatus};
+        let source = MoveSourceSnapshot {
+            body: r#"unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 7.0);
+    execute(agent.lua_state_agent, 7.0);
+    if macros::is_excute(agent) {
+        WorkModule::on_flag(agent.module_accessor, *FIGHTER_STATUS_ATTACK_FLAG_START_SMASH_HOLD);
+        JostleModule::set_status(agent.module_accessor, false);
+    }
+    frame(agent.lua_state_agent, 9.0);
+    if macros::is_excute(agent) {
+        macros::ATTACK(agent, 0, 0, Hash40::new("head"), 14.0, 120, 117, 0, 0, 5.0, 2.5, 1.1, 0.0, None, None, None, 1.0, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_POS, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_L, *COLLISION_SOUND_ATTR_KICK, *ATTACK_REGION_HEAD);
+        macros::ATTACK(agent, 1, 0, Hash40::new("bust"), 14.0, 120, 117, 0, 0, 4.0, 1.0, 0.0, 0.0, None, None, None, 1.0, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_POS, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_L, *COLLISION_SOUND_ATTR_KICK, *ATTACK_REGION_HEAD);
+        macros::HIT_NODE(agent, Hash40::new("head"), *HIT_STATUS_XLU);
+    }
+    wait(agent.lua_state_agent, 5.0);
+    if macros::is_excute(agent) {
+        AttackModule::clear_all(agent.module_accessor);
+        HitModule::set_status_all(agent.module_accessor, HitStatus(*HIT_STATUS_NORMAL), 0);
+    }
+    frame(agent.lua_state_agent, 20.0);
+    if macros::is_excute(agent) {
+        JostleModule::set_status(agent.module_accessor, true);
+    }
+}"#.into(),
+            captures: Vec::new(),
+        };
+        let original = crate::acmd::parse_acmd_script(&source.body);
+        let pristine = original.to_hitboxes();
+        assert_eq!(pristine.len(), 2);
+        let mut current = pristine.clone();
+        for hit in &mut current { hit.active_end = 14; }
+        let baseline = original.to_hurtboxes().0;
+        let mut edited = rebuild_script_from_hitboxes(&original, &pristine);
+        let target = HurtTarget::Bone("head".into());
+        edited.replace_native_hurtbox_range_matching(&baseline, 9, 14, HurtboxStatus::Xlu,
+            |candidate| candidate == &target).unwrap();
+        let mut record = EditRecord {
+            fighter: "mariod".into(), fighter_display: "Dr. Mario".into(),
+            move_name: "attack_hi4".into(), script: rebuild_script_from_hitboxes(&edited, &current),
+            hitboxes_pristine: pristine, hitboxes: current, slot_scope: Some(0), slot_scopes: vec![],
+        };
+        let rules = collision_rules(&record, &source, 123, &[]).unwrap();
+        assert_eq!(rules.iter().filter(|r| r.category == crate::game_link::CAT_ATTACK_LIFETIME).count(), 4);
+        use crate::game_link::LuaArgWire as A;
+        let hurt = rules.iter().find(|r| r.category == crate::game_link::CAT_HURT).unwrap();
+        let inj = hurt.inject.as_ref().unwrap();
+        assert_eq!(inj.command.as_deref(), Some("HURT_RANGE_NATIVE"));
+        assert_eq!(inj.frame, 8.0);
+        assert!(matches!(inj.args.as_slice(),
+            [A::Hash(_), A::Int(2), A::Num(end), A::Num(first), A::Num(last)]
+                if (*end, *first, *last) == (14.0, 8.0, 14.0)));
+        record.script.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
+        assert!(collision_rules(&record, &source, 123, &[]).is_err());
+    }
+
+    #[test]
+    fn structural_points_reuse_live_plans_without_discarding_other_edits() {
+        use crate::data::{AcmdScript, AcmdStmt as S, ExcuteStmt as E};
+        let base = AcmdScript { stmts: vec![
+            S::Frame(4.0), S::Excute(vec![E::ReverseLr]),
+            S::Frame(7.0), S::Excute(vec![E::SetAir]),
+            S::Frame(10.0), S::Excute(vec![E::KineticClearSpeedAll, E::Raw("unchanged();".into())]),
+        ] };
+        let mut edited = AcmdScript { stmts: vec![
+            S::Frame(5.0), S::Excute(vec![E::ReverseLr]),
+            S::Frame(8.0), S::Excute(vec![E::KineticClearSpeedAll]),
+            S::Frame(10.0), S::Excute(vec![E::Raw("unchanged();".into())]),
+        ] };
+        let (rules, changed) = structural_point_edits(&base, &base, &edited, 123, true, &[]).unwrap();
+        assert!(changed);
+        let mut expected = VisionaryApp::reverse_lr_rules_for(123, &base.to_reverse_lr_events(), &edited.to_reverse_lr_events());
+        expected.extend(VisionaryApp::set_air_rules_for(123, &base.to_set_air_events(), &edited.to_set_air_events()));
+        expected.extend(VisionaryApp::kinetic_clear_speed_all_rules_for(123, &base.to_kinetic_clear_speed_all_events(), &edited.to_kinetic_clear_speed_all_events()));
+        assert_eq!(rules.len(), 5);
+        assert_eq!(json!(rules), json!(expected));
+        edited.stmts.push(S::Excute(vec![E::Raw("unrelated_change();".into())]));
+        assert!(structural_point_edits(&base, &base, &edited, 123, true, &[]).is_err());
+        edited.stmts.pop();
+        edited.stmts.insert(2, S::Excute(vec![E::ReverseLr]));
+        assert!(structural_point_edits(&base, &base, &edited, 123, true, &[]).is_err());
+    }
+
+    #[test]
+    fn ground_friction_changes_require_verified_donors() {
+        use crate::data::{AcmdScript, AcmdStmt as S, ExcuteStmt as E, KineticSetConsiderGroundFrictionCall as F};
+        use crate::game_link::{CaptureLine, LuaArgWire as A};
+        let call = |consider, attribute: &str| E::KineticSetConsiderGroundFriction(F {
+            consider_ground_friction: consider, kinetic_energy_attribute: attribute.into(),
+        });
+        let base = AcmdScript { stmts: vec![S::Frame(4.0), S::Excute(vec![call(true, "1")])] };
+        let edited = AcmdScript { stmts: vec![S::Frame(4.0), S::Excute(vec![call(false, "2")]),
+            S::Frame(7.0), S::Excute(vec![call(true, "1")])] };
+        let captures = vec![CaptureLine { kind: 0, costume: Some(0), motion: 123, frame: 3.0,
+            func: F::FUNC.into(), args: vec![A::Bool(true), A::Int(1)], run: 1, common: false }];
+        let (rules, changed) = structural_point_edits(&base, &base, &edited, 123, true, &captures).unwrap();
+        assert!(changed);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].overrides.as_ref().unwrap().kinetic_ground_friction, Some(false));
+        assert_eq!(rules[1].inject.as_ref().unwrap().frame, 6.0);
+        assert!(structural_point_edits(&base, &base, &edited, 123, true, &[]).is_err());
+    }
+
+    #[test]
+    fn native_motion_rate_combines_with_collision_lifetime() {
+        let source = MoveSourceSnapshot {
+            body: r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
+frame(agent.lua_state_agent, 1.0);
+macros::FT_MOTION_RATE(agent, 0.75);
+frame(agent.lua_state_agent, 3.0);
+if macros::is_excute(agent) {
+    macros::ATTACK(agent, 0, 0, Hash40::new("top"), 2.2, 361, 30, 0, 20, 1.2, 0.0, 6.3, 6.0, None, None, None, 1.8, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_F, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_PUNCH);
+}
+frame(agent.lua_state_agent, 5.0);
+macros::FT_MOTION_RATE(agent, 1.0);
+if macros::is_excute(agent) {
+    AttackModule::clear_all(agent.module_accessor);
+}
+}"#.into(), captures: Vec::new(),
+        };
+        let original = crate::acmd::parse_acmd_script(&source.body);
+        let pristine = original.to_hitboxes();
+        let mut current = pristine.clone();
+        current[0].active_end += 1;
+        let mut script = rebuild_script_from_hitboxes(&original, &current);
+        let site = script.motion_rate_sites()[0].0;
+        *script.motion_rate_mut(site).unwrap() = 0.5;
+        let mut record = EditRecord {
+            fighter: "mario".into(), fighter_display: "Mario".into(),
+            move_name: "attack_11".into(), script,
+            hitboxes_pristine: pristine, hitboxes: current, slot_scope: Some(0), slot_scopes: vec![],
+        };
+        let rules = collision_rules(&record, &source, 123, &[]).unwrap();
+        assert_eq!(rules.iter().filter(|r| r.category == crate::game_link::CAT_ATTACK_LIFETIME).count(), 2);
+        let rate = rules.iter().find(|r| r.category == crate::game_link::CAT_MOTION_RATE).unwrap();
+        assert_eq!(rate.overrides.as_ref().unwrap().motion_rate, Some(0.5));
+        assert_eq!((rate.frame_start, rate.frame_end), VisionaryApp::rule_frame_window(1));
+        *record.script.motion_rate_mut(site).unwrap() = -1.0;
+        assert!(collision_rules(&record, &source, 123, &[]).is_err());
+    }
+
+    #[test]
+    fn injected_combat_requires_matching_spawn_and_clear() {
+        let hitlag = json!({"fighter_kind":24,"costume_slots":[0],"motion":123,
+            "category":crate::game_link::CAT_ATTACKER_HITLAG,"hitbox_id":2,
+            "func":"ATTACK_INJECTED","frame_start":13.0,"frame_end":17.0,
+            "overrides":{"atk_mod_value":1.0},"suppress":false});
+        let spawn = json!({"fighter_kind":24,"costume_slots":[0],"motion":123,
+            "inject":{"command":"ATTACK","frame":13.0,"args":[{"t":"i","v":2},{"t":"i","v":0}]}});
+        let clear = json!({"fighter_kind":24,"costume_slots":[0],"motion":123,
+            "category":crate::game_link::CAT_ATTACK_LIFETIME,"hitbox_id":2,
+            "inject":{"command":"ATTACK_CLEAR_ID","frame":17.0,"args":[{"t":"i","v":2}]}});
+        let mut hitstun = hitlag.clone();
+        hitstun["category"] = json!(crate::game_link::CAT_ADDITIONAL_HITSTUN);
+        assert!(validate_injected_combat_pairs(&[hitlag.clone(), spawn.clone()]).is_err());
+        assert!(validate_injected_combat_pairs(&[hitlag.clone(), clear.clone()]).is_err());
+        assert!(validate_injected_combat_pairs(&[hitlag.clone(), hitstun, spawn.clone(), clear.clone()]).is_ok());
+        let mut wrong = spawn.clone();
+        wrong["costume_slots"] = json!([1]);
+        assert!(validate_injected_combat_pairs(&[hitlag.clone(), wrong, clear.clone()]).is_err());
+        assert!(validate_injected_combat_pairs(&[hitlag, spawn.clone(), spawn, clear]).is_err());
+    }
+
+    #[test]
     fn bounded_structural_hurtbox_ranges_use_existing_planner() {
         use crate::data::{HurtTarget, HurtboxStatus};
         let native = crate::acmd::parse_acmd_script(r#"unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
@@ -3038,6 +3920,22 @@ if macros::is_excute(agent) {
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].inject.as_ref().unwrap().command.as_deref(), Some("HURT_RANGE_NATIVE"));
         assert!(structural_hurtbox_rules(&native, &edited, 123, "kirby").is_err());
+        // The same atomic wire covers end-only edits without changing live
+        // planning. Verify both shorter and longer ranges and their union.
+        for end in [10, 14] {
+            use crate::game_link::LuaArgWire as A;
+            let mut end_only = native.clone();
+            end_only.replace_native_hurtbox_range_matching(&baseline, 9, end, HurtboxStatus::Xlu,
+                |candidate| candidate == &target).unwrap();
+            let rules = structural_hurtbox_rules(&native, &end_only, 123, "mario").unwrap();
+            assert_eq!(rules.len(), 1);
+            let inj = rules[0].inject.as_ref().unwrap();
+            assert_eq!(inj.command.as_deref(), Some("HURT_RANGE_NATIVE"));
+            assert_eq!(inj.frame, 8.0);
+            assert!(matches!(inj.args.as_slice(),
+                [A::Hash(_), A::Int(2), A::Num(stop), A::Num(first), A::Num(last)]
+                    if (*stop, *first, *last) == (end as f32, 8.0, end.max(12) as f32)));
+        }
 
         let base = crate::acmd::parse_acmd_script(r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
 frame(agent.lua_state_agent, 3.0);
