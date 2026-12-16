@@ -831,7 +831,8 @@ fn motion_rate_edits(
 fn structural_point_layout(script: &crate::data::AcmdScript) -> Result<Vec<(u32, Value)>> {
     use crate::data::{AcmdStmt, ExcuteStmt};
     let point = |call: &ExcuteStmt| matches!(call,
-        ExcuteStmt::ReverseLr | ExcuteStmt::SetAir | ExcuteStmt::KineticClearSpeedAll);
+        ExcuteStmt::ReverseLr | ExcuteStmt::SetAir | ExcuteStmt::KineticClearSpeedAll
+        | ExcuteStmt::KineticSetConsiderGroundFriction(_));
     let mut at = 0.0_f32;
     let mut out = Vec::new();
     for stmt in &script.stmts {
@@ -860,7 +861,8 @@ fn structural_point_edits(
     edited: &crate::data::AcmdScript,
     motion: u64,
     unchanged_collisions: bool,
-) -> Result<Vec<HitboxRuleWire>> {
+    captures: &[crate::game_link::CaptureLine],
+) -> Result<(Vec<HitboxRuleWire>, bool)> {
     let mut rules = Vec::new();
     let mut changed = false;
     macro_rules! plan {
@@ -889,6 +891,51 @@ fn structural_point_edits(
     plan!(to_reverse_lr_events, VisionaryApp::reverse_lr_rules_for);
     plan!(to_set_air_events, VisionaryApp::set_air_rules_for);
     plan!(to_kinetic_clear_speed_all_events, VisionaryApp::kinetic_clear_speed_all_rules_for);
+    let old = original.to_kinetic_set_consider_ground_friction_events();
+    let mut new = edited.to_kinetic_set_consider_ground_friction_events();
+    for event in &mut new {
+        if let Some(before) = old.iter().find(|before| before.frame == event.frame) {
+            event.site = before.site;
+        }
+    }
+    if old != new {
+        use crate::game_link::LuaArgWire as A;
+        let func = crate::data::KineticSetConsiderGroundFrictionCall::FUNC;
+        changed = true;
+        for events in [&old, &new] {
+            if events.iter().any(|e| !(1..=100000).contains(&e.frame))
+                || !events.windows(2).all(|pair| pair[0].frame < pair[1].frame)
+            { bail!("ambiguous ground friction frames"); }
+        }
+        let mut expected = 0;
+        for before in &old {
+            if new.iter().any(|after| after == before) { continue; }
+            let mut donors = captures.iter().filter(|line| !line.common && line.func == func
+                && VisionaryApp::motion_to_script_frame(line.frame) == before.frame);
+            let donor = donors.next().context("missing ground friction capture")?;
+            if donors.next().is_some() || donor.args.len() != 2
+                || donor.args[0] != A::Bool(before.call.consider_ground_friction)
+                || !native_integer_token_matches(&before.call.kinetic_energy_attribute, &donor.args[1], false)
+            { bail!("ambiguous or mismatched ground friction capture"); }
+            expected += 1;
+        }
+        for after in &new {
+            if old.iter().any(|before| before == after) { continue; }
+            if after.call.kinetic_energy_attribute.trim().parse::<i32>().is_err() {
+                bail!("ground friction requires a numeric replacement attribute");
+            }
+            if !old.iter().any(|before| before.frame == after.frame) { expected += 1; }
+        }
+        let (planned, missing) = VisionaryApp::kinetic_set_consider_ground_friction_rules_for(motion, captures, &old, &new);
+        if missing != 0 || planned.len() != expected { bail!("incomplete ground friction plan"); }
+        for rule in planned {
+            // A captured symbolic token rewritten to its same numeric value is a no-op.
+            if rule.overrides.as_ref().is_some_and(|o|
+                o.kinetic_ground_friction.is_none() && o.kinetic_ground_friction_energy.is_none())
+            { continue; }
+            rules.push(rule);
+        }
+    }
     if changed {
         let baseline = structural_point_layout(original)?;
         let current = structural_point_layout(edited)?;
@@ -898,7 +945,7 @@ fn structural_point_edits(
             bail!("structural point changes combined with unsupported script edits");
         }
     }
-    Ok(rules)
+    Ok((rules, changed))
 }
 
 fn collision_rules(
@@ -925,8 +972,9 @@ fn collision_rules(
     let mut script = record.script.clone();
     let rate_rules = motion_rate_edits(&original, &mut script, motion)?;
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
-    let structural_rules = structural_point_edits(&original, &rebuilt, &script, motion, current == pristine)?;
-    if !structural_rules.is_empty() {
+    let (structural_rules, structural_changed) =
+        structural_point_edits(&original, &rebuilt, &script, motion, current == pristine, captures)?;
+    if structural_changed {
         // The entire non-point timeline has been verified above. Continue
         // through the existing collision checks, rather than skipping them.
         script = rebuilt.clone();
@@ -3433,17 +3481,38 @@ if macros::is_excute(agent) {
             S::Frame(8.0), S::Excute(vec![E::KineticClearSpeedAll]),
             S::Frame(10.0), S::Excute(vec![E::Raw("unchanged();".into())]),
         ] };
-        let rules = structural_point_edits(&base, &base, &edited, 123, true).unwrap();
+        let (rules, changed) = structural_point_edits(&base, &base, &edited, 123, true, &[]).unwrap();
+        assert!(changed);
         let mut expected = VisionaryApp::reverse_lr_rules_for(123, &base.to_reverse_lr_events(), &edited.to_reverse_lr_events());
         expected.extend(VisionaryApp::set_air_rules_for(123, &base.to_set_air_events(), &edited.to_set_air_events()));
         expected.extend(VisionaryApp::kinetic_clear_speed_all_rules_for(123, &base.to_kinetic_clear_speed_all_events(), &edited.to_kinetic_clear_speed_all_events()));
         assert_eq!(rules.len(), 5);
         assert_eq!(json!(rules), json!(expected));
         edited.stmts.push(S::Excute(vec![E::Raw("unrelated_change();".into())]));
-        assert!(structural_point_edits(&base, &base, &edited, 123, true).is_err());
+        assert!(structural_point_edits(&base, &base, &edited, 123, true, &[]).is_err());
         edited.stmts.pop();
         edited.stmts.insert(2, S::Excute(vec![E::ReverseLr]));
-        assert!(structural_point_edits(&base, &base, &edited, 123, true).is_err());
+        assert!(structural_point_edits(&base, &base, &edited, 123, true, &[]).is_err());
+    }
+
+    #[test]
+    fn ground_friction_changes_require_verified_donors() {
+        use crate::data::{AcmdScript, AcmdStmt as S, ExcuteStmt as E, KineticSetConsiderGroundFrictionCall as F};
+        use crate::game_link::{CaptureLine, LuaArgWire as A};
+        let call = |consider, attribute: &str| E::KineticSetConsiderGroundFriction(F {
+            consider_ground_friction: consider, kinetic_energy_attribute: attribute.into(),
+        });
+        let base = AcmdScript { stmts: vec![S::Frame(4.0), S::Excute(vec![call(true, "1")])] };
+        let edited = AcmdScript { stmts: vec![S::Frame(4.0), S::Excute(vec![call(false, "2")]),
+            S::Frame(7.0), S::Excute(vec![call(true, "1")])] };
+        let captures = vec![CaptureLine { kind: 0, costume: Some(0), motion: 123, frame: 3.0,
+            func: F::FUNC.into(), args: vec![A::Bool(true), A::Int(1)], run: 1, common: false }];
+        let (rules, changed) = structural_point_edits(&base, &base, &edited, 123, true, &captures).unwrap();
+        assert!(changed);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].overrides.as_ref().unwrap().kinetic_ground_friction, Some(false));
+        assert_eq!(rules[1].inject.as_ref().unwrap().frame, 6.0);
+        assert!(structural_point_edits(&base, &base, &edited, 123, true, &[]).is_err());
     }
 
     #[test]
