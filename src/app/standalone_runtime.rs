@@ -1310,6 +1310,44 @@ fn effect_transform_rules(
 
 // Reuse the live sound planner, but refuse source shapes whose flattened events
 // cannot prove complete replay or whose key could match more than one native call.
+// A looped or bare sound can be renamed in live mode without replacing
+// its control flow. Accept that same operation only when the entire source
+// tree is unchanged apart from the hash arguments.
+fn sound_rename_shape(script: &crate::data::AcmdScript) -> Result<Value> {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    fn mask(call: &mut ExcuteStmt) -> Result<()> {
+        let ExcuteStmt::Sound(call) = call else { bail!("non-sound command"); };
+        for sound in &mut call.sounds { sound.clear(); }
+        Ok(())
+    }
+    fn walk(stmts: &mut [AcmdStmt], multiplier: usize, depth: usize, budget: &mut usize) -> Result<()> {
+        if depth > 8 { bail!("nested sound loop limit exceeded"); }
+        for stmt in stmts {
+            *budget = budget.checked_sub(multiplier).context("expanded sound script limit exceeded")?;
+            match stmt {
+                AcmdStmt::Frame(f) | AcmdStmt::Wait(f)
+                    if f.is_finite() && *f >= 0.0 && *f <= 100000.0 && f.fract() == 0.0 => {}
+                AcmdStmt::Excute(calls) => {
+                    let cost = calls.len().checked_mul(multiplier).context("sound script size overflow")?;
+                    *budget = budget.checked_sub(cost).context("expanded sound script limit exceeded")?;
+                    for call in calls { mask(call)?; }
+                }
+                AcmdStmt::Bare(call) => mask(call)?,
+                AcmdStmt::Loop { count, body } if (1..=512).contains(count) => {
+                    let expanded = multiplier.checked_mul(*count).context("sound loop size overflow")?;
+                    if expanded > 4096 { bail!("expanded sound loop limit exceeded"); }
+                    walk(body, expanded, depth + 1, budget)?;
+                }
+                _ => bail!("conditional or unsupported sound script"),
+            }
+        }
+        Ok(())
+    }
+    let mut masked = script.clone();
+    walk(&mut masked.stmts, 1, 0, &mut 4096)?;
+    Ok(serde_json::to_value(masked)?)
+}
+
 fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
     edited: &crate::data::AcmdScript) -> Result<Vec<HitboxRuleWire>>
 {
@@ -1328,8 +1366,9 @@ fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
         bail!("missing or ambiguous sound source");
     }
     let original = crate::acmd::parse_sound_script(&source.body);
-    if !flat(&original) || !flat(edited) {
-        bail!("only flat executed sound scripts are supported");
+    let flat_edit = flat(&original) && flat(edited);
+    if !flat_edit && sound_rename_shape(&original)? != sound_rename_shape(edited)? {
+        bail!("looped or bare sound edits must preserve the source timeline");
     }
     let before = original.to_sound_events();
     let after = edited.to_sound_events();
@@ -1349,6 +1388,9 @@ fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
         }
     }
     let structural = VisionaryApp::sound_structure_changed(&before, &after);
+    if !flat_edit && structural {
+        bail!("looped or bare sound structure changed");
+    }
     if structural {
         // A swing sound and a voice sequence commonly share a frame (e.g. Mario
         // jab 3). They are independent play commands with distinct native keys.
@@ -1377,7 +1419,12 @@ fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
         VisionaryApp::sound_structural_rules_for(motion, &before, &after)
             .context("unresolved structural sound edit")?
     } else {
-        VisionaryApp::sound_rules_for(motion, &before, &after)
+        // The live planner covers a loop site with a single wide interval.
+        // Narrow it to its individual executions in the exported snapshot so
+        // unrelated calls between two iterations cannot be replaced.
+        before.iter().zip(&after).flat_map(|(was, now)|
+            VisionaryApp::sound_rules_for(motion, std::slice::from_ref(was), std::slice::from_ref(now)))
+            .collect()
     };
     if rules.is_empty() && (before.len() != after.len()
         || before.iter().zip(&after).any(|(a,b)| a.frame != b.frame || a.call != b.call))
@@ -2965,6 +3012,34 @@ if macros::is_excute(agent) {
         let rules = sound_runtime_rules(&edits, "attack_s3_s", &retimed).unwrap();
         assert_eq!(rules.len(), 2);
         assert!(rules[0].suppress && rules[1].inject.is_some());
+    }
+
+    #[test]
+    fn sound_rename_preserves_loop_and_bare_source_calls() {
+        let source = r#"unsafe extern "C" fn sound_attack13(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 3.0);
+    for _ in 0..3 {
+        if macros::is_excute(agent) {
+            macros::PLAY_SE(agent, Hash40::new("se_common_punch_kick_swing_l"));
+        }
+        wait(agent.lua_state_agent, 4.0);
+    }
+    macros::PLAY_SE(agent, Hash40::new("se_common_punch_kick_swing_l"));
+}"#;
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        edits.move_sources.insert("attack_13".into(), MoveSourceSnapshot {
+            body: source.into(), captures: Vec::new(),
+        });
+        let renamed = crate::acmd::parse_sound_script(&source.replace("swing_l", "swing_m"));
+        assert_eq!(renamed.to_sound_events().len(), 4);
+        let rules = sound_runtime_rules(&edits, "attack_13", &renamed).unwrap();
+        assert_eq!(rules.len(), 4);
+        assert!(rules.iter().all(|rule| !rule.suppress && rule.inject.is_none()
+            && rule.frame_start.zip(rule.frame_end).is_some_and(|(a,b)| b-a <= 1.0)));
+        let frames: Vec<_> = rules.iter().map(|rule| rule.frame_start).collect();
+        assert_eq!(frames, vec![Some(1.5), Some(5.5), Some(9.5), Some(13.5)]);
+        let moved = crate::acmd::parse_sound_script(&source.replace("4.0", "5.0"));
+        assert!(sound_runtime_rules(&edits, "attack_13", &moved).is_err());
     }
 
     #[test]
