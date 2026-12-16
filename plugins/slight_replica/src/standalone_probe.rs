@@ -57,6 +57,10 @@ fn valid_expression_payload(func: &str, args: &[LuaArg]) -> bool {
 fn validate_combat_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
     let untimed = rule.frame_start.is_none() && rule.frame_end.is_none();
     let multiplier = rule.overrides.as_ref().and_then(|o| o.atk_mod_value);
+    let injected = rule.func.as_deref() == Some("ATTACK_INJECTED");
+    let injected_window = || rule.frame_start.zip(rule.frame_end).is_some_and(|(start,end)|
+        start.is_finite() && end.is_finite() && start >= 0.0 && end <= 9998.0
+            && start.fract() == 0.0 && end.fract() == 0.0 && start < end);
     let value_in = |min, max| multiplier.is_some_and(|v| v.is_finite() && v >= min && v <= max);
     match rule.category {
         CAT_SHIELDSTUN | CAT_SHIELD_PUSHBACK => untimed && rule.inject.is_none()
@@ -64,10 +68,16 @@ fn validate_combat_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
             && exact_overrides(raw, &["atk_mod_value"])
             && value_in(if rule.category == CAT_SHIELDSTUN { 0.1 } else { 0.0 }, 100.0),
         CAT_ATTACKER_HITLAG => rule.hitbox_id.is_some_and(|id| id < 8)
-            && rule.inject.is_none() && rule.func.is_none()
+            && rule.inject.is_none() && (rule.func.is_none() || injected)
             && exact_overrides(raw, &["atk_mod_value"]) && value_in(0.0, 5.0)
-            && rule.frame_start.zip(rule.frame_end).is_some_and(|(start,end)|
-                start.is_finite() && end.is_finite() && start >= 0.0 && end <= 100000.0 && start < end),
+            && if injected { injected_window() } else {
+                rule.frame_start.zip(rule.frame_end).is_some_and(|(start,end)|
+                    start.is_finite() && end.is_finite() && start >= 0.0 && end <= 100000.0 && start < end)
+            },
+        CAT_ADDITIONAL_HITSTUN if injected => rule.hitbox_id.is_some_and(|id| id < 8)
+            && rule.inject.is_none() && injected_window()
+            && exact_overrides(raw, &["atk_mod_value"])
+            && value_in(-40.0, 60.0) && multiplier.is_some_and(|v| (v * 2.0).fract() == 0.0),
         CAT_ADDITIONAL_HITSTUN => untimed && rule.inject.is_none()
             && rule.hitbox_id.is_some_and(|id| id < 8)
             && matches!(rule.func.as_deref(), Some("ATTACK" | "ATTACK_ABS"))
@@ -580,6 +590,34 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     for [native, spawn, erase] in wind_parts.values() {
         if native.is_none() || native != spawn || erase.is_some_and(|end| end <= spawn.unwrap_or(f32::INFINITY)) {
             return Err("unpaired WIND replacement".into());
+        }
+    }
+    // Added-hitbox modifiers must refer to the same scoped runtime spawn and
+    // its actual clear, never a native ATTACK or an ACMD source replacement.
+    for rule in snapshot.hitbox_rules_scoped.iter().filter(|r| r.func.as_deref() == Some("ATTACK_INJECTED")) {
+        let id = rule.hitbox_id.ok_or("missing injected combat ID")?;
+        let (start, end) = rule.frame_start.zip(rule.frame_end).ok_or("missing injected combat window")?;
+        for slot in rule.costume_slots.as_deref().ok_or("missing injected combat owner")? {
+            let same_scope = |other: &&HitboxRule| other.fighter_kind == rule.fighter_kind
+                && other.motion == rule.motion
+                && other.costume_slots.as_ref().is_some_and(|slots| slots.contains(slot));
+            let mut spawns = snapshot.hitbox_rules_scoped.iter().filter(same_scope)
+                .filter(|other| other.category == hitbox_viewer::CAT_ATTACK)
+                .filter_map(|other| other.inject.as_ref())
+                .filter(|inj| matches!(inj.args.first(), Some(LuaArg::Int(value)) if *value == id as i64));
+            let spawn = spawns.next().ok_or("missing injected combat ATTACK")?;
+            if spawns.next().is_some() || spawn.frame != start
+                || !matches!(spawn.args.get(1), Some(LuaArg::Int(0)))
+            {
+                return Err("ambiguous injected combat ATTACK".into());
+            }
+            let clears = snapshot.hitbox_rules_scoped.iter().filter(same_scope).filter(|other|
+                other.category == CAT_ATTACK_LIFETIME && other.hitbox_id == Some(id)
+                    && other.inject.as_ref().is_some_and(|inj|
+                        inj.command.as_deref() == Some("ATTACK_CLEAR_ID") && inj.frame == end)).count();
+            if clears != 1 {
+                return Err("missing or ambiguous injected combat clear".into());
+            }
         }
     }
     hitbox_viewer::validate_standalone_movement(&snapshot.hitbox_rules_scoped)?;
