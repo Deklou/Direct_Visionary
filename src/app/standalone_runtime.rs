@@ -748,7 +748,20 @@ fn collision_rules(
                     .with_context(|| format!("unsupported hurtbox change ({native_error})"))?
             }
         }
-        Err(error) => return Err(error),
+        Err(native_error) => {
+            // Collision lifetime edits and the native hurtbox range editor can be
+            // combined. Verify the range against the collision-only rebuild,
+            // without treating the rebuilt script as an unverified new source.
+            let (old, old_pris) = original.to_hurtboxes();
+            non_status_timeline(&original, !old.is_empty())?;
+            if rebuilt.to_hurtboxes() != (old, old_pris)
+                || rebuilt.to_hurtbox_conditions() != original.to_hurtbox_conditions()
+            {
+                return Err(native_error);
+            }
+            structural_hurtbox_rules(&rebuilt, &record.script, motion, &record.fighter)
+                .with_context(|| format!("unsupported combined collision and hurtbox change ({native_error})"))?
+        }
     };
     let (specialized_count, wind_count) = validate_specialized_edits(pristine, current)?;
     for id in 0..8 {
@@ -1798,6 +1811,7 @@ fn build_snapshot_inner(
         bail!("Recovery: invalid rule or overlapping saved owners");
     }
     hitboxes.extend(combat_rules);
+    validate_injected_combat_pairs(&hitboxes)?;
     // A custom animation speed range takes priority over direct native rate setters.
     for rule in hitboxes.iter().filter(|r| r["category"].as_u64() == Some(crate::game_link::CAT_MOTION_MODULE_SET_RATE as u64) && r.get("overrides").is_some_and(|v| !v.is_null())) {
         if hitboxes.iter().any(|other| other["category"] == rule["category"]
@@ -1929,6 +1943,40 @@ fn runtime_preflight_issues(
 
 // Each live builder may deliberately omit stale, overlapping or invalid edits.
 // The offline export must refuse the entire snapshot if even one edit was omitted.
+fn validate_injected_combat_pairs(rules: &[Value]) -> Result<()> {
+    for rule in rules.iter().filter(|rule| rule["func"] == "ATTACK_INJECTED") {
+        let kind = &rule["fighter_kind"];
+        let motion = &rule["motion"];
+        let id = &rule["hitbox_id"];
+        let start = &rule["frame_start"];
+        let end = &rule["frame_end"];
+        let slots = rule["costume_slots"].as_array().context("missing injected combat owner")?;
+        for slot in slots {
+            let same_scope = |other: &&Value| other["fighter_kind"] == *kind
+                && other["motion"] == *motion
+                && other["costume_slots"].as_array().is_some_and(|scope| scope.contains(slot));
+            let mut spawns = rules.iter().filter(same_scope).filter(|other|
+                other["category"].as_u64().unwrap_or(0) == 0
+                    && other["inject"]["command"] == "ATTACK"
+                    && other["inject"]["args"][0]["v"] == *id);
+            let spawn = spawns.next().context("added hitbox combat modifier has no runtime ATTACK")?;
+            if spawns.next().is_some() || spawn["inject"]["frame"] != *start
+                || spawn["inject"]["args"][1]["v"].as_i64() != Some(0)
+            {
+                bail!("added hitbox combat modifier has an ambiguous runtime ATTACK");
+            }
+            let clears = rules.iter().filter(same_scope).filter(|other|
+                other["category"].as_u64() == Some(crate::game_link::CAT_ATTACK_LIFETIME as u64)
+                    && other["hitbox_id"] == *id && other["inject"]["command"] == "ATTACK_CLEAR_ID"
+                    && other["inject"]["frame"] == *end).count();
+            if clears != 1 {
+                bail!("added hitbox combat modifier has no unique runtime clear");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn append_complete_family(
     out: &mut Vec<Value>,
     family: &str,
@@ -1965,11 +2013,6 @@ impl VisionaryApp {
             self.shieldstun_wire_rules());
         check_family!("Shield Pushback", fighters().map(|f| f.shield_pushback.len()).sum(),
             self.shield_pushback_wire_rules());
-        if fighters().flat_map(|f| &f.attacker_hitlag).any(|edit| edit.injected)
-            || fighters().flat_map(|f| &f.additional_hitstun).any(|edit| edit.injected)
-        {
-            errors.push("Hitlag and hitstun on added hitboxes are not supported in this test".into());
-        }
         check_family!("Attacker Hitlag", fighters().map(|f| f.attacker_hitlag.len()).sum(),
             self.attacker_hitlag_wire_rules());
         check_family!("Additional Hitstun", fighters().map(|f| f.additional_hitstun.len()).sum(),
@@ -3014,6 +3057,80 @@ if macros::is_excute(agent) {
             .replace("HIT_STATUS_XLU", "HIT_STATUS_NORMAL")
             .replace("5.0);", "6.0);"));
         assert!(collision_rules(&record, &source, 123, &[]).is_err());
+    }
+
+    #[test]
+    fn combined_attack_lifetime_and_native_hurtbox_range() {
+        use crate::data::{HurtTarget, HurtboxStatus};
+        let source = MoveSourceSnapshot {
+            body: r#"unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 7.0);
+    execute(agent.lua_state_agent, 7.0);
+    if macros::is_excute(agent) {
+        WorkModule::on_flag(agent.module_accessor, *FIGHTER_STATUS_ATTACK_FLAG_START_SMASH_HOLD);
+        JostleModule::set_status(agent.module_accessor, false);
+    }
+    frame(agent.lua_state_agent, 9.0);
+    if macros::is_excute(agent) {
+        macros::ATTACK(agent, 0, 0, Hash40::new("head"), 14.0, 120, 117, 0, 0, 5.0, 2.5, 1.1, 0.0, None, None, None, 1.0, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_POS, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_L, *COLLISION_SOUND_ATTR_KICK, *ATTACK_REGION_HEAD);
+        macros::ATTACK(agent, 1, 0, Hash40::new("bust"), 14.0, 120, 117, 0, 0, 4.0, 1.0, 0.0, 0.0, None, None, None, 1.0, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_POS, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_L, *COLLISION_SOUND_ATTR_KICK, *ATTACK_REGION_HEAD);
+        macros::HIT_NODE(agent, Hash40::new("head"), *HIT_STATUS_XLU);
+    }
+    wait(agent.lua_state_agent, 5.0);
+    if macros::is_excute(agent) {
+        AttackModule::clear_all(agent.module_accessor);
+        HitModule::set_status_all(agent.module_accessor, HitStatus(*HIT_STATUS_NORMAL), 0);
+    }
+    frame(agent.lua_state_agent, 20.0);
+    if macros::is_excute(agent) {
+        JostleModule::set_status(agent.module_accessor, true);
+    }
+}"#.into(),
+            captures: Vec::new(),
+        };
+        let original = crate::acmd::parse_acmd_script(&source.body);
+        let pristine = original.to_hitboxes();
+        assert_eq!(pristine.len(), 2);
+        let mut current = pristine.clone();
+        for hit in &mut current { hit.active_end = 14; }
+        let baseline = original.to_hurtboxes().0;
+        let mut edited = rebuild_script_from_hitboxes(&original, &pristine);
+        let target = HurtTarget::Bone("head".into());
+        edited.replace_native_hurtbox_range_matching(&baseline, 9, 14, HurtboxStatus::Xlu,
+            |candidate| candidate == &target).unwrap();
+        let mut record = EditRecord {
+            fighter: "mariod".into(), fighter_display: "Dr. Mario".into(),
+            move_name: "attack_hi4".into(), script: rebuild_script_from_hitboxes(&edited, &current),
+            hitboxes_pristine: pristine, hitboxes: current, slot_scope: Some(0), slot_scopes: vec![],
+        };
+        let rules = collision_rules(&record, &source, 123, &[]).unwrap();
+        assert_eq!(rules.iter().filter(|r| r.category == crate::game_link::CAT_ATTACK_LIFETIME).count(), 4);
+        assert!(rules.iter().any(|r| r.inject.as_ref().is_some_and(|inj|
+            inj.command.as_deref() == Some("HURT_RANGE_NATIVE") && inj.frame == 8.0)));
+        record.script.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
+        assert!(collision_rules(&record, &source, 123, &[]).is_err());
+    }
+
+    #[test]
+    fn injected_combat_requires_matching_spawn_and_clear() {
+        let hitlag = json!({"fighter_kind":24,"costume_slots":[0],"motion":123,
+            "category":crate::game_link::CAT_ATTACKER_HITLAG,"hitbox_id":2,
+            "func":"ATTACK_INJECTED","frame_start":13.0,"frame_end":17.0,
+            "overrides":{"atk_mod_value":1.0},"suppress":false});
+        let spawn = json!({"fighter_kind":24,"costume_slots":[0],"motion":123,
+            "inject":{"command":"ATTACK","frame":13.0,"args":[{"t":"i","v":2},{"t":"i","v":0}]}});
+        let clear = json!({"fighter_kind":24,"costume_slots":[0],"motion":123,
+            "category":crate::game_link::CAT_ATTACK_LIFETIME,"hitbox_id":2,
+            "inject":{"command":"ATTACK_CLEAR_ID","frame":17.0,"args":[{"t":"i","v":2}]}});
+        let mut hitstun = hitlag.clone();
+        hitstun["category"] = json!(crate::game_link::CAT_ADDITIONAL_HITSTUN);
+        assert!(validate_injected_combat_pairs(&[hitlag.clone(), spawn.clone()]).is_err());
+        assert!(validate_injected_combat_pairs(&[hitlag.clone(), clear.clone()]).is_err());
+        assert!(validate_injected_combat_pairs(&[hitlag.clone(), hitstun, spawn.clone(), clear.clone()]).is_ok());
+        let mut wrong = spawn.clone();
+        wrong["costume_slots"] = json!([1]);
+        assert!(validate_injected_combat_pairs(&[hitlag.clone(), wrong, clear.clone()]).is_err());
+        assert!(validate_injected_combat_pairs(&[hitlag, spawn.clone(), spawn, clear]).is_err());
     }
 
     #[test]
