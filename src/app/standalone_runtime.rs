@@ -1524,9 +1524,9 @@ impl VisionaryApp {
             bail!("Finish loading or exporting the project first");
         }
         let project = self.build_project();
-        if !self.validate_acmd_export_bindings(&project) {
-            bail!("unverified ACMD owner");
-        }
+        // The classic source exporter rejects runtime-only combat edits.
+        // checked_runtime_combat_rules and build_snapshot validate owners and
+        // supported edits for this runtime package instead.
         for (fighter, edits) in &project.fighters {
             if edits.params.field_count() != crate::roster::traits::edits_for(&edits.params).len() {
                 bail!("{fighter}: unsupported parameter file");
