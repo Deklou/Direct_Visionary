@@ -1287,6 +1287,128 @@ fn patched_hurtbox_param(
     Ok(root)
 }
 
+// Clearing the same ID twice in one uninterrupted run of clears is redundant.
+fn normalize_clear_runs(script: &mut crate::data::AcmdScript) -> Result<()> {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    fn visit(stmts: &mut [AcmdStmt]) {
+        for stmt in stmts {
+            match stmt {
+                AcmdStmt::Excute(body) => {
+                    let mut cleared = HashSet::new();
+                    body.retain(|stmt| match stmt {
+                        ExcuteStmt::Clear(id) => cleared.insert(*id),
+                        _ => { cleared.clear(); true }
+                    });
+                }
+                AcmdStmt::Loop { body, .. } | AcmdStmt::RawBlock { body, .. } => visit(body),
+                _ => {}
+            }
+        }
+    }
+    let before = script.to_hitboxes();
+    visit(&mut script.stmts);
+    if before != script.to_hitboxes() {
+        bail!("deduplicating redundant clears changed collision timing");
+    }
+    Ok(())
+}
+
+// The pinned smash-script wrapper omits the six random ranges. The native
+// EFFECT_FOLLOW_RND (main+0x229e280, 13.0.5) reads all sixteen stack arguments.
+// Keep the original calls verbatim, but shadow that one wrapper locally.
+const RANDOM_EFFECT_HELPER: &str = r#"
+mod macros {
+    pub use smash_script::macros::*;
+    use smash::{lua2cpp::L2CAgentBase, phx::Hash40};
+    #[allow(non_snake_case)]
+    pub unsafe fn EFFECT_FOLLOW_RND(
+        agent: &mut L2CAgentBase, effect: Hash40, bone: Hash40,
+        x: impl ToF32, y: impl ToF32, z: impl ToF32,
+        rx: impl ToF32, ry: impl ToF32, rz: impl ToF32, size: impl ToF32,
+        dx: impl ToF32, dy: impl ToF32, dz: impl ToF32,
+        drx: impl ToF32, dry: impl ToF32, drz: impl ToF32, follow: bool,
+    ) {
+        agent.clear_lua_stack();
+        smash_script::lua_args!(agent, effect, bone, x.to_f32(), y.to_f32(), z.to_f32(),
+            rx.to_f32(), ry.to_f32(), rz.to_f32(), size.to_f32(),
+            dx.to_f32(), dy.to_f32(), dz.to_f32(), drx.to_f32(), dry.to_f32(), drz.to_f32(), follow);
+        smash::app::sv_animcmd::EFFECT_FOLLOW_RND(agent.lua_state_agent);
+        agent.clear_lua_stack();
+    }
+}
+"#;
+
+// Approve only unchanged, literal native calls carried with the same frame and
+// guard as the saved baseline. Other raw effects and warnings stay blocked.
+fn preserved_random_effect_lines(
+    edits: &crate::mod_project::AcmdEdits, name: &str,
+) -> Result<HashSet<String>> {
+    use crate::data::EffectCall;
+    const CALL: &str = "macros::EFFECT_FOLLOW_RND(";
+    fn groups(calls: &[EffectCall]) -> Vec<(u32, Option<String>, bool, Vec<String>)> {
+        let mut result = Vec::new();
+        for call in calls.iter().filter(|call| !call.disabled) {
+            for (trailing, lines) in [(false, &call.leading), (true, &call.trailing)] {
+                if lines.iter().any(|line| line.contains(CALL)) {
+                    result.push((call.active_start, call.guard.clone(), trailing,
+                        lines.iter().map(|line| line.trim().to_owned()).collect()));
+                }
+            }
+        }
+        result.sort();
+        result
+    }
+    fn literal_number(expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Lit(lit) => match &lit.lit {
+                syn::Lit::Float(n) => n.base10_parse::<f32>().is_ok_and(f32::is_finite),
+                syn::Lit::Int(n) => n.base10_parse::<f32>().is_ok_and(f32::is_finite),
+                _ => false,
+            },
+            syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) =>
+                literal_number(&unary.expr),
+            _ => false,
+        }
+    }
+    fn literal_hash(expr: &syn::Expr) -> bool {
+        let syn::Expr::Call(call) = expr else { return false; };
+        let syn::Expr::Path(path) = &*call.func else { return false; };
+        let names = path.path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>();
+        names == ["Hash40", "new"] && call.args.len() == 1
+            && matches!(&call.args[0], syn::Expr::Lit(lit) if matches!(&lit.lit, syn::Lit::Str(_)))
+    }
+
+    let current = edits.effect_calls_full.get(name).context("missing edited effect list")?;
+    let edited = groups(current);
+    if edited.is_empty() { return Ok(HashSet::new()); }
+    let source = edits.move_sources.get(name).context("missing original effect source")?;
+    let (original, residue) = crate::acmd::parse_effect_script(&source.body).to_effect_calls_and_residue();
+    if groups(&original) != edited || residue.values().flatten().any(|line| line.contains(CALL))
+        || edits.effect_frame_residue.get(name).is_some_and(|r| r.values().flatten().any(|line| line.contains(CALL)))
+    {
+        bail!("random effect call was changed, moved, removed or has unverified timing");
+    }
+    let mut verified = HashSet::new();
+    for (_, _, _, lines) in edited {
+        for line in lines.into_iter().filter(|line| line.contains(CALL)) {
+            let code = line.strip_suffix(';').context("missing random effect terminator")?;
+            let call: syn::ExprCall = syn::parse_str(code).context("invalid random effect call")?;
+            let syn::Expr::Path(path) = &*call.func else { bail!("invalid random effect function"); };
+            let names = path.path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>();
+            if names != ["macros", "EFFECT_FOLLOW_RND"] || call.args.len() != 17
+                || !matches!(&call.args[0], syn::Expr::Path(p) if p.path.is_ident("agent"))
+                || !literal_hash(&call.args[1]) || !literal_hash(&call.args[2])
+                || !call.args.iter().skip(3).take(13).all(literal_number)
+                || !matches!(&call.args[16], syn::Expr::Lit(lit) if matches!(&lit.lit, syn::Lit::Bool(_)))
+            {
+                bail!("unsupported random effect arguments");
+            }
+            verified.insert(line);
+        }
+    }
+    Ok(verified)
+}
+
 // Structural ACMD that cannot be represented by the deliberately limited
 // runtime planners uses the existing verified Smashline source exporter.
 // Each category has exactly one route. Combat modifiers, cancels and movement
@@ -1302,6 +1424,7 @@ fn hybrid_acmd_source(
         ..Default::default()
     };
     let mut selected = Vec::new();
+    let mut verified_warnings = HashSet::new();
     for (fighter, data) in &runtime.fighters {
         let mut claimed = HashSet::new();
         for (index, bank) in data.scoped_acmd.iter().enumerate() {
@@ -1351,10 +1474,20 @@ fn hybrid_acmd_source(
                 copy_field!(capture_branch_warnings, move_sources);
                 if use_effect {
                     copy_field!(effect_calls, effect_calls_full, effect_dropped_lines, effect_frame_residue);
+                    let slot_list = slots.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
+                    for line in preserved_random_effect_lines(e, name)
+                        .with_context(|| format!("{fighter}/{name}"))? {
+                        verified_warnings.insert(format!("{fighter} [{slot_list}]: {fighter} / {name}: the generated script copies this line through as written — editing the move will not update it, and it must be valid Rust on its own: {line}"));
+                    }
                 }
                 // Classic game generation also derives automatic rumble. Move any explicit
                 // expression override with the game category, never install it twice.
-                if use_game { copy_field!(acmd, expression_scripts); }
+                if use_game {
+                    copy_field!(acmd, expression_scripts);
+                    if let Some(record) = edits.acmd.get_mut(name) {
+                        normalize_clear_runs(&mut record.script)?;
+                    }
+                }
                 selected.push((fighter.clone(), index, name.clone(), use_game, use_effect));
             }
             if edits.has_edits() {
@@ -1366,11 +1499,21 @@ fn hybrid_acmd_source(
     if selected.is_empty() { return Ok(None); }
     let generated = crate::mod_export::source_project(&source_project)?
         .context("structural ACMD generated no source")?;
-    if !generated.warnings.is_empty() {
-        bail!("structural ACMD source is incomplete: {}", generated.warnings.join("; "));
+    let unverified: Vec<_> = generated.warnings.iter()
+        .filter(|warning| !verified_warnings.contains(*warning)).cloned().collect();
+    if !unverified.is_empty() {
+        bail!("structural ACMD source is incomplete: {}", unverified.join("; "));
     }
+    // The scoped generator's costume guard also calls a helper from its lib.rs.
+    // Carry that exact optional original lookup into the hybrid module.
+    let lib = generated.project.files.iter().find(|file| file.rel_path == "src/lib.rs")
+        .context("missing generated ACMD entry point")?;
+    let (_, original) = lib.contents.split_once("\nunsafe fn visionary_original_acmd(")
+        .context("missing original ACMD fallback")?;
+    let original = format!("unsafe fn visionary_original_acmd({original}");
+    syn::parse_str::<syn::ItemFn>(&original).context("invalid original ACMD fallback")?;
     let mut modules = Vec::new();
-    let mut text = String::new();
+    let mut text = original;
     for file in &generated.project.files {
         let Some(module) = file.rel_path.strip_prefix("src/").and_then(|path| path.strip_suffix("/mod.rs")) else { continue; };
         if !module.strip_prefix("visionary_scope_").is_some_and(|suffix|
@@ -1381,7 +1524,9 @@ fn hybrid_acmd_source(
             candidate.rel_path == format!("src/{module}/acmd.rs"))
             .context("missing generated effect ACMD")?;
         let body = file.contents.strip_prefix("mod acmd;").context("unexpected generated module header")?;
-        text.push_str(&format!("#[allow(unused_imports)]\nmod {module} {{\nmod acmd {{\n{}\n}}\n{body}\n}}\n", acmd.contents));
+        let acmd = acmd.contents.replace("crate::visionary_original_acmd(", "super::super::visionary_original_acmd(");
+        let helper = if acmd.contains("macros::EFFECT_FOLLOW_RND(") { RANDOM_EFFECT_HELPER } else { "" };
+        text.push_str(&format!("#[allow(unused_imports)]\nmod {module} {{\nmod acmd {{\n{helper}\n{acmd}\n}}\n{body}\n}}\n"));
         modules.push(module.to_string());
     }
     if modules.is_empty() { bail!("no scoped effect modules"); }
@@ -2338,6 +2483,58 @@ mod tests {
         edits.move_sources.get_mut(name).unwrap().body = modified_source;
         edits.effect_calls_full.insert(name.into(), calls);
         assert!(effect_transform_rules(&edits, name, 16, &[0]).is_err());
+    }
+
+    #[test]
+    fn duplicate_clear_is_removed_only_until_another_command() {
+        use crate::data::{AcmdScript, AcmdStmt, ExcuteStmt};
+        let mut script = AcmdScript { stmts: vec![AcmdStmt::Frame(17.0),
+            AcmdStmt::Excute(vec![ExcuteStmt::Clear(0), ExcuteStmt::Clear(1),
+                ExcuteStmt::Clear(0), ExcuteStmt::Raw("noop();".into()), ExcuteStmt::Clear(0)])] };
+        normalize_clear_runs(&mut script).unwrap();
+        let AcmdStmt::Excute(body) = &script.stmts[1] else { panic!("missing block") };
+        assert_eq!(body.len(), 4);
+        assert!(matches!(body[3], ExcuteStmt::Clear(0)));
+    }
+
+    #[test]
+    fn hybrid_random_effect_keeps_native_ranges_and_timing() {
+        let name = "attack_s3_s";
+        let source = r#"unsafe extern "C" fn effect_attacks3(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 8.0);
+    for _ in 0..2 {
+        if macros::is_excute(agent) {
+            macros::EFFECT_FOLLOW_RND(agent, Hash40::new("sys_smash_flash"), Hash40::new("top"), 2, 0, 0, 0, 0, 0, 0.8, 2, 2, 2, 0, 0, 0, true);
+            macros::FOOT_EFFECT(agent, Hash40::new("sys_turn_smoke"), Hash40::new("top"), 35, 0, 0, 0, 0, 0, 1.6, 20, 0, 20, 0, 0, 0, false);
+        }
+        wait(agent.lua_state_agent, 3.0);
+    }
+    frame(agent.lua_state_agent, 20.0);
+    if macros::is_excute(agent) {
+        macros::EFFECT_FOLLOW(agent, Hash40::new("sys_attack_arc"), Hash40::new("top"), 1, 5, 2, 10, -39, 154, 0.95, true);
+    }
+}"#;
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        edits.move_sources.insert(name.into(), MoveSourceSnapshot { body: source.into(), captures: Vec::new() });
+        let mut calls = crate::acmd::parse_effect_script(source).to_effect_calls();
+        assert_eq!(calls.len(), 3);
+        calls[2].active_start = 25;
+        calls[2].active_end = 25;
+        edits.effect_calls_full.insert(name.into(), calls.clone());
+        assert_eq!(preserved_random_effect_lines(&edits, name).unwrap().len(), 1);
+        let mut changed = edits.clone();
+        changed.effect_calls_full.get_mut(name).unwrap()[0].active_start += 1;
+        assert!(preserved_random_effect_lines(&changed, name).is_err());
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().scoped_acmd.push(
+            crate::mod_project::ScopedAcmdEdits { binding: binding(), edits });
+        let roster = project.roster.clone();
+        let generated = hybrid_acmd_source(&mut project, &roster, &|_| true).unwrap().unwrap();
+        assert!(generated.contains("unsafe fn EFFECT_FOLLOW_RND("));
+        assert!(generated.contains("drz.to_f32(), follow"));
+        assert!(generated.contains("super::super::visionary_original_acmd("));
+        assert!(generated.contains("unsafe fn visionary_original_acmd("));
+        assert!(!generated.contains("crate::visionary_original_acmd("));
     }
 
     #[test]
