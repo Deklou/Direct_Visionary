@@ -807,8 +807,9 @@ fn motion_rate_edits(
     for ((_, before_frame, before), (site, frame, rate)) in old.iter().zip(new) {
         if *before_frame != frame { bail!("motion rate timing changed"); }
         if *before == rate { continue; }
-        if !frame.is_finite() || !(1.0..=100000.0).contains(&frame) || frame.fract() != 0.0
-            || old.iter().filter(|(_, other, _)| *other == frame).count() != 1
+        if !frame.is_finite() || !(0.0..=100000.0).contains(&frame) || frame.fract() != 0.0
+            || old.iter().filter(|(_, other, _)| VisionaryApp::script_to_motion_frame(*other as u32)
+                == VisionaryApp::script_to_motion_frame(frame as u32)).count() != 1
             || !rate.is_finite() || rate <= 0.0 || rate > 100000.0
         { bail!("invalid or ambiguous motion rate"); }
         let (frame_start, frame_end) = VisionaryApp::rule_frame_window(frame as u32);
@@ -930,19 +931,24 @@ fn collision_rules(
         // through the existing collision checks, rather than skipping them.
         script = rebuilt.clone();
     }
-    if native_point_collisions_unchanged(pristine, current) {
-        if let Ok(edited_shape) = native_point_layout(&script, false) {
-            if let Ok(original_shape) = native_point_layout(&original, false) {
-                if edited_shape == original_shape
-                    || native_point_layout(&rebuilt, false).is_ok_and(|shape| shape == edited_shape)
-                {
-                    let expression = crate::acmd::parse_expression_script(&source.body);
-                    let mut rules = native_point_rules(&original, &script, &expression, motion, captures, false)?;
-                    if !rules.is_empty() {
-                        rules.extend(rate_rules);
-                        rules.extend(structural_rules);
-                        return Ok(rules);
+    let mut point_rules = Vec::new();
+    if let Ok(edited_shape) = native_point_layout(&script, false) {
+        if let Ok(original_shape) = native_point_layout(&original, false) {
+            let unchanged = native_point_collisions_unchanged(pristine, current);
+            let matches_original = unchanged && edited_shape == original_shape;
+            let matches_rebuilt = native_point_layout(&rebuilt, false).is_ok_and(|shape| shape == edited_shape);
+            if matches_original || matches_rebuilt {
+                let expression = crate::acmd::parse_expression_script(&source.body);
+                point_rules = native_point_rules(&original, &script, &expression, motion, captures, false)?;
+                if !point_rules.is_empty() {
+                    if unchanged {
+                        point_rules.extend(rate_rules);
+                        point_rules.extend(structural_rules);
+                        return Ok(point_rules);
                     }
+                    // Every other statement matches the verified collision rebuild.
+                    // Keep the collision planner active and append the point rules.
+                    script = rebuilt.clone();
                 }
             }
         }
@@ -1087,6 +1093,7 @@ fn collision_rules(
     rules.extend(hurt_rules);
     rules.extend(rate_rules);
     rules.extend(structural_rules);
+    rules.extend(point_rules);
     Ok(rules)
 }
 
@@ -2608,6 +2615,44 @@ mod tests {
         assert!(native_point_rules(&old, &new, &Default::default(), motion, &duplicate, false).is_err());
         let wrong = crate::acmd::parse_acmd_script(&source.replace("ATTRIBUTE_MAIN", "ATTRIBUTE_DAMAGE"));
         assert_ne!(native_point_layout(&old, false).unwrap(), native_point_layout(&wrong, false).unwrap());
+    }
+
+    #[test]
+    fn native_point_and_attack_edits_are_both_preserved() {
+        use crate::game_link::{CaptureLine, LuaArgWire as A};
+        let source = r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
+frame(agent.lua_state_agent, 2.0);
+if macros::is_excute(agent) {
+    WorkModule::on_flag(agent.module_accessor, 123);
+}
+frame(agent.lua_state_agent, 3.0);
+if macros::is_excute(agent) {
+    macros::ATTACK(agent, 0, 0, Hash40::new("top"), 2.2, 361, 30, 0, 20, 1.2, 0.0, 6.3, 6.0, None, None, None, 1.8, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_F, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_PUNCH, *ATTACK_REGION_PUNCH);
+}
+frame(agent.lua_state_agent, 5.0);
+if macros::is_excute(agent) {
+    AttackModule::clear_all(agent.module_accessor);
+}
+}"#;
+        let old = crate::acmd::parse_acmd_script(source);
+        let pristine = old.to_hitboxes();
+        let mut current = pristine.clone();
+        current[0].damage = 15.0;
+        let edited = crate::acmd::parse_acmd_script(&source.replace("123", "124"));
+        let record = EditRecord {
+            fighter: "mario".into(), fighter_display: "Mario".into(),
+            move_name: "attack_11".into(), script: rebuild_script_from_hitboxes(&edited, &current),
+            hitboxes_pristine: pristine, hitboxes: current, slot_scope: Some(0), slot_scopes: vec![],
+        };
+        let motion = VisionaryApp::motion_hash_from_name("attack_11");
+        let captures = vec![CaptureLine { kind: 0, costume: Some(0), motion, frame: 1.0,
+            func: "WorkModule::on_flag".into(), args: vec![A::Int(123)], run: 1, common: false }];
+        let source = MoveSourceSnapshot { body: source.into(), captures: captures.clone() };
+        let rules = collision_rules(&record, &source, motion, &captures).unwrap();
+        assert!(rules.iter().any(|r| r.category == 0 && r.overrides.as_ref().is_some_and(|o| o.damage == Some(15.0))));
+        assert!(rules.iter().any(|r| r.category == crate::game_link::CAT_WORK_FLAG
+            && r.overrides.as_ref().is_some_and(|o| o.work_flag == Some(124))));
+        assert!(collision_rules(&record, &source, motion, &[]).is_err());
     }
 
     #[test]
