@@ -499,6 +499,158 @@ fn native_attack_mod_rules(
     Ok(rules)
 }
 
+// Compare the complete flat script with only the supported numeric/boolean
+// fields masked. Timing, execution context, part/reserve identity and raw
+// source commands must all remain unchanged.
+fn native_point_layout(script: &crate::data::AcmdScript, expression: bool) -> Result<Value> {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    fn mask(call: &mut ExcuteStmt, expression: bool) {
+        match call {
+            ExcuteStmt::SetSpeed(call) if !expression => { call.speed_x = 0.0; call.speed_y = 0.0; }
+            ExcuteStmt::SetSpeedEx(call) if !expression => { call.speed_x = 0.0; call.speed_y = 0.0; }
+            ExcuteStmt::AddSpeedNoLimit(call) if !expression => { call.speed_x = 0.0; call.speed_y = 0.0; }
+            ExcuteStmt::KineticAddSpeed(call) if !expression => { call.speed_x = 0.0; call.speed_y = 0.0; }
+            ExcuteStmt::FtCatchStop(call) if !expression => { call.arg1 = 0.0; call.arg2 = 0.0; }
+            ExcuteStmt::FtStartAdjustMotionFrame(call) if !expression => { call.value = 0.0; }
+            ExcuteStmt::MotionModuleSetRate(call) if !expression => { call.rate = 1.0; }
+            ExcuteStmt::MotionModuleSetHelperCalculation(call) if !expression => { call.enabled = false; }
+            ExcuteStmt::MotionModuleSetRatePartial(call) => { call.rate = 1.0; }
+            ExcuteStmt::MotionModuleSetFramePartial(call) => { call.frame = 0.0; call.sync = None; }
+            _ => {}
+        }
+    }
+    let mut script = script.clone();
+    let mut frame = 0.0f32;
+    for stmt in &mut script.stmts {
+        match stmt {
+            AcmdStmt::Frame(f) if f.is_finite() && *f >= frame
+                && *f <= 100000.0 && f.fract() == 0.0 => frame = *f,
+            AcmdStmt::Wait(f) if f.is_finite() && *f >= 0.0
+                && frame + *f <= 100000.0 && f.fract() == 0.0 => frame += *f,
+            AcmdStmt::Excute(calls) => {
+                for call in calls { mask(call, expression); }
+            }
+            AcmdStmt::Bare(call) => mask(call, expression),
+            AcmdStmt::Raw(_) | AcmdStmt::MotionRate(_) => {}
+            _ => bail!("conditional, repeated or fractional native point script"),
+        }
+    }
+    Ok(serde_json::to_value(script)?)
+}
+
+// The native key can come from an unscoped module observation. Check the
+// source-owned scalar values as well as command and frame before using it.
+fn native_point_capture_matches(func: &str, call: &Value, args: &[crate::game_link::LuaArgWire]) -> bool {
+    use crate::game_link::LuaArgWire as A;
+    let number = |index: usize, field: &str| {
+        let expected = call[field].as_f64().map(|value| value as f32);
+        expected.is_some_and(|value| value.is_finite() && args.get(index)
+            .and_then(A::as_f32).is_some_and(|actual| actual.to_bits() == value.to_bits()))
+    };
+    let integer = |index: usize| matches!(args.get(index), Some(A::Int(_)))
+        || matches!(args.get(index), Some(A::Num(v)) if v.is_finite() && v.fract() == 0.0);
+    match func {
+        "SET_SPEED" | "ADD_SPEED_NO_LIMIT" => args.len() == 2 && number(0,"speed_x") && number(1,"speed_y"),
+        "SET_SPEED_EX" => args.len() == 3 && number(0,"speed_x") && number(1,"speed_y") && integer(2),
+        "KineticModule::add_speed" => args.len() == 3 && number(0,"speed_x") && number(1,"speed_y")
+            && args.get(2).and_then(A::as_f32) == Some(0.0),
+        "FT_CATCH_STOP" => args.len() == 2 && number(0,"arg1") && number(1,"arg2"),
+        "FT_START_ADJUST_MOTION_FRAME_arg1" => args.len() == 1 && number(0,"value"),
+        "MotionModule::set_rate" => args.len() == 1 && number(0,"rate"),
+        "MotionModule::set_helper_calculation" => matches!(args, [A::Bool(v)] if call["enabled"].as_bool() == Some(*v)),
+        "MotionModule::set_rate_partial" => args.len() == 2 && integer(0) && number(1,"rate"),
+        "MotionModule::set_frame_partial" => args.len() == 3 && integer(0) && number(1,"frame")
+            && matches!(args.get(2), Some(A::Bool(v)) if *v == call["sync"].as_bool().unwrap_or(true)),
+        _ => false,
+    }
+}
+
+fn native_point_rules(
+    original: &crate::data::AcmdScript,
+    edited: &crate::data::AcmdScript,
+    opposite: &crate::data::AcmdScript,
+    motion: u64,
+    captures: &[crate::game_link::CaptureLine],
+    expression: bool,
+) -> Result<Vec<HitboxRuleWire>> {
+    let mut rules = Vec::new();
+    let captures: Vec<_> = captures.iter().filter(|line| !line.common).cloned().collect();
+    macro_rules! collect {
+        ($method:ident, $func:literal, $planner:path $(, $opposite:expr)?) => {{
+            let old = original.$method();
+            let mut new = edited.$method();
+            if old.len() != new.len() { bail!("native point count changed"); }
+            let mut changes = 0;
+            for (was, now) in old.iter().zip(&mut new) {
+                if was.frame != now.frame { bail!("native point timing changed"); }
+                // Site indices may change when the editor normalizes collision blocks.
+                now.site = was.site;
+                if was == &*now { continue; }
+                if was.frame == 0 || was.frame > 100000
+                    || old.iter().filter(|event| event.frame == was.frame).count() != 1 {
+                    bail!("invalid native point frame");
+                }
+                // The native hooks do not distinguish different ACMD categories.
+                // Do not select by occurrence when there is more than one candidate.
+                let mut donors = captures.iter().filter(|line| !line.common
+                    && line.func == $func
+                    && VisionaryApp::motion_to_script_frame(line.frame) == was.frame);
+                let donor = donors.next().context(concat!("missing native capture for ", $func))?;
+                if donors.next().is_some() || !native_point_capture_matches($func,
+                    &serde_json::to_value(&was.call)?, &donor.args) {
+                    bail!("ambiguous or mismatched native capture for {}", $func);
+                }
+                changes += 1;
+            }
+            if changes > 0 {
+                $(let opposite_events = &$opposite; let _ = native_point_layout(opposite, !expression)?; let _ = opposite_events;)?
+                let (planned, missing) = $planner(motion, &captures, &old, &new $(, &$opposite)?);
+                if missing != 0 || planned.len() != changes {
+                    bail!("native point planner omitted {}", $func);
+                }
+                rules.extend(planned);
+            }
+        }};
+    }
+    if !expression { collect!(to_speed_events, "SET_SPEED", VisionaryApp::speed_rules_for); }
+    if !expression { collect!(to_speed_ex_events, "SET_SPEED_EX", VisionaryApp::speed_ex_rules_for); }
+    if !expression { collect!(to_add_speed_no_limit_events, "ADD_SPEED_NO_LIMIT", VisionaryApp::add_speed_no_limit_rules_for); }
+    if !expression { collect!(to_kinetic_add_speed_events, "KineticModule::add_speed", VisionaryApp::kinetic_add_speed_rules_for); }
+    if !expression { collect!(to_ft_catch_stop_events, "FT_CATCH_STOP", VisionaryApp::ft_catch_stop_rules_for); }
+    if !expression { collect!(to_ft_start_adjust_motion_frame_events, "FT_START_ADJUST_MOTION_FRAME_arg1", VisionaryApp::ft_start_adjust_motion_frame_rules_for); }
+    if !expression { collect!(to_motion_module_set_rate_events, "MotionModule::set_rate", VisionaryApp::motion_module_set_rate_rules_for); }
+    if !expression { collect!(to_motion_module_set_helper_calculation_events, "MotionModule::set_helper_calculation", VisionaryApp::motion_module_set_helper_calculation_rules_for); }
+    collect!(to_motion_module_set_rate_partial_events, "MotionModule::set_rate_partial", VisionaryApp::motion_module_set_rate_partial_rules_for_category, opposite.to_motion_module_set_rate_partial_events());
+    collect!(to_motion_module_set_frame_partial_events, "MotionModule::set_frame_partial", VisionaryApp::motion_module_set_frame_partial_rules_for_category, opposite.to_motion_module_set_frame_partial_events());
+    // Reject empty/suppression/structural payloads from a live planner.
+    for rule in &rules {
+        if rule.suppress || rule.inject.is_some() || rule.overrides.is_none()
+            || rule.func.is_none() || rule.frame_start.is_none() || rule.frame_end.is_none() {
+            bail!("unsupported native point rule");
+        }
+        let raw = serde_json::to_value(rule)?;
+        let fields = raw["overrides"].as_object().context("missing native point payload")?;
+        if fields.is_empty() || fields.values().any(|v| !v.is_boolean()
+            && !v.as_f64().is_some_and(|x| x.is_finite() && x.abs() <= 100000.0)) {
+            bail!("invalid native point value");
+        }
+        if raw["category"].as_u64() == Some(crate::game_link::CAT_ADD_SPEED_NO_LIMIT as u64) {
+            // This live hook preserves the original integer tag, which would truncate
+            // a fractional replacement. Refuse rather than silently round.
+            let donor = captures.iter().find(|line| line.func == "ADD_SPEED_NO_LIMIT"
+                && rule.frame_start.zip(rule.frame_end).is_some_and(|(a,b)| line.frame >= a && line.frame <= b))
+                .context("missing native velocity capture")?;
+            for (index, field) in ["speed_x", "speed_y"].iter().enumerate() {
+                if matches!(donor.args.get(index), Some(crate::game_link::LuaArgWire::Int(_)))
+                    && fields.get(*field).and_then(Value::as_f64).is_some_and(|v| v.fract() != 0.0) {
+                    bail!("fractional unrestricted velocity would be truncated by native hook");
+                }
+            }
+        }
+    }
+    Ok(rules)
+}
+
 fn collision_rules(
     record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
     captures: &[crate::game_link::CaptureLine],
@@ -521,6 +673,21 @@ fn collision_rules(
         }
     }
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
+    if current == pristine {
+        if let Ok(edited_shape) = native_point_layout(&record.script, false) {
+            if let Ok(original_shape) = native_point_layout(&original, false) {
+                if edited_shape == original_shape
+                    || native_point_layout(&rebuilt, false).is_ok_and(|shape| shape == edited_shape)
+                {
+                    let expression = crate::acmd::parse_expression_script(&source.body);
+                    let rules = native_point_rules(&original, &record.script, &expression, motion, captures, false)?;
+                    if !rules.is_empty() {
+                        return Ok(rules);
+                    }
+                }
+            }
+        }
+    }
     let native_count = if current == pristine {
         native_hurtbox_changes(&original, &record.script)
             .or_else(|_| native_hurtbox_changes(&rebuilt, &record.script))
@@ -906,8 +1073,21 @@ fn expression_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
         bail!("missing or ambiguous expression source");
     }
     let original = crate::acmd::parse_expression_script(&source.body);
-    if expression_residue(&original)? != expression_residue(edited)? {
-        bail!("expression edits also change source-owned commands");
+    let same_residue = expression_residue(&original).ok().zip(expression_residue(edited).ok())
+        .is_some_and(|(a,b)| a == b);
+    if !same_residue {
+        // Partial animation edits have their own category-free native identity.
+        // Keep ordinary expression commands and all other statements unchanged.
+        if native_point_layout(&original, true)? != native_point_layout(edited, true)? {
+            bail!("expression edits also change source-owned commands");
+        }
+        let motion = VisionaryApp::motion_hash_from_name(name);
+        if !crate::movement_trial_model::valid_motion(motion) { bail!("invalid expression motion"); }
+        let captures = crate::game_link::verified_saved_captures(&source.captures, kind, motion, slots);
+        let game = crate::acmd::parse_acmd_script(&source.body);
+        let rules = native_point_rules(&original, edited, &game, motion, &captures, true)?;
+        if rules.is_empty() { bail!("no supported partial animation change"); }
+        return Ok(rules);
     }
     let before = original.to_expression_events();
     let after = edited.to_expression_events();
@@ -1087,6 +1267,17 @@ fn build_snapshot(
         bail!("Recovery: invalid rule or overlapping saved owners");
     }
     hitboxes.extend(combat_rules);
+    // A custom animation speed range takes priority over direct native rate setters.
+    for rule in hitboxes.iter().filter(|r| r["category"].as_u64() == Some(crate::game_link::CAT_MOTION_MODULE_SET_RATE as u64) && r.get("overrides").is_some_and(|v| !v.is_null())) {
+        if hitboxes.iter().any(|other| other["category"] == rule["category"]
+            && other.get("inject").is_some_and(|v| !v.is_null())
+            && other["fighter_kind"] == rule["fighter_kind"] && other["motion"] == rule["motion"]
+            && rule["costume_slots"].as_array().is_some_and(|slots|
+                other["costume_slots"].as_array().is_some_and(|scope| slots.iter().any(|slot| scope.contains(slot)))))
+        {
+            bail!("native playback rate conflicts with Animation Speed on the same move");
+        }
+    }
     // Shieldstun takes priority over the two-argument setoff macro in the live hook.
     for rule in hitboxes.iter().filter(|r| r["category"].as_u64() == Some(crate::game_link::CAT_ATK_SETOFF_MUL as u64)) {
         if hitboxes.iter().any(|other| other["category"].as_u64() == Some(crate::game_link::CAT_SHIELDSTUN as u64)
@@ -1212,6 +1403,39 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn native_numeric_points_reuse_live_planners_and_preserve_source() {
+        use crate::game_link::{CaptureLine, LuaArgWire as A};
+        let source = r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 5.0);
+    if macros::is_excute(agent) {
+        macros::SET_SPEED_EX(agent, 1.0, 0.0, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_MAIN);
+        MotionModule::set_rate(agent.module_accessor, 1.0);
+    }
+}"#;
+        let old = crate::acmd::parse_acmd_script(source);
+        let new = crate::acmd::parse_acmd_script(&source.replace("1.0, 0.0", "2.0, 1.0").replace("accessor, 1.0", "accessor, 2.0"));
+        let motion = VisionaryApp::motion_hash_from_name("attack_11");
+        let capture = |func: &str, args: Vec<A>| CaptureLine {
+            kind: 0, costume: Some(0), motion, frame: 4.0, run: 1,
+            common: false, func: func.into(), args,
+        };
+        let captures = vec![capture("SET_SPEED_EX", vec![A::Num(1.0), A::Num(0.0), A::Int(1)]),
+            capture("MotionModule::set_rate", vec![A::Num(1.0)])];
+        assert_eq!(native_point_layout(&old, false).unwrap(), native_point_layout(&new, false).unwrap());
+        let rules = native_point_rules(&old, &new, &Default::default(), motion, &captures, false).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(native_point_rules(&old, &new, &Default::default(), motion, &[], false).is_err());
+        let mut wrong_capture = captures.clone();
+        wrong_capture[0].args[0] = A::Num(9.0);
+        assert!(native_point_rules(&old, &new, &Default::default(), motion, &wrong_capture, false).is_err());
+        let mut duplicate = captures.clone();
+        duplicate.push(captures[0].clone());
+        assert!(native_point_rules(&old, &new, &Default::default(), motion, &duplicate, false).is_err());
+        let wrong = crate::acmd::parse_acmd_script(&source.replace("ATTRIBUTE_MAIN", "ATTRIBUTE_DAMAGE"));
+        assert_ne!(native_point_layout(&old, false).unwrap(), native_point_layout(&wrong, false).unwrap());
+    }
 
     #[test]
     fn expression_runtime_reuses_measured_native_identity_and_retiming() {

@@ -1576,7 +1576,18 @@ unsafe fn action_for(
     id: u64,
     frame: f32,
 ) -> Option<(bool, Option<HbOverrides>)> {
-    action_for_target(rule_target(boma)?, category, motion, id, frame)
+    let action = action_for_target(rule_target(boma)?, category, motion, id, frame);
+    #[cfg(feature = "standalone-runtime")]
+    if action.is_some() && matches!(category, CAT_SPEED | CAT_SPEED_EX | CAT_ADD_SPEED_NO_LIMIT
+        | CAT_KINETIC_ADD_SPEED | CAT_FT_CATCH_STOP | CAT_FT_START_ADJUST_MOTION_FRAME
+        | CAT_MOTION_MODULE_SET_RATE | CAT_MOTION_MODULE_SET_HELPER_CALCULATION
+        | CAT_MOTION_MODULE_SET_RATE_PARTIAL | CAT_MOTION_MODULE_SET_FRAME_PARTIAL)
+    {
+        crate::slight::diag::note(format!(
+            "POINT hit category={category} motion={motion:#x} frame={frame:.4} key={id:#x}"
+        ));
+    }
+    action
 }
 
 /// Match distinct native ATTACK phases independently of the motion-frame rounding

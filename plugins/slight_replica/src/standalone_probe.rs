@@ -97,6 +97,41 @@ fn validate_combat_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
     }
 }
 
+fn valid_native_point_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
+    use hitbox_viewer::*;
+    let (func, fields, keyed): (&str, &[&str], bool) = match rule.category {
+        CAT_SPEED => ("SET_SPEED", &["speed_x", "speed_y"], false),
+        CAT_SPEED_EX => ("SET_SPEED_EX", &["speed_x", "speed_y"], true),
+        CAT_ADD_SPEED_NO_LIMIT => ("ADD_SPEED_NO_LIMIT", &["speed_x", "speed_y"], false),
+        CAT_KINETIC_ADD_SPEED => ("KineticModule::add_speed", &["speed_x", "speed_y"], true),
+        CAT_FT_CATCH_STOP => ("FT_CATCH_STOP", &["ft_catch_stop_arg1", "ft_catch_stop_arg2"], true),
+        CAT_FT_START_ADJUST_MOTION_FRAME => ("FT_START_ADJUST_MOTION_FRAME_arg1", &["ft_start_adjust_motion_frame_value"], true),
+        CAT_MOTION_MODULE_SET_RATE => ("MotionModule::set_rate", &["motion_module_rate"], true),
+        CAT_MOTION_MODULE_SET_HELPER_CALCULATION => ("MotionModule::set_helper_calculation", &["motion_module_helper_calculation"], true),
+        CAT_MOTION_MODULE_SET_RATE_PARTIAL => ("MotionModule::set_rate_partial", &["motion_module_rate_partial"], true),
+        CAT_MOTION_MODULE_SET_FRAME_PARTIAL => ("MotionModule::set_frame_partial", &["motion_module_frame_partial", "motion_module_frame_partial_sync"], true),
+        _ => return false,
+    };
+    let Some((start,end)) = rule.frame_start.zip(rule.frame_end) else { return false; };
+    if rule.suppress || rule.inject.is_some() || rule.overrides.is_none()
+        || rule.func.as_deref() != Some(func) || rule.hitbox_id.is_some() != keyed
+        || !valid_window(rule) || start >= end || end - start > 1.0 {
+        return false;
+    }
+    raw["overrides"].as_object().is_some_and(|values| !values.is_empty()
+        && values.iter().all(|(field,value)| {
+            if !fields.contains(&field.as_str()) { return false; }
+            match field.as_str() {
+                "motion_module_helper_calculation" | "motion_module_frame_partial_sync" => value.is_boolean(),
+                "motion_module_rate" | "motion_module_rate_partial" =>
+                    value.as_f64().is_some_and(|v| v.is_finite() && v > 0.0 && v <= 100000.0),
+                "motion_module_frame_partial" =>
+                    value.as_f64().is_some_and(|v| v.is_finite() && (0.0..=100000.0).contains(&v)),
+                _ => value.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= 100000.0),
+            }
+        }))
+}
+
 fn valid_window(rule: &HitboxRule) -> bool {
     match (rule.frame_start, rule.frame_end) {
         (None, None) => true,
@@ -323,6 +358,7 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     let mut sound_injections = HashSet::new();
     let mut expression_windows: HashMap<(i32, u8, u64, String, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut expression_injections = HashSet::new();
+    let mut point_windows: HashMap<(i32, u8, u64, u8, u64), Vec<(f32, f32)>> = HashMap::new();
     for (rule, raw_rule) in snapshot.hitbox_rules_scoped.iter().zip(raw_rules) {
         let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
         if !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion)
@@ -499,9 +535,27 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
             CAT_ATTACK_LIFETIME if valid_lifetime_rule(rule) => {}
             hitbox_viewer::CAT_MOVEMENT_TRIAL if rule.overrides.is_none()
                 && rule.frame_start.is_none() && rule.frame_end.is_none() => {}
+            _ if valid_native_point_rule(rule, raw_rule) => {
+                let (start,end) = rule.frame_start.zip(rule.frame_end).unwrap();
+                for &slot in rule.costume_slots.as_deref().unwrap() {
+                    let key = (kind, slot, rule.motion, rule.category, rule.hitbox_id.unwrap_or(0));
+                    let windows = point_windows.entry(key).or_default();
+                    if windows.iter().any(|&(a,b)| a <= end && start <= b) {
+                        return Err("overlapping native point rules".into());
+                    }
+                    windows.push((start,end));
+                }
+            }
             _ if validate_combat_rule(rule, raw_rule) => {}
             _ => return Err(format!("invalid or unsupported runtime category {}", rule.category)),
         }
+    }
+    if snapshot.hitbox_rules_scoped.iter().any(|rule| rule.category == CAT_MOTION_MODULE_SET_RATE
+        && rule.inject.is_some() && rule.costume_slots.as_ref().is_some_and(|slots|
+            slots.iter().any(|slot| point_windows.keys().any(|(kind, s, motion, cat, _)|
+                Some(*kind) == rule.fighter_kind && *s == *slot && *motion == rule.motion
+                && *cat == CAT_MOTION_MODULE_SET_RATE)))) {
+        return Err("native playback rate conflicts with Animation Speed".into());
     }
     if !shieldstun_scopes.is_disjoint(&setoff_scopes) {
         return Err("native shield setoff conflicts with Shieldstun".into());
