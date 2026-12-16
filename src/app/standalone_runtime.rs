@@ -681,6 +681,39 @@ fn native_point_collisions_unchanged(
     })
 }
 
+// FT_MOTION_RATE is already hooked in both modes. Keep the original value
+// in the validation copy so it composes with independently verified edits.
+fn motion_rate_edits(
+    original: &crate::data::AcmdScript,
+    edited: &mut crate::data::AcmdScript,
+    motion: u64,
+) -> Result<Vec<HitboxRuleWire>> {
+    let old = original.motion_rate_sites();
+    let new = edited.motion_rate_sites();
+    if original.motion_rate_events() == edited.motion_rate_events() { return Ok(Vec::new()); }
+    if old.len() != new.len() { bail!("motion rate calls must already exist"); }
+    let mut rules = Vec::new();
+    for ((_, before_frame, before), (site, frame, rate)) in old.iter().zip(new) {
+        if *before_frame != frame { bail!("motion rate timing changed"); }
+        if *before == rate { continue; }
+        if !frame.is_finite() || !(1.0..=100000.0).contains(&frame) || frame.fract() != 0.0
+            || old.iter().filter(|(_, other, _)| *other == frame).count() != 1
+            || !rate.is_finite() || rate <= 0.0 || rate > 100000.0
+        { bail!("invalid or ambiguous motion rate"); }
+        let (frame_start, frame_end) = VisionaryApp::rule_frame_window(frame as u32);
+        rules.push(HitboxRuleWire {
+            motion, category: crate::game_link::CAT_MOTION_RATE,
+            hitbox_id: None, suppress: false, frame_start, frame_end,
+            overrides: Some(crate::game_link::HbOverridesWire {
+                motion_rate: Some(rate), ..Default::default()
+            }),
+            inject: None, func: None,
+        });
+        *edited.motion_rate_mut(site).context("missing edited rate site")? = *before;
+    }
+    Ok(rules)
+}
+
 fn collision_rules(
     record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
     captures: &[crate::game_link::CaptureLine],
@@ -702,16 +735,19 @@ fn collision_rules(
             bail!("saved hitbox baseline differs from source");
         }
     }
+    let mut script = record.script.clone();
+    let rate_rules = motion_rate_edits(&original, &mut script, motion)?;
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
     if native_point_collisions_unchanged(pristine, current) {
-        if let Ok(edited_shape) = native_point_layout(&record.script, false) {
+        if let Ok(edited_shape) = native_point_layout(&script, false) {
             if let Ok(original_shape) = native_point_layout(&original, false) {
                 if edited_shape == original_shape
                     || native_point_layout(&rebuilt, false).is_ok_and(|shape| shape == edited_shape)
                 {
                     let expression = crate::acmd::parse_expression_script(&source.body);
-                    let rules = native_point_rules(&original, &record.script, &expression, motion, captures, false)?;
+                    let mut rules = native_point_rules(&original, &script, &expression, motion, captures, false)?;
                     if !rules.is_empty() {
+                        rules.extend(rate_rules);
                         return Ok(rules);
                     }
                 }
@@ -719,15 +755,15 @@ fn collision_rules(
         }
     }
     let native_count = if current == pristine {
-        native_hurtbox_changes(&original, &record.script)
-            .or_else(|_| native_hurtbox_changes(&rebuilt, &record.script))
+        native_hurtbox_changes(&original, &script)
+            .or_else(|_| native_hurtbox_changes(&rebuilt, &script))
     } else {
-        native_hurtbox_changes(&rebuilt, &record.script)
+        native_hurtbox_changes(&rebuilt, &script)
     };
     let hurt_rules = match native_count {
-        Ok(count) => native_hurtbox_rules(&original, &record.script, motion, count)?,
+        Ok(count) => native_hurtbox_rules(&original, &script, motion, count)?,
         Err(native_error) if current == pristine => {
-            let parsed = record.script.to_hitboxes();
+            let parsed = script.to_hitboxes();
             if parsed.len() != current.len() || parsed.iter().zip(current).any(|(p, h)| {
                 let mut p = p.clone();
                 p.bone_name = h.bone_name.clone();
@@ -738,13 +774,13 @@ fn collision_rules(
             // Do not let the collision rebuild hide a source loop or branch
             // that the structural range planner cannot safely model.
             non_status_timeline(&original, !original.to_hurtboxes().0.is_empty())?;
-            if original.to_attack_mods() != record.script.to_attack_mods() {
-                native_attack_mod_rules(&original, &original, &record.script, motion, current)
-                    .or_else(|_| native_attack_mod_rules(&original, &rebuilt, &record.script, motion, current))
+            if original.to_attack_mods() != script.to_attack_mods() {
+                native_attack_mod_rules(&original, &original, &script, motion, current)
+                    .or_else(|_| native_attack_mod_rules(&original, &rebuilt, &script, motion, current))
                     .context("unsupported native attack modifier edit")?
             } else {
-                structural_hurtbox_rules(&original, &record.script, motion, &record.fighter)
-                    .or_else(|_| structural_hurtbox_rules(&rebuilt, &record.script, motion, &record.fighter))
+                structural_hurtbox_rules(&original, &script, motion, &record.fighter)
+                    .or_else(|_| structural_hurtbox_rules(&rebuilt, &script, motion, &record.fighter))
                     .with_context(|| format!("unsupported hurtbox change ({native_error})"))?
             }
         }
@@ -759,7 +795,7 @@ fn collision_rules(
             {
                 return Err(native_error);
             }
-            structural_hurtbox_rules(&rebuilt, &record.script, motion, &record.fighter)
+            structural_hurtbox_rules(&rebuilt, &script, motion, &record.fighter)
                 .with_context(|| format!("unsupported combined collision and hurtbox change ({native_error})"))?
         }
     };
@@ -856,6 +892,7 @@ fn collision_rules(
     }
     let mut rules = rules;
     rules.extend(hurt_rules);
+    rules.extend(rate_rules);
     Ok(rules)
 }
 
@@ -1469,7 +1506,8 @@ fn hybrid_acmd_source(
                             if use_game && data.animation_speed.iter().any(|edit| edit.motion == motion
                                 && edit.binding.scope.slots.iter().any(|slot| slots.contains(slot))) {
                                 let original = crate::acmd::parse_acmd_script(&source.body);
-                                if original.to_motion_module_set_rate_events() != record.script.to_motion_module_set_rate_events() {
+                                if original.to_motion_module_set_rate_events() != record.script.to_motion_module_set_rate_events()
+                                    || original.motion_rate_events() != record.script.motion_rate_events() {
                                     bail!("{fighter}/{name}: source rate conflicts with Animation Speed");
                                 }
                             }
@@ -3108,6 +3146,44 @@ if macros::is_excute(agent) {
         assert!(rules.iter().any(|r| r.inject.as_ref().is_some_and(|inj|
             inj.command.as_deref() == Some("HURT_RANGE_NATIVE") && inj.frame == 8.0)));
         record.script.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
+        assert!(collision_rules(&record, &source, 123, &[]).is_err());
+    }
+
+    #[test]
+    fn native_motion_rate_combines_with_collision_lifetime() {
+        let source = MoveSourceSnapshot {
+            body: r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
+frame(agent.lua_state_agent, 1.0);
+macros::FT_MOTION_RATE(agent, 0.75);
+frame(agent.lua_state_agent, 3.0);
+if macros::is_excute(agent) {
+    macros::ATTACK(agent, 0, 0, Hash40::new("top"), 2.2, 361, 30, 0, 20, 1.2, 0.0, 6.3, 6.0, None, None, None, 1.8, 1.0, *ATTACK_SETOFF_KIND_ON, *ATTACK_LR_CHECK_F, false, 0, 0.0, 0, false, false, false, false, true, *COLLISION_SITUATION_MASK_GA, *COLLISION_CATEGORY_MASK_ALL, *COLLISION_PART_MASK_ALL, false, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_PUNCH);
+}
+frame(agent.lua_state_agent, 5.0);
+macros::FT_MOTION_RATE(agent, 1.0);
+if macros::is_excute(agent) {
+    AttackModule::clear_all(agent.module_accessor);
+}
+}"#.into(), captures: Vec::new(),
+        };
+        let original = crate::acmd::parse_acmd_script(&source.body);
+        let pristine = original.to_hitboxes();
+        let mut current = pristine.clone();
+        current[0].active_end += 1;
+        let mut script = rebuild_script_from_hitboxes(&original, &current);
+        let site = script.motion_rate_sites()[0].0;
+        *script.motion_rate_mut(site).unwrap() = 0.5;
+        let mut record = EditRecord {
+            fighter: "mario".into(), fighter_display: "Mario".into(),
+            move_name: "attack_11".into(), script,
+            hitboxes_pristine: pristine, hitboxes: current, slot_scope: Some(0), slot_scopes: vec![],
+        };
+        let rules = collision_rules(&record, &source, 123, &[]).unwrap();
+        assert_eq!(rules.iter().filter(|r| r.category == crate::game_link::CAT_ATTACK_LIFETIME).count(), 2);
+        let rate = rules.iter().find(|r| r.category == crate::game_link::CAT_MOTION_RATE).unwrap();
+        assert_eq!(rate.overrides.as_ref().unwrap().motion_rate, Some(0.5));
+        assert_eq!((rate.frame_start, rate.frame_end), VisionaryApp::rule_frame_window(1));
+        *record.script.motion_rate_mut(site).unwrap() = -1.0;
         assert!(collision_rules(&record, &source, 123, &[]).is_err());
     }
 
