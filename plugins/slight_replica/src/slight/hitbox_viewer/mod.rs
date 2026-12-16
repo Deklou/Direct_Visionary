@@ -1681,16 +1681,22 @@ unsafe fn expression_action(
 ) -> Option<(bool, Option<HbOverrides>)> {
     let target = rule_target(boma)?;
     let key = expression_key(func, args);
-    let rules = RULES.lock();
-    rules
-        .iter()
-        .find(|rule| {
+    let action = {
+        let rules = RULES.lock();
+        rules.iter().find(|rule| {
             rule.inject.is_none()
                 && rule.category == CAT_EXPRESSION
                 && rule.func.as_deref() == Some(func)
                 && rule.matches(target, CAT_EXPRESSION, motion, key, frame)
-        })
-        .map(|rule| (rule.suppress, rule.overrides.clone()))
+        }).map(|rule| (rule.suppress, rule.overrides.clone()))
+    };
+    #[cfg(feature = "standalone-runtime")]
+    if let Some((suppress, _)) = &action {
+        crate::slight::diag::note(format!(
+            "EXPR hit {func} motion={motion:#x} frame={frame:.1} suppress={suppress}"
+        ));
+    }
+    action
 }
 
 unsafe fn rewrite_expression_args(
