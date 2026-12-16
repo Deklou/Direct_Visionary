@@ -1400,6 +1400,8 @@ static HAVE_SHIELDSTUN_RULES: std::sync::atomic::AtomicBool = std::sync::atomic:
 static HAVE_SHIELD_PUSHBACK_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_NATIVE_HURT_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static HAVE_SOUND_INJECTIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Full-list replace (same semantics as effect spawn rules).
 #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
@@ -1429,6 +1431,7 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
     let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);
     let have_shield_pushback = rules.iter().any(|rule| rule.category == CAT_SHIELD_PUSHBACK);
+    let have_sound_injections = rules.iter().any(|rule| rule.category == CAT_SOUND && rule.inject.is_some());
     let have_native_ranges = rules.iter().any(|rule| rule.category == CAT_HURT
         && rule.inject.as_ref().is_some_and(is_native_hurtbox_rule));
     {
@@ -1440,6 +1443,10 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
         additional_hitstun::note_rules(&rules);
         throw_hitstun::note_rules(&rules);
         *guard = rules;
+    }
+    HAVE_SOUND_INJECTIONS.store(have_sound_injections, std::sync::atomic::Ordering::Release);
+    if !have_sound_injections {
+        SOUND_PLAYBACK.lock().clear();
     }
     HAVE_NATIVE_HURT_RANGES.store(have_native_ranges, std::sync::atomic::Ordering::Release);
     if !have_native_ranges {
@@ -4123,6 +4130,52 @@ unsafe fn reapply_native_hurtbox_endpoints(boma: *mut smash::app::BattleObjectMo
 static FIRED: LazyLock<Mutex<HashMap<(u32, u64), (u64, f32)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+// A sound at frame zero must fire again after leaving and re-entering the motion.
+#[derive(Default)]
+struct SoundPlayback {
+    motion: Option<u64>,
+    frame: f32,
+    identity: Option<(RuntimeTarget, usize)>,
+    fired: HashSet<u64>,
+}
+
+impl SoundPlayback {
+    fn observe(&mut self, identity: (RuntimeTarget, usize), motion: u64, frame: f32) {
+        if self.identity != Some(identity) || self.motion != Some(motion) || frame < self.frame {
+            self.fired.clear();
+        }
+        self.identity = Some(identity);
+        self.motion = Some(motion);
+        self.frame = frame;
+    }
+}
+
+static SOUND_PLAYBACK: LazyLock<Mutex<HashMap<u32, SoundPlayback>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+mod sound_playback_tests {
+    use super::{RuntimeTarget, SoundPlayback};
+
+    #[test]
+    fn frame_zero_sound_rearms_after_idle_and_same_motion_restart() {
+        let identity = (RuntimeTarget { fighter_kind: 0, costume: 0 }, 1);
+        let mut playback = SoundPlayback::default();
+        playback.observe(identity, 1, 0.0);
+        playback.fired.insert(42);
+        playback.observe(identity, 1, 0.0);
+        playback.observe(identity, 1, 3.0);
+        assert!(playback.fired.contains(&42));
+        playback.observe(identity, 2, 0.0);
+        playback.observe(identity, 1, 0.0);
+        assert!(playback.fired.is_empty());
+        playback.fired.insert(42);
+        playback.observe(identity, 1, 4.0);
+        playback.observe(identity, 1, 0.0);
+        assert!(playback.fired.is_empty());
+    }
+}
+
 /// Native ranges must follow motion *visits*, not just the last frame where an
 /// injection fired. A smash can enter its hold motion and resume past the start.
 #[derive(Default)]
@@ -4291,10 +4344,18 @@ pub unsafe fn inject_tick(lua_state: u64) {
     if HAVE_NATIVE_HURT_RANGES.load(std::sync::atomic::Ordering::Acquire) {
         tick_native_hurtbox_endpoints(boma, target, motion, frame, &injections);
     }
+    let boid = (*boma).battle_object_id;
+    // Observe every visit, including motions with no injections (idle, walk, etc.).
+    if HAVE_SOUND_INJECTIONS.load(std::sync::atomic::Ordering::Acquire) {
+        let mut states = SOUND_PLAYBACK.lock();
+        let playback = states.entry(boid).or_default();
+        playback.observe((target, boma as usize), motion, frame);
+        playback.fired.retain(|fingerprint| injections.iter().any(|(id, category, _)|
+            *category == CAT_SOUND && id == fingerprint));
+    }
     if injections.is_empty() {
         return;
     }
-    let boid = (*boma).battle_object_id;
     let live_fingerprints: HashSet<u64> = injections
         .iter()
         .map(|(fingerprint, _, _)| *fingerprint)
@@ -4313,7 +4374,9 @@ pub unsafe fn inject_tick(lua_state: u64) {
         }
         let key = (boid, fingerprint);
         let due = frame >= inj.frame;
-        let already = {
+        let already = if category == CAT_SOUND {
+            SOUND_PLAYBACK.lock().get(&boid).is_some_and(|p| p.fired.contains(&fingerprint))
+        } else {
             let fired = FIRED.lock();
             fired
                 .get(&key)
@@ -4720,13 +4783,25 @@ pub unsafe fn inject_tick(lua_state: u64) {
                 }
             }
             agent.clear_lua_stack();
-            FIRED.lock().insert(key, (motion, frame));
-            crate::slight::diag::note(format!(
-                "injected collision cat {category} (motion {motion:#x} frame {frame:.1})"
-            ));
+            if category == CAT_SOUND {
+                let mut states = SOUND_PLAYBACK.lock();
+                let playback = states.entry(boid).or_default();
+                playback.observe((target, boma as usize), motion, frame);
+                playback.fired.insert(fingerprint);
+                drop(states);
+                crate::slight::diag::note(format!(
+                    "SND injected {} motion={motion:#x} frame={frame:.1}",
+                    inj.command.as_deref().unwrap_or_default()
+                ));
+            } else {
+                FIRED.lock().insert(key, (motion, frame));
+                crate::slight::diag::note(format!(
+                    "injected collision cat {category} (motion {motion:#x} frame {frame:.1})"
+                ));
+            }
         }
         // Reset the latch when the motion restarts (frame went backwards) or changed.
-        if !due {
+        if !due && category != CAT_SOUND {
             let mut fired = FIRED.lock();
             if let Some((m, f)) = fired.get(&key).copied() {
                 if m != motion || frame < f {
