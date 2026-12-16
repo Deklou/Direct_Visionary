@@ -1731,6 +1731,65 @@ fn preserved_random_effect_lines(
     Ok(verified)
 }
 
+// Older scoped saves may contain only the effect deltas. Reconstruct the
+// complete list from the saved source, as live replay does, but refuse stale
+// indices or provenance rather than guessing which effect an edit belongs to.
+fn materialize_scoped_effect_lists(
+    project: &mut ModProjectFile,
+    verify: &impl Fn(&CancelBinding) -> bool,
+) -> Result<()> {
+    use crate::data::{EffectCall, EffectCallOp};
+    for (fighter, data) in &mut project.fighters {
+        for bank in &mut data.scoped_acmd {
+            let names: Vec<_> = bank.edits.effect_calls.iter()
+                .filter(|(name, deltas)| !deltas.is_empty() && !bank.edits.effect_calls_full.contains_key(*name))
+                .map(|(name, _)| name.clone()).collect();
+            if names.is_empty() { continue; }
+            verify_owner(fighter, &bank.binding, verify)?;
+            for name in names {
+                let e = &mut bank.edits;
+                let source = e.move_sources.get(&name)
+                    .with_context(|| format!("{fighter}/{name}: missing saved effect source"))?;
+                if e.capture_branch_warnings.contains_key(&name)
+                    || crate::acmd::extract_function(&source.body, "effect_").is_none()
+                { bail!("{fighter}/{name}: unverified effect source"); }
+                let script = crate::acmd::parse_effect_script(&source.body);
+                let (original, residue) = script.to_effect_calls_and_residue();
+                let dropped = crate::acmd::unexportable_effect_lines(&script);
+                if e.effect_frame_residue.get(&name).is_some_and(|saved| saved != &residue)
+                    || e.effect_dropped_lines.get(&name).is_some_and(|saved| saved != &dropped)
+                { bail!("{fighter}/{name}: saved effect source metadata changed"); }
+                let original: Vec<_> = original.into_iter().map(EffectCall::normalized_timing).collect();
+                let deltas = &e.effect_calls[&name];
+                let mut claimed = HashSet::new();
+                let mut length = original.len();
+                for delta in deltas {
+                    match &delta.op {
+                        EffectCallOp::Modify(_) | EffectCallOp::Remove => {
+                            let before = original.get(delta.index)
+                                .with_context(|| format!("{fighter}/{name}: stale effect edit index"))?;
+                            if !claimed.insert(delta.index) || delta.pristine.as_ref()
+                                .is_none_or(|saved| before != &saved.clone().normalized_timing())
+                            { bail!("{fighter}/{name}: effect edit has no unique verified baseline"); }
+                        }
+                        EffectCallOp::Add(_) => {
+                            if delta.index != length || delta.pristine.is_some() {
+                                bail!("{fighter}/{name}: ambiguous added effect index");
+                            }
+                            length += 1;
+                        }
+                    }
+                }
+                let full = super::materialize_effect_calls(&original, Some(deltas));
+                e.effect_calls_full.insert(name.clone(), full);
+                e.effect_frame_residue.insert(name.clone(), residue);
+                e.effect_dropped_lines.insert(name, dropped);
+            }
+        }
+    }
+    Ok(())
+}
+
 // Structural ACMD that cannot be represented by the deliberately limited
 // runtime planners uses the existing verified Smashline source exporter.
 // Each category has exactly one route. Combat modifiers, cancels and movement
@@ -2407,6 +2466,9 @@ impl VisionaryApp {
             }
         }
         let verify = |binding: &CancelBinding| self.verified_acmd_binding(binding);
+        if let Err(error) = materialize_scoped_effect_lists(&mut runtime, &verify) {
+            issues.push(format!("Saved effect edits: {error:#}"));
+        }
         let effect_source = match hybrid_acmd_source(&mut runtime, &project.roster, &verify) {
             Ok(source) => source,
             Err(error) => { issues.push(format!("Structural ACMD: {error:#}")); None }
@@ -2539,6 +2601,11 @@ impl VisionaryApp {
             std::fs::rename(&mod_dir, &dest)
                 .with_context(|| format!("publishing resource mod from {} to {}", mod_dir.display(), dest.display()))?;
             self.state.status = format!("Standalone mod folder ready → {}", dest.display());
+            let report = crate::scratch_dirs::app_storage_root().join("standalone_export_report.txt");
+            if let Some(parent) = report.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&report, &self.state.status);
             return Ok(());
         }
         let state = std::sync::Arc::new(std::sync::Mutex::new(super::ExportBuildState {
@@ -3017,6 +3084,37 @@ if macros::is_excute(agent) {
         assert!(generated.contains("super::super::visionary_original_acmd("));
         assert!(generated.contains("unsafe fn visionary_original_acmd("));
         assert!(!generated.contains("crate::visionary_original_acmd("));
+    }
+
+    #[test]
+    fn scoped_effect_deltas_rebuild_only_from_matching_saved_baselines() {
+        use crate::data::{EffectCallEdit, EffectCallOp};
+        let name = "attack_s3_s";
+        let source = r#"unsafe extern "C" fn effect_attacks3(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 3.0);
+    if macros::is_excute(agent) {
+        macros::EFFECT_FOLLOW(agent, Hash40::new("sys_attack_arc"), Hash40::new("top"), 1, 5, 2, 10, -39, 154, 0.95, true);
+    }
+}"#;
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        edits.move_sources.insert(name.into(), MoveSourceSnapshot { body: source.into(), captures: Vec::new() });
+        let original = crate::acmd::parse_effect_script(source).to_effect_calls()[0].clone();
+        let mut modified = original.clone();
+        modified.scale = 2.0;
+        edits.effect_calls.insert(name.into(), vec![EffectCallEdit {
+            index: 0, op: EffectCallOp::Modify(modified), pristine: Some(original.clone()),
+        }]);
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().scoped_acmd.push(
+            crate::mod_project::ScopedAcmdEdits { binding: binding(), edits });
+        let mut stale = project.clone();
+        stale.fighters.get_mut("mario").unwrap().scoped_acmd[0].edits
+            .effect_calls.get_mut(name).unwrap()[0].pristine = None;
+        assert!(materialize_scoped_effect_lists(&mut stale, &|_| true).is_err());
+        assert!(materialize_scoped_effect_lists(&mut project.clone(), &|_| false).is_err());
+        materialize_scoped_effect_lists(&mut project, &|_| true).unwrap();
+        let snapshot = build_snapshot(&project, |_| true, Vec::new()).unwrap();
+        assert_eq!(snapshot["spawn_rules_scoped"][0]["scale"], json!(2.0));
     }
 
     #[test]
