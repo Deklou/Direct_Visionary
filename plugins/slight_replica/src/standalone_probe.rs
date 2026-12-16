@@ -119,7 +119,27 @@ fn valid_native_point_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
             && raw["overrides"]["motion_rate"].as_f64().is_some_and(|v|
                 v.is_finite() && v > 0.0 && v <= 100000.0);
     }
+    let actual = rule.func.as_deref().unwrap_or("");
     let (func, fields, keyed): (&str, &[&str], bool) = match rule.category {
+        CAT_CORRECT => ("CORRECT", &["correct_kind"], true),
+        CAT_CLR_SPEED => ("CLR_SPEED", &["clr_speed_kinetic_kind"], true),
+        CAT_CHANGE_KINETIC => ("KineticModule::change_kinetic", &["change_kinetic_type"], true),
+        CAT_KINETIC_SUSPEND_ENERGY => ("KineticModule::suspend_energy", &["kinetic_energy_id"], true),
+        CAT_KINETIC_RESUME_ENERGY => ("KineticModule::resume_energy", &["kinetic_energy_id"], true),
+        CAT_KINETIC_ENABLE_ENERGY => ("KineticModule::enable_energy", &["kinetic_energy_id"], true),
+        CAT_KINETIC_UNABLE_ENERGY => ("KineticModule::unable_energy", &["kinetic_energy_id"], true),
+        CAT_WORK_FLAG if matches!(actual, "WorkModule::on_flag" | "WorkModule::off_flag") =>
+            (actual, &["work_flag"], true),
+        CAT_WORK_TRANSITION_TERM if matches!(actual, "WorkModule::enable_transition_term"
+            | "WorkModule::unable_transition_term" | "WorkModule::enable_transition_term_group"
+            | "WorkModule::unable_transition_term_group_ex") => (actual, &["work_transition_term"], true),
+        CAT_WORK_MODULE_INC_INT => ("WorkModule::inc_int", &["work_module_inc_int_slot"], true),
+        CAT_WORK_MODULE_SET if actual == "WorkModule::set_int" =>
+            (actual, &["work_module_set_int_value", "work_module_set_slot"], true),
+        CAT_WORK_MODULE_SET if actual == "WorkModule::set_int64" =>
+            (actual, &["work_module_set_int64_value", "work_module_set_slot"], true),
+        CAT_WORK_MODULE_SET if actual == "WorkModule::set_float" =>
+            (actual, &["work_module_set_float_value", "work_module_set_slot"], true),
         CAT_SPEED => ("SET_SPEED", &["speed_x", "speed_y"], false),
         CAT_SPEED_EX => ("SET_SPEED_EX", &["speed_x", "speed_y"], true),
         CAT_ADD_SPEED_NO_LIMIT => ("ADD_SPEED_NO_LIMIT", &["speed_x", "speed_y"], false),
@@ -138,10 +158,17 @@ fn valid_native_point_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
         || !valid_window(rule) || start >= end || end - start > 1.0 {
         return false;
     }
+    if rule.category == CAT_WORK_MODULE_SET && !exact_overrides(raw, fields) { return false; }
     raw["overrides"].as_object().is_some_and(|values| !values.is_empty()
         && values.iter().all(|(field,value)| {
             if !fields.contains(&field.as_str()) { return false; }
             match field.as_str() {
+                "correct_kind" | "clr_speed_kinetic_kind" | "change_kinetic_type" | "kinetic_energy_id"
+                | "work_flag" | "work_transition_term" | "work_module_set_slot"
+                | "work_module_set_int_value" | "work_module_inc_int_slot" =>
+                    value.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
+                "work_module_set_int64_value" => value.as_i64().is_some(),
+                "work_module_set_float_value" => value.as_f64().is_some_and(|v| (v as f32).is_finite()),
                 "motion_module_helper_calculation" | "motion_module_frame_partial_sync" => value.is_boolean(),
                 "motion_module_rate" | "motion_module_rate_partial" =>
                     value.as_f64().is_some_and(|v| v.is_finite() && v > 0.0 && v <= 100000.0),
