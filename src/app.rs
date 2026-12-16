@@ -4899,6 +4899,13 @@ impl VisionaryApp {
                 self.export_full_mod();
                 ui.close();
             }
+            if ui.add_enabled(self.export_build.is_none(), egui::Button::new("Standalone Mod (test)…"))
+                .on_hover_text("Build the embedded runtime NRO via Skyline and export resources in one mod folder")
+                .clicked()
+            {
+                self.export_standalone_package();
+                ui.close();
+            }
             if ui.button("Runtime Rules (test)…")
                 .on_hover_text("Export scoped damage, movement, cancel and combat modifier rules for the experimental standalone NRO")
                 .clicked()

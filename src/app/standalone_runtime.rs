@@ -1182,6 +1182,91 @@ fn expression_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
     Ok(rules)
 }
 
+// Split only file-backed edits. Every other edit stays subject to the existing
+// strict runtime validation; do not silently fall back to generated ACMD.
+fn split_package_project(project: &ModProjectFile) -> (ModProjectFile, ModProjectFile) {
+    let mut runtime = project.clone();
+    let mut resources = ModProjectFile {
+        version: project.version,
+        name: project.name.clone(),
+        fighters: Default::default(),
+        roster: project.roster.clone(),
+    };
+    resources.roster.mechanics = Default::default();
+    runtime.roster = crate::mod_project::RosterMod {
+        mechanics: project.roster.mechanics.clone(),
+        ..Default::default()
+    };
+    for (fighter, edits) in &mut runtime.fighters {
+        if !edits.params.is_empty() || edits.eff.as_ref().is_some_and(|eff| !eff.is_empty()) {
+            resources.fighters.insert(fighter.clone(), crate::mod_project::FighterMod {
+                display: edits.display.clone(),
+                costume_slots: edits.costume_slots.clone(),
+                params: std::mem::take(&mut edits.params),
+                eff: edits.eff.take(),
+                ..Default::default()
+            });
+        }
+    }
+    (runtime, resources)
+}
+
+#[cfg(windows)]
+fn wsl_path(path: &std::path::Path) -> Result<String> {
+    let path = path.to_str().context("non-Unicode build path")?;
+    let bytes = path.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        bail!("Standalone export requires a Windows drive path: {path}");
+    }
+    Ok(format!("/mnt/{}/{}", (bytes[0] as char).to_ascii_lowercase(), path[3..].replace('\\', "/")))
+}
+
+#[cfg(windows)]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    let expected = std::fs::read(rules)?;
+    #[cfg(windows)]
+    let mut command = {
+        let root = shell_quote(&wsl_path(plugin_root)?);
+        let rules = shell_quote(&wsl_path(rules)?);
+        let script = format!("cd {root} && VISIONARY_RUNTIME_RULES={rules} CARGO_TARGET_DIR=target-runtime-sound RUSTFLAGS='-C link-arg=-Wl,--gc-sections' cargo skyline build --release --features standalone-runtime,effect-transform-test");
+        let mut cmd = std::process::Command::new("wsl.exe");
+        cmd.args(["--", "bash", "-lc", &script]);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.current_dir(plugin_root)
+            .env("VISIONARY_RUNTIME_RULES", rules)
+            .env("CARGO_TARGET_DIR", "target-runtime-sound")
+            .env("RUSTFLAGS", "-C link-arg=-Wl,--gc-sections")
+            .args(["skyline", "build", "--release", "--features", "standalone-runtime,effect-transform-test"]);
+        cmd
+    };
+    let output = command.stdin(std::process::Stdio::null()).output().context("starting Skyline build")?;
+    if !output.status.success() {
+        let log = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let tail: Vec<_> = log.lines().rev().take(35).collect();
+        bail!("Skyline build failed:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+    }
+    let built = plugin_root.join("target-runtime-sound/aarch64-skyline-switch/release/lib_effect_viewer.nro");
+    let bytes = std::fs::read(&built).context("reading compiled NRO")?;
+    if bytes.get(16..20) != Some(b"NRO0".as_slice())
+        || expected.is_empty() || !bytes.windows(expected.len()).any(|window| window == expected.as_slice())
+    {
+        bail!("compiled NRO does not contain the exported rules");
+    }
+    if dest.exists() {
+        bail!("resource export already contains plugin.nro");
+    }
+    std::fs::write(dest, bytes)?;
+    Ok(())
+}
+
 fn build_snapshot(
     project: &ModProjectFile,
     verify: impl Fn(&CancelBinding) -> bool,
@@ -1422,6 +1507,116 @@ impl VisionaryApp {
         Ok(out)
     }
 
+    pub(super) fn export_standalone_package(&mut self) {
+        let result = self.stage_standalone_package();
+        if let Err(error) = result {
+            self.state.status = format!("Standalone export refused: {error:#}");
+        }
+    }
+
+    fn stage_standalone_package(&mut self) -> Result<()> {
+        if self.export_build.is_some() || self.workspace_copy_rx.is_some()
+            || self.pending_project_move_selection.is_some() || self.source_mismatch_prompt.is_some()
+        {
+            bail!("Finish loading or exporting the project first");
+        }
+        let project = self.build_project();
+        if !self.validate_acmd_export_bindings(&project) {
+            bail!("unverified ACMD owner");
+        }
+        for (fighter, edits) in &project.fighters {
+            if edits.params.field_count() != crate::roster::traits::edits_for(&edits.params).len() {
+                bail!("{fighter}: unsupported parameter file");
+            }
+            if (!edits.params.is_empty() || edits.eff.as_ref().is_some_and(|eff| !eff.is_empty()))
+                && self.exclusive_fighter_slots(fighter).is_none()
+            {
+                bail!("{fighter}: shared or unverified fighter-wide edits");
+            }
+        }
+        let (runtime, resources) = split_package_project(&project);
+        let combat = self.checked_runtime_combat_rules(&project)?;
+        let snapshot = build_snapshot(&runtime, |binding| self.verified_acmd_binding(binding), combat)?;
+        let plugin_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/slight_replica");
+        if !plugin_root.join("Cargo.toml").is_file() {
+            bail!("Standalone test requires the matching Visionary source checkout");
+        }
+        let Some(parent) = rfd::FileDialog::new()
+            .set_title("Export standalone mod folder (test)")
+            .pick_folder() else { return Ok(()); };
+        let slug = crate::mod_export::slugify(&project.name);
+        let dest = super::unused_export_root(&parent, &slug);
+        // Keep incomplete output in an owned temporary directory on the same volume.
+        // On refusal or failed compilation it is removed, not published as a mod.
+        let stage = tempfile::Builder::new().prefix(".visionary-export-").tempdir_in(&parent)?;
+        let mod_dir = stage.path().join("mod");
+        let inputs = super::ExportInputs {
+            dest: mod_dir.clone(),
+            developer: false,
+            project_name: project.name.clone(),
+            slug: slug.clone(),
+            eff_sources: resources.fighters.iter().filter_map(|(fighter, edits)| {
+                edits.eff.as_ref().map(|eff| (fighter.clone(), self.resolve_eff_source(&eff.source_rel)))
+            }).collect(),
+            eff_export_root: self.eff_editor.export_root().to_path_buf(),
+            source_root: stage.path().join("unused-source"),
+        };
+        let outcome = super::run_export(&resources, &inputs).map_err(anyhow::Error::msg)?;
+        if outcome.has_source || !outcome.errors.is_empty() || !outcome.warnings.is_empty() {
+            bail!("resource export incomplete: {}", outcome.errors.iter().chain(&outcome.warnings).cloned().collect::<Vec<_>>().join("; "));
+        }
+        let roster = self.roster.export_into(&mod_dir, &resources.roster, &self.state.fighters, self.state.data_root.as_ref())?;
+        if !roster.warnings.is_empty() {
+            bail!("resource export incomplete: {}", roster.warnings.join("; "));
+        }
+        if let Some(workspace) = self.project_path.as_ref().and_then(|path| path.parent()) {
+            let overlay = crate::project_hub::workspace_romfs(workspace);
+            if overlay.is_dir() {
+                let (_, skipped) = crate::project_hub::merge_romfs_overlay(&overlay, &mod_dir)?;
+                if !skipped.is_empty() {
+                    bail!("workspace overlay conflicts: {}", skipped.join("; "));
+                }
+            }
+        }
+        for reserved in ["plugin.nro", "runtime_rules.json"] {
+            if mod_dir.join(reserved).exists() {
+                bail!("workspace conflicts with generated {reserved}");
+            }
+        }
+        let rules = mod_dir.join("runtime_rules.json");
+        std::fs::write(&rules, serde_json::to_string_pretty(&snapshot)?)?;
+        let name = serde_json::to_string(&project.name)?;
+        if !mod_dir.join("info.toml").exists() {
+            std::fs::write(mod_dir.join("info.toml"), format!("display_name = {name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Exported by Visionary\"\ncategory = \"Misc\"\n"))?;
+        }
+        std::fs::write(mod_dir.join("README.md"), format!("# {}\n\nExperimental standalone export for Smash 13.0.5.\n\nContains an embedded-rule Skyline NRO and project resources. Test ARCropolis plugin loading without another Visionary/SLight NRO loaded; never install both. Runtime rules are included for inspection only.\n", project.name))?;
+        let state = std::sync::Arc::new(std::sync::Mutex::new(super::ExportBuildState {
+            done: false,
+            message: "Building standalone plugin…".into(),
+        }));
+        self.export_build = Some(state.clone());
+        self.state.status = "Building standalone plugin…".into();
+        std::thread::spawn(move || {
+            let result = build_package_nro(&plugin_root, &rules, &mod_dir.join("plugin.nro")).and_then(|_| {
+                if dest.exists() {
+                    bail!("export destination appeared during compilation");
+                }
+                std::fs::rename(&mod_dir, &dest)?;
+                Ok(())
+            });
+            drop(stage);
+            let message = match result {
+                Ok(()) => format!("Standalone mod folder ready → {}", dest.display()),
+                Err(error) => format!("Standalone export failed: {error:#}"),
+            };
+            if let Ok(mut state) = state.lock() {
+                state.done = true;
+                state.message = message;
+            }
+        });
+        Ok(())
+    }
+
     pub(super) fn export_runtime_rules(&mut self) {
         if self.workspace_copy_rx.is_some() || self.pending_project_move_selection.is_some()
             || self.source_mismatch_prompt.is_some()
@@ -1635,6 +1830,24 @@ mod tests {
         edits.move_sources.get_mut("attack_13").unwrap().body = ambiguous.clone();
         let retimed = crate::acmd::parse_sound_script(&ambiguous.replace("3.0", "10.0"));
         assert!(sound_runtime_rules(&edits, "attack_13", &retimed).is_err());
+    }
+
+    #[test]
+    fn standalone_package_splits_file_edits_without_relaxing_runtime_checks() {
+        let mut project = ModProjectFile::default();
+        project.roster.mechanics.ledge_hogging = true;
+        project.fighters.entry("mario".into()).or_default().params.files
+            .entry(crate::roster::traits::FIGHTER_PARAM_PATH.into()).or_default()
+            .insert("scale".into(), crate::mod_project::ParamValue::Float(1.5));
+        assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
+        let (runtime, resources) = split_package_project(&project);
+        assert!(runtime.fighters["mario"].params.is_empty());
+        assert_eq!(resources.fighters["mario"].params, project.fighters["mario"].params);
+        assert!(resources.roster.mechanics.is_empty());
+        assert_eq!(build_snapshot(&runtime, |_| true, Vec::new()).unwrap()["mechanics"], json!(project.roster.mechanics.wire()));
+        project.fighters.get_mut("mario").unwrap().effect_calls_full.insert("attack_11".into(), Vec::new());
+        let (runtime, _) = split_package_project(&project);
+        assert!(build_snapshot(&runtime, |_| true, Vec::new()).is_err());
     }
 
     #[test]
