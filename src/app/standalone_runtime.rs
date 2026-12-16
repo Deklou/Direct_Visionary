@@ -1275,6 +1275,15 @@ fn build_snapshot(
     verify: impl Fn(&CancelBinding) -> bool,
     combat_rules: Vec<Value>,
 ) -> Result<Value> {
+    build_snapshot_inner(project, verify, combat_rules, true)
+}
+
+fn build_snapshot_inner(
+    project: &ModProjectFile,
+    verify: impl Fn(&CancelBinding) -> bool,
+    combat_rules: Vec<Value>,
+    require_rules: bool,
+) -> Result<Value> {
     if !project.roster.file_edits_empty() {
         bail!("Roster and file edits require a resource export");
     }
@@ -1444,7 +1453,7 @@ fn build_snapshot(
         }
     }
     if spawns.len() > 4096 { bail!("effect rule limit exceeded (4096)"); }
-    if hitboxes.is_empty() && cancels.is_empty() && recovery.is_empty() && spawns.is_empty()
+    if require_rules && hitboxes.is_empty() && cancels.is_empty() && recovery.is_empty() && spawns.is_empty()
         && mechanics.is_none() {
         bail!("no supported gameplay rules to export");
     }
@@ -1460,6 +1469,95 @@ fn build_snapshot(
         snapshot["mechanics"] = serde_json::to_value(mechanics)?;
     }
     Ok(snapshot)
+}
+
+// On a refusal, diagnose independent edits with the same strict runtime planner.
+// These isolated snapshots are never published; the full snapshot still decides
+// whether an export is allowed, including cross-move conflicts and global limits.
+fn runtime_preflight_issues(
+    project: &ModProjectFile,
+    verify: &impl Fn(&CancelBinding) -> bool,
+) -> Vec<String> {
+    use crate::mod_project::FighterMod;
+    use std::collections::BTreeSet;
+
+    let mut issues = Vec::new();
+    let mut fighters: Vec<_> = project.fighters.iter().collect();
+    fighters.sort_by(|a, b| a.0.cmp(b.0));
+    for (fighter, edits) in fighters {
+        let legacy: BTreeSet<_> = edits.acmd.keys()
+            .chain(edits.effect_calls.iter().filter(|(_, calls)| !calls.is_empty()).map(|(name, _)| name))
+            .chain(edits.effect_calls_full.keys())
+            .chain(edits.sound_scripts.keys())
+            .chain(edits.expression_scripts.keys())
+            .map(String::as_str).collect();
+        if !legacy.is_empty() {
+            issues.push(format!("{fighter}: unassigned legacy ACMD edits ({})",
+                legacy.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+        if !edits.live_tweaks.is_empty() {
+            issues.push(format!("{fighter}: legacy live effect tweaks"));
+        }
+        if !edits.hurtbox_geometry.is_empty() {
+            issues.push(format!("{fighter}: hurtbox geometry is not supported by standalone runtime ({} edit(s))",
+                edits.hurtbox_geometry.len()));
+        }
+        let mut audit = |label: String, part: FighterMod| {
+            let mut isolated = ModProjectFile::default();
+            isolated.fighters.insert(fighter.clone(), part);
+            if let Err(error) = build_snapshot_inner(&isolated, verify, Vec::new(), false) {
+                issues.push(format!("{label}: {error:#}"));
+            }
+        };
+        for bank in edits.scoped_acmd.iter().filter(|bank| bank.edits.has_edits()) {
+            let e = &bank.edits;
+            let moves: BTreeSet<_> = e.acmd.keys()
+                .chain(e.effect_calls.iter().filter(|(_, calls)| !calls.is_empty()).map(|(name, _)| name))
+                .chain(e.effect_calls_full.keys())
+                .chain(e.sound_scripts.keys())
+                .chain(e.expression_scripts.keys()).collect();
+            for name in moves {
+                let mut part = bank.clone();
+                macro_rules! retain_move {
+                    ($($field:ident),+) => {
+                        $(part.edits.$field.retain(|key, _| key == name);)+
+                    };
+                }
+                retain_move!(acmd, effect_calls, effect_calls_full, effect_dropped_lines,
+                    effect_frame_residue, sound_scripts, expression_scripts,
+                    capture_branch_warnings, move_sources);
+                audit(format!("{fighter}/{name} (scoped ACMD)"), FighterMod {
+                    scoped_acmd: vec![part], ..Default::default()
+                });
+            }
+        }
+        if !edits.movement.is_empty() {
+            audit(format!("{fighter} (movement)"), FighterMod {
+                movement: edits.movement.clone(), ..Default::default()
+            });
+        }
+        if !edits.recovery_rules.is_empty() {
+            audit(format!("{fighter} (recovery)"), FighterMod {
+                recovery_rules: edits.recovery_rules.clone(), ..Default::default()
+            });
+        }
+        let mut moves: Vec<_> = edits.cancel_rules.iter().collect();
+        moves.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, rules) in moves {
+            for (index, rule) in rules.iter().enumerate().filter(|(_, rule)| rule.enabled) {
+                audit(format!("{fighter}/{name} (cancel {})", index + 1), FighterMod {
+                    cancel_rules: std::collections::HashMap::from([(name.clone(), vec![rule.clone()])]),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    let mut mechanics = ModProjectFile::default();
+    mechanics.roster.mechanics = project.roster.mechanics.clone();
+    if let Err(error) = build_snapshot_inner(&mechanics, verify, Vec::new(), false) {
+        issues.push(format!("Mechanics: {error:#}"));
+    }
+    issues
 }
 
 // Each live builder may deliberately omit stale, overlapping or invalid edits.
@@ -1485,35 +1583,53 @@ fn append_complete_family(
 impl VisionaryApp {
     pub(super) fn checked_runtime_combat_rules(&self, project: &ModProjectFile) -> Result<Vec<Value>> {
         let mut out = Vec::new();
+        let mut errors = Vec::new();
         let fighters = || project.fighters.values();
-        append_complete_family(&mut out, "Self Damage", fighters().map(|f| f.self_damage.len()).sum(),
-            self.self_damage_wire_rules())?;
-        append_complete_family(&mut out, "Shieldstun", fighters().map(|f| f.shieldstun.len()).sum(),
-            self.shieldstun_wire_rules())?;
-        append_complete_family(&mut out, "Shield Pushback", fighters().map(|f| f.shield_pushback.len()).sum(),
-            self.shield_pushback_wire_rules())?;
+        macro_rules! check_family {
+            ($name:expr, $count:expr, $rules:expr) => {
+                if let Err(error) = append_complete_family(&mut out, $name, $count, $rules) {
+                    errors.push(format!("{error:#}"));
+                }
+            };
+        }
+        check_family!("Self Damage", fighters().map(|f| f.self_damage.len()).sum(),
+            self.self_damage_wire_rules());
+        check_family!("Shieldstun", fighters().map(|f| f.shieldstun.len()).sum(),
+            self.shieldstun_wire_rules());
+        check_family!("Shield Pushback", fighters().map(|f| f.shield_pushback.len()).sum(),
+            self.shield_pushback_wire_rules());
         if fighters().flat_map(|f| &f.attacker_hitlag).any(|edit| edit.injected)
             || fighters().flat_map(|f| &f.additional_hitstun).any(|edit| edit.injected)
         {
-            bail!("Hitlag and hitstun on added hitboxes are not supported in this test");
+            errors.push("Hitlag and hitstun on added hitboxes are not supported in this test".into());
         }
-        append_complete_family(&mut out, "Attacker Hitlag", fighters().map(|f| f.attacker_hitlag.len()).sum(),
-            self.attacker_hitlag_wire_rules())?;
-        append_complete_family(&mut out, "Additional Hitstun", fighters().map(|f| f.additional_hitstun.len()).sum(),
-            self.additional_hitstun_wire_rules())?;
+        check_family!("Attacker Hitlag", fighters().map(|f| f.attacker_hitlag.len()).sum(),
+            self.attacker_hitlag_wire_rules());
+        check_family!("Additional Hitstun", fighters().map(|f| f.additional_hitstun.len()).sum(),
+            self.additional_hitstun_wire_rules());
         if fighters().flat_map(|f| &f.animation_speed).any(|edit| !edit.valid()) {
-            bail!("Animation Speed: invalid saved range");
+            errors.push("Animation Speed: invalid saved range".into());
         }
-        append_complete_family(&mut out, "Animation Speed",
+        check_family!("Animation Speed",
             fighters().flat_map(|f| &f.animation_speed).map(|edit| edit.ranges.len() * 2).sum(),
-            self.animation_speed_wire_rules())?;
+            self.animation_speed_wire_rules());
+        if !errors.is_empty() {
+            bail!("{}", errors.join("\n"));
+        }
         Ok(out)
     }
 
     pub(super) fn export_standalone_package(&mut self) {
         let result = self.stage_standalone_package();
         if let Err(error) = result {
-            self.state.status = format!("Standalone export refused: {error:#}");
+            let report = crate::scratch_dirs::app_storage_root().join("standalone_export_report.txt");
+            let message = format!("Standalone export refused: {error:#}\n");
+            let written = report.parent().map(std::fs::create_dir_all).transpose()
+                .and_then(|_| std::fs::write(&report, &message));
+            self.state.status = match written {
+                Ok(()) => format!("Standalone export refused — report: {}", report.display()),
+                Err(_) => message,
+            };
         }
     }
 
@@ -1527,19 +1643,40 @@ impl VisionaryApp {
         // The classic source exporter rejects runtime-only combat edits.
         // checked_runtime_combat_rules and build_snapshot validate owners and
         // supported edits for this runtime package instead.
+        let mut issues = Vec::new();
         for (fighter, edits) in &project.fighters {
             if edits.params.field_count() != crate::roster::traits::edits_for(&edits.params).len() {
-                bail!("{fighter}: unsupported parameter file");
+                issues.push(format!("{fighter}: unsupported parameter file"));
             }
             if (!edits.params.is_empty() || edits.eff.as_ref().is_some_and(|eff| !eff.is_empty()))
                 && self.exclusive_fighter_slots(fighter).is_none()
             {
-                bail!("{fighter}: shared or unverified fighter-wide edits");
+                issues.push(format!("{fighter}: shared or unverified fighter-wide edits"));
             }
         }
         let (runtime, resources) = split_package_project(&project);
-        let combat = self.checked_runtime_combat_rules(&project)?;
-        let snapshot = build_snapshot(&runtime, |binding| self.verified_acmd_binding(binding), combat)?;
+        let combat = match self.checked_runtime_combat_rules(&project) {
+            Ok(rules) => rules,
+            Err(error) => {
+                issues.push(format!("{error:#}"));
+                Vec::new()
+            }
+        };
+        let verify = |binding: &CancelBinding| self.verified_acmd_binding(binding);
+        let snapshot = match build_snapshot(&runtime, &verify, combat) {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) => {
+                issues.push(format!("Full runtime: {error:#}"));
+                issues.extend(runtime_preflight_issues(&runtime, &verify));
+                None
+            }
+        };
+        if !issues.is_empty() {
+            issues.sort();
+            issues.dedup();
+            bail!("preflight failed:\n{}", issues.join("\n"));
+        }
+        let snapshot = snapshot.context("missing validated runtime snapshot")?;
         let plugin_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/slight_replica");
         if !plugin_root.join("Cargo.toml").is_file() {
             bail!("Standalone test requires the matching Visionary source checkout");
@@ -2010,6 +2147,23 @@ mod tests {
         let snapshot = build_snapshot(&project, |_| true, Vec::new()).unwrap();
         assert_eq!(snapshot["hitbox_rules_scoped"], json!([expected]));
         project.fighters.get_mut("mario").unwrap().movement.push(edit);
+        assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn preflight_reports_independent_refusals_without_accepting_partial_export() {
+        let mut project = ModProjectFile::default();
+        for fighter in ["mario", "captain"] {
+            project.fighters.entry(fighter.into()).or_default().cancel_rules.insert(
+                "attack_12".into(), vec![cancel_rules::CancelRule {
+                    enabled: true, binding: None, targets: vec![cancel_rules::CancelTarget::Grab],
+                    ..Default::default()
+                }]);
+        }
+        let issues = runtime_preflight_issues(&project, &|_| true);
+        assert_eq!(issues.len(), 2);
+        assert!(issues.iter().any(|issue| issue.contains("captain/attack_12")));
+        assert!(issues.iter().any(|issue| issue.contains("mario/attack_12")));
         assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
     }
 
