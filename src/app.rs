@@ -40111,6 +40111,23 @@ fn rumble_kind_display(name: &str) -> String {
     }
 }
 
+fn matching_rumble_candidates<'a>(candidates: &'a [String], query: &str) -> Vec<&'a String> {
+    let query = query.to_lowercase();
+    let tokens: Vec<_> = query
+        .split(|c: char| c.is_whitespace() || matches!(c, '·' | '-' | '–' | '—'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    candidates
+        .iter()
+        .filter(|name| {
+            let raw = name.to_lowercase();
+            let label = rumble_kind_display(name).to_lowercase();
+            tokens.iter().all(|token| raw.contains(*token) || label.contains(*token))
+        })
+        .take(300)
+        .collect()
+}
+
 /// All labeled rumble patterns, with a few common offline fallbacks. This is intentionally a
 /// searchable suggestion list rather than a validator: a project can still type a custom
 /// `Hash40` expression when its pattern is not in the label dump.
@@ -40229,7 +40246,7 @@ fn rumble_kind_picker(
                 if filter_response.changed() {
                     ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
                 }
-                let matches = matching_candidates(candidates, &filter);
+                let matches = matching_rumble_candidates(candidates, &filter);
                 ui.weak(format!(
                     "{} of {} labeled patterns",
                     matches.len(),
@@ -43096,6 +43113,21 @@ unsafe extern "C" fn expression_attackairhi(agent: &mut L2CAgentBase) {
         let got = sound_candidates(&labels, "");
 
         assert_eq!(got, vec!["se_common_smash_start".to_string()]);
+    }
+
+    #[test]
+    fn rumble_filter_matches_visible_labels_and_native_names() {
+        let candidates: Vec<String> = [
+            "rbkind_attacks", "rbkind_attackl", "rbkind_nohits", "rbkind_special_large",
+        ].into_iter().map(str::to_owned).collect();
+        for query in ["attack sm", "Attack - small", "Attack · small", "ATTACK SMALL", "rbkind_attacks"] {
+            assert_eq!(matching_rumble_candidates(&candidates, query), vec![&candidates[0]]);
+        }
+        assert_eq!(matching_rumble_candidates(&candidates, "attack large"), vec![&candidates[1]]);
+        assert_eq!(matching_rumble_candidates(&candidates, "no hit small"), vec![&candidates[2]]);
+        assert_eq!(matching_rumble_candidates(&candidates, "special large"), vec![&candidates[3]]);
+        assert!(matching_rumble_candidates(&candidates, "unknown").is_empty());
+        assert_eq!(matching_rumble_candidates(&candidates, "").len(), candidates.len());
     }
 
     #[test]
