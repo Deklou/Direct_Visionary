@@ -856,6 +856,98 @@ fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
     Ok(rules)
 }
 
+// Compare the non-expression commands at their original frames, including
+// source-owned raw calls. Do not flatten branches or loops for runtime replay.
+fn expression_residue(script: &crate::data::AcmdScript) -> Result<Vec<(u32, bool, Value)>> {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    let mut frame = 0.0f32;
+    let mut residue = Vec::new();
+    for stmt in &script.stmts {
+        match stmt {
+            AcmdStmt::Frame(f) if f.is_finite() && *f >= frame
+                && *f <= 100000.0 && f.fract() == 0.0 => frame = *f,
+            AcmdStmt::Wait(f) if f.is_finite() && *f >= 0.0
+                && frame + *f <= 100000.0 && f.fract() == 0.0 => frame += *f,
+            AcmdStmt::Excute(calls) => {
+                for call in calls {
+                    if !matches!(call, ExcuteStmt::Expression(_)) {
+                        residue.push((frame as u32, true, serde_json::to_value(call)?));
+                    }
+                }
+            }
+            AcmdStmt::Raw(_) => residue.push((frame as u32, false, serde_json::to_value(stmt)?)),
+            _ => bail!("conditional, repeated, bare or fractional expression script"),
+        }
+    }
+    Ok(residue)
+}
+
+fn valid_expression_payload(func: &str, args: &[crate::game_link::LuaArgWire]) -> bool {
+    use crate::game_link::LuaArgWire::{Bool, Hash, Int};
+    let hash_ok = |h: u64| (1..=0xff_ffff_ffff).contains(&h);
+    let int_ok = |n: i64| (0..=i32::MAX as i64).contains(&n);
+    match (func, args) {
+        ("QUAKE", [Int(kind)]) => (0..=14).contains(kind),
+        ("FT_ATTACK_ABS_CAMERA_QUAKE", [Int(kind), Int(quake)]) =>
+            (0..=2).contains(kind) && (0..=14).contains(quake),
+        ("RUMBLE_HIT", [Hash(kind), Int(value)]) => hash_ok(*kind) && int_ok(*value),
+        ("ControlModule::set_rumble", [Hash(kind), Int(duration), Bool(_), Int(target)]) =>
+            hash_ok(*kind) && int_ok(*duration) && matches!(*target, 0x50000000 | 0xffffffff),
+        _ => false,
+    }
+}
+
+fn expression_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
+    edited: &crate::data::AcmdScript, kind: i32, slots: &[u8]) -> Result<Vec<HitboxRuleWire>>
+{
+    let source = acmd.move_sources.get(name).context("missing saved expression source")?;
+    if acmd.capture_branch_warnings.contains_key(name)
+        || crate::acmd::extract_function(&source.body, "expression_").is_none() {
+        bail!("missing or ambiguous expression source");
+    }
+    let original = crate::acmd::parse_expression_script(&source.body);
+    if expression_residue(&original)? != expression_residue(edited)? {
+        bail!("expression edits also change source-owned commands");
+    }
+    let before = original.to_expression_events();
+    let after = edited.to_expression_events();
+    let structural = VisionaryApp::expression_structure_changed(&before, &after);
+    for events in [&before, &after] {
+        let mut keys = HashSet::new();
+        if events.len() > 512 { bail!("expression event limit exceeded"); }
+        for event in events {
+            if event.frame == 0 || event.frame > 100000
+                || !keys.insert((event.frame, if structural { "" } else { event.call.func() }))
+            { bail!("ambiguous expression timing"); }
+            if let crate::data::ExpressionCall::ControlModuleSetRumble { receiver, .. } = &event.call {
+                if !matches!(receiver.as_str(), "agent.module_accessor" | "boma") {
+                    bail!("unsupported rumble receiver");
+                }
+            }
+        }
+    }
+    let motion = VisionaryApp::motion_hash_from_name(name);
+    if !crate::movement_trial_model::valid_motion(motion) { bail!("invalid expression motion"); }
+    let captures = crate::game_link::verified_saved_captures(&source.captures, kind, motion, slots);
+    let (rules, missing) = VisionaryApp::expression_rules_for(motion, &captures, &before, &after);
+    if missing != 0 || (rules.is_empty() && before != after) {
+        bail!("expression edits require verified native captures or typed arguments");
+    }
+    for rule in &rules {
+        let func = rule.func.as_deref().context("missing expression command")?;
+        if let Some(inj) = &rule.inject {
+            if !valid_expression_payload(func, &inj.args) {
+                bail!("unsupported expression injection payload");
+            }
+        } else if !rule.suppress && !rule.overrides.as_ref()
+            .and_then(|o| o.expression_args.as_ref())
+            .is_some_and(|args| valid_expression_payload(func, args)) {
+            bail!("unsupported native expression payload");
+        }
+    }
+    Ok(rules)
+}
+
 fn build_snapshot(
     project: &ModProjectFile,
     verify: impl Fn(&CancelBinding) -> bool,
@@ -891,8 +983,13 @@ fn build_snapshot(
                 bail!("{fighter}: overlapping ACMD owners");
             }
             let acmd = &bank.edits;
-            if !acmd.expression_scripts.is_empty() {
-                bail!("{fighter}: expression edits are not supported in this test");
+            let mut expression_moves: Vec<_> = acmd.expression_scripts.iter().collect();
+            expression_moves.sort_by(|a,b| a.0.cmp(b.0));
+            for (name, script) in expression_moves {
+                for rule in expression_runtime_rules(acmd, name, script, kind, slots)
+                    .with_context(|| format!("{fighter}/{name}: expression"))? {
+                    hitboxes.push(scoped_wire(kind, slots, &rule)?);
+                }
             }
             let mut sound_moves: Vec<_> = acmd.sound_scripts.iter().collect();
             sound_moves.sort_by(|a,b| a.0.cmp(b.0));
@@ -1115,6 +1212,40 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn expression_runtime_reuses_measured_native_identity_and_retiming() {
+        use crate::game_link::{CaptureLine, LuaArgWire};
+        let source = r#"unsafe extern "C" fn expression_attacks3(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 5.0);
+    if macros::is_excute(agent) {
+        macros::QUAKE(agent, *CAMERA_QUAKE_KIND_M);
+    }
+}"#;
+        let motion = VisionaryApp::motion_hash_from_name("attack_s3_s");
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        edits.move_sources.insert("attack_s3_s".into(), MoveSourceSnapshot {
+            body: source.into(),
+            captures: vec![CaptureLine {
+                kind: 0, costume: Some(0), motion, frame: 4.0, run: 1,
+                common: false, func: "QUAKE".into(), args: vec![LuaArgWire::Int(5)],
+            }],
+        });
+        let changed = crate::acmd::parse_expression_script(&source.replace("KIND_M", "KIND_L"));
+        let rules = expression_runtime_rules(&edits, "attack_s3_s", &changed, 0, &[0]).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].category, crate::game_link::CAT_EXPRESSION);
+        assert_eq!(rules[0].overrides.as_ref().unwrap().expression_args, Some(vec![LuaArgWire::Int(7)]));
+        let moved = crate::acmd::parse_expression_script(&source.replace("5.0", "9.0"));
+        let rules = expression_runtime_rules(&edits, "attack_s3_s", &moved, 0, &[0]).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules[0].suppress);
+        assert_eq!(rules[1].inject.as_ref().unwrap().frame, 8.0);
+        assert!(expression_runtime_rules(&edits, "attack_s3_s", &moved, 0, &[1]).is_err());
+        let mut unrelated = changed.clone();
+        unrelated.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
+        assert!(expression_runtime_rules(&edits, "attack_s3_s", &unrelated, 0, &[0]).is_err());
+    }
 
     #[test]
     fn sound_runtime_export_reuses_live_rules() {

@@ -1400,7 +1400,7 @@ static HAVE_SHIELDSTUN_RULES: std::sync::atomic::AtomicBool = std::sync::atomic:
 static HAVE_SHIELD_PUSHBACK_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_NATIVE_HURT_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static HAVE_SOUND_INJECTIONS: std::sync::atomic::AtomicBool =
+static HAVE_ONESHOT_INJECTIONS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Full-list replace (same semantics as effect spawn rules).
@@ -1431,7 +1431,7 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
     let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);
     let have_shield_pushback = rules.iter().any(|rule| rule.category == CAT_SHIELD_PUSHBACK);
-    let have_sound_injections = rules.iter().any(|rule| rule.category == CAT_SOUND && rule.inject.is_some());
+    let have_oneshot_injections = rules.iter().any(|rule| matches!(rule.category, CAT_SOUND | CAT_EXPRESSION) && rule.inject.is_some());
     let have_native_ranges = rules.iter().any(|rule| rule.category == CAT_HURT
         && rule.inject.as_ref().is_some_and(is_native_hurtbox_rule));
     {
@@ -1444,9 +1444,9 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
         throw_hitstun::note_rules(&rules);
         *guard = rules;
     }
-    HAVE_SOUND_INJECTIONS.store(have_sound_injections, std::sync::atomic::Ordering::Release);
-    if !have_sound_injections {
-        SOUND_PLAYBACK.lock().clear();
+    HAVE_ONESHOT_INJECTIONS.store(have_oneshot_injections, std::sync::atomic::Ordering::Release);
+    if !have_oneshot_injections {
+        ONESHOT_PLAYBACK.lock().clear();
     }
     HAVE_NATIVE_HURT_RANGES.store(have_native_ranges, std::sync::atomic::Ordering::Release);
     if !have_native_ranges {
@@ -4130,16 +4130,16 @@ unsafe fn reapply_native_hurtbox_endpoints(boma: *mut smash::app::BattleObjectMo
 static FIRED: LazyLock<Mutex<HashMap<(u32, u64), (u64, f32)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-// A sound at frame zero must fire again after leaving and re-entering the motion.
+// Sound and expression calls must rearm when a fighter re-enters a motion.
 #[derive(Default)]
-struct SoundPlayback {
+struct OneShotPlayback {
     motion: Option<u64>,
     frame: f32,
     identity: Option<(RuntimeTarget, usize)>,
     fired: HashSet<u64>,
 }
 
-impl SoundPlayback {
+impl OneShotPlayback {
     fn observe(&mut self, identity: (RuntimeTarget, usize), motion: u64, frame: f32) {
         if self.identity != Some(identity) || self.motion != Some(motion) || frame < self.frame {
             self.fired.clear();
@@ -4150,17 +4150,17 @@ impl SoundPlayback {
     }
 }
 
-static SOUND_PLAYBACK: LazyLock<Mutex<HashMap<u32, SoundPlayback>>> =
+static ONESHOT_PLAYBACK: LazyLock<Mutex<HashMap<u32, OneShotPlayback>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(test)]
 mod sound_playback_tests {
-    use super::{RuntimeTarget, SoundPlayback};
+    use super::{RuntimeTarget, OneShotPlayback};
 
     #[test]
     fn frame_zero_sound_rearms_after_idle_and_same_motion_restart() {
         let identity = (RuntimeTarget { fighter_kind: 0, costume: 0 }, 1);
-        let mut playback = SoundPlayback::default();
+        let mut playback = OneShotPlayback::default();
         playback.observe(identity, 1, 0.0);
         playback.fired.insert(42);
         playback.observe(identity, 1, 0.0);
@@ -4346,12 +4346,12 @@ pub unsafe fn inject_tick(lua_state: u64) {
     }
     let boid = (*boma).battle_object_id;
     // Observe every visit, including motions with no injections (idle, walk, etc.).
-    if HAVE_SOUND_INJECTIONS.load(std::sync::atomic::Ordering::Acquire) {
-        let mut states = SOUND_PLAYBACK.lock();
+    if HAVE_ONESHOT_INJECTIONS.load(std::sync::atomic::Ordering::Acquire) {
+        let mut states = ONESHOT_PLAYBACK.lock();
         let playback = states.entry(boid).or_default();
         playback.observe((target, boma as usize), motion, frame);
         playback.fired.retain(|fingerprint| injections.iter().any(|(id, category, _)|
-            *category == CAT_SOUND && id == fingerprint));
+            matches!(*category, CAT_SOUND | CAT_EXPRESSION) && id == fingerprint));
     }
     if injections.is_empty() {
         return;
@@ -4374,8 +4374,8 @@ pub unsafe fn inject_tick(lua_state: u64) {
         }
         let key = (boid, fingerprint);
         let due = frame >= inj.frame;
-        let already = if category == CAT_SOUND {
-            SOUND_PLAYBACK.lock().get(&boid).is_some_and(|p| p.fired.contains(&fingerprint))
+        let already = if matches!(category, CAT_SOUND | CAT_EXPRESSION) {
+            ONESHOT_PLAYBACK.lock().get(&boid).is_some_and(|p| p.fired.contains(&fingerprint))
         } else {
             let fired = FIRED.lock();
             fired
@@ -4783,14 +4783,15 @@ pub unsafe fn inject_tick(lua_state: u64) {
                 }
             }
             agent.clear_lua_stack();
-            if category == CAT_SOUND {
-                let mut states = SOUND_PLAYBACK.lock();
+            if matches!(category, CAT_SOUND | CAT_EXPRESSION) {
+                let mut states = ONESHOT_PLAYBACK.lock();
                 let playback = states.entry(boid).or_default();
                 playback.observe((target, boma as usize), motion, frame);
                 playback.fired.insert(fingerprint);
                 drop(states);
                 crate::slight::diag::note(format!(
-                    "SND injected {} motion={motion:#x} frame={frame:.1}",
+                    "{} injected {} motion={motion:#x} frame={frame:.1}",
+                    if category == CAT_SOUND { "SND" } else { "EXPR" },
                     inj.command.as_deref().unwrap_or_default()
                 ));
             } else {
@@ -4801,7 +4802,7 @@ pub unsafe fn inject_tick(lua_state: u64) {
             }
         }
         // Reset the latch when the motion restarts (frame went backwards) or changed.
-        if !due && category != CAT_SOUND {
+        if !due && !matches!(category, CAT_SOUND | CAT_EXPRESSION) {
             let mut fired = FIRED.lock();
             if let Some((m, f)) = fired.get(&key).copied() {
                 if m != motion || frame < f {

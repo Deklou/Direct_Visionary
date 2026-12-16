@@ -38,6 +38,20 @@ fn exact_overrides(raw: &serde_json::Value, keys: &[&str]) -> bool {
         fields.len() == keys.len() && keys.iter().all(|key| fields.contains_key(*key)))
 }
 
+fn valid_expression_payload(func: &str, args: &[LuaArg]) -> bool {
+    use LuaArg::{Bool, Hash, Int};
+    let int_ok = |n: i64| (0..=i32::MAX as i64).contains(&n);
+    match (func, args) {
+        ("QUAKE", [Int(kind)]) => (0..=14).contains(kind),
+        ("FT_ATTACK_ABS_CAMERA_QUAKE", [Int(kind), Int(quake)]) =>
+            (0..=2).contains(kind) && (0..=14).contains(quake),
+        ("RUMBLE_HIT", [Hash(kind), Int(value)]) => valid_motion(*kind) && int_ok(*value),
+        ("ControlModule::set_rumble", [Hash(kind), Int(duration), Bool(_), Int(target)]) =>
+            valid_motion(*kind) && int_ok(*duration) && matches!(*target, 0x50000000 | 0xffffffff),
+        _ => false,
+    }
+}
+
 fn validate_combat_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
     let untimed = rule.frame_start.is_none() && rule.frame_end.is_none();
     let multiplier = rule.overrides.as_ref().and_then(|o| o.atk_mod_value);
@@ -307,10 +321,12 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     let mut wind_parts: HashMap<(i32, u8, u64, u64), [Option<f32>; 3]> = HashMap::new();
     let mut sound_windows: HashMap<(i32, u8, u64, String, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut sound_injections = HashSet::new();
+    let mut expression_windows: HashMap<(i32, u8, u64, String, u64), Vec<(f32, f32)>> = HashMap::new();
+    let mut expression_injections = HashSet::new();
     for (rule, raw_rule) in snapshot.hitbox_rules_scoped.iter().zip(raw_rules) {
         let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
         if !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion)
-            || (rule.suppress && !matches!(rule.category, hitbox_viewer::CAT_ATTACK | hitbox_viewer::CAT_WIND | hitbox_viewer::CAT_SOUND))
+            || (rule.suppress && !matches!(rule.category, hitbox_viewer::CAT_ATTACK | hitbox_viewer::CAT_WIND | hitbox_viewer::CAT_SOUND | hitbox_viewer::CAT_EXPRESSION))
             || !seen.insert(raw_rule.to_string())
         {
             return Err("invalid or duplicate scoped rule".into());
@@ -332,6 +348,45 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
                             return Err("overlapping native ATTACK rules".into());
                         }
                         windows.push((start, end));
+                    }
+                }
+            }
+            hitbox_viewer::CAT_EXPRESSION => {
+                let func = rule.func.as_deref().ok_or("missing expression command")?;
+                if !matches!(func, "QUAKE" | "FT_ATTACK_ABS_CAMERA_QUAKE" | "RUMBLE_HIT" | "ControlModule::set_rumble") {
+                    return Err("unknown expression command".into());
+                }
+                let id = rule.hitbox_id.ok_or("missing expression key")?;
+                if let Some(inj) = &rule.inject {
+                    if rule.suppress || rule.overrides.is_some() || rule.frame_start.is_some()
+                        || rule.frame_end.is_some() || inj.command.as_deref() != Some(func)
+                        || !inj.frame.is_finite() || !(0.0..=99999.0).contains(&inj.frame)
+                        || inj.frame.fract() != 0.0 || !valid_expression_payload(func, &inj.args)
+                        || !(0x4558_5052_0000_0000..0x4558_5052_0000_0200).contains(&id)
+                    { return Err("invalid expression injection".into()); }
+                    for &slot in rule.costume_slots.as_deref().unwrap() {
+                        if !expression_injections.insert((kind, slot, rule.motion, id)) {
+                            return Err("duplicate expression injection".into());
+                        }
+                    }
+                } else {
+                    let (start, end) = rule.frame_start.zip(rule.frame_end).ok_or("missing expression window")?;
+                    let valid_payload = if rule.suppress {
+                        rule.overrides.is_none()
+                    } else {
+                        exact_overrides(raw_rule, &["expression_args"])
+                            && rule.overrides.as_ref().and_then(|o| o.expression_args.as_ref())
+                                .is_some_and(|args| valid_expression_payload(func, args))
+                    };
+                    if !start.is_finite() || !end.is_finite() || start < -0.5
+                        || end > 100000.0 || start >= end || end - start > 1.0 || !valid_payload
+                    { return Err("invalid native expression rule".into()); }
+                    for &slot in rule.costume_slots.as_deref().unwrap() {
+                        let windows = expression_windows.entry((kind, slot, rule.motion, func.to_owned(), id)).or_default();
+                        if windows.iter().any(|&(a,b)| a <= end && start <= b) {
+                            return Err("overlapping expression rules".into());
+                        }
+                        windows.push((start,end));
                     }
                 }
             }
