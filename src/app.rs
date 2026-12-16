@@ -12334,8 +12334,15 @@ impl VisionaryApp {
                 });
         }
         if matches!(self.primary_tab, PrimaryEditorTab::AudioFeedback) {
-            self.draw_sound_section(ui);
-            self.draw_expression_section(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("audio_feedback_panel")
+                .auto_shrink([false, false])
+                .max_height(ui.available_height().max(1.0))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
+                    self.draw_sound_section(ui);
+                    self.draw_expression_section(ui);
+                });
         }
         if matches!(self.primary_tab, PrimaryEditorTab::Effects) {
             let t = self.perf.start();
