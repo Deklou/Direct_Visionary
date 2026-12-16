@@ -111,6 +111,14 @@ fn validate_combat_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
 
 fn valid_native_point_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
     use hitbox_viewer::*;
+    if rule.category == CAT_MOTION_RATE {
+        return !rule.suppress && rule.inject.is_none() && rule.func.is_none()
+            && rule.hitbox_id.is_none() && exact_overrides(raw, &["motion_rate"])
+            && rule.frame_start.zip(rule.frame_end).is_some_and(|(start,end)|
+                valid_window(rule) && start < end && end - start <= 1.0)
+            && raw["overrides"]["motion_rate"].as_f64().is_some_and(|v|
+                v.is_finite() && v > 0.0 && v <= 100000.0);
+    }
     let (func, fields, keyed): (&str, &[&str], bool) = match rule.category {
         CAT_SPEED => ("SET_SPEED", &["speed_x", "speed_y"], false),
         CAT_SPEED_EX => ("SET_SPEED_EX", &["speed_x", "speed_y"], true),
