@@ -1387,7 +1387,7 @@ fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
 
 // Compare the non-expression commands at their original frames, including
 // source-owned raw calls. Do not flatten branches or loops for runtime replay.
-fn expression_residue(script: &crate::data::AcmdScript) -> Result<Vec<(u32, bool, Value)>> {
+fn expression_residue(script: &crate::data::AcmdScript, mask_partial: bool) -> Result<Vec<(u32, bool, Value)>> {
     use crate::data::{AcmdStmt, ExcuteStmt};
     let mut frame = 0.0f32;
     let mut residue = Vec::new();
@@ -1400,6 +1400,17 @@ fn expression_residue(script: &crate::data::AcmdScript) -> Result<Vec<(u32, bool
             AcmdStmt::Excute(calls) => {
                 for call in calls {
                     if !matches!(call, ExcuteStmt::Expression(_)) {
+                        let mut call = call.clone();
+                        if mask_partial {
+                            match &mut call {
+                                ExcuteStmt::MotionModuleSetRatePartial(call) => call.rate = 1.0,
+                                ExcuteStmt::MotionModuleSetFramePartial(call) => {
+                                    call.frame = 0.0;
+                                    call.sync = None;
+                                }
+                                _ => {}
+                            }
+                        }
                         residue.push((frame as u32, true, serde_json::to_value(call)?));
                     }
                 }
@@ -1435,21 +1446,21 @@ fn expression_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
         bail!("missing or ambiguous expression source");
     }
     let original = crate::acmd::parse_expression_script(&source.body);
-    let same_residue = expression_residue(&original).ok().zip(expression_residue(edited).ok())
-        .is_some_and(|(a,b)| a == b);
+    let motion = VisionaryApp::motion_hash_from_name(name);
+    if !crate::movement_trial_model::valid_motion(motion) { bail!("invalid expression motion"); }
+    let captures = crate::game_link::verified_saved_captures(&source.captures, kind, motion, slots);
+    let same_residue = expression_residue(&original, false)? == expression_residue(edited, false)?;
+    let mut partial_rules = Vec::new();
     if !same_residue {
-        // Partial animation edits have their own category-free native identity.
-        // Keep ordinary expression commands and all other statements unchanged.
-        if native_point_layout(&original, true)? != native_point_layout(edited, true)? {
+        // Partial animation edits use category-free native keys. Compare every
+        // other source-owned command at its original frame before combining
+        // their plan with the independent camera and rumble rules.
+        if expression_residue(&original, true)? != expression_residue(edited, true)? {
             bail!("expression edits also change source-owned commands");
         }
-        let motion = VisionaryApp::motion_hash_from_name(name);
-        if !crate::movement_trial_model::valid_motion(motion) { bail!("invalid expression motion"); }
-        let captures = crate::game_link::verified_saved_captures(&source.captures, kind, motion, slots);
         let game = crate::acmd::parse_acmd_script(&source.body);
-        let rules = native_point_rules(&original, edited, &game, motion, &captures, true)?;
-        if rules.is_empty() { bail!("no supported partial animation change"); }
-        return Ok(rules);
+        partial_rules = native_point_rules(&original, edited, &game, motion, &captures, true)?;
+        if partial_rules.is_empty() { bail!("no supported partial animation change"); }
     }
     let before = original.to_expression_events();
     let after = edited.to_expression_events();
@@ -1467,10 +1478,7 @@ fn expression_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
             }
         }
     }
-    let motion = VisionaryApp::motion_hash_from_name(name);
-    if !crate::movement_trial_model::valid_motion(motion) { bail!("invalid expression motion"); }
-    let captures = crate::game_link::verified_saved_captures(&source.captures, kind, motion, slots);
-    let (rules, missing) = VisionaryApp::expression_rules_for(motion, &captures, &before, &after);
+    let (mut rules, missing) = VisionaryApp::expression_rules_for(motion, &captures, &before, &after);
     if missing != 0 || (rules.is_empty() && before != after) {
         bail!("expression edits require verified native captures or typed arguments");
     }
@@ -1486,6 +1494,7 @@ fn expression_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
             bail!("unsupported native expression payload");
         }
     }
+    rules.extend(partial_rules);
     Ok(rules)
 }
 
@@ -2895,6 +2904,44 @@ if macros::is_excute(agent) {
         let mut unrelated = changed.clone();
         unrelated.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
         assert!(expression_runtime_rules(&edits, "attack_s3_s", &unrelated, 0, &[0]).is_err());
+    }
+
+    #[test]
+    fn expression_partial_animation_and_camera_edits_are_combined() {
+        use crate::game_link::{CaptureLine, LuaArgWire as A, CAT_EXPRESSION, CAT_MOTION_MODULE_SET_RATE_PARTIAL};
+        let source = r#"unsafe extern "C" fn expression_attacks3(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 5.0);
+    if macros::is_excute(agent) {
+        macros::QUAKE(agent, *CAMERA_QUAKE_KIND_M);
+        MotionModule::set_rate_partial(agent.module_accessor, 1, 0.5);
+    }
+}"#;
+        let motion = VisionaryApp::motion_hash_from_name("attack_s3_s");
+        let capture = |func: &str, args| CaptureLine {
+            kind: 0, costume: Some(0), motion, frame: 4.0, run: 1,
+            common: false, func: func.into(), args,
+        };
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        edits.move_sources.insert("attack_s3_s".into(), MoveSourceSnapshot {
+            body: source.into(),
+            captures: vec![capture("QUAKE", vec![A::Int(5)]),
+                capture("MotionModule::set_rate_partial", vec![A::Int(1), A::Num(0.5)])],
+        });
+        let changed = crate::acmd::parse_expression_script(&source.replace("KIND_M", "KIND_L")
+            .replace("1, 0.5", "1, 0.75"));
+        let rules = expression_runtime_rules(&edits, "attack_s3_s", &changed, 0, &[0]).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().any(|r| r.category == CAT_EXPRESSION &&
+            r.overrides.as_ref().unwrap().expression_args == Some(vec![A::Int(7)])));
+        assert!(rules.iter().any(|r| r.category == CAT_MOTION_MODULE_SET_RATE_PARTIAL &&
+            r.overrides.as_ref().unwrap().motion_module_rate_partial == Some(0.75)));
+        let wrong_part = crate::acmd::parse_expression_script(&source.replace("1, 0.5", "2, 0.75"));
+        assert!(expression_runtime_rules(&edits, "attack_s3_s", &wrong_part, 0, &[0]).is_err());
+        let mut unrelated = changed.clone();
+        unrelated.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
+        assert!(expression_runtime_rules(&edits, "attack_s3_s", &unrelated, 0, &[0]).is_err());
+        edits.move_sources.get_mut("attack_s3_s").unwrap().captures.pop();
+        assert!(expression_runtime_rules(&edits, "attack_s3_s", &changed, 0, &[0]).is_err());
     }
 
     #[test]
