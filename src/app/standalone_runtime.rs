@@ -827,7 +827,7 @@ fn motion_rate_edits(
 }
 
 // Preserve every other command and its absolute frame while allowing the
-// three argument-less live point families to be added, removed or moved.
+// structural live point families to be added, removed or moved.
 fn structural_point_layout(script: &crate::data::AcmdScript) -> Result<Vec<(u32, Value)>> {
     use crate::data::{AcmdStmt, ExcuteStmt};
     let point = |call: &ExcuteStmt| matches!(call,
@@ -926,7 +926,8 @@ fn structural_point_edits(
             }
             if !old.iter().any(|before| before.frame == after.frame) { expected += 1; }
         }
-        let (planned, missing) = VisionaryApp::kinetic_set_consider_ground_friction_rules_for(motion, captures, &old, &new);
+        let captures: Vec<_> = captures.iter().filter(|line| !line.common).cloned().collect();
+        let (planned, missing) = VisionaryApp::kinetic_set_consider_ground_friction_rules_for(motion, &captures, &old, &new);
         if missing != 0 || planned.len() != expected { bail!("incomplete ground friction plan"); }
         for rule in planned {
             // A captured symbolic token rewritten to its same numeric value is a no-op.
