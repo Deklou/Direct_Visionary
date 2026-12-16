@@ -5613,7 +5613,7 @@ pub fn install() {{
         acmd_src.push_str("    smash::{\n");
         acmd_src.push_str("        lua2cpp::*,\n");
         acmd_src.push_str("        phx::*,\n");
-        acmd_src.push_str("        app::{HitStatus, AttackHeight, sv_animcmd::*, lua_bind::*},\n");
+        acmd_src.push_str("        app::{HitStatus, AttackHeight, ArticleOperationTarget, sv_animcmd::*, lua_bind::*},\n");
         acmd_src.push_str("        lib::lua_const::*\n");
         acmd_src.push_str("    },\n");
         acmd_src.push_str("    smashline::*,\n");
