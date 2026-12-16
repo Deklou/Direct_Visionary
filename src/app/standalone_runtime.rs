@@ -1580,7 +1580,7 @@ fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, des
         let features = if effect_source.is_some() {
             "standalone-runtime,effect-transform-test,standalone-source-effects"
         } else { "standalone-runtime,effect-transform-test" };
-        let script = format!("cd {root} && {extra}VISIONARY_RUNTIME_RULES={rules} CARGO_TARGET_DIR=target-runtime-sound RUSTFLAGS='-C link-arg=-Wl,--gc-sections' cargo skyline build --release --features {features}");
+        let script = format!("cd {root} && {extra}CARGO_TERM_COLOR=never VISIONARY_RUNTIME_RULES={rules} CARGO_TARGET_DIR=target-runtime-sound RUSTFLAGS='-C link-arg=-Wl,--gc-sections' cargo skyline build --release --features {features}");
         let mut cmd = std::process::Command::new("wsl.exe");
         cmd.args(["--", "bash", "-lc", &script]);
         cmd
@@ -1594,6 +1594,7 @@ fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, des
         } else { "standalone-runtime,effect-transform-test" };
         cmd.current_dir(plugin_root)
             .env("VISIONARY_RUNTIME_RULES", rules)
+            .env("CARGO_TERM_COLOR", "never")
             .env("CARGO_TARGET_DIR", "target-runtime-sound")
             .env("RUSTFLAGS", "-C link-arg=-Wl,--gc-sections")
             .args(["skyline", "build", "--release", "--features", features]);
@@ -1602,8 +1603,23 @@ fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, des
     let output = command.stdin(std::process::Stdio::null()).output().context("starting Skyline build")?;
     if !output.status.success() {
         let log = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        let tail: Vec<_> = log.lines().rev().take(35).collect();
-        bail!("Skyline build failed:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+        let log_path = crate::scratch_dirs::app_storage_root().join("standalone_build.log");
+        let saved = log_path.parent().map(std::fs::create_dir_all).transpose()
+            .and_then(|_| std::fs::write(&log_path, &log));
+        if saved.is_err() {
+            bail!("Skyline build failed:\n{log}");
+        }
+        let lines: Vec<_> = log.lines().collect();
+        let mut errors = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if line.trim_start().starts_with("error") {
+                errors.push(lines[index..(index + 10).min(lines.len())].join("\n"));
+            }
+        }
+        if errors.is_empty() {
+            errors.push(lines[lines.len().saturating_sub(35)..].join("\n"));
+        }
+        bail!("Skyline build failed (full log: {}):\n{}", log_path.display(), errors.join("\n"));
     }
     let built = plugin_root.join("target-runtime-sound/aarch64-skyline-switch/release/lib_effect_viewer.nro");
     let bytes = std::fs::read(&built)
