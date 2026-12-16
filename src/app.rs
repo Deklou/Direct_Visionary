@@ -21967,6 +21967,7 @@ If you step every basis for a                          type and NONE of them mat
         // export tree. They are written after `run_export` succeeds so a refused
         // ACMD/effect export leaves nothing behind, and their warnings join the
         // same report rather than a second channel nobody reads.
+        let mut has_roster_files = false;
         match self.roster.export_into(
             &dest,
             &project.roster,
@@ -21975,6 +21976,7 @@ If you step every basis for a                          type and NONE of them mat
         ) {
             Ok(roster_report) => {
                 if !roster_report.files.is_empty() {
+                    has_roster_files = true;
                     // Separate, tree-like Roster section — counts first, then the files
                     let order = project.roster.order.len();
                     let hidden = project.roster.hidden.len();
@@ -22079,17 +22081,15 @@ If you step every basis for a                          type and NONE of them mat
             }
         }
 
-        // A binary-overlay-only export has neither generated EFF nor ACMD source, so
-        // `run_export` correctly has no generated-data reason to write this descriptor. It is
-        // still an ARCropolis mod folder and needs a descriptor to be discoverable.
-        if !developer && has_workspace_overlay && !dest.join("info.toml").is_file() {
+        // Resource-only exports still need the same mod descriptor as EFF/ACMD exports.
+        if !developer && (has_workspace_overlay || has_roster_files) && !dest.join("info.toml").is_file() {
             let display_name = serde_json::to_string(&self.project_name)
                 .unwrap_or_else(|_| "\"Visionary mod\"".into());
             let info = format!(
-                "display_name = {display_name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Model, animation, and other binary assets exported by Visionary\"\ncategory = \"Misc\"\n"
+                "display_name = {display_name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Exported by Visionary\"\ncategory = \"Misc\"\n"
             );
             if let Err(error) = std::fs::write(dest.join("info.toml"), info) {
-                errors.push(format!("workspace overlay info.toml: {error}"));
+                errors.push(format!("resource export info.toml: {error}"));
             }
         }
 
