@@ -714,6 +714,81 @@ fn motion_rate_edits(
     Ok(rules)
 }
 
+// Preserve every other command and its absolute frame while allowing the
+// three argument-less live point families to be added, removed or moved.
+fn structural_point_layout(script: &crate::data::AcmdScript) -> Result<Vec<(u32, Value)>> {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    let point = |call: &ExcuteStmt| matches!(call,
+        ExcuteStmt::ReverseLr | ExcuteStmt::SetAir | ExcuteStmt::KineticClearSpeedAll);
+    let mut at = 0.0_f32;
+    let mut out = Vec::new();
+    for stmt in &script.stmts {
+        match stmt {
+            AcmdStmt::Frame(frame) if frame.is_finite() && *frame >= at
+                && frame.fract() == 0.0 && *frame <= 100000.0 => at = *frame,
+            AcmdStmt::Wait(wait) if wait.is_finite() && *wait >= 0.0
+                && wait.fract() == 0.0 && at + *wait <= 100000.0 => at += *wait,
+            AcmdStmt::Excute(calls) => {
+                for call in calls.iter().filter(|call| !point(call)) {
+                    out.push((at as u32, json!(["execute", call])));
+                }
+            }
+            AcmdStmt::Bare(call) if point(call) => bail!("bare structural point command"),
+            AcmdStmt::Bare(_) | AcmdStmt::MotionRate(_) | AcmdStmt::Raw(_) =>
+                out.push((at as u32, serde_json::to_value(stmt)?)),
+            _ => bail!("conditional or unsupported structural point timing"),
+        }
+    }
+    Ok(out)
+}
+
+fn structural_point_edits(
+    original: &crate::data::AcmdScript,
+    rebuilt: &crate::data::AcmdScript,
+    edited: &crate::data::AcmdScript,
+    motion: u64,
+    unchanged_collisions: bool,
+) -> Result<Vec<HitboxRuleWire>> {
+    let mut rules = Vec::new();
+    let mut changed = false;
+    macro_rules! plan {
+        ($events:ident, $planner:path) => {{
+            let old = original.$events();
+            let new = edited.$events();
+            let old_frames: Vec<_> = old.iter().map(|event| event.frame).collect();
+            let new_frames: Vec<_> = new.iter().map(|event| event.frame).collect();
+            if old_frames != new_frames {
+                changed = true;
+                for frames in [&old_frames, &new_frames] {
+                    if frames.iter().any(|frame| !(1..=100000).contains(frame))
+                        || !frames.windows(2).all(|pair| pair[0] < pair[1])
+                    {
+                        bail!("ambiguous or invalid structural point frames");
+                    }
+                }
+                let expected = old_frames.iter().filter(|frame| !new_frames.contains(frame)).count()
+                    + new_frames.iter().filter(|frame| !old_frames.contains(frame)).count();
+                let planned = $planner(motion, &old, &new);
+                if planned.len() != expected { bail!("incomplete structural point plan"); }
+                rules.extend(planned);
+            }
+        }};
+    }
+    plan!(to_reverse_lr_events, VisionaryApp::reverse_lr_rules_for);
+    plan!(to_set_air_events, VisionaryApp::set_air_rules_for);
+    plan!(to_kinetic_clear_speed_all_events, VisionaryApp::kinetic_clear_speed_all_rules_for);
+    if changed {
+        let baseline = structural_point_layout(original)?;
+        let current = structural_point_layout(edited)?;
+        if !(unchanged_collisions && baseline == current)
+            && structural_point_layout(rebuilt)? != current
+        {
+            bail!("structural point changes combined with unsupported script edits");
+        }
+    }
+    Ok(rules)
+}
+
 fn collision_rules(
     record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
     captures: &[crate::game_link::CaptureLine],
@@ -738,6 +813,12 @@ fn collision_rules(
     let mut script = record.script.clone();
     let rate_rules = motion_rate_edits(&original, &mut script, motion)?;
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
+    let structural_rules = structural_point_edits(&original, &rebuilt, &script, motion, current == pristine)?;
+    if !structural_rules.is_empty() {
+        // The entire non-point timeline has been verified above. Continue
+        // through the existing collision checks, rather than skipping them.
+        script = rebuilt.clone();
+    }
     if native_point_collisions_unchanged(pristine, current) {
         if let Ok(edited_shape) = native_point_layout(&script, false) {
             if let Ok(original_shape) = native_point_layout(&original, false) {
@@ -748,6 +829,7 @@ fn collision_rules(
                     let mut rules = native_point_rules(&original, &script, &expression, motion, captures, false)?;
                     if !rules.is_empty() {
                         rules.extend(rate_rules);
+                        rules.extend(structural_rules);
                         return Ok(rules);
                     }
                 }
@@ -893,6 +975,7 @@ fn collision_rules(
     let mut rules = rules;
     rules.extend(hurt_rules);
     rules.extend(rate_rules);
+    rules.extend(structural_rules);
     Ok(rules)
 }
 
@@ -3147,6 +3230,32 @@ if macros::is_excute(agent) {
             inj.command.as_deref() == Some("HURT_RANGE_NATIVE") && inj.frame == 8.0)));
         record.script.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
         assert!(collision_rules(&record, &source, 123, &[]).is_err());
+    }
+
+    #[test]
+    fn structural_points_reuse_live_plans_without_discarding_other_edits() {
+        use crate::data::{AcmdScript, AcmdStmt as S, ExcuteStmt as E};
+        let base = AcmdScript { stmts: vec![
+            S::Frame(4.0), S::Excute(vec![E::ReverseLr]),
+            S::Frame(7.0), S::Excute(vec![E::SetAir]),
+            S::Frame(10.0), S::Excute(vec![E::KineticClearSpeedAll, E::Raw("unchanged();".into())]),
+        ] };
+        let mut edited = AcmdScript { stmts: vec![
+            S::Frame(5.0), S::Excute(vec![E::ReverseLr]),
+            S::Frame(8.0), S::Excute(vec![E::KineticClearSpeedAll]),
+            S::Frame(10.0), S::Excute(vec![E::Raw("unchanged();".into())]),
+        ] };
+        let rules = structural_point_edits(&base, &base, &edited, 123, true).unwrap();
+        let mut expected = VisionaryApp::reverse_lr_rules_for(123, &base.to_reverse_lr_events(), &edited.to_reverse_lr_events());
+        expected.extend(VisionaryApp::set_air_rules_for(123, &base.to_set_air_events(), &edited.to_set_air_events()));
+        expected.extend(VisionaryApp::kinetic_clear_speed_all_rules_for(123, &base.to_kinetic_clear_speed_all_events(), &edited.to_kinetic_clear_speed_all_events()));
+        assert_eq!(rules.len(), 5);
+        assert_eq!(json!(rules), json!(expected));
+        edited.stmts.push(S::Excute(vec![E::Raw("unrelated_change();".into())]));
+        assert!(structural_point_edits(&base, &base, &edited, 123, true).is_err());
+        edited.stmts.pop();
+        edited.stmts.insert(2, S::Excute(vec![E::ReverseLr]));
+        assert!(structural_point_edits(&base, &base, &edited, 123, true).is_err());
     }
 
     #[test]
