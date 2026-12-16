@@ -332,7 +332,7 @@ fn non_status_timeline(
 }
 
 // Structural support is deliberately limited to one bounded target per move:
-// either a new group range, or the native range editor's moved-start plan.
+// either a new group range, or a verified edit of one native range.
 fn structural_hurtbox_rules(
     base: &crate::data::AcmdScript,
     edited: &crate::data::AcmdScript,
@@ -409,9 +409,25 @@ fn structural_hurtbox_rules(
         }
     }
     let was_new = old.is_empty();
-    let (rules, warning) = VisionaryApp::hurtbox_rules_for(
-        motion, old, old_pris, old_conditions, new, new_pris, new_conditions,
-    );
+    let native: Vec<_> = old.iter().filter(|s|
+        HurtboxStatus::from_acmd_value(&s.status) != HurtboxStatus::Normal).collect();
+    // Live retains its older endpoint-only path when the start is unchanged.
+    // The autonomous validator already supports the atomic native range
+    // plan, which also handles an unchanged start and a changed end.
+    // Reuse it only after the exact range-editor reconstruction above.
+    let (rules, warning) = if matches!(native.as_slice(), [before]
+        if before.active_start == start && before.active_end != end)
+    {
+        let original: Vec<_> = old.iter().collect();
+        let edited: Vec<_> = new.iter().collect();
+        let plan = VisionaryApp::native_hurtbox_range_rule(motion, &original, &edited)
+            .map_err(|_| anyhow::anyhow!("ambiguous native hurtbox end edit"))?;
+        (vec![plan], None)
+    } else {
+        VisionaryApp::hurtbox_rules_for(
+            motion, old, old_pris, old_conditions, new, new_pris, new_conditions,
+        )
+    };
     let status_value = crate::param_labels::encode_const(crate::param_labels::HIT_STATUS,
         status.source_token().unwrap()).context("unknown status")?;
     if warning.is_some() || rules.iter().any(|r| r.category != crate::game_link::CAT_HURT
@@ -431,7 +447,7 @@ fn structural_hurtbox_rules(
             bail!("new range planner omitted or reordered endpoints");
         }
     } else if rules.len() != 1 || rules[0].inject.as_ref().unwrap().command.as_deref() != Some("HURT_RANGE_NATIVE") {
-        bail!("native range requires the shared moved-start plan");
+        bail!("native range requires the shared atomic plan");
     }
     Ok(rules)
 }
@@ -3763,8 +3779,14 @@ if macros::is_excute(agent) {
         };
         let rules = collision_rules(&record, &source, 123, &[]).unwrap();
         assert_eq!(rules.iter().filter(|r| r.category == crate::game_link::CAT_ATTACK_LIFETIME).count(), 4);
-        assert!(rules.iter().any(|r| r.inject.as_ref().is_some_and(|inj|
-            inj.command.as_deref() == Some("HURT_RANGE_NATIVE") && inj.frame == 8.0)));
+        use crate::game_link::LuaArgWire as A;
+        let hurt = rules.iter().find(|r| r.category == crate::game_link::CAT_HURT).unwrap();
+        let inj = hurt.inject.as_ref().unwrap();
+        assert_eq!(inj.command.as_deref(), Some("HURT_RANGE_NATIVE"));
+        assert_eq!(inj.frame, 8.0);
+        assert!(matches!(inj.args.as_slice(),
+            [A::Hash(_), A::Int(2), A::Num(end), A::Num(first), A::Num(last)]
+                if (*end, *first, *last) == (14.0, 8.0, 14.0)));
         record.script.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
         assert!(collision_rules(&record, &source, 123, &[]).is_err());
     }
@@ -3898,6 +3920,22 @@ if macros::is_excute(agent) {
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].inject.as_ref().unwrap().command.as_deref(), Some("HURT_RANGE_NATIVE"));
         assert!(structural_hurtbox_rules(&native, &edited, 123, "kirby").is_err());
+        // The same atomic wire covers end-only edits without changing live
+        // planning. Verify both shorter and longer ranges and their union.
+        for end in [10, 14] {
+            use crate::game_link::LuaArgWire as A;
+            let mut end_only = native.clone();
+            end_only.replace_native_hurtbox_range_matching(&baseline, 9, end, HurtboxStatus::Xlu,
+                |candidate| candidate == &target).unwrap();
+            let rules = structural_hurtbox_rules(&native, &end_only, 123, "mario").unwrap();
+            assert_eq!(rules.len(), 1);
+            let inj = rules[0].inject.as_ref().unwrap();
+            assert_eq!(inj.command.as_deref(), Some("HURT_RANGE_NATIVE"));
+            assert_eq!(inj.frame, 8.0);
+            assert!(matches!(inj.args.as_slice(),
+                [A::Hash(_), A::Int(2), A::Num(stop), A::Num(first), A::Num(last)]
+                    if (*stop, *first, *last) == (end as f32, 8.0, end.max(12) as f32)));
+        }
 
         let base = crate::acmd::parse_acmd_script(r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
 frame(agent.lua_state_agent, 3.0);
