@@ -363,6 +363,32 @@ fn structural_point_frame(rule: &HitboxRule) -> Option<f32> {
     }
 }
 
+fn friction_point_frame(rule: &HitboxRule, raw: &serde_json::Value) -> Option<f32> {
+    let func = "KineticModule::set_consider_ground_friction";
+    if rule.func.as_deref() != Some(func) { return None; }
+    if let Some(inj) = &rule.inject {
+        return (!rule.suppress && rule.overrides.is_none() && rule.hitbox_id.is_none()
+            && rule.frame_start.is_none() && rule.frame_end.is_none()
+            && inj.command.as_deref() == Some(func)
+            && matches!(inj.args.as_slice(), [LuaArg::Bool(_), LuaArg::Int(attribute)]
+                if i32::try_from(*attribute).is_ok())
+            && (0.0..=99999.0).contains(&inj.frame) && inj.frame.fract() == 0.0)
+            .then_some(inj.frame);
+    }
+    let (start, end) = rule.frame_start.zip(rule.frame_end)?;
+    let frame = start + 0.5;
+    let payload_valid = if rule.suppress { rule.overrides.is_none() } else {
+        raw["overrides"].as_object().is_some_and(|fields| !fields.is_empty()
+            && fields.iter().all(|(field,value)| match field.as_str() {
+                "kinetic_ground_friction" => value.is_boolean(),
+                "kinetic_ground_friction_energy" => value.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
+                _ => false,
+            }))
+    };
+    (rule.hitbox_id.is_some() && valid_window(rule) && (0.0..=99999.0).contains(&frame)
+        && frame.fract() == 0.0 && end > frame && end <= frame + 0.5 && payload_valid).then_some(frame)
+}
+
 fn decode(raw: &str) -> Result<Snapshot, String> {
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
     let snapshot: Snapshot = serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
@@ -441,7 +467,8 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
         let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
         if !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion)
             || (rule.suppress && !matches!(rule.category, hitbox_viewer::CAT_ATTACK | hitbox_viewer::CAT_WIND | hitbox_viewer::CAT_SOUND | hitbox_viewer::CAT_EXPRESSION
-                | hitbox_viewer::CAT_REVERSE_LR | hitbox_viewer::CAT_SET_AIR | hitbox_viewer::CAT_KINETIC_CLEAR_SPEED_ALL))
+                | hitbox_viewer::CAT_REVERSE_LR | hitbox_viewer::CAT_SET_AIR | hitbox_viewer::CAT_KINETIC_CLEAR_SPEED_ALL
+                | hitbox_viewer::CAT_KINETIC_SET_CONSIDER_GROUND_FRICTION))
             || !seen.insert(raw_rule.to_string())
         {
             return Err("invalid or duplicate scoped rule".into());
@@ -619,6 +646,14 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
                 for &slot in rule.costume_slots.as_deref().unwrap() {
                     if !structural_points.insert((kind, slot, rule.motion, rule.category, frame as u32)) {
                         return Err("duplicate or conflicting structural point rule".into());
+                    }
+                }
+            }
+            hitbox_viewer::CAT_KINETIC_SET_CONSIDER_GROUND_FRICTION => {
+                let frame = friction_point_frame(rule, raw_rule).ok_or("invalid ground friction rule")?;
+                for &slot in rule.costume_slots.as_deref().unwrap() {
+                    if !structural_points.insert((kind, slot, rule.motion, rule.category, frame as u32)) {
+                        return Err("duplicate or conflicting ground friction rule".into());
                     }
                 }
             }
