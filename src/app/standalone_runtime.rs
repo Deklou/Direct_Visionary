@@ -821,12 +821,18 @@ fn sound_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
     }
     let structural = VisionaryApp::sound_structure_changed(&before, &after);
     if structural {
-        // Per-frame replay does not guarantee ordering relative to other native
-        // commands on the same frame. Keep those cases source-only.
+        // A swing sound and a voice sequence commonly share a frame (e.g. Mario
+        // jab 3). They are independent play commands with distinct native keys.
+        // Keep rejecting other simultaneous groups until their ordering is proven.
         for events in [&before, &after] {
-            let mut frames = HashSet::new();
-            if events.iter().any(|event| !frames.insert(event.frame)) {
-                bail!("structural sound edits with simultaneous calls are not supported");
+            let mut frames: std::collections::BTreeMap<u32, Vec<&str>> = Default::default();
+            for event in events {
+                frames.entry(event.frame).or_default().push(event.call.func.as_str());
+            }
+            if frames.values().any(|calls| calls.len() > 1
+                && !(calls.len() == 2 && calls.contains(&"PLAY_SE") && calls.contains(&"PLAY_SEQUENCE")))
+            {
+                bail!("ambiguous simultaneous sound commands");
             }
         }
         // Inhibition tails are not replayed until the exact numeric domain is verified.
@@ -1131,6 +1137,32 @@ mod tests {
         let rules = sound_runtime_rules(&edits, "attack_s3_s", &retimed).unwrap();
         assert_eq!(rules.len(), 2);
         assert!(rules[0].suppress && rules[1].inject.is_some());
+    }
+
+    #[test]
+    fn sound_runtime_supports_swing_and_voice_at_same_frame() {
+        let source = r#"unsafe extern "C" fn sound_attack13(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 3.0);
+    if macros::is_excute(agent) {
+        macros::PLAY_SE(agent, Hash40::new("se_common_punch_kick_swing_l"));
+        macros::PLAY_SEQUENCE(agent, Hash40::new("seq_mario_rnd_attack"));
+    }
+}"#;
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        edits.move_sources.insert("attack_13".into(), MoveSourceSnapshot {
+            body: source.into(), captures: Vec::new(),
+        });
+        let retimed = crate::acmd::parse_sound_script(&source.replace("3.0", "10.0"));
+        let rules = sound_runtime_rules(&edits, "attack_13", &retimed).unwrap();
+        assert_eq!(rules.len(), 4);
+        assert!(rules[..2].iter().all(|r| r.suppress));
+        assert!(rules[2..].iter().all(|r| r.inject.as_ref().is_some_and(|i| i.frame == 9.0)));
+        assert_eq!(rules[2].func.as_deref(), Some("PLAY_SE"));
+        assert_eq!(rules[3].func.as_deref(), Some("PLAY_SEQUENCE"));
+        let ambiguous = source.replace("PLAY_SEQUENCE", "STOP_SE");
+        edits.move_sources.get_mut("attack_13").unwrap().body = ambiguous.clone();
+        let retimed = crate::acmd::parse_sound_script(&ambiguous.replace("3.0", "10.0"));
+        assert!(sound_runtime_rules(&edits, "attack_13", &retimed).is_err());
     }
 
     #[test]
