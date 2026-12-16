@@ -304,7 +304,8 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     }
     if snapshot.hitbox_rules_scoped.is_empty() && snapshot.cancel_rules_scoped.is_empty()
         && snapshot.recovery_rules_scoped.is_empty() && snapshot.spawn_rules_scoped.is_empty()
-        && snapshot.mechanics.is_none() {
+        && snapshot.mechanics.is_none()
+        && !cfg!(feature = "standalone-source-effects") {
         return Err("empty snapshot".into());
     }
 
@@ -655,12 +656,12 @@ pub(crate) fn prepare() -> Result<Snapshot, String> {
     Ok(snapshot)
 }
 
-pub(crate) fn apply(snapshot: Snapshot) {
+pub(crate) fn apply(snapshot: Snapshot) -> bool {
     if let Some(mechanics) = snapshot.mechanics {
         if let Err(error) = crate::slight::wavedash_edge::apply_standalone(mechanics) {
             crate::slight::diag::note(format!("MECHANICS refused: {error}"));
             skyline::println!("[Visionary standalone] Refused: {error}");
-            return;
+            return false;
         }
     }
     let hitboxes = snapshot.hitbox_rules_scoped.len();
@@ -674,4 +675,5 @@ pub(crate) fn apply(snapshot: Snapshot) {
         crate::slight::effect_viewer::spawn_rules::set_rules(snapshot.spawn_rules_scoped);
     }
     skyline::println!("[Visionary standalone] Loaded {hitboxes} hitbox/movement rules, {cancels} cancel rules, {recovery} recovery rules, {spawns} spawn rules; TCP disabled");
+    true
 }
