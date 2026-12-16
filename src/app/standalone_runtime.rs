@@ -1545,6 +1545,13 @@ fn split_package_project(project: &ModProjectFile) -> (ModProjectFile, ModProjec
 fn exclude_inactive_legacy(project: &mut ModProjectFile) -> Vec<String> {
     let mut notes = Vec::new();
     for (fighter, edits) in &mut project.fighters {
+        // The live loader parks these ownerless global overrides when global
+        // effects are disabled. They must not block an export of active edits.
+        if !crate::game_link::LEGACY_GLOBAL_EFFECTS_ENABLED {
+            for tweak in std::mem::take(&mut edits.live_tweaks) {
+                notes.push(format!("{fighter}/{}: inactive legacy global effect tweak", tweak.effect_name));
+            }
+        }
         for (motion, rules) in &mut edits.cancel_rules {
             for (index, rule) in rules.iter().enumerate() {
                 if rule.enabled && rule.binding.is_none() {
@@ -3236,6 +3243,21 @@ if macros::is_excute(agent) {
         assert_eq!(project.fighters["mario"].cancel_rules["attack_11"].len(), 2);
         assert_eq!(runtime.fighters["mario"].cancel_rules["attack_11"].len(), 1);
         assert!(runtime.fighters["mario"].cancel_rules["attack_11"][0].binding.is_some());
+    }
+
+    #[test]
+    fn parked_global_effect_tweaks_are_not_reactivated_by_export() {
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().live_tweaks.push(
+            crate::mod_project::LiveTweak {
+                effect_name: "sys_smash_flash".into(), color: Some([1.0, 0.5, 0.5, 1.0]),
+                speed: Some(2.0),
+            });
+        let mut runtime = project.clone();
+        let notes = exclude_inactive_legacy(&mut runtime);
+        assert!(notes.iter().any(|note| note.contains("sys_smash_flash")));
+        assert!(runtime.fighters["mario"].live_tweaks.is_empty());
+        assert_eq!(project.fighters["mario"].live_tweaks.len(), 1);
     }
 
     #[test]
