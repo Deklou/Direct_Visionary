@@ -1187,9 +1187,22 @@ fn build_snapshot(
     verify: impl Fn(&CancelBinding) -> bool,
     combat_rules: Vec<Value>,
 ) -> Result<Value> {
-    if !project.roster.is_empty() {
-        bail!("Roster, file edits and gameplay mechanics are not supported in this test");
+    if !project.roster.file_edits_empty() {
+        bail!("Roster and file edits require a resource export");
     }
+    let mechanics = if project.roster.mechanics.is_empty() {
+        None
+    } else {
+        let config = &project.roster.mechanics;
+        let wire = config.wire();
+        if wire.fighters.len() != config.fighters.len() || !wire.valid() {
+            bail!("invalid or unresolved gameplay mechanics settings");
+        }
+        if !wire.active() && !wire.ledge_hogging {
+            bail!("gameplay mechanics settings have no active option");
+        }
+        Some(wire)
+    };
     let mut hitboxes = Vec::new();
     let mut spawns = Vec::new();
     let mut cancels = Vec::new();
@@ -1343,17 +1356,22 @@ fn build_snapshot(
         }
     }
     if spawns.len() > 4096 { bail!("effect rule limit exceeded (4096)"); }
-    if hitboxes.is_empty() && cancels.is_empty() && recovery.is_empty() && spawns.is_empty() {
+    if hitboxes.is_empty() && cancels.is_empty() && recovery.is_empty() && spawns.is_empty()
+        && mechanics.is_none() {
         bail!("no supported gameplay rules to export");
     }
-    Ok(json!({
+    let mut snapshot = json!({
         "format_version": 1,
         "game_version": "13.0.5",
         "hitbox_rules_scoped": hitboxes,
         "cancel_rules_scoped": cancels,
         "recovery_rules_scoped": recovery,
         "spawn_rules_scoped": spawns,
-    }))
+    });
+    if let Some(mechanics) = mechanics {
+        snapshot["mechanics"] = serde_json::to_value(mechanics)?;
+    }
+    Ok(snapshot)
 }
 
 // Each live builder may deliberately omit stale, overlapping or invalid edits.
@@ -1617,6 +1635,31 @@ mod tests {
         edits.move_sources.get_mut("attack_13").unwrap().body = ambiguous.clone();
         let retimed = crate::acmd::parse_sound_script(&ambiguous.replace("3.0", "10.0"));
         assert!(sound_runtime_rules(&edits, "attack_13", &retimed).is_err());
+    }
+
+    #[test]
+    fn mechanics_export_matches_live_and_rejects_invalid_settings() {
+        let mut project = ModProjectFile::default();
+        project.roster.mechanics.ledge_hogging = true;
+        let snapshot = build_snapshot(&project, |_| true, Vec::new()).unwrap();
+        assert_eq!(snapshot["mechanics"], json!(project.roster.mechanics.wire()));
+        project.roster.mechanics.global.early_cancel = true;
+        project.roster.mechanics.global.cancel_frames = 2;
+        project.roster.mechanics.fighters.insert("luigi".into(),
+            crate::mod_project::wavedash_config::Settings {
+                traction_percent: 25, ..Default::default()
+            });
+        let snapshot = build_snapshot(&project, |_| true, Vec::new()).unwrap();
+        assert_eq!(snapshot["mechanics"], json!(project.roster.mechanics.wire()));
+        assert_eq!(snapshot["mechanics"]["fighters"]["9"]["traction_percent"], json!(25));
+        project.roster.mechanics.global.cancel_frames = 21;
+        assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
+        project.roster.mechanics.global.cancel_frames = 2;
+        project.roster.mechanics.fighters.insert("unknown_fighter".into(), Default::default());
+        assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
+        project.roster.mechanics.fighters.remove("unknown_fighter");
+        project.roster.names.insert(RosterKey::fighter("mario"), "Test".into());
+        assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
     }
 
     #[test]

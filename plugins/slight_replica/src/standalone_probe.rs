@@ -23,6 +23,8 @@ pub(crate) struct Snapshot {
     recovery_rules_scoped: Vec<crate::slight::recovery_trace::policy::RuleWire>,
     #[serde(default)]
     spawn_rules_scoped: Vec<crate::slight::effect_viewer::spawn_rules::SpawnRule>,
+    #[serde(default)]
+    mechanics: Option<crate::slight::wavedash_edge::config::Snapshot>,
 }
 
 fn valid_scope(slots: Option<&[u8]>) -> bool {
@@ -297,8 +299,12 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     if snapshot.format_version != 1 || snapshot.game_version != "13.0.5" {
         return Err("unsupported snapshot version".into());
     }
+    if snapshot.mechanics.as_ref().is_some_and(|m| !m.valid() || (!m.active() && !m.ledge_hogging)) {
+        return Err("invalid mechanics settings".into());
+    }
     if snapshot.hitbox_rules_scoped.is_empty() && snapshot.cancel_rules_scoped.is_empty()
-        && snapshot.recovery_rules_scoped.is_empty() && snapshot.spawn_rules_scoped.is_empty() {
+        && snapshot.recovery_rules_scoped.is_empty() && snapshot.spawn_rules_scoped.is_empty()
+        && snapshot.mechanics.is_none() {
         return Err("empty snapshot".into());
     }
 
@@ -600,6 +606,14 @@ pub(crate) fn prepare() -> Result<Snapshot, String> {
         }
     }
     let snapshot = decode(RULES_JSON)?;
+    if let Some(mechanics) = &snapshot.mechanics {
+        if mechanics.active() && smash_utils::subsystem_disabled("wavedash_edge") {
+            return Err("required wavedash subsystem disabled".into());
+        }
+        if mechanics.ledge_hogging && smash_utils::subsystem_disabled("ledgehog") {
+            return Err("required ledge hogging subsystem disabled".into());
+        }
+    }
     let spawn_hooks_disabled = if cfg!(feature = "effect-transform-test") {
         smash_utils::subsystem_disabled("acmdtransform")
     } else {
@@ -630,6 +644,7 @@ pub(crate) fn prepare() -> Result<Snapshot, String> {
         || snapshot.cancel_rules_scoped.len() != 1
         || !snapshot.recovery_rules_scoped.is_empty()
         || !snapshot.spawn_rules_scoped.is_empty()
+        || snapshot.mechanics.is_some()
         || snapshot.hitbox_rules_scoped.iter().any(|rule|
             rule.fighter_kind != Some(0) || rule.costume_slots.as_deref() != Some(&[0][..]))
         || snapshot.cancel_rules_scoped.iter().any(|rule|
@@ -641,6 +656,13 @@ pub(crate) fn prepare() -> Result<Snapshot, String> {
 }
 
 pub(crate) fn apply(snapshot: Snapshot) {
+    if let Some(mechanics) = snapshot.mechanics {
+        if let Err(error) = crate::slight::wavedash_edge::apply_standalone(mechanics) {
+            crate::slight::diag::note(format!("MECHANICS refused: {error}"));
+            skyline::println!("[Visionary standalone] Refused: {error}");
+            return;
+        }
+    }
     let hitboxes = snapshot.hitbox_rules_scoped.len();
     let cancels = snapshot.cancel_rules_scoped.len();
     hitbox_viewer::set_rules(snapshot.hitbox_rules_scoped);
