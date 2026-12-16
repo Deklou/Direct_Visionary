@@ -10,6 +10,10 @@ mod rust_extender;
 mod slight;
 #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
 mod standalone_probe;
+#[cfg(feature = "standalone-source-effects")]
+mod standalone_effects {
+    include!(env!("VISIONARY_STANDALONE_SOURCE"));
+}
 
 pub const PLUGIN_VERSION: &str = "0.1.0-slight-replica";
 
@@ -54,7 +58,9 @@ pub fn smashline_install() {
     }
 
     #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
-    standalone_probe::apply(snapshot);
+    if !standalone_probe::apply(snapshot) { return; }
+    #[cfg(feature = "standalone-source-effects")]
+    standalone_effects::install();
 
     skyline::println!(
         "[SLight] Mod powered using the SLight framework by Jorge Rico Vivas (replica v{PLUGIN_VERSION})"
