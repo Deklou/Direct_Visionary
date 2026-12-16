@@ -878,12 +878,19 @@ fn effect_transform_rules(
     }
     if let Some(edits) = acmd.effect_calls.get(name) {
         for edit in edits {
-            let EffectCallOp::Modify(call) = &edit.op else {
-                bail!("structural effect edit");
+            let before = original.get(edit.index).context("invalid effect edit index")?;
+            let after = edited.get(edit.index).context("invalid full effect index")?;
+            let consistent = match &edit.op {
+                EffectCallOp::Modify(call) => after == &call.clone().normalized_timing(),
+                EffectCallOp::Remove => {
+                    let mut disabled = before.clone();
+                    disabled.disabled = true;
+                    after == &disabled
+                }
+                _ => false,
             };
-            if edited.get(edit.index) != Some(&call.clone().normalized_timing())
-                || edit.pristine.as_ref().is_some_and(|p|
-                    original.get(edit.index) != Some(&p.clone().normalized_timing()))
+            if !consistent || edit.pristine.as_ref().is_some_and(|p|
+                before != &p.clone().normalized_timing())
             {
                 bail!("effect edit disagrees with saved full list or source");
             }
@@ -895,6 +902,23 @@ fn effect_transform_rules(
     for (before, after) in original.iter().zip(&edited) {
         if before == after { continue; }
         let mut expected = before.clone();
+        let suppressed = !before.disabled && after.disabled;
+        if suppressed {
+            // Skipping a spawn leaves the engine's last handle unchanged.
+            // Refuse scripts where modifiers or stops could target another effect.
+            if script.stmts.iter().any(|stmt| match stmt {
+                EffectStmt::Excute(macros) => macros.iter().any(|m| !matches!(m,
+                    EffectMacro::Effect { spawn_func, .. } if matches!(spawn_func.as_str(),
+                        "EFFECT" | "FOOT_EFFECT" | "LANDING_EFFECT" | "EFFECT_FOLLOW" | "EFFECT_FOLLOW_FLIP"))),
+                _ => false,
+            }) {
+                bail!("effect suppression requires a spawn-only source");
+            }
+            expected.disabled = true;
+            if &expected != after {
+                bail!("suppression combined with another effect edit");
+            }
+        }
         expected.offset = after.offset;
         expected.rotation = after.rotation;
         expected.scale = after.scale;
@@ -935,7 +959,7 @@ fn effect_transform_rules(
         {
             bail!("invalid particle tint, camera offset or scale W");
         }
-        if &expected != after || after.disabled || after.guard.is_some()
+        if &expected != after || (after.disabled && !suppressed) || after.guard.is_some()
             || after.raw_line.is_some() || after.control.is_some() || after.color.is_some()
             || after.extra_args.is_none() || !after.leading.is_empty() || !after.trailing.is_empty()
             || !matches!(after.spawn_func.as_str(),
@@ -957,7 +981,7 @@ fn effect_transform_rules(
         }
         let (start, end) = VisionaryApp::rule_frame_window(before.active_start);
         let wire = crate::game_link::SpawnRuleWire {
-            eff_hash: hash, suppress: false, stop_func: None, motion: Some(motion),
+            eff_hash: hash, suppress: suppressed, stop_func: None, motion: Some(motion),
             frame_start: start, frame_end: end, pos: moved.then_some(after.offset),
             rot: moved.then_some(after.rotation), scale: moved.then_some(after.scale),
             rate: retuned.then_some(after.rate).flatten(),
@@ -1593,6 +1617,40 @@ mod tests {
         edits.move_sources.get_mut("attack_13").unwrap().body = ambiguous.clone();
         let retimed = crate::acmd::parse_sound_script(&ambiguous.replace("3.0", "10.0"));
         assert!(sound_runtime_rules(&edits, "attack_13", &retimed).is_err());
+    }
+
+    #[test]
+    fn native_effect_suppression_requires_spawn_only_source() {
+        let source = r#"unsafe extern "C" fn effect_attackairlw(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 13.0);
+    if macros::is_excute(agent) {
+        macros::EFFECT_FOLLOW(agent, Hash40::new("sys_attack_line_b"), Hash40::new("top"), 0, 13, -2.5, 78, 0, 0, 1.1, true);
+    }
+    frame(agent.lua_state_agent, 14.0);
+    if macros::is_excute(agent) {
+        macros::EFFECT_FOLLOW(agent, Hash40::new("sheik_atk_lw"), Hash40::new("top"), 0, -10, 2, -105, 0, 0, 0.8, true);
+    }
+}"#;
+        let mut edits = crate::mod_project::AcmdEdits::default();
+        let name = "attack_air_lw";
+        let mut calls = crate::acmd::parse_effect_script(source).to_effect_calls();
+        calls[1].disabled = true;
+        edits.move_sources.insert(name.into(), MoveSourceSnapshot { body: source.into(), captures: Vec::new() });
+        edits.effect_calls_full.insert(name.into(), calls.clone());
+        let rules = effect_transform_rules(&edits, name, 16, &[0]).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["suppress"], json!(true));
+        assert_eq!(rules[0]["eff_hash"], json!(super::super::effect_name_hash("sheik_atk_lw")));
+        assert!(rules[0].get("scale").is_none());
+        calls[1].scale = 2.0;
+        edits.effect_calls_full.insert(name.into(), calls);
+        assert!(effect_transform_rules(&edits, name, 16, &[0]).is_err());
+        let modified_source = source.replace("0.8, true);", "0.8, true);\n        macros::LAST_EFFECT_SET_RATE(agent, 1.2);");
+        let mut calls = crate::acmd::parse_effect_script(&modified_source).to_effect_calls();
+        calls[1].disabled = true;
+        edits.move_sources.get_mut(name).unwrap().body = modified_source;
+        edits.effect_calls_full.insert(name.into(), calls);
+        assert!(effect_transform_rules(&edits, name, 16, &[0]).is_err());
     }
 
     #[test]

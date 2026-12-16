@@ -318,9 +318,9 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
                 || rule.particle_tint.is_some() || rule.camera_offset.is_some() || rule.scale_w.is_some();
             if !raw_rule.as_object().is_some_and(|fields| fields.keys().all(|key| allowed.contains(&key.as_str())))
                 || !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.eff_hash)
-                || rule.suppress || !start.is_finite() || !end.is_finite()
+                || (rule.suppress && (transform || modifiers)) || !start.is_finite() || !end.is_finite()
                 || start < -0.5 || end > 100000.0 || start >= end || end - start > 1.0
-                || (!transform && !modifiers)
+                || (!rule.suppress && !transform && !modifiers)
                 || (transform && (!rule.pos.is_some_and(|v| v.iter().all(|x| x.is_finite()))
                     || !rule.rot.is_some_and(|v| v.iter().all(|x| x.is_finite()))
                     || !rule.scale.is_some_and(|v| v.is_finite() && v > 0.0)))

@@ -1427,6 +1427,13 @@ unsafe fn track(lua_state: u64, args: ParsedEffectArgs, is_follow: bool, h_befor
             apply_pending_scale_w(lua_state);
         }
         apply_pending_particle_tint(lua_state);
+        #[cfg(feature = "standalone-runtime")]
+        if pending_particle_tint().is_some() || pending_camera_offset().is_some() || pending_scale_w().is_some() {
+            crate::slight::diag::note(format!(
+                "EFFECT modifier calls returned hash={:#x} handle={h_after:#x} particle={:?} camera={:?} scale_w={:?}",
+                args.eff_hash, pending_particle_tint(), pending_camera_offset(), pending_scale_w()
+            ));
+        }
     }
     super::track_spawn(
         boma,
@@ -1514,6 +1521,10 @@ macro_rules! effect_hook {
                         )
                         && !preserve_authored
                     {
+                        #[cfg(feature = "standalone-runtime")]
+                        crate::slight::diag::note(format!(
+                            "EFFECT suppress motion={motion:#x} frame={frame:.4} hash={:#x}", args.eff_hash
+                        ));
                         return;
                     }
                     // Scoped transform wins over the global pin for THIS spawn only.
