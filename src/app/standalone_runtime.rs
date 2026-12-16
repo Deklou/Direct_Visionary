@@ -1491,6 +1491,28 @@ fn expression_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
 
 // Split only file-backed edits. Every other edit stays subject to the existing
 // strict runtime validation; do not silently fall back to generated ACMD.
+// A resource-only package needs neither Skyline compilation nor an empty
+// runtime snapshot. Keep the explicit runtime-rules export strict.
+fn snapshot_has_runtime_rules(snapshot: &Value) -> bool {
+    ["hitbox_rules_scoped", "cancel_rules_scoped", "recovery_rules_scoped", "spawn_rules_scoped"]
+        .iter().any(|key| snapshot[*key].as_array().is_some_and(|rules| !rules.is_empty()))
+        || snapshot.get("mechanics").is_some_and(|value| !value.is_null())
+}
+
+fn package_has_resources(path: &std::path::Path) -> Result<bool> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if package_has_resources(&entry.path())? { return Ok(true); }
+        } else if kind.is_file() {
+            let name = entry.file_name();
+            if name != "info.toml" && name != "README.md" { return Ok(true); }
+        }
+    }
+    Ok(false)
+}
+
 fn split_package_project(project: &ModProjectFile) -> (ModProjectFile, ModProjectFile) {
     let mut runtime = project.clone();
     let mut resources = ModProjectFile {
@@ -2396,7 +2418,7 @@ impl VisionaryApp {
                 Vec::new()
             }
         };
-        let snapshot = match build_snapshot_inner(&runtime, &verify, combat, effect_source.is_none()) {
+        let snapshot = match build_snapshot_inner(&runtime, &verify, combat, false) {
             Ok(snapshot) => Some(snapshot),
             Err(error) => {
                 issues.push(format!("Full runtime: {error:#}"));
@@ -2413,6 +2435,7 @@ impl VisionaryApp {
             bail!("preflight failed:\n{}{inactive_note}", issues.join("\n"));
         }
         let snapshot = snapshot.context("missing validated runtime snapshot")?;
+        let needs_plugin = snapshot_has_runtime_rules(&snapshot) || effect_source.is_some();
         if !inactive.is_empty() && rfd::MessageDialog::new()
             .set_title("Inactive historical edits")
             .set_description(format!("These saved entries have no confirmed owner and are inactive in live mode. Export active edits only? The original project will be preserved.\n\n{}", inactive.join("\n")))
@@ -2421,7 +2444,7 @@ impl VisionaryApp {
             return Ok(());
         }
         let plugin_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/slight_replica");
-        if !plugin_root.join("Cargo.toml").is_file() {
+        if needs_plugin && !plugin_root.join("Cargo.toml").is_file() {
             bail!("Standalone test requires the matching Visionary source checkout");
         }
         let Some(parent) = rfd::FileDialog::new()
@@ -2478,13 +2501,23 @@ impl VisionaryApp {
                 bail!("workspace conflicts with generated {reserved}");
             }
         }
+        if !needs_plugin && !package_has_resources(&mod_dir)? {
+            bail!("no active gameplay rules or resource files to export");
+        }
         let rules = mod_dir.join("runtime_rules.json");
-        std::fs::write(&rules, serde_json::to_string_pretty(&snapshot)?)?;
+        if needs_plugin {
+            std::fs::write(&rules, serde_json::to_string_pretty(&snapshot)?)?;
+        }
         let name = serde_json::to_string(&project.name)?;
         if !mod_dir.join("info.toml").exists() {
             std::fs::write(mod_dir.join("info.toml"), format!("display_name = {name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Exported by Visionary\"\ncategory = \"Misc\"\n"))?;
         }
-        std::fs::write(mod_dir.join("README.md"), format!("# {}\n\nExperimental standalone export for Smash 13.0.5.\n\nContains an embedded-rule Skyline NRO and project resources. Test ARCropolis plugin loading without another Visionary/SLight NRO loaded; never install both. Runtime rules are included for inspection only.\n", project.name))?;
+        let description = if needs_plugin {
+            "Contains an embedded-rule Skyline NRO and project resources. Test ARCropolis plugin loading without another Visionary/SLight NRO loaded; never install both. Runtime rules are included for inspection only."
+        } else {
+            "Contains project resources only. No Visionary runtime plugin is required."
+        };
+        std::fs::write(mod_dir.join("README.md"), format!("# {}\n\nExperimental standalone export for Smash 13.0.5.\n\n{description}\n", project.name))?;
         let effect_path = if let Some(source) = effect_source {
             let path = stage.path().join("standalone_effects.rs");
             std::fs::write(&path, source)?;
@@ -2500,6 +2533,13 @@ impl VisionaryApp {
             readme.push_str("\nInactive historical entries excluded with confirmation (original project unchanged):\n");
             for note in inactive { readme.push_str(&format!("- {note}\n")); }
             std::fs::write(mod_dir.join("README.md"), readme)?;
+        }
+        if !needs_plugin {
+            if dest.exists() { bail!("export destination appeared during staging"); }
+            std::fs::rename(&mod_dir, &dest)
+                .with_context(|| format!("publishing resource mod from {} to {}", mod_dir.display(), dest.display()))?;
+            self.state.status = format!("Standalone mod folder ready → {}", dest.display());
+            return Ok(());
         }
         let state = std::sync::Arc::new(std::sync::Mutex::new(super::ExportBuildState {
             done: false,
@@ -2830,6 +2870,24 @@ if macros::is_excute(agent) {
         edits.move_sources.get_mut("attack_13").unwrap().body = ambiguous.clone();
         let retimed = crate::acmd::parse_sound_script(&ambiguous.replace("3.0", "10.0"));
         assert!(sound_runtime_rules(&edits, "attack_13", &retimed).is_err());
+    }
+
+    #[test]
+    fn resource_only_packages_do_not_need_runtime_rules() {
+        let project = ModProjectFile::default();
+        assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
+        let snapshot = build_snapshot_inner(&project, |_| true, Vec::new(), false).unwrap();
+        assert!(!snapshot_has_runtime_rules(&snapshot));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README.md"), "test").unwrap();
+        std::fs::write(dir.path().join("info.toml"), "test").unwrap();
+        std::fs::create_dir(dir.path().join("fighter")).unwrap();
+        assert!(!package_has_resources(dir.path()).unwrap());
+        std::fs::write(dir.path().join("fighter/fighter_param.prc"), [0u8]).unwrap();
+        assert!(package_has_resources(dir.path()).unwrap());
+        let mut project = project;
+        project.roster.mechanics.ledge_hogging = true;
+        assert!(snapshot_has_runtime_rules(&build_snapshot(&project, |_| true, Vec::new()).unwrap()));
     }
 
     #[test]
