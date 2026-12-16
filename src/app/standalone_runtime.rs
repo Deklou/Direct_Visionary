@@ -2366,10 +2366,17 @@ mod tests {
         assert!(expression_runtime_rules(&edits, "attack_s3_s", &moved, 0, &[1]).is_err());
         let shared_frame = crate::acmd::parse_expression_script(&source.replace(
             "macros::QUAKE(agent, *CAMERA_QUAKE_KIND_M);",
-            "macros::QUAKE(agent, *CAMERA_QUAKE_KIND_M); macros::RUMBLE_HIT(agent, Hash40::new(\"rbkind_attackm\"), 0);"));
+            "macros::QUAKE(agent, *CAMERA_QUAKE_KIND_M);\n        macros::RUMBLE_HIT(agent, Hash40::new(\"rbkind_attackm\"), 0);"));
+        let events = shared_frame.to_expression_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].frame, events[1].frame);
+        assert_eq!(events[0].call.func(), "QUAKE");
+        assert_eq!(events[1].call.func(), "RUMBLE_HIT");
         let rules = expression_runtime_rules(&edits, "attack_s3_s", &shared_frame, 0, &[0]).unwrap();
         assert_eq!(rules.len(), 1);
-        assert!(rules[0].inject.as_ref().is_some_and(|inj| inj.frame == 4.0));
+        assert!(!rules[0].suppress);
+        assert!(rules[0].inject.as_ref().is_some_and(|inj|
+            inj.frame == 4.0 && inj.command.as_deref() == Some("RUMBLE_HIT")));
         let mut unrelated = changed.clone();
         unrelated.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
         assert!(expression_runtime_rules(&edits, "attack_s3_s", &unrelated, 0, &[0]).is_err());
