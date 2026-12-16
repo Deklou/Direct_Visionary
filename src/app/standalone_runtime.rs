@@ -651,6 +651,36 @@ fn native_point_rules(
     Ok(rules)
 }
 
+// Loading a live capture can replace source labels with their numeric values.
+// For native point-only edits, accept equivalent ATTACK_ABS labels without
+// treating a real collision change as a point-only export.
+fn native_point_collisions_unchanged(
+    pristine: &[crate::data::Hitbox], current: &[crate::data::Hitbox],
+) -> bool {
+    if pristine.len() != current.len() { return false; }
+    let abs_kind = |token: &str| match token.trim().trim_start_matches('*') {
+        "FIGHTER_ATTACK_ABSOLUTE_KIND_THROW" | "0" => Some(0),
+        "FIGHTER_ATTACK_ABSOLUTE_KIND_CATCH" | "1" => Some(1),
+        _ => None,
+    };
+    pristine.iter().zip(current).all(|(p, h)| {
+        if p == h { return true; }
+        if p.category != crate::data::CAT_ABS || h.category != p.category {
+            return false;
+        }
+        let (Some(a), Some(b)) = (&p.abs, &h.abs) else { return false; };
+        let kind = abs_kind(&a.kind);
+        let attr = crate::param_labels::encode_collision_attr(&p.collision_attr);
+        if kind.is_none() || kind != abs_kind(&b.kind)
+            || attr.is_none() || attr != crate::param_labels::encode_collision_attr(&h.collision_attr)
+        { return false; }
+        let mut normalized = h.clone();
+        normalized.abs.as_mut().unwrap().kind = a.kind.clone();
+        normalized.collision_attr = p.collision_attr.clone();
+        normalized == *p
+    })
+}
+
 fn collision_rules(
     record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
     captures: &[crate::game_link::CaptureLine],
@@ -673,7 +703,7 @@ fn collision_rules(
         }
     }
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
-    if current == pristine {
+    if native_point_collisions_unchanged(pristine, current) {
         if let Ok(edited_shape) = native_point_layout(&record.script, false) {
             if let Ok(original_shape) = native_point_layout(&original, false) {
                 if edited_shape == original_shape
@@ -1403,6 +1433,51 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn catch_stop_accepts_equivalent_captured_absolute_labels() {
+        use crate::game_link::{CaptureLine, LuaArgWire as A};
+        let source = MoveSourceSnapshot {
+            body: r#"unsafe extern "C" fn game_throwf(agent: &mut L2CAgentBase) {
+    if macros::is_excute(agent) {
+        macros::ATTACK_ABS(agent, *FIGHTER_ATTACK_ABSOLUTE_KIND_THROW, 0, 4.0, 50, 50, 0, 100, 0.0, 1.0, *ATTACK_LR_CHECK_F, 0.0, true, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_NONE, *ATTACK_REGION_THROW);
+        macros::ATTACK_ABS(agent, *FIGHTER_ATTACK_ABSOLUTE_KIND_CATCH, 0, 3.0, 361, 100, 0, 40, 0.0, 1.0, *ATTACK_LR_CHECK_F, 0.0, true, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_NONE, *ATTACK_REGION_THROW);
+    }
+    frame(agent.lua_state_agent, 14.0);
+    if macros::is_excute(agent) {
+        macros::FT_CATCH_STOP(agent, 4, 1);
+        macros::CHECK_FINISH_CAMERA(agent, 15, 2);
+    }
+}"#.into(),
+            captures: vec![CaptureLine {
+                kind: 21, costume: Some(0), motion: 31305697704, frame: 13.0,
+                func: "FT_CATCH_STOP".into(), args: vec![A::Int(4), A::Int(1)],
+                run: 1, common: false,
+            }],
+        };
+        let original = crate::acmd::parse_acmd_script(&source.body);
+        let pristine = original.to_hitboxes();
+        assert_eq!(pristine.len(), 2);
+        let mut current = pristine.clone();
+        for (i, h) in current.iter_mut().enumerate() {
+            h.abs.as_mut().unwrap().kind = i.to_string();
+            h.collision_attr = "0x15a2c502b3".into();
+        }
+        let edited = crate::acmd::parse_acmd_script(&source.body.replace("FT_CATCH_STOP(agent, 4, 1)", "FT_CATCH_STOP(agent, 12, 1)"));
+        let mut record = EditRecord {
+            fighter: "marth".into(), fighter_display: "Marth".into(), move_name: "throw_f".into(),
+            script: rebuild_script_from_hitboxes(&edited, &current),
+            hitboxes_pristine: pristine, hitboxes: current,
+            slot_scope: Some(0), slot_scopes: Vec::new(),
+        };
+        let rules = collision_rules(&record, &source, 31305697704, &source.captures).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].func.as_deref(), Some("FT_CATCH_STOP"));
+        record.hitboxes[0].damage += 1.0;
+        record.script = rebuild_script_from_hitboxes(&edited, &record.hitboxes);
+        assert!(!native_point_collisions_unchanged(&record.hitboxes_pristine, &record.hitboxes));
+        assert!(collision_rules(&record, &source, 31305697704, &source.captures).is_err());
+    }
 
     #[test]
     fn native_numeric_points_reuse_live_planners_and_preserve_source() {
