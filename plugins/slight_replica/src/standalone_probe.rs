@@ -311,6 +311,31 @@ fn valid_lifetime_rule(rule: &HitboxRule) -> bool {
     }
 }
 
+fn structural_point_frame(rule: &HitboxRule) -> Option<f32> {
+    use hitbox_viewer::{CAT_REVERSE_LR, CAT_SET_AIR, CAT_KINETIC_CLEAR_SPEED_ALL};
+    let (command, key, func) = match rule.category {
+        CAT_REVERSE_LR => ("REVERSE_LR", 0, None),
+        CAT_SET_AIR => ("SET_AIR", u64::MAX - 2, Some("SET_AIR")),
+        CAT_KINETIC_CLEAR_SPEED_ALL => ("KineticModule::clear_speed_all", u64::MAX - 3,
+            Some("KineticModule::clear_speed_all")),
+        _ => return None,
+    };
+    if rule.func.as_deref() != func || rule.overrides.is_some() { return None; }
+    if rule.suppress {
+        let (start, end) = rule.frame_start.zip(rule.frame_end)?;
+        let frame = start + 0.5;
+        (rule.inject.is_none() && rule.hitbox_id == Some(key) && valid_window(rule)
+            && (0.0..=99999.0).contains(&frame) && frame.fract() == 0.0
+            && end > frame && end <= frame + 0.5).then_some(frame)
+    } else {
+        let inj = rule.inject.as_ref()?;
+        (rule.hitbox_id.is_none() && rule.frame_start.is_none() && rule.frame_end.is_none()
+            && inj.command.as_deref() == Some(command) && inj.args.is_empty()
+            && (0.0..=99999.0).contains(&inj.frame) && inj.frame.fract() == 0.0)
+            .then_some(inj.frame)
+    }
+}
+
 fn decode(raw: &str) -> Result<Snapshot, String> {
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
     let snapshot: Snapshot = serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
@@ -384,10 +409,12 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     let mut expression_windows: HashMap<(i32, u8, u64, String, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut expression_injections = HashSet::new();
     let mut point_windows: HashMap<(i32, u8, u64, u8, u64), Vec<(f32, f32)>> = HashMap::new();
+    let mut structural_points = HashSet::new();
     for (rule, raw_rule) in snapshot.hitbox_rules_scoped.iter().zip(raw_rules) {
         let kind = rule.fighter_kind.filter(|kind| *kind >= 0).ok_or("missing fighter")?;
         if !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion)
-            || (rule.suppress && !matches!(rule.category, hitbox_viewer::CAT_ATTACK | hitbox_viewer::CAT_WIND | hitbox_viewer::CAT_SOUND | hitbox_viewer::CAT_EXPRESSION))
+            || (rule.suppress && !matches!(rule.category, hitbox_viewer::CAT_ATTACK | hitbox_viewer::CAT_WIND | hitbox_viewer::CAT_SOUND | hitbox_viewer::CAT_EXPRESSION
+                | hitbox_viewer::CAT_REVERSE_LR | hitbox_viewer::CAT_SET_AIR | hitbox_viewer::CAT_KINETIC_CLEAR_SPEED_ALL))
             || !seen.insert(raw_rule.to_string())
         {
             return Err("invalid or duplicate scoped rule".into());
@@ -560,6 +587,14 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
             CAT_ATTACK_LIFETIME if valid_lifetime_rule(rule) => {}
             hitbox_viewer::CAT_MOVEMENT_TRIAL if rule.overrides.is_none()
                 && rule.frame_start.is_none() && rule.frame_end.is_none() => {}
+            hitbox_viewer::CAT_REVERSE_LR | hitbox_viewer::CAT_SET_AIR | hitbox_viewer::CAT_KINETIC_CLEAR_SPEED_ALL => {
+                let frame = structural_point_frame(rule).ok_or("invalid structural point rule")?;
+                for &slot in rule.costume_slots.as_deref().unwrap() {
+                    if !structural_points.insert((kind, slot, rule.motion, rule.category, frame as u32)) {
+                        return Err("duplicate or conflicting structural point rule".into());
+                    }
+                }
+            }
             _ if valid_native_point_rule(rule, raw_rule) => {
                 let (start,end) = rule.frame_start.zip(rule.frame_end).unwrap();
                 for &slot in rule.costume_slots.as_deref().unwrap() {
