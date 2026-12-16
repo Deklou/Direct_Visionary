@@ -781,9 +781,17 @@ fn collision_rules(
                 signature.iter().all(|v| v.is_finite())
                     && old.iter().filter(|other| VisionaryApp::attack_source_signature(other) == signature).count() == 1
             });
-        if (!same_starts && !deletion_only && (old.len() > 1 || new.len() > 1))
+        // ATTACK on the same ID replaces that slot, not a second simultaneous hitbox.
+        // One new final phase may take over an unchanged native phase and inherit its
+        // existing clear. Other overlapping or structurally ambiguous edits still fail.
+        let final_replacement = old.len() == 1 && new.len() == 2
+            && old[0] == new[0] && old[0].func == "ATTACK" && new[1].func == "ATTACK"
+            && old[0].active_start < new[1].active_start
+            && new[1].active_start <= old[0].active_end
+            && new[1].active_end == old[0].active_end;
+        if (!same_starts && !deletion_only && !final_replacement && (old.len() > 1 || new.len() > 1))
             || old.windows(2).any(|p| p[0].active_end >= p[1].active_start)
-            || new.windows(2).any(|p| p[0].active_end >= p[1].active_start)
+            || (!final_replacement && new.windows(2).any(|p| p[0].active_end >= p[1].active_start))
         {
             bail!("ATTACK id {id}: ambiguous structural change or overlapping phases");
         }
@@ -1145,13 +1153,12 @@ fn expression_runtime_rules(acmd: &crate::mod_project::AcmdEdits, name: &str,
     }
     let before = original.to_expression_events();
     let after = edited.to_expression_events();
-    let structural = VisionaryApp::expression_structure_changed(&before, &after);
     for events in [&before, &after] {
         let mut keys = HashSet::new();
         if events.len() > 512 { bail!("expression event limit exceeded"); }
         for event in events {
             if event.frame == 0 || event.frame > 100000
-                || !keys.insert((event.frame, if structural { "" } else { event.call.func() }))
+                || !keys.insert((event.frame, event.call.func()))
             { bail!("ambiguous expression timing"); }
             if let crate::data::ExpressionCall::ControlModuleSetRumble { receiver, .. } = &event.call {
                 if !matches!(receiver.as_str(), "agent.module_accessor" | "boma") {
@@ -1211,6 +1218,159 @@ fn split_package_project(project: &ModProjectFile) -> (ModProjectFile, ModProjec
     (runtime, resources)
 }
 
+// Keep historical unassigned entries in the saved project. The explicit export
+// confirmation below applies only to this temporary copy, matching current live ownership.
+fn exclude_inactive_legacy(project: &mut ModProjectFile) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (fighter, edits) in &mut project.fighters {
+        for (motion, rules) in &mut edits.cancel_rules {
+            for (index, rule) in rules.iter().enumerate() {
+                if rule.enabled && rule.binding.is_none() {
+                    notes.push(format!("{fighter}/{motion}: unassigned cancel {}", index + 1));
+                }
+            }
+            rules.retain(|rule| rule.binding.is_some());
+        }
+        let legacy = crate::mod_project::AcmdEdits::take_from_fighter(edits);
+        let moves: std::collections::BTreeSet<_> = legacy.acmd.keys()
+            .chain(legacy.effect_calls.iter().filter(|(_, calls)| !calls.is_empty()).map(|(name, _)| name))
+            .chain(legacy.effect_calls_full.keys())
+            .chain(legacy.sound_scripts.keys())
+            .chain(legacy.expression_scripts.keys()).collect();
+        for motion in moves {
+            notes.push(format!("{fighter}/{motion}: unassigned legacy ACMD edits"));
+        }
+    }
+    notes.sort();
+    notes
+}
+
+// A fighter-wide capsule geometry edit can be shipped as its actual parameter
+// file, without the training-only live writer or its TCP reference catalog.
+fn patched_hurtbox_param(
+    path: &std::path::Path,
+    rules: &[crate::game_link::HurtboxGeometryWire],
+) -> Result<prc::ParamStruct> {
+    use prc::ParamKind;
+    let volumes = crate::data::load_live_hurtbox_volumes(path).volumes;
+    let mut root = prc::open(path).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let hit_data = root.0.iter_mut().find(|(key, _)| key.0 == hash40::hash40("hit_data").0)
+        .context("missing hit_data list")?;
+    let ParamKind::List(list) = &mut hit_data.1 else { bail!("invalid hit_data list"); };
+    let mut seen = HashSet::new();
+    for rule in rules {
+        if rule.disabled || !rule.apply_geometry || rule.status != 0
+            || !seen.insert(rule.index)
+            || !rule.radius.is_finite() || !(0.0..=50.0).contains(&rule.radius) || rule.radius == 0.0
+            || rule.endpoint1.iter().chain(&rule.endpoint2).any(|v| !v.is_finite() || v.abs() > 200.0)
+            || !volumes.iter().any(|v| v.index == rule.index as usize && v.bone_hash == rule.bone
+                && matches!(v.shape, crate::data::HurtboxShape::Capsule)
+                && v.default_status == crate::data::HurtboxStatus::Normal)
+        { bail!("hurtbox {}: invalid, shared or unsupported geometry/status", rule.index); }
+        let Some(ParamKind::Struct(entry)) = list.0.get_mut(rule.index as usize) else {
+            bail!("hurtbox {}: missing native entry", rule.index);
+        };
+        for (name, value) in [
+            ("offset1_x", rule.endpoint1[0]), ("offset1_y", rule.endpoint1[1]),
+            ("offset1_z", rule.endpoint1[2]), ("offset2_x", rule.endpoint2[0]),
+            ("offset2_y", rule.endpoint2[1]), ("offset2_z", rule.endpoint2[2]),
+            ("size", rule.radius),
+        ] {
+            let hash = hash40::hash40(name).0;
+            let mut fields = entry.0.iter_mut().filter(|(key, _)| key.0 == hash);
+            let (_, field) = fields.next().with_context(|| format!("missing {name}"))?;
+            if fields.next().is_some() { bail!("duplicate {name}"); }
+            let ParamKind::Float(previous) = field else { bail!("non-float {name}"); };
+            *previous = value;
+        }
+    }
+    Ok(root)
+}
+
+// Structural effects that cannot be represented by the deliberately limited
+// Ryujinx transform hooks use the existing verified Smashline source exporter.
+// Only effect scripts are moved: collision, combat, movement and expression
+// rules on the same motion remain in the immutable runtime snapshot.
+fn hybrid_effect_source(
+    runtime: &mut ModProjectFile,
+    roster: &crate::mod_project::RosterMod,
+    verify: &impl Fn(&CancelBinding) -> bool,
+) -> Result<Option<String>> {
+    let mut source_project = ModProjectFile {
+        version: runtime.version, name: runtime.name.clone(),
+        roster: crate::mod_project::RosterMod { authored: roster.authored.clone(), ..Default::default() },
+        ..Default::default()
+    };
+    let mut selected = Vec::new();
+    for (fighter, data) in &runtime.fighters {
+        let mut claimed = HashSet::new();
+        for (index, bank) in data.scoped_acmd.iter().enumerate() {
+            if !bank.edits.has_edits() { continue; }
+            let kind = verify_owner(fighter, &bank.binding, verify)?;
+            if bank.binding.scope.slots.iter().any(|slot| !claimed.insert(*slot)) {
+                bail!("{fighter}: overlapping ACMD owners");
+            }
+            if bank.edits.effect_calls_full.is_empty() { continue; }
+            let mut moves: Vec<_> = bank.edits.effect_calls_full.keys().collect();
+            moves.sort();
+            let mut edits = crate::mod_project::AcmdEdits::default();
+            for name in moves {
+                if effect_transform_rules(&bank.edits, name, kind, &bank.binding.scope.slots).is_ok() { continue; }
+                let e = &bank.edits;
+                macro_rules! copy_effect {
+                    ($($field:ident),+) => {
+                        $(if let Some(value) = e.$field.get(name) {
+                            edits.$field.insert(name.clone(), value.clone());
+                        })+
+                    };
+                }
+                copy_effect!(effect_calls, effect_calls_full, effect_dropped_lines,
+                    effect_frame_residue, capture_branch_warnings, move_sources);
+                selected.push((fighter.clone(), index, name.clone()));
+            }
+            if edits.has_edits() {
+                source_project.fighters.entry(fighter.clone()).or_default().scoped_acmd
+                    .push(crate::mod_project::ScopedAcmdEdits { binding: bank.binding.clone(), edits });
+            }
+        }
+    }
+    if selected.is_empty() { return Ok(None); }
+    let generated = crate::mod_export::source_project(&source_project)?
+        .context("structural effects generated no source")?;
+    if !generated.warnings.is_empty() {
+        bail!("structural effect source is incomplete: {}", generated.warnings.join("; "));
+    }
+    let mut modules = Vec::new();
+    let mut text = String::new();
+    for file in &generated.project.files {
+        let Some(module) = file.rel_path.strip_prefix("src/").and_then(|path| path.strip_suffix("/mod.rs")) else { continue; };
+        if !module.strip_prefix("visionary_scope_").is_some_and(|suffix|
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+            || modules.iter().any(|name| name == module)
+        { bail!("unexpected generated effect module {module}"); }
+        let acmd = generated.project.files.iter().find(|candidate|
+            candidate.rel_path == format!("src/{module}/acmd.rs"))
+            .context("missing generated effect ACMD")?;
+        let body = file.contents.strip_prefix("mod acmd;").context("unexpected generated module header")?;
+        text.push_str(&format!("#[allow(unused_imports)]\nmod {module} {{\nmod acmd {{\n{}\n}}\n{body}\n}}\n", acmd.contents));
+        modules.push(module.to_string());
+    }
+    if modules.is_empty() { bail!("no scoped effect modules"); }
+    text.push_str("pub fn install() {\n");
+    for module in modules { text.push_str(&format!("    {module}::install();\n")); }
+    text.push_str("}\n");
+    syn::parse_file(&text).context("invalid generated hybrid effect source")?;
+    // Only strip a runtime category after its full, verified replacement exists.
+    for (fighter, index, motion) in selected {
+        let bank = &mut runtime.fighters.get_mut(&fighter).expect("existing fighter").scoped_acmd[index].edits;
+        bank.effect_calls.remove(&motion);
+        bank.effect_calls_full.remove(&motion);
+        bank.effect_dropped_lines.remove(&motion);
+        bank.effect_frame_residue.remove(&motion);
+    }
+    Ok(Some(text))
+}
+
 #[cfg(windows)]
 fn wsl_path(path: &std::path::Path) -> Result<String> {
     let path = path.to_str().context("non-Unicode build path")?;
@@ -1226,14 +1386,21 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, dest: &std::path::Path,
+    effect_source: Option<&std::path::Path>) -> Result<()> {
     let expected = std::fs::read(rules)
         .with_context(|| format!("reading staged runtime rules {}", rules.display()))?;
     #[cfg(windows)]
     let mut command = {
         let root = shell_quote(&wsl_path(plugin_root)?);
         let rules = shell_quote(&wsl_path(rules)?);
-        let script = format!("cd {root} && VISIONARY_RUNTIME_RULES={rules} CARGO_TARGET_DIR=target-runtime-sound RUSTFLAGS='-C link-arg=-Wl,--gc-sections' cargo skyline build --release --features standalone-runtime,effect-transform-test");
+        let extra = effect_source.map(|path| -> Result<_> {
+            Ok(format!("VISIONARY_STANDALONE_SOURCE={} ", shell_quote(&wsl_path(path)?)))
+        }).transpose()?.unwrap_or_default();
+        let features = if effect_source.is_some() {
+            "standalone-runtime,effect-transform-test,standalone-source-effects"
+        } else { "standalone-runtime,effect-transform-test" };
+        let script = format!("cd {root} && {extra}VISIONARY_RUNTIME_RULES={rules} CARGO_TARGET_DIR=target-runtime-sound RUSTFLAGS='-C link-arg=-Wl,--gc-sections' cargo skyline build --release --features {features}");
         let mut cmd = std::process::Command::new("wsl.exe");
         cmd.args(["--", "bash", "-lc", &script]);
         cmd
@@ -1241,11 +1408,15 @@ fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, des
     #[cfg(not(windows))]
     let mut command = {
         let mut cmd = std::process::Command::new("cargo");
+        let features = if let Some(path) = effect_source {
+            cmd.env("VISIONARY_STANDALONE_SOURCE", path);
+            "standalone-runtime,effect-transform-test,standalone-source-effects"
+        } else { "standalone-runtime,effect-transform-test" };
         cmd.current_dir(plugin_root)
             .env("VISIONARY_RUNTIME_RULES", rules)
             .env("CARGO_TARGET_DIR", "target-runtime-sound")
             .env("RUSTFLAGS", "-C link-arg=-Wl,--gc-sections")
-            .args(["skyline", "build", "--release", "--features", "standalone-runtime,effect-transform-test"]);
+            .args(["skyline", "build", "--release", "--features", features]);
         cmd
     };
     let output = command.stdin(std::process::Stdio::null()).output().context("starting Skyline build")?;
@@ -1654,7 +1825,43 @@ impl VisionaryApp {
                 issues.push(format!("{fighter}: shared or unverified fighter-wide edits"));
             }
         }
-        let (runtime, resources) = split_package_project(&project);
+        let (mut runtime, resources) = split_package_project(&project);
+        let inactive = exclude_inactive_legacy(&mut runtime);
+        let mut hurtbox_files = Vec::new();
+        for (fighter, edits) in &mut runtime.fighters {
+            if edits.hurtbox_geometry.is_empty() { continue; }
+            let patch = (|| -> Result<_> {
+                let slots = self.exclusive_fighter_slots(fighter).context("shared fighter parameter file")?;
+                let entry = self.state.fighters.iter().find(|entry| entry.name == *fighter
+                    && entry.source == crate::data::FighterSource::DataRoot)
+                    .context("missing original fighter parameter file")?;
+                let path = &entry.param_path;
+                let file = path.file_name().and_then(|file| file.to_str()).context("invalid parameter path")?;
+                if !matches!(file, "vl.prc" | "fighter_param.prc")
+                    || path != &entry.fighter_dir.join("param").join(file)
+                { bail!("unexpected fighter parameter path"); }
+                let mut rules = Vec::new();
+                for (binding, rule) in &edits.hurtbox_geometry {
+                    if !self.verified_acmd_binding(binding) || binding.scope.fighter != *fighter
+                        || binding.scope.slots != slots || binding.authored_name_id.is_some()
+                        || fighter_kind_id(fighter) != Some(rule.fighter_kind)
+                        || rule.costume_slots != slots
+                    { bail!("unverified hurtbox geometry owner"); }
+                    rules.push(rule.clone());
+                }
+                let relative = std::path::PathBuf::from("fighter").join(fighter).join("param").join(file);
+                Ok((relative, patched_hurtbox_param(path, &rules)?, rules))
+            })();
+            match patch {
+                Ok(patch) => { hurtbox_files.push(patch); edits.hurtbox_geometry.clear(); }
+                Err(error) => issues.push(format!("{fighter}: hurtbox resource: {error:#}")),
+            }
+        }
+        let verify = |binding: &CancelBinding| self.verified_acmd_binding(binding);
+        let effect_source = match hybrid_effect_source(&mut runtime, &project.roster, &verify) {
+            Ok(source) => source,
+            Err(error) => { issues.push(format!("Structural effects: {error:#}")); None }
+        };
         let combat = match self.checked_runtime_combat_rules(&project) {
             Ok(rules) => rules,
             Err(error) => {
@@ -1662,8 +1869,7 @@ impl VisionaryApp {
                 Vec::new()
             }
         };
-        let verify = |binding: &CancelBinding| self.verified_acmd_binding(binding);
-        let snapshot = match build_snapshot(&runtime, &verify, combat) {
+        let snapshot = match build_snapshot_inner(&runtime, &verify, combat, effect_source.is_none()) {
             Ok(snapshot) => Some(snapshot),
             Err(error) => {
                 issues.push(format!("Full runtime: {error:#}"));
@@ -1674,9 +1880,19 @@ impl VisionaryApp {
         if !issues.is_empty() {
             issues.sort();
             issues.dedup();
-            bail!("preflight failed:\n{}", issues.join("\n"));
+            let inactive_note = if inactive.is_empty() { String::new() } else {
+                format!("\nInactive historical entries (not applied in live mode):\n{}", inactive.join("\n"))
+            };
+            bail!("preflight failed:\n{}{inactive_note}", issues.join("\n"));
         }
         let snapshot = snapshot.context("missing validated runtime snapshot")?;
+        if !inactive.is_empty() && rfd::MessageDialog::new()
+            .set_title("Inactive historical edits")
+            .set_description(format!("These saved entries have no confirmed owner and are inactive in live mode. Export active edits only? The original project will be preserved.\n\n{}", inactive.join("\n")))
+            .set_buttons(rfd::MessageButtons::YesNo).show() != rfd::MessageDialogResult::Yes
+        {
+            return Ok(());
+        }
         let plugin_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/slight_replica");
         if !plugin_root.join("Cargo.toml").is_file() {
             bail!("Standalone test requires the matching Visionary source checkout");
@@ -1709,6 +1925,18 @@ impl VisionaryApp {
         if !roster.warnings.is_empty() {
             bail!("resource export incomplete: {}", roster.warnings.join("; "));
         }
+        for (relative, param, rules) in hurtbox_files {
+            let path = mod_dir.join(&relative);
+            if path.exists() { bail!("resource conflicts with {}", relative.display()); }
+            std::fs::create_dir_all(path.parent().context("missing hurtbox resource parent")?)?;
+            prc::save(&path, &param).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let volumes = crate::data::load_live_hurtbox_volumes(&path).volumes;
+            for rule in rules {
+                if !volumes.iter().any(|v| v.index == rule.index as usize && v.bone_hash == rule.bone
+                    && v.endpoint1 == rule.endpoint1 && v.endpoint2 == rule.endpoint2 && v.radius == rule.radius)
+                { bail!("hurtbox resource readback mismatch: {}", relative.display()); }
+            }
+        }
         if let Some(workspace) = self.project_path.as_ref().and_then(|path| path.parent()) {
             let overlay = crate::project_hub::workspace_romfs(workspace);
             if overlay.is_dir() {
@@ -1730,14 +1958,31 @@ impl VisionaryApp {
             std::fs::write(mod_dir.join("info.toml"), format!("display_name = {name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Exported by Visionary\"\ncategory = \"Misc\"\n"))?;
         }
         std::fs::write(mod_dir.join("README.md"), format!("# {}\n\nExperimental standalone export for Smash 13.0.5.\n\nContains an embedded-rule Skyline NRO and project resources. Test ARCropolis plugin loading without another Visionary/SLight NRO loaded; never install both. Runtime rules are included for inspection only.\n", project.name))?;
+        let effect_path = if let Some(source) = effect_source {
+            let path = stage.path().join("standalone_effects.rs");
+            std::fs::write(&path, source)?;
+            Some(path)
+        } else { None };
+        if effect_path.is_some() {
+            let mut readme = std::fs::read_to_string(mod_dir.join("README.md"))?;
+            readme.push_str("\nStructural effects are installed as verified costume-scoped Smashline scripts in the same NRO.\n");
+            std::fs::write(mod_dir.join("README.md"), readme)?;
+        }
+        if !inactive.is_empty() {
+            let mut readme = std::fs::read_to_string(mod_dir.join("README.md"))?;
+            readme.push_str("\nInactive historical entries excluded with confirmation (original project unchanged):\n");
+            for note in inactive { readme.push_str(&format!("- {note}\n")); }
+            std::fs::write(mod_dir.join("README.md"), readme)?;
+        }
         let state = std::sync::Arc::new(std::sync::Mutex::new(super::ExportBuildState {
             done: false,
             message: "Building standalone plugin…".into(),
         }));
         self.export_build = Some(state.clone());
         self.state.status = "Building standalone plugin…".into();
+        let report_path = crate::scratch_dirs::app_storage_root().join("standalone_export_report.txt");
         std::thread::spawn(move || {
-            let result = build_package_nro(&plugin_root, &rules, &mod_dir.join("plugin.nro")).and_then(|_| {
+            let result = build_package_nro(&plugin_root, &rules, &mod_dir.join("plugin.nro"), effect_path.as_deref()).and_then(|_| {
                 if dest.exists() {
                     bail!("export destination appeared during compilation");
                 }
@@ -1750,6 +1995,10 @@ impl VisionaryApp {
                 Ok(()) => format!("Standalone mod folder ready → {}", dest.display()),
                 Err(error) => format!("Standalone export failed: {error:#}"),
             };
+            if let Some(parent) = report_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&report_path, &message);
             if let Ok(mut state) = state.lock() {
                 state.done = true;
                 state.message = message;
@@ -1919,6 +2168,12 @@ mod tests {
         assert!(rules[0].suppress);
         assert_eq!(rules[1].inject.as_ref().unwrap().frame, 8.0);
         assert!(expression_runtime_rules(&edits, "attack_s3_s", &moved, 0, &[1]).is_err());
+        let shared_frame = crate::acmd::parse_expression_script(&source.replace(
+            "macros::QUAKE(agent, *CAMERA_QUAKE_KIND_M);",
+            "macros::QUAKE(agent, *CAMERA_QUAKE_KIND_M); macros::RUMBLE_HIT(agent, Hash40::new(\"rbkind_attackm\"), 0);"));
+        let rules = expression_runtime_rules(&edits, "attack_s3_s", &shared_frame, 0, &[0]).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].inject.as_ref().is_some_and(|inj| inj.frame == 4.0));
         let mut unrelated = changed.clone();
         unrelated.stmts.push(crate::data::AcmdStmt::Raw("unrelated_change();".into()));
         assert!(expression_runtime_rules(&edits, "attack_s3_s", &unrelated, 0, &[0]).is_err());
@@ -2151,6 +2406,22 @@ mod tests {
     }
 
     #[test]
+    fn inactive_history_is_excluded_only_from_the_export_copy() {
+        let mut project = ModProjectFile::default();
+        let data = project.fighters.entry("mario".into()).or_default();
+        let rule = cancel_rules::CancelRule { enabled: true, binding: None,
+            targets: vec![cancel_rules::CancelTarget::Grab], ..Default::default() };
+        data.cancel_rules.insert("attack_11".into(), vec![rule.clone(),
+            cancel_rules::CancelRule { binding: Some(binding()), ..rule }]);
+        let mut runtime = project.clone();
+        let notes = exclude_inactive_legacy(&mut runtime);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(project.fighters["mario"].cancel_rules["attack_11"].len(), 2);
+        assert_eq!(runtime.fighters["mario"].cancel_rules["attack_11"].len(), 1);
+        assert!(runtime.fighters["mario"].cancel_rules["attack_11"][0].binding.is_some());
+    }
+
+    #[test]
     fn preflight_reports_independent_refusals_without_accepting_partial_export() {
         let mut project = ModProjectFile::default();
         for fighter in ["mario", "captain"] {
@@ -2200,6 +2471,16 @@ if macros::is_excute(agent) {
         let rules = collision_rules(&record, &source, 0x99c52257e, &[]).unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(serde_json::to_value(&rules[0]).unwrap()["overrides"], json!({"damage":20.0}));
+        let mut replacement = record.clone();
+        replacement.hitboxes = replacement.hitboxes_pristine.clone();
+        let mut late = replacement.hitboxes[0].clone();
+        late.active_start += 1;
+        late.damage = 10.0;
+        replacement.hitboxes.push(late);
+        replacement.script = rebuild_script_from_hitboxes(&original, &replacement.hitboxes);
+        let late_rules = collision_rules(&replacement, &source, 0x99c52257e, &[]).unwrap();
+        assert_eq!(late_rules.len(), 1);
+        assert!(late_rules[0].inject.is_some());
         record.hitboxes[0].angle = 45;
         record.script = rebuild_script_from_hitboxes(&original, &record.hitboxes);
         let rules = collision_rules(&record, &source, 0x99c52257e, &[]).unwrap();
