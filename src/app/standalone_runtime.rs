@@ -1287,11 +1287,11 @@ fn patched_hurtbox_param(
     Ok(root)
 }
 
-// Structural effects that cannot be represented by the deliberately limited
-// Ryujinx transform hooks use the existing verified Smashline source exporter.
-// Only effect scripts are moved: collision, combat, movement and expression
-// rules on the same motion remain in the immutable runtime snapshot.
-fn hybrid_effect_source(
+// Structural ACMD that cannot be represented by the deliberately limited
+// runtime planners uses the existing verified Smashline source exporter.
+// Each category has exactly one route. Combat modifiers, cancels and movement
+// remain in the immutable runtime snapshot.
+fn hybrid_acmd_source(
     runtime: &mut ModProjectFile,
     roster: &crate::mod_project::RosterMod,
     verify: &impl Fn(&CancelBinding) -> bool,
@@ -1310,23 +1310,52 @@ fn hybrid_effect_source(
             if bank.binding.scope.slots.iter().any(|slot| !claimed.insert(*slot)) {
                 bail!("{fighter}: overlapping ACMD owners");
             }
-            if bank.edits.effect_calls_full.is_empty() { continue; }
-            let mut moves: Vec<_> = bank.edits.effect_calls_full.keys().collect();
-            moves.sort();
+            let e = &bank.edits;
+            let slots = &bank.binding.scope.slots;
+            let moves: std::collections::BTreeSet<_> = e.effect_calls_full.keys().chain(e.acmd.keys()).collect();
             let mut edits = crate::mod_project::AcmdEdits::default();
             for name in moves {
-                if effect_transform_rules(&bank.edits, name, kind, &bank.binding.scope.slots).is_ok() { continue; }
-                let e = &bank.edits;
-                macro_rules! copy_effect {
+                let use_effect = e.effect_calls_full.contains_key(name)
+                    && effect_transform_rules(e, name, kind, slots).is_err();
+                let mut use_game = false;
+                if let Some(record) = e.acmd.get(name) {
+                    if record.fighter == *fighter && record.move_name == *name
+                        && record.effective_scopes() == *slots && !e.capture_branch_warnings.contains_key(name)
+                    {
+                        if let Some(source) = e.move_sources.get(name) {
+                            let motion = VisionaryApp::motion_hash_from_name(name);
+                            let captures = crate::game_link::verified_saved_captures(&source.captures, kind, motion, slots);
+                            // The structural planner may not express an authored multi-phase
+                            // ATTACK timeline. A complete source replacement can preserve it.
+                            if let Err(error) = collision_rules(record, source, motion, &captures) {
+                                use_game = format!("{error:#}").contains("ambiguous structural change or overlapping phases");
+                            }
+                            if use_game && data.animation_speed.iter().any(|edit| edit.motion == motion
+                                && edit.binding.scope.slots.iter().any(|slot| slots.contains(slot))) {
+                                let original = crate::acmd::parse_acmd_script(&source.body);
+                                if original.to_motion_module_set_rate_events() != record.script.to_motion_module_set_rate_events() {
+                                    bail!("{fighter}/{name}: source rate conflicts with Animation Speed");
+                                }
+                            }
+                        }
+                    }
+                }
+                if !use_game && !use_effect { continue; }
+                macro_rules! copy_field {
                     ($($field:ident),+) => {
                         $(if let Some(value) = e.$field.get(name) {
                             edits.$field.insert(name.clone(), value.clone());
                         })+
                     };
                 }
-                copy_effect!(effect_calls, effect_calls_full, effect_dropped_lines,
-                    effect_frame_residue, capture_branch_warnings, move_sources);
-                selected.push((fighter.clone(), index, name.clone()));
+                copy_field!(capture_branch_warnings, move_sources);
+                if use_effect {
+                    copy_field!(effect_calls, effect_calls_full, effect_dropped_lines, effect_frame_residue);
+                }
+                // Classic game generation also derives automatic rumble. Move any explicit
+                // expression override with the game category, never install it twice.
+                if use_game { copy_field!(acmd, expression_scripts); }
+                selected.push((fighter.clone(), index, name.clone(), use_game, use_effect));
             }
             if edits.has_edits() {
                 source_project.fighters.entry(fighter.clone()).or_default().scoped_acmd
@@ -1336,9 +1365,9 @@ fn hybrid_effect_source(
     }
     if selected.is_empty() { return Ok(None); }
     let generated = crate::mod_export::source_project(&source_project)?
-        .context("structural effects generated no source")?;
+        .context("structural ACMD generated no source")?;
     if !generated.warnings.is_empty() {
-        bail!("structural effect source is incomplete: {}", generated.warnings.join("; "));
+        bail!("structural ACMD source is incomplete: {}", generated.warnings.join("; "));
     }
     let mut modules = Vec::new();
     let mut text = String::new();
@@ -1361,12 +1390,18 @@ fn hybrid_effect_source(
     text.push_str("}\n");
     syn::parse_file(&text).context("invalid generated hybrid effect source")?;
     // Only strip a runtime category after its full, verified replacement exists.
-    for (fighter, index, motion) in selected {
+    for (fighter, index, motion, game, effect) in selected {
         let bank = &mut runtime.fighters.get_mut(&fighter).expect("existing fighter").scoped_acmd[index].edits;
-        bank.effect_calls.remove(&motion);
-        bank.effect_calls_full.remove(&motion);
-        bank.effect_dropped_lines.remove(&motion);
-        bank.effect_frame_residue.remove(&motion);
+        if game {
+            bank.acmd.remove(&motion);
+            bank.expression_scripts.remove(&motion);
+        }
+        if effect {
+            bank.effect_calls.remove(&motion);
+            bank.effect_calls_full.remove(&motion);
+            bank.effect_dropped_lines.remove(&motion);
+            bank.effect_frame_residue.remove(&motion);
+        }
     }
     Ok(Some(text))
 }
@@ -1858,9 +1893,9 @@ impl VisionaryApp {
             }
         }
         let verify = |binding: &CancelBinding| self.verified_acmd_binding(binding);
-        let effect_source = match hybrid_effect_source(&mut runtime, &project.roster, &verify) {
+        let effect_source = match hybrid_acmd_source(&mut runtime, &project.roster, &verify) {
             Ok(source) => source,
-            Err(error) => { issues.push(format!("Structural effects: {error:#}")); None }
+            Err(error) => { issues.push(format!("Structural ACMD: {error:#}")); None }
         };
         let combat = match self.checked_runtime_combat_rules(&project) {
             Ok(rules) => rules,
@@ -1965,7 +2000,7 @@ impl VisionaryApp {
         } else { None };
         if effect_path.is_some() {
             let mut readme = std::fs::read_to_string(mod_dir.join("README.md"))?;
-            readme.push_str("\nStructural effects are installed as verified costume-scoped Smashline scripts in the same NRO.\n");
+            readme.push_str("\nStructural ACMD edits are installed as verified costume-scoped Smashline scripts in the same NRO.\n");
             std::fs::write(mod_dir.join("README.md"), readme)?;
         }
         if !inactive.is_empty() {
@@ -2365,6 +2400,11 @@ mod tests {
         calls[0].active_start += 1;
         edits.effect_calls_full.insert("attack_s3_s".into(), calls);
         assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
+        let roster = project.roster.clone();
+        let source = hybrid_acmd_source(&mut project, &roster, &|_| true).unwrap().unwrap();
+        assert!(source.contains("set_costume(vec![0])"));
+        assert!(source.contains("effect_attacks3"));
+        assert!(project.fighters["mario"].scoped_acmd[0].edits.effect_calls_full.is_empty());
     }
 
     #[test]
