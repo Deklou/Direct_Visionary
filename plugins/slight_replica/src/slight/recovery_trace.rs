@@ -6,7 +6,7 @@ use smash::app::BattleObjectModuleAccessor;
 use smash::lib::lua_const::*;
 
 #[path = "../../../../src/recovery_policy.rs"]
-mod policy;
+pub(crate) mod policy;
 use policy::{Fall, Observation, ObservedSource, Request, RewriteReceipt, RuleWire, SourceObservation, Special, Step, Timer, Trigger};
 pub(super) use policy::Plan;
 
@@ -31,6 +31,12 @@ fn set_rules(mut rules: Vec<RuleWire>, session: u64) {
     RULES_SESSION.store(session, Ordering::Release);
     GENERATION.fetch_add(1, Ordering::Release);
     crate::slight::diag::note(format!("RECOVERY rules={count} client={session}"));
+}
+
+/// The immutable snapshot has no client to disconnect.
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+pub(crate) fn set_standalone_rules(rules: Vec<RuleWire>) {
+    set_rules(rules, 0);
 }
 
 fn session_current(session: u64) -> bool {
@@ -94,7 +100,8 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     unsafe fn read(boma: *mut BattleObjectModuleAccessor) -> Option<Self> {
-        if RULES_SESSION.load(Ordering::Acquire) == 0 || boma.is_null()
+        if (!cfg!(any(feature = "standalone-probe", feature = "standalone-runtime"))
+                && RULES_SESSION.load(Ordering::Acquire) == 0) || boma.is_null()
             || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER {
             return None;
         }

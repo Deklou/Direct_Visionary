@@ -47,7 +47,7 @@ fn wire_value(value: Value) -> LuaArgWire {
 }
 
 impl MovementEdit {
-    fn wire(&self) -> Vec<HitboxRuleWire> {
+    pub(super) fn wire(&self) -> Vec<HitboxRuleWire> {
         if !self.valid() { return Vec::new(); }
         let mut rules: Vec<_> = self.points.iter().enumerate().map(|(i, p)| HitboxRuleWire {
             motion: self.motion,
@@ -164,6 +164,31 @@ fn gravity_phases(samples: &[native::Sample]) -> Vec<GravityPhase> {
 #[cfg(test)]
 mod timing_tests {
     use super::*;
+
+    #[test]
+    fn standalone_probe_movement_matches_live_wire() {
+        let edit = MovementEdit {
+            binding: crate::cancel_rules::CancelBinding {
+                scope: crate::roster::edit_scope::EditScope {
+                    key: crate::roster::RosterKey::fighter("mario"),
+                    fighter: "mario".into(), slots: vec![0],
+                }, authored_name_id: None,
+            },
+            motion: 0xdde67d935,
+            points: vec![Point::default()], native: Vec::new(),
+            cape_timing: None, control_tuning: None,
+        };
+        let rules = edit.wire();
+        assert_eq!(rules.len(), 1);
+        let mut wire = serde_json::to_value(&rules[0]).unwrap();
+        wire["fighter_kind"] = serde_json::json!(0);
+        wire["costume_slots"] = serde_json::json!([0]);
+        let fixture: serde_json::Value = serde_json::from_str(
+            include_str!("../../plugins/slight_replica/src/standalone_probe.json")
+        ).unwrap();
+        assert_eq!(wire, fixture["hitbox_rules_scoped"][1]);
+    }
+
     #[test]
     fn optional_fall_cap_preserves_old_wire_and_round_trips() {
         let binding = crate::cancel_rules::CancelBinding {

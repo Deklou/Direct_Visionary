@@ -462,3 +462,22 @@ mod injected_attack_tests {
         assert!(!matches(&rules, 13.0));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn standalone_probe_attack_is_scoped_to_mario_c00() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../standalone_probe.json")).unwrap();
+    let rules: Vec<HitboxRule> =
+        serde_json::from_value(fixture["hitbox_rules_scoped"].clone()).unwrap();
+    let select = |target, motion, id| {
+        select_attack_rule(&rules, target, motion, id, 2.0, &[], "ATTACK", false)
+    };
+    let mario = RuntimeTarget { fighter_kind: 0, costume: 0 };
+    let rule = select(mario, 0x99c52257e, 0).unwrap();
+    assert_eq!(rule.overrides.as_ref().unwrap().damage, Some(20.0));
+    assert!(select(RuntimeTarget { fighter_kind: 0, costume: 1 }, 0x99c52257e, 0).is_none());
+    assert!(select(RuntimeTarget { fighter_kind: 1, costume: 0 }, 0x99c52257e, 0).is_none());
+    assert!(select(mario, 0x99c52257e, 1).is_none());
+    assert!(select(mario, 0xc3a4e2597, 0).is_none());
+}

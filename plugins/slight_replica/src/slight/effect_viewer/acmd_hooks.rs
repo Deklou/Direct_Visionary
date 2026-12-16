@@ -987,6 +987,10 @@ unsafe fn apply_pending_camera_offset(lua_state: u64) {
     agent.clear_lua_stack();
     let mut value = L2CValue::new_num(offset);
     agent.push_lua_stack(&mut value);
+    // The reduced test does not install this modifier's trampoline.
+    #[cfg(feature = "effect-transform-test")]
+    smash::app::sv_animcmd::LAST_EFFECT_SET_OFFSET_TO_CAMERA_FLAT(lua_state);
+    #[cfg(not(feature = "effect-transform-test"))]
     hook_last_effect_set_offset_to_camera_flat(lua_state);
     agent.clear_lua_stack();
 }
@@ -1006,6 +1010,10 @@ unsafe fn apply_pending_particle_tint(lua_state: u64) {
         let mut value = L2CValue::new_num(value);
         agent.push_lua_stack(&mut value);
     }
+    // The reduced test does not install this modifier's trampoline.
+    #[cfg(feature = "effect-transform-test")]
+    smash::app::sv_animcmd::LAST_PARTICLE_SET_COLOR(lua_state);
+    #[cfg(not(feature = "effect-transform-test"))]
     hook_last_particle_set_color(lua_state);
     agent.clear_lua_stack();
 }
@@ -1024,6 +1032,10 @@ unsafe fn apply_pending_scale_w(lua_state: u64) {
         let mut value = L2CValue::new_num(value);
         agent.push_lua_stack(&mut value);
     }
+    // The reduced test does not install this modifier's trampoline.
+    #[cfg(feature = "effect-transform-test")]
+    smash::app::sv_animcmd::LAST_EFFECT_SET_SCALE_W(lua_state);
+    #[cfg(not(feature = "effect-transform-test"))]
     hook_last_effect_set_scale_w(lua_state);
     agent.clear_lua_stack();
 }
@@ -1403,10 +1415,25 @@ unsafe fn track(lua_state: u64, args: ParsedEffectArgs, is_follow: bool, h_befor
     // gets the editor's values. When there IS such a line, it runs after this and would win —
     // which is why each `hook_last_effect_set_*` rewrites its arguments as well.
     apply_pending_modifiers(boma, h_before, h_after);
-    apply_pending_camera_offset(lua_state);
-    apply_pending_scale_w(lua_state);
+    #[cfg(not(feature = "effect-transform-test"))]
+    {
+        apply_pending_camera_offset(lua_state);
+        apply_pending_scale_w(lua_state);
+    }
     if h_after != 0 && h_after != h_before {
+        #[cfg(feature = "effect-transform-test")]
+        {
+            apply_pending_camera_offset(lua_state);
+            apply_pending_scale_w(lua_state);
+        }
         apply_pending_particle_tint(lua_state);
+        #[cfg(feature = "standalone-runtime")]
+        if pending_particle_tint().is_some() || pending_camera_offset().is_some() || pending_scale_w().is_some() {
+            crate::slight::diag::note(format!(
+                "EFFECT modifier calls returned hash={:#x} handle={h_after:#x} particle={:?} camera={:?} scale_w={:?}",
+                args.eff_hash, pending_particle_tint(), pending_camera_offset(), pending_scale_w()
+            ));
+        }
     }
     super::track_spawn(
         boma,
@@ -1494,6 +1521,10 @@ macro_rules! effect_hook {
                         )
                         && !preserve_authored
                     {
+                        #[cfg(feature = "standalone-runtime")]
+                        crate::slight::diag::note(format!(
+                            "EFFECT suppress motion={motion:#x} frame={frame:.4} hash={:#x}", args.eff_hash
+                        ));
                         return;
                     }
                     // Scoped transform wins over the global pin for THIS spawn only.
@@ -3645,6 +3676,24 @@ unsafe fn hook_common_effect_agent_ctor(
     if !this.is_null() {
         remember_common_effect_lua_state((*this).agent.lua_state_agent);
     }
+}
+
+// Opt-in Ryujinx bisect: native transforms need no coroutine injection hooks.
+#[cfg(feature = "effect-transform-test")]
+pub fn install_transform_test() {
+    macro_rules! install_spawn {
+        ($hook:ident) => {
+            skyline::println!(concat!("[SLight] Transform test installing ", stringify!($hook)));
+            skyline::install_hook!($hook);
+        };
+    }
+    install_spawn!(hook_eff);
+    install_spawn!(hook_eff_follow);
+    install_spawn!(hook_eff_follow_flip);
+    install_spawn!(hook_foot_eff);
+    install_spawn!(hook_landing_eff);
+    skyline::println!("[SLight] ACMD transform test hooks installed");
+    crate::slight::diag::note("ACMD transform test hooks installed (5 spawns)");
 }
 
 pub fn install() {

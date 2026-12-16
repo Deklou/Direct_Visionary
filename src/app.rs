@@ -10,6 +10,7 @@ mod attacker_hitlag;
 mod additional_hitstun;
 mod cancels;
 mod acmd_banks;
+mod standalone_runtime;
 mod hitbox_lifetime;
 #[cfg(test)]
 mod edit_consistency_tests;
@@ -4896,6 +4897,20 @@ impl VisionaryApp {
                 .clicked()
             {
                 self.export_full_mod();
+                ui.close();
+            }
+            if ui.add_enabled(self.export_build.is_none(), egui::Button::new("Standalone Mod (test)…"))
+                .on_hover_text("Build the embedded runtime NRO via Skyline and export resources in one mod folder")
+                .clicked()
+            {
+                self.export_standalone_package();
+                ui.close();
+            }
+            if ui.button("Runtime Rules (test)…")
+                .on_hover_text("Export scoped damage, movement, cancel and combat modifier rules for the experimental standalone NRO")
+                .clicked()
+            {
+                self.export_runtime_rules();
                 ui.close();
             }
             if ui.button("Developer Files…")
@@ -10533,6 +10548,57 @@ impl VisionaryApp {
     /// Snapshot the current hitboxes/script into the edit log for the active fighter+move —
     /// but only when they actually DIFFER from the pristine load (the log is an edit tree,
     /// not a browsing history).
+    fn should_commit_game_edits(state: &crate::data::AppState, already_logged: bool) -> bool {
+        let hurtbox_states_edited = state.script.to_hurtboxes()
+            != state.hurtboxes_pristine
+            || state.script.to_hurtbox_conditions() != state.hurtbox_conditions_pristine;
+        let script_points_edited = state.script.to_attack_mods() != state.attack_mods_pristine
+            || state.script.motion_rate_events()
+            != state.motion_rate_pristine
+            || state.script.to_reverse_lr_events() != state.reverse_lr_pristine
+            || state.script.to_speed_ex_events() != state.speed_ex_pristine
+            || state.script.to_speed_events() != state.speed_pristine
+            || state.script.to_add_speed_no_limit_events()
+                != state.add_speed_no_limit_pristine
+            || state.script.to_correct_events() != state.correct_pristine
+            || state.script.to_ft_catch_stop_events() != state.ft_catch_stop_pristine
+            || state.script.to_ft_start_adjust_motion_frame_events()
+                != state.ft_start_adjust_motion_frame_pristine
+            || state.script.to_motion_module_set_rate_events()
+                != state.motion_module_set_rate_pristine
+            || state
+                .script
+                .to_motion_module_set_helper_calculation_events()
+                != state.motion_module_set_helper_calculation_pristine
+            || state.script.to_motion_module_set_rate_partial_events()
+                != state.motion_module_set_rate_partial_pristine
+            || state
+                .script
+                .to_motion_module_set_frame_partial_events()
+                != state.motion_module_set_frame_partial_pristine
+            || state.script.to_clr_speed_events() != state.clr_speed_pristine
+            || state.script.to_set_air_events() != state.set_air_pristine
+            || state.script.to_change_kinetic_events() != state.change_kinetic_pristine
+            || state.script.to_kinetic_add_speed_events()
+                != state.kinetic_add_speed_pristine
+            || state.script.to_work_flag_events() != state.work_flag_pristine
+            || state.script.to_work_transition_term_events()
+                != state.work_transition_term_pristine
+            || state.script.to_work_module_inc_int_events()
+                != state.work_module_inc_int_pristine
+            || state.script.to_work_module_set_events() != state.work_module_set_pristine
+            || state.script.to_kinetic_clear_speed_all_events()
+                != state.kinetic_clear_speed_all_pristine
+            || state
+                .script
+                .to_kinetic_set_consider_ground_friction_events()
+                != state.kinetic_set_consider_ground_friction_pristine;
+        state.hitboxes != state.hitboxes_pristine
+            || hurtbox_states_edited
+            || script_points_edited
+            || already_logged
+    }
+
     fn commit_current_edits(&mut self) {
         let fighter = match self
             .state
@@ -10558,57 +10624,7 @@ impl VisionaryApp {
             .get(&fighter.name)
             .map(|m| m.contains_key(&move_name))
             .unwrap_or(false);
-        let hurtbox_states_edited = self.state.script.to_hurtboxes()
-            != self.state.hurtboxes_pristine
-            || self.state.script.to_hurtbox_conditions() != self.state.hurtbox_conditions_pristine;
-        let script_points_edited = self.state.script.motion_rate_events()
-            != self.state.motion_rate_pristine
-            || self.state.script.to_reverse_lr_events() != self.state.reverse_lr_pristine
-            || self.state.script.to_speed_ex_events() != self.state.speed_ex_pristine
-            || self.state.script.to_speed_events() != self.state.speed_pristine
-            || self.state.script.to_add_speed_no_limit_events()
-                != self.state.add_speed_no_limit_pristine
-            || self.state.script.to_correct_events() != self.state.correct_pristine
-            || self.state.script.to_ft_catch_stop_events() != self.state.ft_catch_stop_pristine
-            || self.state.script.to_ft_start_adjust_motion_frame_events()
-                != self.state.ft_start_adjust_motion_frame_pristine
-            || self.state.script.to_motion_module_set_rate_events()
-                != self.state.motion_module_set_rate_pristine
-            || self
-                .state
-                .script
-                .to_motion_module_set_helper_calculation_events()
-                != self.state.motion_module_set_helper_calculation_pristine
-            || self.state.script.to_motion_module_set_rate_partial_events()
-                != self.state.motion_module_set_rate_partial_pristine
-            || self
-                .state
-                .script
-                .to_motion_module_set_frame_partial_events()
-                != self.state.motion_module_set_frame_partial_pristine
-            || self.state.script.to_clr_speed_events() != self.state.clr_speed_pristine
-            || self.state.script.to_set_air_events() != self.state.set_air_pristine
-            || self.state.script.to_change_kinetic_events() != self.state.change_kinetic_pristine
-            || self.state.script.to_kinetic_add_speed_events()
-                != self.state.kinetic_add_speed_pristine
-            || self.state.script.to_work_flag_events() != self.state.work_flag_pristine
-            || self.state.script.to_work_transition_term_events()
-                != self.state.work_transition_term_pristine
-            || self.state.script.to_work_module_inc_int_events()
-                != self.state.work_module_inc_int_pristine
-            || self.state.script.to_work_module_set_events() != self.state.work_module_set_pristine
-            || self.state.script.to_kinetic_clear_speed_all_events()
-                != self.state.kinetic_clear_speed_all_pristine
-            || self
-                .state
-                .script
-                .to_kinetic_set_consider_ground_friction_events()
-                != self.state.kinetic_set_consider_ground_friction_pristine;
-        if self.state.hitboxes == self.state.hitboxes_pristine
-            && !hurtbox_states_edited
-            && !script_points_edited
-            && !already_logged
-        {
+        if !Self::should_commit_game_edits(&self.state, already_logged) {
             return;
         }
         // Capture-sourced moves have no base script text — synthesize one from the hitboxes
@@ -11487,6 +11503,7 @@ impl VisionaryApp {
                     .min_scrolled_height(1.0)
                     .max_height(detail_height)
                     .show(ui, |ui| {
+                        self.draw_attack_mod_section(ui);
                         // Property editor for selected hitbox — fields shown depend on the collision
                         // family. Its detail scroll stays independent from the master list above.
                         if let Some(idx) = self.selected_hitbox {
@@ -12258,7 +12275,6 @@ impl VisionaryApp {
                         }
                     });
             });
-            self.draw_attack_mod_section(ui);
         }
         if matches!(self.primary_tab, PrimaryEditorTab::MotionState) {
             egui::ScrollArea::vertical()
@@ -12325,8 +12341,15 @@ impl VisionaryApp {
                 });
         }
         if matches!(self.primary_tab, PrimaryEditorTab::AudioFeedback) {
-            self.draw_sound_section(ui);
-            self.draw_expression_section(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("audio_feedback_panel")
+                .auto_shrink([false, false])
+                .max_height(ui.available_height().max(1.0))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
+                    self.draw_sound_section(ui);
+                    self.draw_expression_section(ui);
+                });
         }
         if matches!(self.primary_tab, PrimaryEditorTab::Effects) {
             let t = self.perf.start();
@@ -20148,6 +20171,7 @@ If you step every basis for a                          type and NONE of them mat
         if self.state.hitboxes_pristine.is_empty() && !record.hitboxes_pristine.is_empty() {
             self.state.hitboxes_pristine = record.hitboxes_pristine;
         }
+        let source_attack_mods = self.state.script.to_attack_mods();
         let source_reverse = self.state.script.to_reverse_lr_events();
         let source_hurtboxes = self.state.script.to_hurtboxes();
         let source_hurtbox_conditions = self.state.script.to_hurtbox_conditions();
@@ -20195,6 +20219,7 @@ If you step every basis for a                          type and NONE of them mat
             // represented as live injections instead of being mistaken for pristine calls.
             self.state.hurtboxes_pristine = source_hurtboxes;
             self.state.hurtbox_conditions_pristine = source_hurtbox_conditions;
+            self.state.attack_mods_pristine = source_attack_mods;
             self.state.reverse_lr_pristine = source_reverse;
             self.state.speed_ex_pristine = source_speed_ex;
             self.state.speed_pristine = source_speed;
@@ -21949,6 +21974,7 @@ If you step every basis for a                          type and NONE of them mat
         // export tree. They are written after `run_export` succeeds so a refused
         // ACMD/effect export leaves nothing behind, and their warnings join the
         // same report rather than a second channel nobody reads.
+        let mut has_roster_files = false;
         match self.roster.export_into(
             &dest,
             &project.roster,
@@ -21957,6 +21983,7 @@ If you step every basis for a                          type and NONE of them mat
         ) {
             Ok(roster_report) => {
                 if !roster_report.files.is_empty() {
+                    has_roster_files = true;
                     // Separate, tree-like Roster section — counts first, then the files
                     let order = project.roster.order.len();
                     let hidden = project.roster.hidden.len();
@@ -22061,17 +22088,15 @@ If you step every basis for a                          type and NONE of them mat
             }
         }
 
-        // A binary-overlay-only export has neither generated EFF nor ACMD source, so
-        // `run_export` correctly has no generated-data reason to write this descriptor. It is
-        // still an ARCropolis mod folder and needs a descriptor to be discoverable.
-        if !developer && has_workspace_overlay && !dest.join("info.toml").is_file() {
+        // Resource-only exports still need the same mod descriptor as EFF/ACMD exports.
+        if !developer && (has_workspace_overlay || has_roster_files) && !dest.join("info.toml").is_file() {
             let display_name = serde_json::to_string(&self.project_name)
                 .unwrap_or_else(|_| "\"Visionary mod\"".into());
             let info = format!(
-                "display_name = {display_name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Model, animation, and other binary assets exported by Visionary\"\ncategory = \"Misc\"\n"
+                "display_name = {display_name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Exported by Visionary\"\ncategory = \"Misc\"\n"
             );
             if let Err(error) = std::fs::write(dest.join("info.toml"), info) {
-                errors.push(format!("workspace overlay info.toml: {error}"));
+                errors.push(format!("resource export info.toml: {error}"));
             }
         }
 
@@ -25601,14 +25626,21 @@ If you step every basis for a                          type and NONE of them mat
     ///   * pristine occurrence with no current match → frame-scoped suppress (deleted/retimed),
     ///   * current occurrence with no pristine match → inject (added/retimed),
     ///     each suppress/override windowed to its own frame so the other hits are untouched.
-    fn push_hitbox_rules(&mut self) {
-        let Some(mv_key) = self.current_move_key() else {
-            return;
-        };
-        let Some(motion) = self.current_motion_hash() else {
-            return;
-        };
-        let captures = self.captures_for_selected_fighter(motion);
+    /// One collision planner for live editing, saved project replay and offline export.
+    fn absolute_rule_key(hit: &crate::data::Hitbox) -> Option<u64> {
+        match hit.abs.as_ref()?.kind.trim().trim_start_matches('*') {
+            "FIGHTER_ATTACK_ABSOLUTE_KIND_THROW" => Some(0),
+            "FIGHTER_ATTACK_ABSOLUTE_KIND_CATCH" => Some(1),
+            _ => None,
+        }
+    }
+
+    fn collision_rules_for(
+        motion: u64,
+        pristine: &[crate::data::Hitbox],
+        current: &[crate::data::Hitbox],
+        captures: &[crate::game_link::CaptureLine],
+    ) -> (Vec<crate::game_link::HitboxRuleWire>, bool, Option<&'static str>, bool) {
         // Donor capture (for injecting added/retimed collisions) matched by family + id.
         let fam_prefix = |cat: u8| match cat {
             1 => "CATCH",
@@ -25643,8 +25675,6 @@ If you step every basis for a                          type and NONE of them mat
         // rule match two frames and could not tell adjacent hits apart.
         let win = Self::rule_frame_window;
 
-        let pristine = self.state.hitboxes_pristine.clone();
-        let current = self.state.hitboxes.clone();
         let mut cur_used = vec![false; current.len()];
         let mut pri_used = vec![false; pristine.len()];
         let mut rules: Vec<crate::game_link::HitboxRuleWire> = Vec::new();
@@ -25658,6 +25688,8 @@ If you step every basis for a                          type and NONE of them mat
                     && h.category == p.category
                     && h.id == p.id
                     && h.active_start == p.active_start
+                    && (p.category != crate::data::CAT_ABS
+                        || h.abs.as_ref().map(|a| &a.kind) == p.abs.as_ref().map(|a| &a.kind))
             }) {
                 cur_used[ci] = true;
                 pri_used[pi] = true;
@@ -25681,12 +25713,22 @@ If you step every basis for a                          type and NONE of them mat
                         } else {
                             win(p.active_start)
                         };
-                        let overrides = Self::scoped_attack_overrides(h, p, &pristine, &current);
-                        let func = overrides.source_attack.is_some().then(|| p.func.clone());
+                        let overrides = Self::scoped_attack_overrides(h, p, pristine, current);
+                        let func = (overrides.source_attack.is_some() || p.func == "ATTACK_IGNORE_THROW")
+                            .then(|| p.func.clone());
+                        let target_id = if p.category == crate::data::CAT_ABS {
+                            let Some(kind) = Self::absolute_rule_key(p) else {
+                                missing_donor = true;
+                                continue;
+                            };
+                            kind
+                        } else {
+                            p.id as u64
+                        };
                         rules.push(crate::game_link::HitboxRuleWire {
                             motion,
                             category: crate::game_link::wire_category(p.category),
-                            hitbox_id: Some(p.id as u64),
+                            hitbox_id: Some(target_id),
                             suppress: false,
                             frame_start: fs,
                             frame_end: fe,
@@ -25695,7 +25737,7 @@ If you step every basis for a                          type and NONE of them mat
                             func,
                         });
                         if p.category == 0 {
-                            match Self::attack_lifetime_rules(motion, p, h, &current) {
+                            match Self::attack_lifetime_rules(motion, p, h, current) {
                                 Ok(extra) => rules.extend(extra),
                                 Err(error) => lifetime_error = Some(error),
                             }
@@ -25707,14 +25749,14 @@ If you step every basis for a                          type and NONE of them mat
 
         // Re-injected ATTACKs need the same lifetime rules as edits at a fixed start.
         let mut retimed = Self::plan_retimed_attack_lifetimes(
-            motion, &pristine, &pri_used, &current, &cur_used,
+            motion, pristine, &pri_used, current, &cur_used,
         );
         if let Some(error) = retimed.error {
             lifetime_error = Some(error);
         }
         // Validate the replacement before generating any suppression for its source.
-        let refused_retime = retimed.block_missing_retimed_donors(&current, |h| {
-            Self::retimed_attack_args(h, &captures).is_some()
+        let refused_retime = retimed.block_missing_retimed_donors(current, |h| {
+            Self::retimed_attack_args(h, captures).is_some()
         });
 
         // Phase 2 — unmatched pristine → suppress that specific hit (deleted or retimed away).
@@ -25725,7 +25767,14 @@ If you step every basis for a                          type and NONE of them mat
             if p.category == 0 && retimed.skipped_ids.contains(&p.id) {
                 continue;
             }
-            rules.push(Self::collision_suppression_rule(motion, p, &pristine));
+            if p.category == crate::data::CAT_ABS {
+                missing_donor = true;
+                continue;
+            }
+            rules.push(Self::collision_suppression_rule(motion, p, pristine));
+            if let Some(clear) = Self::deleted_attack_phase_clear_rule(motion, p, pristine, current) {
+                rules.push(clear);
+            }
         }
 
         // Phase 3 — unmatched current → inject at its frame (added or retimed here).
@@ -25734,6 +25783,10 @@ If you step every basis for a                          type and NONE of them mat
                 continue;
             }
             if h.category == 0 && retimed.skipped_ids.contains(&h.id) {
+                continue;
+            }
+            if h.category == crate::data::CAT_ABS {
+                missing_donor = true;
                 continue;
             }
             // Build the inject arg vector for this collision family.
@@ -25745,11 +25798,11 @@ If you step every basis for a                          type and NONE of them mat
                     Self::build_attack_fp_args(h, donor_for(crate::data::CAT_ATTACK_FP, h.id))
                 }
                 0 if !retimed.rules_by_index[ci].is_empty() => {
-                    Self::retimed_attack_args(h, &captures)
+                    Self::retimed_attack_args(h, captures)
                 }
                 0 => Self::added_attack_args(
                     h,
-                    Self::exact_attack_donor(&captures, h.id).or_else(|| donor_for(0, h.id)),
+                    Self::exact_attack_donor(captures, h.id).or_else(|| donor_for(0, h.id)),
                 ),
                 _ => Self::build_attack_args(h, donor_for(0, h.id)),
             };
@@ -25774,7 +25827,7 @@ If you step every basis for a                          type and NONE of them mat
                     if h.category == 0 {
                         let lifetime = std::mem::take(&mut retimed.rules_by_index[ci]);
                         if lifetime.is_empty() {
-                            rules.extend(Self::added_attack_lifetime_rules(motion, h, &pristine, &current));
+                            rules.extend(Self::added_attack_lifetime_rules(motion, h, pristine, current));
                         } else {
                             rules.extend(lifetime);
                         }
@@ -25796,6 +25849,21 @@ If you step every basis for a                          type and NONE of them mat
                 None => missing_donor = true,
             }
         }
+
+        (rules, missing_donor, lifetime_error, refused_retime)
+    }
+
+    fn push_hitbox_rules(&mut self) {
+        let Some(mv_key) = self.current_move_key() else {
+            return;
+        };
+        let Some(motion) = self.current_motion_hash() else {
+            return;
+        };
+        let captures = self.captures_for_selected_fighter(motion);
+        let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_for(
+            motion, &self.state.hitboxes_pristine, &self.state.hitboxes, &captures,
+        );
 
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&mv_key);
@@ -26020,17 +26088,17 @@ If you step every basis for a                          type and NONE of them mat
         })
     }
 
-    fn push_hurtbox_rules(&mut self) {
-        let Some(mv_key) = self.current_move_key() else {
-            return;
-        };
-        let Some(motion) = self.current_motion_hash() else {
-            return;
-        };
-        let (mut was_states, was_pris) = self.state.hurtboxes_pristine.clone();
-        let (mut states, pris) = self.state.script.to_hurtboxes();
-        let was_conditions = self.state.hurtbox_conditions_pristine.clone();
-        let conditions = self.state.script.to_hurtbox_conditions();
+    // Shared ACMD hurt-state planner; live keeps its existing best-effort behavior.
+    fn hurtbox_rules_for(
+        motion: u64,
+        mut was_states: Vec<crate::data::HurtboxState>,
+        was_pris: Vec<crate::data::ColPriState>,
+        was_conditions: Vec<crate::data::HurtboxConditionState>,
+        mut states: Vec<crate::data::HurtboxState>,
+        pris: Vec<crate::data::ColPriState>,
+        conditions: Vec<crate::data::HurtboxConditionState>,
+    ) -> (Vec<crate::game_link::HitboxRuleWire>, Option<&'static str>) {
+        let mut warning = None;
         let mut rules: Vec<crate::game_link::HitboxRuleWire> = Vec::new();
 
         let rule = |target_key: u64,
@@ -26140,7 +26208,7 @@ If you step every basis for a                          type and NONE of them mat
             planned_targets.insert(before.target.clone());
             match Self::native_hurtbox_range_rule(motion, &original, &edited) {
                 Ok(plan) => rules.push(plan),
-                Err(()) => self.state.status = "Ambiguous native hurtbox range: vanilla kept live.".into(),
+                Err(()) => warning = Some("Ambiguous native hurtbox range: vanilla kept live."),
             }
         }
         was_states.retain(|s| !planned_targets.contains(&s.target));
@@ -26168,9 +26236,7 @@ If you step every basis for a                          type and NONE of them mat
                     }
                     rules.push(rule);
                 } else {
-                    self.state.status =
-                        "A hurtbox edit uses an unknown status and was kept to export/source only."
-                            .into();
+                    warning = Some("A hurtbox edit uses an unknown status and was kept to export/source only.");
                 }
                 continue;
             };
@@ -26193,9 +26259,7 @@ If you step every basis for a                          type and NONE of them mat
                 if let Some(replacement) = Self::retimed_hurtbox_rules_for(motion, was, now) {
                     rules.extend(replacement);
                 } else {
-                    self.state.status =
-                        "A retimed hurtbox uses an unknown status and was kept to export/source only."
-                            .into();
+                    warning = Some("A retimed hurtbox uses an unknown status and was kept to export/source only.");
                 }
                 continue;
             }
@@ -26243,8 +26307,7 @@ If you step every basis for a                          type and NONE of them mat
                 if let Some(rule) = injected_condition(now) {
                     rules.push(rule);
                 } else {
-                    self.state.status =
-                        "An unknown damage-reaction mode was kept to export/source only.".into();
+                    warning = Some("An unknown damage-reaction mode was kept to export/source only.");
                 }
                 continue;
             };
@@ -26253,8 +26316,7 @@ If you step every basis for a                          type and NONE of them mat
                 continue;
             }
             let Some((mode, value)) = condition_wire(&now.condition) else {
-                self.state.status =
-                    "An unknown damage-reaction mode was kept to export/source only.".into();
+                warning = Some("An unknown damage-reaction mode was kept to export/source only.");
                 continue;
             };
             if was.active_start != now.active_start {
@@ -26319,6 +26381,26 @@ If you step every basis for a                          type and NONE of them mat
             ));
         }
 
+        (rules, warning)
+    }
+
+    fn push_hurtbox_rules(&mut self) {
+        let Some(mv_key) = self.current_move_key() else {
+            return;
+        };
+        let Some(motion) = self.current_motion_hash() else {
+            return;
+        };
+        let (was_states, was_pris) = self.state.hurtboxes_pristine.clone();
+        let (states, pris) = self.state.script.to_hurtboxes();
+        let was_conditions = self.state.hurtbox_conditions_pristine.clone();
+        let conditions = self.state.script.to_hurtbox_conditions();
+        let (rules, warning) = Self::hurtbox_rules_for(
+            motion, was_states, was_pris, was_conditions, states, pris, conditions,
+        );
+        if let Some(warning) = warning {
+            self.state.status = warning.into();
+        }
         let key = format!("{mv_key}#hurt");
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&key);
@@ -29584,11 +29666,24 @@ If you step every basis for a                          type and NONE of them mat
         let Some(motion) = self.current_motion_hash() else {
             return;
         };
-        let was_mods = self.state.attack_mods_pristine.clone();
-        let mods = self.state.script.to_attack_mods();
-        let mut rules: Vec<crate::game_link::HitboxRuleWire> = Vec::new();
+        let rules = Self::attack_mod_rules_for(motion,
+            &self.state.attack_mods_pristine, &self.state.script.to_attack_mods());
+        let key = format!("{mv_key}#atkmod");
+        if rules.is_empty() {
+            self.hitbox_rules_store.remove(&key);
+        } else {
+            self.hitbox_rules_store.insert(key, rules);
+        }
+        self.send_live_hitbox_rules();
+    }
 
-        for now in &mods {
+    fn attack_mod_rules_for(
+        motion: u64,
+        was_mods: &[crate::data::AttackModState],
+        mods: &[crate::data::AttackModState],
+    ) -> Vec<crate::game_link::HitboxRuleWire> {
+        let mut rules = Vec::new();
+        for now in mods {
             let Some(was) = was_mods.iter().find(|m| m.site == now.site) else {
                 // No baseline for this site: the list changed shape under us. The export path
                 // can add a call; this one only retunes, so it says nothing rather than
@@ -29623,13 +29718,7 @@ If you step every basis for a                          type and NONE of them mat
             });
         }
 
-        let key = format!("{mv_key}#atkmod");
-        if rules.is_empty() {
-            self.hitbox_rules_store.remove(&key);
-        } else {
-            self.hitbox_rules_store.insert(key, rules);
-        }
-        self.send_live_hitbox_rules();
+        rules
     }
 
     /// Rebuild live hitbox rules for every move in a loaded project, not just the move currently
@@ -29673,178 +29762,11 @@ If you step every basis for a                          type and NONE of them mat
                         Vec::new()
                     }
                 });
-            let family_prefix = |category: u8| match category {
-                1 => "CATCH",
-                2 => "AREA_WIND",
-                crate::data::CAT_SEARCH => "SEARCH",
-                crate::data::CAT_ATTACK_FP => "ATTACK_FP",
-                _ => "ATTACK",
-            };
-            let donor_for = |category: u8, id: u32| {
-                let prefix = family_prefix(category);
-                captures
-                    .iter()
-                    .find(|capture| {
-                        (category == crate::data::CAT_ATTACK_FP && capture.func == "ATTACK_FP"
-                            || category != crate::data::CAT_ATTACK_FP
-                                && capture.func.starts_with(prefix))
-                            && capture.args.first().and_then(|arg| arg.as_i64()) == Some(id as i64)
-                    })
-                    .or_else(|| {
-                        captures.iter().find(|capture| {
-                            if category == crate::data::CAT_ATTACK_FP {
-                                capture.func == "ATTACK_FP"
-                            } else {
-                                capture.func.starts_with(prefix)
-                            }
-                        })
-                    })
-            };
-            let pristine = &record.hitboxes_pristine;
-            let current = &record.hitboxes;
-            let mut current_used = vec![false; current.len()];
-            let mut pristine_used = vec![false; pristine.len()];
-            let mut rules = Vec::new();
-
-            for (pristine_index, original) in pristine.iter().enumerate() {
-                if let Some(current_index) =
-                    current.iter().enumerate().position(|(index, hitbox)| {
-                        !current_used[index]
-                            && hitbox.category == original.category
-                            && hitbox.id == original.id
-                            && hitbox.active_start == original.active_start
-                    })
-                {
-                    current_used[current_index] = true;
-                    pristine_used[pristine_index] = true;
-                    let edited = &current[current_index];
-                    if edited != original {
-                        if original.category == 2 {
-                            if !Self::append_wind_replacement_rules(
-                                &mut rules, motion, original, edited,
-                            ) {
-                                incomplete.insert(key.clone());
-                            }
-                        } else {
-                            let unique_attack = original.category == 0
-                                && matches!(original.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
-                                && original.func == edited.func
-                                && pristine.iter().filter(|hit| hit.category == 0 && hit.id == original.id).count() == 1
-                                && current.iter().filter(|hit| hit.category == 0 && hit.id == original.id).count() == 1;
-                            let (frame_start, frame_end) = if unique_attack {
-                                (None, None)
-                            } else {
-                                Self::rule_frame_window(original.active_start)
-                            };
-                            let overrides = Self::scoped_attack_overrides(edited, original, pristine, current);
-                            let func = overrides.source_attack.is_some().then(|| original.func.clone());
-                            rules.push(crate::game_link::HitboxRuleWire {
-                                motion,
-                                category: crate::game_link::wire_category(original.category),
-                                hitbox_id: Some(original.id as u64),
-                                suppress: false,
-                                frame_start,
-                                frame_end,
-                                overrides: Some(overrides),
-                                inject: None,
-                                func,
-                            });
-                            if original.category == 0 {
-                                match Self::attack_lifetime_rules(motion, original, edited, current) {
-                                    Ok(extra) => rules.extend(extra),
-                                    Err(_) => { incomplete.insert(key.clone()); },
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let mut retimed = Self::plan_retimed_attack_lifetimes(
-                motion, pristine, &pristine_used, current, &current_used,
+            let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_for(
+                motion, &record.hitboxes_pristine, &record.hitboxes, &captures,
             );
-            if retimed.error.is_some() {
+            if missing_donor || lifetime_error.is_some() || refused_retime {
                 incomplete.insert(key.clone());
-            }
-            if retimed.block_missing_retimed_donors(current, |h| {
-                Self::retimed_attack_args(h, &captures).is_some()
-            }) {
-                incomplete.insert(key.clone());
-            }
-            for (index, original) in pristine.iter().enumerate() {
-                if pristine_used[index] {
-                    continue;
-                }
-                if original.category == 0 && retimed.skipped_ids.contains(&original.id) {
-                    continue;
-                }
-                rules.push(Self::collision_suppression_rule(motion, original, pristine));
-            }
-            for (index, edited) in current.iter().enumerate() {
-                if current_used[index] {
-                    continue;
-                }
-                if edited.category == 0 && retimed.skipped_ids.contains(&edited.id) {
-                    continue;
-                }
-                let args = match edited.category {
-                    1 => Self::build_catch_args(edited, donor_for(1, edited.id)),
-                    2 => Self::build_wind_args(edited),
-                    crate::data::CAT_SEARCH => Self::build_search_args(edited),
-                    crate::data::CAT_ATTACK_FP => Self::build_attack_fp_args(
-                        edited,
-                        donor_for(crate::data::CAT_ATTACK_FP, edited.id),
-                    ),
-                    0 if !retimed.rules_by_index[index].is_empty() => {
-                        Self::retimed_attack_args(edited, &captures)
-                    }
-                    0 => Self::added_attack_args(
-                        edited,
-                        Self::exact_attack_donor(&captures, edited.id)
-                            .or_else(|| donor_for(0, edited.id)),
-                    ),
-                    _ => Self::build_attack_args(edited, donor_for(0, edited.id)),
-                };
-                let command = Self::inject_command(edited);
-                if let Some(args) = args {
-                    rules.push(crate::game_link::HitboxRuleWire {
-                        motion,
-                        category: crate::game_link::wire_category(edited.category),
-                        hitbox_id: None,
-                        suppress: false,
-                        frame_start: None,
-                        frame_end: None,
-                        overrides: None,
-                        inject: Some(crate::game_link::InjectRuleWire {
-                            frame: Self::script_to_motion_frame(edited.active_start),
-                            args,
-                            command,
-                        }),
-                        func: None,
-                    });
-                    if edited.category == 0 {
-                        let lifetime = std::mem::take(&mut retimed.rules_by_index[index]);
-                        if lifetime.is_empty() {
-                            rules.extend(Self::added_attack_lifetime_rules(motion, edited, pristine, current));
-                        } else {
-                            rules.extend(lifetime);
-                        }
-                    }
-                    if let Some(end) = Self::collision_end_injection(edited) {
-                        rules.push(crate::game_link::HitboxRuleWire {
-                            motion,
-                            category: crate::game_link::wire_category(edited.category),
-                            hitbox_id: None,
-                            suppress: false,
-                            frame_start: None,
-                            frame_end: None,
-                            overrides: None,
-                            inject: Some(end),
-                            func: None,
-                        });
-                    }
-                } else {
-                    incomplete.insert(key.clone());
-                }
             }
             if rules.is_empty() {
                 self.hitbox_rules_store.remove(&key);
@@ -34106,7 +34028,7 @@ If you step every basis for a                          type and NONE of them mat
             let scale_w_changed = pristine
                 .map(|p| p.scale_w != ec.scale_w)
                 .unwrap_or(ec.scale_w.is_some());
-            if moved || retuned || retinted || refaded || camera_offset_changed || scale_w_changed {
+            if moved || retuned || retinted || refaded || particle_retinted || camera_offset_changed || scale_w_changed {
                 rules.push(crate::game_link::SpawnRuleWire {
                     eff_hash: hash,
                     suppress: false,
@@ -40203,6 +40125,23 @@ fn rumble_kind_display(name: &str) -> String {
     }
 }
 
+fn matching_rumble_candidates<'a>(candidates: &'a [String], query: &str) -> Vec<&'a String> {
+    let query = query.to_lowercase();
+    let tokens: Vec<_> = query
+        .split(|c: char| c.is_whitespace() || matches!(c, '·' | '-' | '–' | '—'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    candidates
+        .iter()
+        .filter(|name| {
+            let raw = name.to_lowercase();
+            let label = rumble_kind_display(name).to_lowercase();
+            tokens.iter().all(|token| raw.contains(*token) || label.contains(*token))
+        })
+        .take(300)
+        .collect()
+}
+
 /// All labeled rumble patterns, with a few common offline fallbacks. This is intentionally a
 /// searchable suggestion list rather than a validator: a project can still type a custom
 /// `Hash40` expression when its pattern is not in the label dump.
@@ -40289,6 +40228,7 @@ fn rumble_kind_picker(
             .on_hover_text(hint);
         let mut selected_known = false;
         egui::ComboBox::from_id_salt(("rumble_selector", salt.0, salt.1))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .selected_text(if selected.is_empty() {
                 "Choose…"
             } else {
@@ -40299,11 +40239,14 @@ fn rumble_kind_picker(
                 ui.set_min_width(300.0);
                 if !known && !token.trim().is_empty() {
                     let current = token.clone();
-                    ui.selectable_value(token, current.clone(), format!("Custom · {current}"));
+                    if ui.selectable_value(token, current.clone(), format!("Custom · {current}")).clicked() {
+                        ui.close();
+                    }
                     ui.separator();
                 }
                 if ui.selectable_label(custom_mode, "Custom source…").clicked() {
                     custom_mode = true;
+                    ui.close();
                 }
                 ui.separator();
                 let filter_id = ui.make_persistent_id(("rumble_filter", salt.0, salt.1));
@@ -40317,7 +40260,7 @@ fn rumble_kind_picker(
                 if filter_response.changed() {
                     ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
                 }
-                let matches = matching_candidates(candidates, &filter);
+                let matches = matching_rumble_candidates(candidates, &filter);
                 ui.weak(format!(
                     "{} of {} labeled patterns",
                     matches.len(),
@@ -40338,6 +40281,7 @@ fn rumble_kind_picker(
                             if response.clicked() {
                                 *token = rumble_kind_source_token(candidate);
                                 selected_known = true;
+                                ui.close();
                             }
                         }
                     });
@@ -40499,6 +40443,7 @@ fn sound_name_picker(
     let filter_id = ui.make_persistent_id(("sound_filter", salt.0, salt.1));
     let mut filter: String = ui.data(|d| d.get_temp(filter_id).unwrap_or_default());
     egui::ComboBox::from_id_salt(("sound_browse", salt.0, salt.1))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .selected_text("Browse")
         .width(80.0)
         .show_ui(ui, |ui| {
@@ -40524,6 +40469,7 @@ fn sound_name_picker(
                         if ui.selectable_label(*cand == name, *cand).clicked() {
                             *name = (*cand).clone();
                             changed = true;
+                            ui.close();
                         }
                     }
                 });
@@ -43181,6 +43127,21 @@ unsafe extern "C" fn expression_attackairhi(agent: &mut L2CAgentBase) {
         let got = sound_candidates(&labels, "");
 
         assert_eq!(got, vec!["se_common_smash_start".to_string()]);
+    }
+
+    #[test]
+    fn rumble_filter_matches_visible_labels_and_native_names() {
+        let candidates: Vec<String> = [
+            "rbkind_attacks", "rbkind_attackl", "rbkind_nohits", "rbkind_special_large",
+        ].into_iter().map(str::to_owned).collect();
+        for query in ["attack sm", "Attack - small", "Attack · small", "ATTACK SMALL", "rbkind_attacks"] {
+            assert_eq!(matching_rumble_candidates(&candidates, query), vec![&candidates[0]]);
+        }
+        assert_eq!(matching_rumble_candidates(&candidates, "attack large"), vec![&candidates[1]]);
+        assert_eq!(matching_rumble_candidates(&candidates, "no hit small"), vec![&candidates[2]]);
+        assert_eq!(matching_rumble_candidates(&candidates, "special large"), vec![&candidates[3]]);
+        assert!(matching_rumble_candidates(&candidates, "unknown").is_empty());
+        assert_eq!(matching_rumble_candidates(&candidates, "").len(), candidates.len());
     }
 
     #[test]

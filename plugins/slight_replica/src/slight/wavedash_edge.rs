@@ -14,7 +14,7 @@ static REPORTED_TURN: AtomicBool = AtomicBool::new(false);
 static REPORTED_INIT_SKIPPED: AtomicBool = AtomicBool::new(false);
 const MAX_DODGE_FRAMES: i32 = 14;
 #[path = "wavedash_config.rs"]
-mod config;
+pub(crate) mod config;
 use config::{Settings, Snapshot};
 
 static CONFIG: parking_lot::Mutex<Option<Snapshot>> = parking_lot::Mutex::new(None);
@@ -32,12 +32,31 @@ pub fn receive(value: &serde_json::Value, client: Option<u64>) {
     }
     let Ok(snapshot) = serde_json::from_value::<Snapshot>(value.clone()) else { return; };
     if !snapshot.valid() { return; }
+    apply_config(snapshot);
+}
+
+fn apply_config(snapshot: Snapshot) {
     crate::slight::ledge_hogging::set_enabled(snapshot.ledge_hogging);
     if !supported() { return; }
     let active = snapshot.active();
     *CONFIG.lock() = Some(snapshot);
     CONFIG_ACTIVE.store(active, Ordering::Release);
     crate::slight::diag::note(format!("WAVEDASH_CONFIG active={active}"));
+}
+
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+pub(crate) fn apply_standalone(snapshot: Snapshot) -> Result<(), &'static str> {
+    if !snapshot.valid() || (snapshot.active() && !supported())
+        || (snapshot.ledge_hogging && !crate::slight::ledge_hogging::supported())
+    {
+        return Err("required mechanics hooks unavailable");
+    }
+    crate::slight::diag::note(format!(
+        "MECHANICS autonomous ledge_hogging={} wavedash_active={} global={:?} fighters={:?}",
+        snapshot.ledge_hogging, snapshot.active(), snapshot.global, snapshot.fighters
+    ));
+    apply_config(snapshot);
+    Ok(())
 }
 
 unsafe fn settings_for(boma: *mut BattleObjectModuleAccessor) -> Settings {

@@ -5171,12 +5171,27 @@ impl AcmdScript {
         end: u32,
         status: HurtboxStatus,
     ) -> Result<(), &'static str> {
-        if volume.default_status != HurtboxStatus::Normal || start == 0 || end < start || end >= 9999 {
+        if volume.default_status != HurtboxStatus::Normal {
+            return Err("Unsupported default status or range.");
+        }
+        self.replace_native_hurtbox_range_matching(baseline, start, end, status,
+            |target| hurt_target_matches_volume(target, volume))
+    }
+
+    pub(crate) fn replace_native_hurtbox_range_matching(
+        &mut self,
+        baseline: &[HurtboxState],
+        start: u32,
+        end: u32,
+        status: HurtboxStatus,
+        matches_target: impl Fn(&HurtTarget) -> bool,
+    ) -> Result<(), &'static str> {
+        if start == 0 || end < start || end >= 9999 {
             return Err("Unsupported default status or range.");
         }
         let status_token = status.source_token().ok_or("Unknown hurtbox status.")?;
         let native: Vec<_> = baseline.iter().filter(|state|
-            hurt_target_matches_volume(&state.target, volume)
+            matches_target(&state.target)
                 && HurtboxStatus::from_acmd_value(&state.status) != HurtboxStatus::Normal
         ).collect();
         let [original] = native.as_slice() else {
@@ -5189,7 +5204,7 @@ impl AcmdScript {
         }
         let target = original.target.clone();
         let original_calls: Vec<_> = baseline.iter().filter(|state|
-            hurt_target_matches_volume(&state.target, volume)
+            matches_target(&state.target)
         ).collect();
         if original_calls.iter().any(|state| state.target != target
             || (state.site != original.site && (
@@ -5231,7 +5246,7 @@ impl AcmdScript {
                     for call in calls.iter() {
                         match call {
                             ExcuteStmt::HitStatus { target: other, .. }
-                                if other != &target && hurt_target_matches_volume(other, volume) => {
+                                if other != &target && matches_target(other) => {
                                 return Err("Overlapping hurtbox targets.");
                             }
                             ExcuteStmt::Raw(line) if line.contains("HitModule::")

@@ -34,7 +34,7 @@ use smash::lib::{L2CValue, L2CValueType};
 
 mod capture_archive;
 mod rate_hooks;
-mod sound_hooks;
+pub(crate) mod sound_hooks;
 mod self_damage;
 mod movement_trial;
 mod movement_native;
@@ -1400,12 +1400,38 @@ static HAVE_SHIELDSTUN_RULES: std::sync::atomic::AtomicBool = std::sync::atomic:
 static HAVE_SHIELD_PUSHBACK_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_NATIVE_HURT_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static HAVE_ONESHOT_INJECTIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Full-list replace (same semantics as effect spawn rules).
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+pub(crate) fn validate_standalone_movement(rules: &[HitboxRule]) -> Result<(), &'static str> {
+    for rule in rules.iter().filter(|rule| rule.category == CAT_MOVEMENT_TRIAL) {
+        let kind = rule.fighter_kind.ok_or("missing fighter")?;
+        let slots = rule.costume_slots.as_deref().ok_or("missing costumes")?;
+        for &slot in slots {
+            movement_trial::events_from_rules(rules, RuntimeTarget {
+                fighter_kind: kind, costume: i32::from(slot),
+            }, rule.motion)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+pub(crate) fn validate_standalone_special_rule(rule: &HitboxRule) -> bool {
+    match rule.category {
+        CAT_SELF_DAMAGE_ACMD | CAT_SELF_DAMAGE_PARAM | CAT_SELF_DAMAGE_ADD => self_damage::validate_standalone_rule(rule),
+        CAT_MOVEMENT_NATIVE_PARAM => movement_native::validate_standalone_rule(rule),
+        _ => false,
+    }
+}
+
 pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
     let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);
     let have_shield_pushback = rules.iter().any(|rule| rule.category == CAT_SHIELD_PUSHBACK);
+    let have_oneshot_injections = rules.iter().any(|rule| matches!(rule.category, CAT_SOUND | CAT_EXPRESSION) && rule.inject.is_some());
     let have_native_ranges = rules.iter().any(|rule| rule.category == CAT_HURT
         && rule.inject.as_ref().is_some_and(is_native_hurtbox_rule));
     {
@@ -1417,6 +1443,10 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
         additional_hitstun::note_rules(&rules);
         throw_hitstun::note_rules(&rules);
         *guard = rules;
+    }
+    HAVE_ONESHOT_INJECTIONS.store(have_oneshot_injections, std::sync::atomic::Ordering::Release);
+    if !have_oneshot_injections {
+        ONESHOT_PLAYBACK.lock().clear();
     }
     HAVE_NATIVE_HURT_RANGES.store(have_native_ranges, std::sync::atomic::Ordering::Release);
     if !have_native_ranges {
@@ -1546,7 +1576,18 @@ unsafe fn action_for(
     id: u64,
     frame: f32,
 ) -> Option<(bool, Option<HbOverrides>)> {
-    action_for_target(rule_target(boma)?, category, motion, id, frame)
+    let action = action_for_target(rule_target(boma)?, category, motion, id, frame);
+    #[cfg(feature = "standalone-runtime")]
+    if action.is_some() && matches!(category, CAT_SPEED | CAT_SPEED_EX | CAT_ADD_SPEED_NO_LIMIT
+        | CAT_KINETIC_ADD_SPEED | CAT_FT_CATCH_STOP | CAT_FT_START_ADJUST_MOTION_FRAME
+        | CAT_MOTION_MODULE_SET_RATE | CAT_MOTION_MODULE_SET_HELPER_CALCULATION
+        | CAT_MOTION_MODULE_SET_RATE_PARTIAL | CAT_MOTION_MODULE_SET_FRAME_PARTIAL)
+    {
+        crate::slight::diag::note(format!(
+            "POINT hit category={category} motion={motion:#x} frame={frame:.4} key={id:#x}"
+        ));
+    }
+    action
 }
 
 /// Match distinct native ATTACK phases independently of the motion-frame rounding
@@ -1651,16 +1692,22 @@ unsafe fn expression_action(
 ) -> Option<(bool, Option<HbOverrides>)> {
     let target = rule_target(boma)?;
     let key = expression_key(func, args);
-    let rules = RULES.lock();
-    rules
-        .iter()
-        .find(|rule| {
+    let action = {
+        let rules = RULES.lock();
+        rules.iter().find(|rule| {
             rule.inject.is_none()
                 && rule.category == CAT_EXPRESSION
                 && rule.func.as_deref() == Some(func)
                 && rule.matches(target, CAT_EXPRESSION, motion, key, frame)
-        })
-        .map(|rule| (rule.suppress, rule.overrides.clone()))
+        }).map(|rule| (rule.suppress, rule.overrides.clone()))
+    };
+    #[cfg(feature = "standalone-runtime")]
+    if let Some((suppress, _)) = &action {
+        crate::slight::diag::note(format!(
+            "EXPR hit {func} motion={motion:#x} frame={frame:.1} suppress={suppress}"
+        ));
+    }
+    action
 }
 
 unsafe fn rewrite_expression_args(
@@ -3425,7 +3472,8 @@ macro_rules! wind_hook {
             let args = read_args_typed(lua_state, WIND_ARGC_MAX);
             if !args.is_empty() {
                 record(lua_state, $func, &args);
-                if any_rules() {
+                // A replacement replay must not match its own native suppression.
+                if any_rules() && !is_injecting() {
                     let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
                         as *mut smash::app::BattleObjectModuleAccessor;
                     if !boma.is_null() {
@@ -3950,6 +3998,19 @@ struct NativeHurtRange {
     last: f32,
 }
 
+pub(crate) fn valid_standalone_hurt_range(rule: &HitboxRule) -> bool {
+    if rule.category != CAT_HURT || rule.suppress || rule.overrides.is_some()
+        || rule.frame_start.is_some() || rule.frame_end.is_some() { return false; }
+    let Some(inj) = rule.inject.as_ref() else { return false; };
+    let Some(plan) = NativeHurtRange::from_injection(inj) else { return false; };
+    match (plan.bone, plan.index, rule.func.as_deref()) {
+        (Some(bone), None, Some("HIT_NODE")) =>
+            rule.fighter_kind != Some(6) && rule.hitbox_id == Some(bone),
+        (None, Some(index), Some("HIT_NO")) => rule.hitbox_id == Some(index as u64),
+        _ => false,
+    }
+}
+
 impl NativeHurtRange {
     fn from_injection(inj: &InjectRule) -> Option<Self> {
         if inj.command.as_deref() != Some("HURT_RANGE_NATIVE") {
@@ -4085,6 +4146,52 @@ unsafe fn reapply_native_hurtbox_endpoints(boma: *mut smash::app::BattleObjectMo
 /// it a new fingerprint and applies it immediately; unchanged injections remain one-shot.
 static FIRED: LazyLock<Mutex<HashMap<(u32, u64), (u64, f32)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// Sound and expression calls must rearm when a fighter re-enters a motion.
+#[derive(Default)]
+struct OneShotPlayback {
+    motion: Option<u64>,
+    frame: f32,
+    identity: Option<(RuntimeTarget, usize)>,
+    fired: HashSet<u64>,
+}
+
+impl OneShotPlayback {
+    fn observe(&mut self, identity: (RuntimeTarget, usize), motion: u64, frame: f32) {
+        if self.identity != Some(identity) || self.motion != Some(motion) || frame < self.frame {
+            self.fired.clear();
+        }
+        self.identity = Some(identity);
+        self.motion = Some(motion);
+        self.frame = frame;
+    }
+}
+
+static ONESHOT_PLAYBACK: LazyLock<Mutex<HashMap<u32, OneShotPlayback>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+mod sound_playback_tests {
+    use super::{RuntimeTarget, OneShotPlayback};
+
+    #[test]
+    fn frame_zero_sound_rearms_after_idle_and_same_motion_restart() {
+        let identity = (RuntimeTarget { fighter_kind: 0, costume: 0 }, 1);
+        let mut playback = OneShotPlayback::default();
+        playback.observe(identity, 1, 0.0);
+        playback.fired.insert(42);
+        playback.observe(identity, 1, 0.0);
+        playback.observe(identity, 1, 3.0);
+        assert!(playback.fired.contains(&42));
+        playback.observe(identity, 2, 0.0);
+        playback.observe(identity, 1, 0.0);
+        assert!(playback.fired.is_empty());
+        playback.fired.insert(42);
+        playback.observe(identity, 1, 4.0);
+        playback.observe(identity, 1, 0.0);
+        assert!(playback.fired.is_empty());
+    }
+}
 
 /// Native ranges must follow motion *visits*, not just the last frame where an
 /// injection fired. A smash can enter its hold motion and resume past the start.
@@ -4254,10 +4361,18 @@ pub unsafe fn inject_tick(lua_state: u64) {
     if HAVE_NATIVE_HURT_RANGES.load(std::sync::atomic::Ordering::Acquire) {
         tick_native_hurtbox_endpoints(boma, target, motion, frame, &injections);
     }
+    let boid = (*boma).battle_object_id;
+    // Observe every visit, including motions with no injections (idle, walk, etc.).
+    if HAVE_ONESHOT_INJECTIONS.load(std::sync::atomic::Ordering::Acquire) {
+        let mut states = ONESHOT_PLAYBACK.lock();
+        let playback = states.entry(boid).or_default();
+        playback.observe((target, boma as usize), motion, frame);
+        playback.fired.retain(|fingerprint| injections.iter().any(|(id, category, _)|
+            matches!(*category, CAT_SOUND | CAT_EXPRESSION) && id == fingerprint));
+    }
     if injections.is_empty() {
         return;
     }
-    let boid = (*boma).battle_object_id;
     let live_fingerprints: HashSet<u64> = injections
         .iter()
         .map(|(fingerprint, _, _)| *fingerprint)
@@ -4276,7 +4391,9 @@ pub unsafe fn inject_tick(lua_state: u64) {
         }
         let key = (boid, fingerprint);
         let due = frame >= inj.frame;
-        let already = {
+        let already = if matches!(category, CAT_SOUND | CAT_EXPRESSION) {
+            ONESHOT_PLAYBACK.lock().get(&boid).is_some_and(|p| p.fired.contains(&fingerprint))
+        } else {
             let fired = FIRED.lock();
             fired
                 .get(&key)
@@ -4284,6 +4401,15 @@ pub unsafe fn inject_tick(lua_state: u64) {
                 .unwrap_or(false)
         };
         if due && !already {
+            #[cfg(feature = "standalone-runtime")]
+            if category == CAT_HURT && inj.command.as_deref() == Some("HIT_NO") {
+                let [LuaArg::Int(index), LuaArg::Int(_)] = inj.args.as_slice() else { continue; };
+                if !(0..128).contains(index)
+                    || crate::slight::hurtbox_geometry::native_range_index(boma, None, Some(*index as u32)).is_none()
+                {
+                    continue;
+                }
+            }
             let lifecycle_command = match (category, inj.command.as_deref()) {
                 (CAT_ATTACK_LIFETIME, Some("ATTACK_CLEAR_ID")) => {
                     let Some(LuaArg::Int(id)) = inj.args.first() else {
@@ -4674,13 +4800,26 @@ pub unsafe fn inject_tick(lua_state: u64) {
                 }
             }
             agent.clear_lua_stack();
-            FIRED.lock().insert(key, (motion, frame));
-            crate::slight::diag::note(format!(
-                "injected collision cat {category} (motion {motion:#x} frame {frame:.1})"
-            ));
+            if matches!(category, CAT_SOUND | CAT_EXPRESSION) {
+                let mut states = ONESHOT_PLAYBACK.lock();
+                let playback = states.entry(boid).or_default();
+                playback.observe((target, boma as usize), motion, frame);
+                playback.fired.insert(fingerprint);
+                drop(states);
+                crate::slight::diag::note(format!(
+                    "{} injected {} motion={motion:#x} frame={frame:.1}",
+                    if category == CAT_SOUND { "SND" } else { "EXPR" },
+                    inj.command.as_deref().unwrap_or_default()
+                ));
+            } else {
+                FIRED.lock().insert(key, (motion, frame));
+                crate::slight::diag::note(format!(
+                    "injected collision cat {category} (motion {motion:#x} frame {frame:.1})"
+                ));
+            }
         }
         // Reset the latch when the motion restarts (frame went backwards) or changed.
-        if !due {
+        if !due && !matches!(category, CAT_SOUND | CAT_EXPRESSION) {
             let mut fired = FIRED.lock();
             if let Some((m, f)) = fired.get(&key).copied() {
                 if m != motion || frame < f {

@@ -89,6 +89,13 @@ unsafe fn visionary_ledgehog_can_entry(boma: *mut BattleObjectModuleAccessor) ->
         && WorkModule::is_flag(boma, *FIGHTER_STATUS_AIR_LASSO_FLAG_CHECK);
     if !tether_status(status) && !special_check
         && owner_for(boma, GroundModule::get_cliff_id_uint32(boma)) {
+        #[cfg(feature = "standalone-runtime")]
+        {
+            static REPORTED: AtomicBool = AtomicBool::new(false);
+            if !REPORTED.swap(true, Ordering::Relaxed) {
+                crate::slight::diag::note("LEDGE_HOG denied occupied ledge");
+            }
+        }
         return 0;
     }
     native

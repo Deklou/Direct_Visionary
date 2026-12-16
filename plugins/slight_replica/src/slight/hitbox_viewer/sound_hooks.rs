@@ -40,7 +40,7 @@ const SOUND_FUNCS: &[(&str, usize, bool)] = &[
     ("SET_PLAY_INHIVIT", 1, true),
 ];
 
-pub(super) fn injection_arg_count(func: &str) -> Option<usize> {
+pub(crate) fn injection_arg_count(func: &str) -> Option<usize> {
     SOUND_FUNCS
         .iter()
         .find(|(name, _, _)| *name == func)
@@ -204,6 +204,9 @@ fn bail(func: &str, why: &str) {
 /// matching on the edited value would never fire, which is the same rule the hurtbox path
 /// states for its target.
 unsafe fn sound_action_for_call(lua_state: u64, func: &'static str, args: &[LuaArg]) -> bool {
+    if super::is_injecting() {
+        return false;
+    }
     record(lua_state, func, args);
     let seen = super::SOUND_CAPTURE_RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if seen == 0 {

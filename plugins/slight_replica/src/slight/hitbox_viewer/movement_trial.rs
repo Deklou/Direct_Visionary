@@ -107,6 +107,10 @@ pub(super) fn note_rules(rules: &[HitboxRule]) {
 
 fn events_for(target: RuntimeTarget, motion: u64) -> Result<Vec<Point>, &'static str> {
     let rules = RULES.lock();
+    events_from_rules(&rules, target, motion)
+}
+
+pub(super) fn events_from_rules(rules: &[HitboxRule], target: RuntimeTarget, motion: u64) -> Result<Vec<Point>, &'static str> {
     let mut events = Vec::new();
     let mut scope = None;
     for rule in rules.iter().filter(|rule| rule.motion == motion
