@@ -516,6 +516,14 @@ fn native_point_layout(script: &crate::data::AcmdScript, expression: bool) -> Re
             ExcuteStmt::MotionModuleSetHelperCalculation(call) if !expression => { call.enabled = false; }
             ExcuteStmt::MotionModuleSetRatePartial(call) => { call.rate = 1.0; }
             ExcuteStmt::MotionModuleSetFramePartial(call) => { call.frame = 0.0; call.sync = None; }
+            ExcuteStmt::Correct(call) if !expression => call.kind.clear(),
+            ExcuteStmt::ClrSpeed(call) if !expression => call.kinetic_kind.clear(),
+            ExcuteStmt::ChangeKinetic(call) if !expression => call.kinetic_type.clear(),
+            ExcuteStmt::KineticEnergy(call) if !expression => call.kinetic_energy_id.clear(),
+            ExcuteStmt::WorkFlag(call) if !expression => call.flag.clear(),
+            ExcuteStmt::WorkTransitionTerm(call) if !expression => call.transition_term.clear(),
+            ExcuteStmt::WorkModuleIncInt(call) if !expression => call.slot.clear(),
+            ExcuteStmt::WorkModuleSet(call) if !expression => { call.value.clear(); call.slot.clear(); }
             _ => {}
         }
     }
@@ -561,6 +569,58 @@ fn native_point_capture_matches(func: &str, call: &Value, args: &[crate::game_li
         "MotionModule::set_rate_partial" => args.len() == 2 && integer(0) && number(1,"rate"),
         "MotionModule::set_frame_partial" => args.len() == 3 && integer(0) && number(1,"frame")
             && matches!(args.get(2), Some(A::Bool(v)) if *v == call["sync"].as_bool().unwrap_or(true)),
+        _ => false,
+    }
+}
+
+// A saved donor is already scoped to a verified fighter, costume, move and
+// capture run. The caller also proves a unique flat source call at this frame.
+fn native_integer_token_matches(token: &str, arg: &crate::game_link::LuaArgWire, wide: bool) -> bool {
+    use crate::game_link::LuaArgWire as A;
+    let actual = match arg {
+        A::Int(value) => *value,
+        A::Num(value) if !wide && value.is_finite() && value.fract() == 0.0
+            && (*value as f64) >= i32::MIN as f64 && (*value as f64) <= i32::MAX as f64 => *value as i64,
+        _ => return false,
+    };
+    if !wide && i32::try_from(actual).is_err() { return false; }
+    let token = token.trim();
+    if let Ok(value) = token.parse::<i64>() { return value == actual; }
+    if let Some(hex) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok().is_some_and(|value| value as i64 == actual);
+    }
+    if wide {
+        if let Some(name) = token.strip_prefix("hash40(\"").and_then(|v| v.strip_suffix("\") as i64")) {
+            return hash40::hash40(name).0 as i64 == actual;
+        }
+    }
+    // Symbolic lua constants are identified by their uniquely captured site,
+    // just as in the live planner. Arbitrary expressions are not accepted.
+    token.strip_prefix('*').is_some_and(|name| !name.is_empty()
+        && name.as_bytes()[0].is_ascii_uppercase()
+        && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'))
+}
+
+fn native_token_capture_matches(func: &str, call: &Value, args: &[crate::game_link::LuaArgWire]) -> bool {
+    let token = |field: &str, index: usize, wide: bool| call[field].as_str()
+        .zip(args.get(index)).is_some_and(|(source,arg)| native_integer_token_matches(source,arg,wide));
+    match func {
+        "CORRECT" => args.len() == 1 && token("kind",0,false),
+        "CLR_SPEED" => args.len() == 1 && token("kinetic_kind",0,false),
+        "KineticModule::change_kinetic" => args.len() == 1 && token("kinetic_type",0,false),
+        "KineticModule::suspend_energy" | "KineticModule::resume_energy"
+        | "KineticModule::enable_energy" | "KineticModule::unable_energy" =>
+            args.len() == 1 && token("kinetic_energy_id",0,false),
+        "WorkModule::on_flag" | "WorkModule::off_flag" => args.len() == 1 && token("flag",0,false),
+        "WorkModule::enable_transition_term" | "WorkModule::unable_transition_term"
+        | "WorkModule::enable_transition_term_group" | "WorkModule::unable_transition_term_group_ex" =>
+            args.len() == 1 && token("transition_term",0,false),
+        "WorkModule::inc_int" => args.len() == 1 && token("slot",0,false),
+        "WorkModule::set_int" => args.len() == 2 && token("value",0,false) && token("slot",1,false),
+        "WorkModule::set_int64" => args.len() == 2 && token("value",0,true) && token("slot",1,false),
+        "WorkModule::set_float" => args.len() == 2 && token("slot",1,false)
+            && call["value"].as_str().and_then(|v| v.trim().parse::<f32>().ok())
+                .zip(args[0].as_f32()).is_some_and(|(a,b)| a.is_finite() && a.to_bits() == b.to_bits()),
         _ => false,
     }
 }
@@ -612,6 +672,50 @@ fn native_point_rules(
             }
         }};
     }
+    macro_rules! collect_token {
+        ($method:ident, $func:expr, $planner:path) => {{
+            let old = original.$method();
+            let mut new = edited.$method();
+            if old.len() != new.len() { bail!("native token count changed"); }
+            let mut changes = 0;
+            for (was, now) in old.iter().zip(&mut new) {
+                let func = $func(&was.call);
+                if was.frame != now.frame || func != $func(&now.call) {
+                    bail!("native token timing or command changed");
+                }
+                now.site = was.site;
+                if was == &*now { continue; }
+                if !(1..=100000).contains(&was.frame)
+                    || old.iter().filter(|event| event.frame == was.frame && $func(&event.call) == func).count() != 1
+                { bail!("ambiguous native token source"); }
+                let mut donors = captures.iter().filter(|line| line.func == func
+                    && VisionaryApp::motion_to_script_frame(line.frame) == was.frame);
+                let donor = donors.next().with_context(|| format!("missing native capture for {func}"))?;
+                if donors.next().is_some() || !native_token_capture_matches(func,
+                    &serde_json::to_value(&was.call)?, &donor.args)
+                { bail!("ambiguous or mismatched native capture for {func}"); }
+                changes += 1;
+            }
+            if changes > 0 {
+                let (planned, missing) = $planner(motion, &captures, &old, &new);
+                if missing != 0 || planned.len() != changes {
+                    bail!("native token planner omitted a change");
+                }
+                rules.extend(planned);
+            }
+        }};
+    }
+    if !expression {
+        use crate::data::*;
+        collect_token!(to_correct_events, (|_: &CorrectCall| CorrectCall::FUNC), VisionaryApp::correct_rules_for);
+        collect_token!(to_clr_speed_events, (|_: &ClrSpeedCall| ClrSpeedCall::FUNC), VisionaryApp::clr_speed_rules_for);
+        collect_token!(to_change_kinetic_events, (|_: &ChangeKineticCall| ChangeKineticCall::FUNC), VisionaryApp::change_kinetic_rules_for);
+        collect_token!(to_kinetic_energy_events, (|call: &KineticEnergyCall| call.func()), VisionaryApp::kinetic_energy_rules_for);
+        collect_token!(to_work_flag_events, (|call: &WorkFlagCall| call.func()), VisionaryApp::work_flag_rules_for);
+        collect_token!(to_work_transition_term_events, (|call: &WorkTransitionTermCall| call.func()), VisionaryApp::work_transition_term_rules_for);
+        collect_token!(to_work_module_inc_int_events, (|call: &WorkModuleIncIntCall| call.func()), VisionaryApp::work_module_inc_int_rules_for);
+        collect_token!(to_work_module_set_events, (|call: &WorkModuleSetCall| call.func()), VisionaryApp::work_module_set_rules_for);
+    }
     if !expression { collect!(to_speed_events, "SET_SPEED", VisionaryApp::speed_rules_for); }
     if !expression { collect!(to_speed_ex_events, "SET_SPEED_EX", VisionaryApp::speed_ex_rules_for); }
     if !expression { collect!(to_add_speed_no_limit_events, "ADD_SPEED_NO_LIMIT", VisionaryApp::add_speed_no_limit_rules_for); }
@@ -630,8 +734,15 @@ fn native_point_rules(
         }
         let raw = serde_json::to_value(rule)?;
         let fields = raw["overrides"].as_object().context("missing native point payload")?;
-        if fields.is_empty() || fields.values().any(|v| !v.is_boolean()
-            && !v.as_f64().is_some_and(|x| x.is_finite() && x.abs() <= 100000.0)) {
+        if fields.is_empty() || fields.iter().any(|(field,v)| !match field.as_str() {
+            "correct_kind" | "clr_speed_kinetic_kind" | "change_kinetic_type" | "kinetic_energy_id"
+            | "work_flag" | "work_transition_term" | "work_module_set_slot"
+            | "work_module_set_int_value" | "work_module_inc_int_slot" =>
+                v.as_i64().is_some_and(|value| i32::try_from(value).is_ok()),
+            "work_module_set_int64_value" => v.as_i64().is_some(),
+            "work_module_set_float_value" => v.as_f64().is_some_and(|x| (x as f32).is_finite()),
+            _ => v.is_boolean() || v.as_f64().is_some_and(|x| x.is_finite() && x.abs() <= 100000.0),
+        }) {
             bail!("invalid native point value");
         }
         if raw["category"].as_u64() == Some(crate::game_link::CAT_ADD_SPEED_NO_LIMIT as u64) {
@@ -2497,6 +2608,38 @@ mod tests {
         assert!(native_point_rules(&old, &new, &Default::default(), motion, &duplicate, false).is_err());
         let wrong = crate::acmd::parse_acmd_script(&source.replace("ATTRIBUTE_MAIN", "ATTRIBUTE_DAMAGE"));
         assert_ne!(native_point_layout(&old, false).unwrap(), native_point_layout(&wrong, false).unwrap());
+    }
+
+    #[test]
+    fn native_token_edits_reuse_live_planners_with_verified_source_sites() {
+        use crate::game_link::{CaptureLine, LuaArgWire as A};
+        let source = r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 5.0);
+    if macros::is_excute(agent) {
+        WorkModule::on_flag(agent.module_accessor, 123);
+        WorkModule::inc_int(agent.module_accessor, 456);
+        KineticModule::change_kinetic(agent.module_accessor, 2);
+    }
+}"#;
+        let old = crate::acmd::parse_acmd_script(source);
+        let new = crate::acmd::parse_acmd_script(&source.replace("123", "124").replace("456", "457").replace("accessor, 2", "accessor, 3"));
+        let motion = VisionaryApp::motion_hash_from_name("attack_11");
+        let capture = |func: &str, value| CaptureLine {
+            kind: 0, costume: Some(0), motion, frame: 4.0, run: 1,
+            common: false, func: func.into(), args: vec![A::Int(value)],
+        };
+        let captures = vec![capture("WorkModule::on_flag", 123), capture("WorkModule::inc_int", 456),
+            capture("KineticModule::change_kinetic", 2)];
+        assert_eq!(native_point_layout(&old, false).unwrap(), native_point_layout(&new, false).unwrap());
+        let rules = native_point_rules(&old, &new, &Default::default(), motion, &captures, false).unwrap();
+        assert_eq!(rules.len(), 3);
+        assert!(rules.iter().any(|r| r.overrides.as_ref().unwrap().work_flag == Some(124)));
+        let mut wrong = captures.clone();
+        wrong[0].args[0] = A::Int(321);
+        assert!(native_point_rules(&old, &new, &Default::default(), motion, &wrong, false).is_err());
+        assert!(!native_integer_token_matches("123", &A::Num(123.5), false));
+        assert!(native_integer_token_matches("*FIGHTER_STATUS_ATTACK_FLAG_ENABLE_COMBO", &A::Int(123), false));
+        assert!(!native_integer_token_matches("arbitrary()", &A::Int(123), false));
     }
 
     #[test]
