@@ -19,6 +19,8 @@ jobs:
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
+      - name: Plugin build tests
+        run: python -m unittest discover -s tests -p test_build_plugin.py
       - name: Rust stable
         run: rustup toolchain install stable --profile minimal
       - name: Versions
