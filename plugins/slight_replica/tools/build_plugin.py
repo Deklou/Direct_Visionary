@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -12,6 +13,11 @@ from pathlib import Path
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--debug-off",
+        type=Path,
+        help="off.txt of the target SD; select the reduced effect hooks when acmd is disabled",
+    )
     parser.add_argument(
         "cargo_args",
         nargs=argparse.REMAINDER,
@@ -32,7 +38,18 @@ def main() -> None:
     if gc_flag not in rustflags:
         environment["RUSTFLAGS"] = f"{rustflags} {gc_flag}".strip()
 
-    command = ["cargo", "skyline", "build", "--release", *args.cargo_args]
+    effect_args = []
+    if args.debug_off is not None:
+        try:
+            disabled = args.debug_off.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            disabled = ""
+        names = {name.lower() for name in re.split(r"[^A-Za-z0-9]+", disabled)}
+        if "acmd" in names:
+            effect_args = ["--features", "effect-transform-test"]
+            print("Building with effect-transform-test (acmd disabled on target SD)", flush=True)
+
+    command = ["cargo", "skyline", "build", "--release", *effect_args, *args.cargo_args]
     subprocess.run(command, cwd=plugin_root, env=environment, check=True)
 
     nro = target_dir / "aarch64-skyline-switch" / "release" / "lib_effect_viewer.nro"
