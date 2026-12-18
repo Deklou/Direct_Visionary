@@ -85,9 +85,11 @@ unsafe fn visionary_ledgehog_can_entry(boma: *mut BattleObjectModuleAccessor) ->
         return native;
     }
     let status = StatusModule::status_kind(boma);
-    let special_check = special_tether_status(boma, status)
+    // Let Byleth's Up B keep searching for a wall or opponent when the ledge is occupied.
+    let allow_occupied_search = special_tether_status(boma, status)
+        && smash::app::utility::get_kind(&mut *boma) != *FIGHTER_KIND_MASTER
         && WorkModule::is_flag(boma, *FIGHTER_STATUS_AIR_LASSO_FLAG_CHECK);
-    if !tether_status(status) && !special_check
+    if !tether_status(status) && !allow_occupied_search
         && owner_for(boma, GroundModule::get_cliff_id_uint32(boma)) {
         #[cfg(feature = "standalone-runtime")]
         {
