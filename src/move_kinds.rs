@@ -398,14 +398,10 @@ mod tests {
     /// non-crashing list — it is simply useless, and every example test above would still pass.
     /// So this asserts a *proportion*, over real names rather than chosen ones.
     #[test]
+    #[ignore = "requires a populated local ACMD script cache"]
     fn every_corpus_move_name_lands_in_a_group() {
-        let cache = match dirs::cache_dir() {
-            Some(d) => d.join("visionary/script-cache"),
-            None => return,
-        };
-        if !cache.is_dir() {
-            return;
-        }
+        let cache = dirs::cache_dir().expect("cache directory").join("visionary/script-cache");
+        assert!(cache.is_dir(), "missing script cache: {}", cache.display());
         let mut names: std::collections::BTreeSet<String> = Default::default();
         for entry in walk(&cache) {
             let Some(stem) = entry.file_stem().and_then(|s| s.to_str()) else {

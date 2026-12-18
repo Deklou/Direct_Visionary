@@ -26,7 +26,20 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 9: scoped shieldstun overrides.
 /// 10: scoped shield pushback overrides.
 /// 11: scoped per-hitbox attacker hitlag overrides.
-pub const PROJECT_VERSION: u32 = 11;
+/// 12: saved, scoped animation playback ranges.
+/// 13: scoped native additional reaction frames per source ATTACK.
+/// 14: optional live wavedash mechanics, global and per engine fighter.
+/// 15: optional global ledge hogging mechanic.
+/// 16: saved scoped movement edits (single selected costume).
+/// 17: movement edits use the verified logical owner's full costume scope.
+/// 18: ordered movement events with independent gravity settings.
+/// 19: native movement parameter overrides, independent of custom events.
+/// 20: optional custom gravity speed cap.
+/// 21: optional custom horizontal CONTROL brake.
+/// 22: preserve initial vertical speed and targeted additive impulses.
+/// 23: scoped native Mario Cape stall timing.
+/// 24: scoped horizontal CONTROL tuning.
+pub const PROJECT_VERSION: u32 = 24;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
@@ -196,14 +209,18 @@ fn scoped_fighter(
         scope_move_map(&fighter.capture_branch_warnings, selected_move);
     // The source-only ACMD exporter cannot install live cancel hooks.
     scoped.cancel_rules.clear();
+    scoped.recovery_rules.clear();
     scoped.hurtbox_geometry.clear();
     if let Some(name) = selected_move {
         let motion = name.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok())
             .unwrap_or_else(|| hash40::hash40(&name.to_lowercase()).0);
+        scoped.movement.retain(|edit| edit.motion == motion);
         scoped.self_damage.retain(|edit| edit.motion == motion);
         scoped.shieldstun.retain(|edit| edit.motion == motion);
         scoped.shield_pushback.retain(|edit| edit.motion == motion);
         scoped.attacker_hitlag.retain(|edit| edit.motion == motion);
+        scoped.additional_hitstun.retain(|edit| edit.motion == motion);
+        scoped.animation_speed.retain(|edit| edit.motion == motion);
     }
     scoped.live_tweaks = fighter
         .live_tweaks
@@ -257,11 +274,15 @@ impl ModProjectFile {
                 && f.eff.as_ref().map(|e| e.is_empty()).unwrap_or(true)
                 && f.live_tweaks.is_empty()
                 && f.cancel_rules.is_empty()
+                && f.recovery_rules.is_empty()
                 && f.hurtbox_geometry.is_empty()
+                && f.movement.is_empty()
                 && f.self_damage.is_empty()
                 && f.shieldstun.is_empty()
                 && f.shield_pushback.is_empty()
                 && f.attacker_hitlag.is_empty()
+                && f.additional_hitstun.is_empty()
+                && f.animation_speed.is_empty()
                 && f.params.is_empty()
         }) && self.roster.is_empty()
     }
@@ -301,6 +322,26 @@ impl ModProjectFile {
                 fighter.effect_calls_full.values_mut().flatten().for_each(swap);
             }
         }
+        if self.version < 17 {
+            // Identical V16 costume rules can be consolidated. Different values
+            // cannot be widened safely without an explicit decision.
+            for (fighter, edits) in &mut self.fighters {
+                let mut merged: Vec<MovementEdit> = Vec::new();
+                for edit in &edits.movement {
+                    if let Some(previous) = merged.iter().find(|e|
+                        e.binding == edit.binding && e.motion == edit.motion)
+                    {
+                        if previous.points != edit.points || previous.native != edit.native
+                            || previous.cape_timing != edit.cape_timing || previous.control_tuning != edit.control_tuning {
+                            anyhow::bail!("conflicting V16 movement edits for {fighter}, motion {:#x}; resolve in V16 before upgrading", edit.motion);
+                        }
+                    } else {
+                        merged.push(edit.clone());
+                    }
+                }
+                edits.movement = merged;
+            }
+        }
         self.version = PROJECT_VERSION;
         Ok(())
     }
@@ -314,6 +355,8 @@ impl ModProjectFile {
 /// every rescan and a positional key would silently retarget after installing a mod.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RosterMod {
+    #[serde(default, skip_serializing_if = "MechanicsConfig::is_empty")]
+    pub mechanics: MechanicsConfig,
     /// Desired character select position, for entries the user moved.
     ///
     /// `i8` because that is the width of the `disp_order` field it is written into; a wider
@@ -360,6 +403,10 @@ pub struct RosterMod {
 
 impl RosterMod {
     pub fn is_empty(&self) -> bool {
+        self.mechanics.is_empty() && self.file_edits_empty()
+    }
+
+    pub fn file_edits_empty(&self) -> bool {
         self.order.is_empty()
             && self.names.is_empty()
             && self.name_variants.is_empty()
@@ -368,6 +415,72 @@ impl RosterMod {
             && self.hidden.is_empty()
             && self.ui_images.is_empty()
             && self.chara_overrides.is_empty()
+    }
+}
+
+#[path = "../plugins/slight_replica/src/slight/wavedash_config.rs"]
+pub mod wavedash_config;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MechanicsConfig {
+    pub ledge_hogging: bool,
+    pub global: wavedash_config::Settings,
+    pub fighters: std::collections::BTreeMap<String, wavedash_config::Settings>,
+}
+
+impl MechanicsConfig {
+    pub fn is_empty(&self) -> bool {
+        !self.ledge_hogging && self.global == Default::default() && self.fighters.is_empty()
+    }
+
+    pub fn edit_count(&self) -> usize {
+        usize::from(self.ledge_hogging) + usize::from(self.global != Default::default()) + self.fighters.len()
+    }
+
+    pub fn wire(&self) -> wavedash_config::Snapshot {
+        wavedash_config::Snapshot {
+            ledge_hogging: self.ledge_hogging,
+            global: self.global,
+            fighters: self.fighters.iter().filter_map(|(name, settings)| {
+                crate::app::fighter_kind_id(name).map(|kind| (kind, *settings))
+            }).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod mechanics_tests {
+    use super::*;
+
+    #[test]
+    fn global_ledge_hogging_persists_without_file_edits() {
+        let mut roster: RosterMod = serde_json::from_str("{}").unwrap();
+        assert!(!roster.mechanics.ledge_hogging);
+        roster.mechanics.ledge_hogging = true;
+        assert!(!roster.is_empty());
+        assert!(roster.file_edits_empty());
+        assert_eq!(roster.mechanics.edit_count(), 1);
+        let loaded: RosterMod = serde_json::from_str(&serde_json::to_string(&roster).unwrap()).unwrap();
+        assert_eq!(roster, loaded);
+        assert!(loaded.mechanics.wire().ledge_hogging);
+        assert!(!loaded.mechanics.wire().active());
+    }
+
+    #[test]
+    fn mechanics_persist_and_old_rosters_are_vanilla() {
+        let mut roster: RosterMod = serde_json::from_str("{}").unwrap();
+        assert!(roster.is_empty());
+        roster.mechanics.global.traction_percent = 50;
+        roster.mechanics.fighters.insert("buddy".into(), Default::default());
+        assert!(!roster.is_empty());
+        assert!(roster.file_edits_empty());
+        assert_eq!(roster.mechanics.edit_count(), 2);
+        let saved = serde_json::to_string(&roster).unwrap();
+        let loaded: RosterMod = serde_json::from_str(&saved).unwrap();
+        assert_eq!(roster, loaded);
+        assert_eq!(loaded.mechanics.wire().for_kind(84).traction_percent, 100);
+        assert_eq!(loaded.mechanics.wire().for_kind(0).traction_percent, 50);
     }
 }
 
@@ -664,9 +777,97 @@ impl ShieldPushbackEdit {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnimationSpeedRange {
+    pub start: u32,
+    pub end: u32,
+    pub speed: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnimationSpeedEdit {
+    pub binding: crate::cancel_rules::CancelBinding,
+    pub motion: u64,
+    pub ranges: Vec<AnimationSpeedRange>,
+}
+
+impl AnimationSpeedEdit {
+    pub fn valid(&self) -> bool {
+        let slots = &self.binding.scope.slots;
+        self.motion != 0 && self.motion <= 0xffffffffff
+            && !slots.is_empty() && slots.windows(2).all(|pair| pair[0] < pair[1])
+            && !self.ranges.is_empty() && self.ranges.len() <= 2048
+            && self.ranges.iter().all(|range| {
+                range.start >= 1 && range.start <= range.end && range.end <= 100_000
+                    && range.speed.is_finite() && (0.1..=10.0).contains(&range.speed)
+            })
+            && self.ranges.windows(2).all(|pair| pair[0].end < pair[1].start)
+    }
+}
+
+/// Additional reaction-frame override for a native or uniquely added attack phase.
+fn is_false(value: &bool) -> bool { !*value }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdditionalHitstunEdit {
+    #[serde(default)]
+    pub absolute: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub injected: bool,
+    pub binding: crate::cancel_rules::CancelBinding,
+    pub motion: u64,
+    pub hitbox_id: u32,
+    pub active_start: u32,
+    pub active_end: u32,
+    pub source_attack: [f32; 5],
+    pub frames: f32,
+}
+
+impl AdditionalHitstunEdit {
+    pub(crate) fn supports_absolute(motion: u64) -> bool {
+        ["throw_lw", "throw_f", "throw_b", "throw_hi"].iter()
+            .any(|name| hash40::hash40(name).0 == motion)
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.absolute == other.absolute && self.motion == other.motion && self.hitbox_id == other.hitbox_id
+            && ((!self.injected && !other.injected && self.source_attack == other.source_attack)
+                || (self.active_start <= other.active_end && other.active_start <= self.active_end))
+    }
+
+    pub fn wire(&self) -> Option<crate::game_link::HitboxRuleWire> {
+        use crate::game_link::{HbOverridesWire, HitboxRuleWire, CAT_ADDITIONAL_HITSTUN};
+        let slots = &self.binding.scope.slots;
+        if self.motion == 0 || self.motion > 0xffffffffff
+            || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1])
+            || self.hitbox_id >= 8 || self.active_start > self.active_end || self.active_start > 100_000
+            || (self.active_end > 100_000 && !(self.absolute && self.active_end == u32::MAX))
+            || (self.absolute && (self.hitbox_id != 0 || !Self::supports_absolute(self.motion)))
+            || (self.injected && (self.absolute || self.active_start == 0 || self.active_end >= 9999))
+            || !self.source_attack.iter().all(|value| value.is_finite())
+            || !self.frames.is_finite() || !(-40.0..=60.0).contains(&self.frames)
+            || (self.frames * 2.0).fract() != 0.0
+        { return None; }
+        Some(HitboxRuleWire {
+            motion: self.motion, category: CAT_ADDITIONAL_HITSTUN,
+            hitbox_id: Some(self.hitbox_id as u64), suppress: false,
+            frame_start: self.injected.then(|| crate::data::script_to_motion_frame(self.active_start)),
+            frame_end: self.injected.then(|| crate::data::script_to_motion_frame(self.active_end) + 1.0),
+            overrides: Some(HbOverridesWire {
+                source_attack: (!self.injected).then_some(self.source_attack),
+                atk_mod_value: Some(self.frames), ..Default::default()
+            }),
+            inject: None, func: Some(if self.injected { "ATTACK_INJECTED" }
+                else if self.absolute { "ATTACK_ABS" } else { "ATTACK" }.into()),
+        })
+    }
+}
+
 /// Independent absolute attacker multiplier; the native ACMD hitlag remains the victim/shared value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AttackerHitlagEdit {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub injected: bool,
     pub binding: crate::cancel_rules::CancelBinding,
     pub motion: u64,
     pub hitbox_id: u32,
@@ -688,6 +889,7 @@ impl AttackerHitlagEdit {
             || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1])
             || self.hitbox_id >= 8 || self.active_start > self.active_end
             || self.active_end > 100_000
+            || (self.injected && (self.active_start == 0 || self.active_end >= 9999))
             || !self.multiplier.is_finite() || !(0.0..=5.0).contains(&self.multiplier)
         {
             return None;
@@ -695,11 +897,118 @@ impl AttackerHitlagEdit {
         Some(HitboxRuleWire {
             motion: self.motion, category: CAT_ATTACKER_HITLAG,
             hitbox_id: Some(self.hitbox_id as u64), suppress: false,
-            frame_start: Some((crate::data::script_to_motion_frame(self.active_start) - 0.5).max(0.0)),
-            frame_end: Some(crate::data::script_to_motion_frame(self.active_end) + 0.5),
+            frame_start: Some(if self.injected { crate::data::script_to_motion_frame(self.active_start) }
+                else { (crate::data::script_to_motion_frame(self.active_start) - 0.5).max(0.0) }),
+            frame_end: Some(crate::data::script_to_motion_frame(self.active_end)
+                + if self.injected { 1.0 } else { 0.5 }),
             overrides: Some(HbOverridesWire { atk_mod_value: Some(self.multiplier), ..Default::default() }),
-            inject: None, func: None,
+            inject: None, func: self.injected.then(|| "ATTACK_INJECTED".into()),
         })
+    }
+}
+
+#[cfg(test)]
+mod additional_hitstun_tests {
+    use super::*;
+
+    #[test]
+    fn absolute_wire_is_distinct_and_legacy_edits_default_to_attack() {
+        let mut edit = AdditionalHitstunEdit {
+            injected: false,
+            absolute: true,
+            binding: crate::cancel_rules::CancelBinding {
+                scope: crate::roster::edit_scope::EditScope {
+                    key: crate::roster::RosterKey::fighter("marth"),
+                    fighter: "marth".into(), slots: vec![0],
+                },
+                authored_name_id: None,
+            },
+            motion: hash40::hash40("throw_lw").0, hitbox_id: 0,
+            active_start: 1, active_end: u32::MAX,
+            source_attack: [4.0, 100.0, 80.0, 0.0, 50.0], frames: 40.0,
+        };
+        for fighter in ["marth", "mario", "koopa", "gaogaen", "trail"] {
+            edit.binding.scope.key = crate::roster::RosterKey::fighter(fighter);
+            edit.binding.scope.fighter = fighter.into();
+            for slots in [vec![0], vec![8, 15, 20]] {
+                edit.binding.scope.slots = slots;
+                for motion in ["throw_lw", "throw_f", "throw_b", "throw_hi"] {
+                    edit.motion = hash40::hash40(motion).0;
+                    assert_eq!(edit.wire().unwrap().func.as_deref(), Some("ATTACK_ABS"));
+                }
+            }
+        }
+        let mut json = serde_json::to_value(&edit).unwrap();
+        json.as_object_mut().unwrap().remove("absolute");
+        let legacy: AdditionalHitstunEdit = serde_json::from_value(json).unwrap();
+        assert!(!legacy.absolute && !legacy.injected && !legacy.overlaps(&edit));
+        edit.hitbox_id = 1;
+        assert!(edit.wire().is_none());
+        edit.hitbox_id = 0;
+        edit.motion = hash40::hash40("attack_air_hi").0;
+        assert!(edit.wire().is_none());
+    }
+
+    #[test]
+    fn native_hitstun_values_are_scoped_bounded_and_saved() {
+        let mut edit = AdditionalHitstunEdit {
+            injected: false,
+            absolute: false,
+            binding: crate::cancel_rules::CancelBinding {
+                scope: crate::roster::edit_scope::EditScope {
+                    key: crate::roster::RosterKey::fighter("marth"),
+                    fighter: "marth".into(), slots: vec![0, 1],
+                },
+                authored_name_id: None,
+            },
+            motion: hash40::hash40("attack_s3_s").0,
+            hitbox_id: 2, active_start: 8, active_end: 11,
+            source_attack: [12.0, 361.0, 85.0, 0.0, 55.0], frames: 2.5,
+        };
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("marth".into()).or_default().additional_hitstun.push(edit.clone());
+        assert!(!project.is_empty());
+        let json = serde_json::to_string(&project).unwrap();
+        let restored: ModProjectFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.fighters["marth"].additional_hitstun, vec![edit.clone()]);
+        let rule = edit.wire().unwrap();
+        assert_eq!(rule.category, crate::game_link::CAT_ADDITIONAL_HITSTUN);
+        assert_eq!(rule.hitbox_id, Some(2));
+        assert_eq!(rule.frame_start, None);
+        let values = rule.overrides.unwrap();
+        assert_eq!(values.atk_mod_value, Some(2.5));
+        assert_eq!(values.source_attack, Some(edit.source_attack));
+        let mut added = edit.clone();
+        added.injected = true;
+        added.source_attack = [0.0; 5];
+        let wire = added.wire().unwrap();
+        assert_eq!(wire.func.as_deref(), Some("ATTACK_INJECTED"));
+        assert_eq!((wire.frame_start, wire.frame_end), (Some(7.0), Some(11.0)));
+        assert_eq!(wire.overrides.unwrap().source_attack, None);
+        let decoded: AdditionalHitstunEdit = serde_json::from_value(serde_json::to_value(&added).unwrap()).unwrap();
+        assert_eq!(decoded, added);
+        added.absolute = true;
+        assert!(added.wire().is_none());
+        for value in [-40.0, -5.0, 0.0, 2.5, 60.0] {
+            edit.frames = value;
+            assert!(edit.wire().is_some());
+        }
+        for value in [-40.5, 60.5, 2.25, f32::NAN, f32::INFINITY] {
+            edit.frames = value;
+            assert!(edit.wire().is_none());
+        }
+        edit.frames = 0.0;
+        edit.hitbox_id = 8;
+        assert!(edit.wire().is_none());
+        edit.hitbox_id = 2;
+        let mut late = edit.clone();
+        late.active_start = 20;
+        late.active_end = 24;
+        assert!(edit.overlaps(&late), "identical source signatures cannot be distinguished");
+        late.source_attack[0] += 1.0;
+        assert!(!edit.overlaps(&late));
+        let old: FighterMod = serde_json::from_str("{}").unwrap();
+        assert!(old.additional_hitstun.is_empty());
     }
 }
 
@@ -710,6 +1019,7 @@ mod attacker_hitlag_tests {
     #[test]
     fn attacker_hitlag_is_saved_scoped_and_validated() {
         let mut edit = AttackerHitlagEdit {
+            injected: false,
             binding: crate::cancel_rules::CancelBinding {
                 scope: crate::roster::edit_scope::EditScope {
                     key: crate::roster::RosterKey::fighter("marth"),
@@ -733,6 +1043,14 @@ mod attacker_hitlag_tests {
         assert_eq!(rule.frame_start, Some(6.5));
         assert_eq!(rule.frame_end, Some(10.5));
         assert_eq!(rule.overrides.unwrap().atk_mod_value, Some(0.0));
+        let mut added = edit.clone();
+        added.injected = true;
+        let wire = added.wire().unwrap();
+        assert_eq!(wire.func.as_deref(), Some("ATTACK_INJECTED"));
+        assert_eq!((wire.frame_start, wire.frame_end), (Some(7.0), Some(11.0)));
+        let decoded: AttackerHitlagEdit = serde_json::from_value(serde_json::to_value(&added).unwrap()).unwrap();
+        assert_eq!(decoded, added);
+        assert!(serde_json::to_value(&edit).unwrap().get("injected").is_none());
         for value in [0.5, 1.25, 5.0] {
             edit.multiplier = value;
             assert!(edit.wire().is_some());
@@ -838,8 +1156,57 @@ mod shieldstun_tests {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MovementEdit {
+    pub binding: crate::cancel_rules::CancelBinding,
+    pub motion: u64,
+    #[serde(alias = "point", deserialize_with = "deserialize_movement_points")]
+    pub points: Vec<crate::movement_trial_model::Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native: Vec<crate::movement_native::ParamEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cape_timing: Option<crate::movement_native::CapeTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_tuning: Option<crate::movement_native::ControlTuning>,
+}
+
+// V16/V17 serialized a single point. Preserve its settings as the first event.
+fn deserialize_movement_points<'de, D: serde::Deserializer<'de>>(d: D)
+    -> Result<Vec<crate::movement_trial_model::Point>, D::Error>
+{
+    use crate::movement_trial_model::Point;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SavedPoints { Many(Vec<Point>), One(Point) }
+    Ok(match SavedPoints::deserialize(d)? {
+        SavedPoints::Many(points) => points,
+        SavedPoints::One(point) => vec![point],
+    })
+}
+
+impl MovementEdit {
+    pub fn valid(&self) -> bool {
+        let Some(kind) = crate::app::fighter_kind_id(&self.binding.scope.fighter) else { return false; };
+        (!self.points.is_empty() || !self.native.is_empty() || self.cape_timing.is_some() || self.control_tuning.is_some())
+            && self.control_tuning.is_none_or(|t| t.valid(kind, self.motion) && t != crate::movement_native::ControlTuning::STOCK)
+            && self.cape_timing.is_none_or(|t| t.valid(kind, self.motion)
+                && t != crate::movement_native::CapeTiming::STOCK && self.points.is_empty())
+            && (self.points.is_empty() || crate::movement_trial_model::valid_points(&self.points))
+            && (crate::movement_trial_model::fall_cap_supported(kind, self.motion)
+                || self.points.iter().all(|p| p.fall_speed_cap.is_none()))
+            && (crate::movement_trial_model::horizontal_brake_supported(self.motion)
+                || self.points.iter().all(|p| p.horizontal_brake.is_none()))
+            && crate::movement_native::valid_edits(kind, self.motion, &self.native)
+            && crate::movement_trial_model::valid_motion(self.motion)
+            && !self.binding.scope.slots.is_empty()
+            && self.binding.scope.slots.windows(2).all(|pair| pair[0] < pair[1])
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FighterMod {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub movement: Vec<MovementEdit>,
     /// Live hurtbox edits with exact logical character and costume ownership.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hurtbox_geometry: Vec<(crate::cancel_rules::CancelBinding, crate::game_link::HurtboxGeometryWire)>,
@@ -851,6 +1218,10 @@ pub struct FighterMod {
     pub shield_pushback: Vec<ShieldPushbackEdit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attacker_hitlag: Vec<AttackerHitlagEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_hitstun: Vec<AdditionalHitstunEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animation_speed: Vec<AnimationSpeedEdit>,
     /// Independent ACMD banks; the historical maps below remain unassigned until
     /// the user explicitly moves them to a verified character.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -927,6 +1298,8 @@ pub struct FighterMod {
         deserialize_with = "crate::cancel_rules::deserialize_rule_map"
     )]
     pub cancel_rules: HashMap<String, Vec<crate::cancel_rules::CancelRule>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_rules: Vec<crate::recovery_rules::RecoveryEdit>,
     /// authored .eff edits for this fighter's effect file
     #[serde(default)]
     pub eff: Option<EffMod>,
@@ -2060,6 +2433,30 @@ mod acmd_bank_tests {
     }
 
     #[test]
+    fn animation_speed_round_trips_with_exact_owner_and_counts_as_edit() {
+        let edit = AnimationSpeedEdit {
+            binding: binding(8),
+            motion: hash40::hash40("attack_hi3").0,
+            ranges: vec![
+                AnimationSpeedRange { start: 3, end: 50, speed: 1.8 },
+                AnimationSpeedRange { start: 53, end: 55, speed: 0.8 },
+            ],
+        };
+        assert!(edit.valid());
+        let mut project = ModProjectFile::default();
+        project.fighters.entry("mario".into()).or_default().animation_speed.push(edit.clone());
+        assert!(!project.is_empty());
+        let loaded: ModProjectFile = serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
+        assert_eq!(loaded.fighters["mario"].animation_speed, vec![edit.clone()]);
+        let mut overlap = edit;
+        overlap.ranges[1].start = 50;
+        assert!(!overlap.valid());
+        overlap.ranges[1].start = 53;
+        overlap.ranges[1].speed = f32::NAN;
+        assert!(!overlap.valid());
+    }
+
+    #[test]
     fn hurtbox_geometry_round_trips_with_exact_owner_and_counts_as_edit() {
         let owner = binding(8);
         let rule = crate::game_link::HurtboxGeometryWire {
@@ -2156,5 +2553,95 @@ mod acmd_bank_tests {
         legacy.put_into_fighter(&mut fighter);
         assert!(fighter.acmd.contains_key("attack_hi3"));
         assert_eq!(fighter.scoped_acmd[0].edits.move_sources["attack_hi3"].body, "mod");
+    }
+}
+
+#[cfg(test)]
+mod movement_project_tests {
+    use super::*;
+    use crate::movement_trial_model::{Direction, Operation, Point};
+
+    #[test]
+    fn native_only_movement_is_saved_and_validated() {
+        use crate::movement_native::{ParamEdit, Route, Value, MARIO_CAPE};
+        let binding = crate::cancel_rules::CancelBinding {
+            scope: crate::roster::edit_scope::EditScope {
+                key: crate::roster::RosterKey::fighter("mario"),
+                fighter: "mario".into(), slots: vec![0, 4],
+            }, authored_name_id: None,
+        };
+        let param = ParamEdit { route: Route { status: 477, parent: 0xfea97fe73, child: 0x1632aee85c, entry: false },
+            original: Value::Float(0.031), value: Value::Float(0.01) };
+        let edit = MovementEdit { binding, motion: MARIO_CAPE, points: vec![], native: vec![param], cape_timing: None, control_tuning: None };
+        let mut p = ModProjectFile::default();
+        p.fighters.entry("mario".into()).or_default().movement.push(edit.clone());
+        assert!(!p.is_empty());
+        crate::mod_export::validate_project(&p).unwrap();
+        let restored: ModProjectFile = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(restored.fighters["mario"].movement, vec![edit]);
+        assert!(crate::mod_export::source_project(&restored).is_err());
+        p.fighters.get_mut("mario").unwrap().movement[0].native.push(param);
+        assert!(crate::mod_export::validate_project(&p).is_err());
+    }
+
+    #[test]
+    fn movement_round_trip_and_scope() {
+        let binding = crate::cancel_rules::CancelBinding {
+            scope: crate::roster::edit_scope::EditScope {
+                key: crate::roster::RosterKey::fighter("mario"),
+                fighter: "mario".into(), slots: vec![0, 4],
+            }, authored_name_id: None,
+        };
+        let edit = MovementEdit {
+            binding, motion: hash40::hash40("attack_air_n").0,
+            native: Vec::new(), cape_timing: None, control_tuning: None,
+            points: vec![Point { x: 0.5, y: 0.0, operation: Operation::Add, direction: Direction::Facing,
+                stall: true, stall_start: 5, stall_end: 14, ..Point::default() }],
+        };
+        let mut p = ModProjectFile::default();
+        p.fighters.entry("mario".into()).or_default().movement.push(edit.clone());
+        assert!(!p.is_empty());
+        crate::mod_export::validate_project(&p).unwrap();
+        let restored: ModProjectFile = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(restored.fighters["mario"].movement, vec![edit.clone()]);
+        assert!(crate::mod_export::source_project(&restored).is_err());
+        let scoped = scope_acmd_project(&restored, AcmdProjectScope::Move { fighter: "mario", move_name: "attack_air_n" });
+        assert_eq!(scoped.fighters["mario"].movement, vec![edit.clone()]);
+        let scoped = scope_acmd_project(&restored, AcmdProjectScope::Move { fighter: "mario", move_name: "attack_air_f" });
+        assert!(scoped.fighters["mario"].movement.is_empty());
+        p.fighters.get_mut("mario").unwrap().movement.push(edit.clone());
+        assert!(crate::mod_export::validate_project(&p).is_err());
+        p.version = 16;
+        p.migrate().unwrap();
+        assert_eq!(p.fighters["mario"].movement, vec![edit.clone()]);
+        let mut legacy = serde_json::to_value(&p).unwrap();
+        legacy["version"] = serde_json::json!(16);
+        let first = &mut legacy["fighters"]["mario"]["movement"][0];
+        let mut old_point = first["points"][0].clone();
+        for field in ["gravity_percent", "initial_y", "once_per_airtime"] {
+            old_point.as_object_mut().unwrap().remove(field);
+        }
+        first.as_object_mut().unwrap().remove("points");
+        first["point"] = old_point;
+        first["slot"] = serde_json::json!([4]);
+        let mut legacy: ModProjectFile = serde_json::from_value(legacy).unwrap();
+        legacy.migrate().unwrap();
+        assert_eq!(legacy.fighters["mario"].movement, vec![edit.clone()]);
+        let mut conflicting = edit.clone();
+        conflicting.points[0].x = 2.0;
+        legacy.fighters.get_mut("mario").unwrap().movement.push(conflicting);
+        legacy.version = 16;
+        assert!(legacy.migrate().is_err());
+        assert_eq!(legacy.version, 16);
+        let mut multiple = restored.clone();
+        let edits = &mut multiple.fighters.get_mut("mario").unwrap().movement;
+        edits[0].points.push(Point { frame: 19, ..Point::default() });
+        crate::mod_export::validate_project(&multiple).unwrap();
+        let decoded: ModProjectFile = serde_json::from_str(&serde_json::to_string(&multiple).unwrap()).unwrap();
+        assert_eq!(decoded.fighters["mario"].movement, multiple.fighters["mario"].movement);
+        let mut old: ModProjectFile = serde_json::from_str(r#"{"version":15,"name":"old","fighters":{"mario":{}}}"#).unwrap();
+        old.migrate().unwrap();
+        assert_eq!(old.version, PROJECT_VERSION);
+        assert!(old.fighters["mario"].movement.is_empty());
     }
 }

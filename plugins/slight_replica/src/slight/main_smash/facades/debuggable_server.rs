@@ -65,6 +65,11 @@ impl Facade for DebuggableServerFacade {
             for end in crate::slight::hitbox_viewer::take_pending_ends(remaining.min(MAX_NOTIFY_PER_TICK)) {
                 crate::rust_extender::debuggable_server::notify_acmd_capture_end(&end);
             }
+            // Native movement samples are separate from ACMD donors and bounded per visit.
+            let native_budget = crate::rust_extender::net::simple_server::capture_budget(2);
+            for trace in crate::slight::hitbox_viewer::take_movement_native(native_budget) {
+                crate::rust_extender::debuggable_server::notify_movement_native(&trace);
+            }
             // Diagnostic rows are cumulative. Do not mark them sent while the queue
             // is congested; the next snapshot will contain the newer counters.
             if n % CAPTURE_DEBUG_EVERY == 0 {

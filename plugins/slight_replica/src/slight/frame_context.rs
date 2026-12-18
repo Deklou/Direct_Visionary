@@ -32,7 +32,9 @@ pub fn is_fight_active() -> bool {
 }
 
 pub fn set_after_win(v: bool) {
-    AFTER_WIN.store(v, Ordering::Relaxed);
+    if AFTER_WIN.swap(v, Ordering::Relaxed) != v {
+        crate::slight::diag::note(format!("AFTER_WIN active={v} source=event"));
+    }
 }
 
 pub fn is_after_win() -> bool {
@@ -41,6 +43,7 @@ pub fn is_after_win() -> bool {
 
 pub fn clear_after_win(reason: &str) {
     if AFTER_WIN.swap(false, Ordering::Relaxed) {
+        crate::slight::diag::note(format!("AFTER_WIN active=false source={reason}"));
         if reason == "fight start" {
             skyline::println!("[SLight] IS_AFTER_WIN_SCREEN = false, due to fight start");
         } else {
@@ -50,7 +53,9 @@ pub fn clear_after_win(reason: &str) {
 }
 
 fn mark_after_win(reason: &str) {
-    AFTER_WIN.store(true, Ordering::Relaxed);
+    if !AFTER_WIN.swap(true, Ordering::Relaxed) {
+        crate::slight::diag::note(format!("AFTER_WIN active=true source={reason}"));
+    }
     if crate::slight::smash_utils::debug_logging_enabled() {
         skyline::println!("[SLight] IS_AFTER_WIN_SCREEN = true, due to {reason}");
     }

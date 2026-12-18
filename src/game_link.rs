@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+mod skyline_logger;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct HurtboxGeometryWire {
     pub fighter_kind: i32,
@@ -783,6 +785,9 @@ pub const CAT_SELF_DAMAGE_ADD: u8 = 40;
 pub const CAT_SHIELDSTUN: u8 = 41;
 pub const CAT_SHIELD_PUSHBACK: u8 = 42;
 pub const CAT_ATTACKER_HITLAG: u8 = 43;
+pub const CAT_ADDITIONAL_HITSTUN: u8 = 44;
+pub const CAT_MOVEMENT_TRIAL: u8 = 45;
+pub const CAT_MOVEMENT_NATIVE_PARAM: u8 = 46;
 
 /// The wire category a modifier's rules go out under.
 pub fn attack_mod_category(kind: crate::data::AttackModKind) -> u8 {
@@ -795,6 +800,9 @@ pub fn attack_mod_category(kind: crate::data::AttackModKind) -> u8 {
 /// Sparse ATTACK-arg overrides (plugin `HbOverrides`).
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct HbOverridesWire {
+    /// Original damage and knockback arguments identifying one repeated ATTACK ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_attack: Option<[f32; 5]>,
     /// Complete AREA_WIND argument vector when a wind payload changes. Wind calls do not share
     /// ATTACK's slot layout, so the plugin swaps this exact typed vector into the original hook.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1069,11 +1077,11 @@ struct ScopedEffectControlRuleWire<'a> {
 }
 
 #[derive(Serialize)]
-struct ScopedHitboxRuleWire<'a> {
-    fighter_kind: i32,
-    costume_slots: &'a [u8],
+pub(crate) struct ScopedHitboxRuleWire<'a> {
+    pub(crate) fighter_kind: i32,
+    pub(crate) costume_slots: &'a [u8],
     #[serde(flatten)]
-    rule: &'a HitboxRuleWire,
+    pub(crate) rule: &'a HitboxRuleWire,
 }
 
 // ── Shared live-override store ───────────────────────────────────────────────
@@ -1345,6 +1353,19 @@ struct Shared {
     client_id: Option<u64>,
     /// Only a matching plugin can consume the scoped-cancel wire format.
     scoped_cancels_supported: bool,
+    collision_opacity_supported: bool,
+    general_cancels_supported: bool,
+    scoped_recovery_supported: bool,
+    wavedash_mechanics_supported: bool,
+    ledge_hogging_supported: bool,
+    observed_recovery_supported: bool,
+    observed_early_recovery_supported: bool,
+    forced_descent_supported: bool,
+    manual_recovery_supported: bool,
+    special_reuse_supported: bool,
+    recovery_catalog: crate::recovery_catalog::Catalog,
+    recovery_catalog_path: Option<std::path::PathBuf>,
+    recovery_catalog_error: Option<String>,
     scoped_acmd_supported: bool,
     scoped_hurtbox_ranges_supported: bool,
     scoped_aliases_supported: bool,
@@ -1360,6 +1381,8 @@ struct Shared {
     captures_seq: u64,
     /// Compact outcome rows keyed exactly like the plugin capture cache.
     capture_debug: BTreeMap<(i32, u64), CaptureDebugSnapshot>,
+    movement_native: BTreeMap<(i32, u8, u64), crate::movement_native::Trace>,
+    movement_native_settings: BTreeMap<(i32, u8, u64), Vec<(crate::movement_native::Route, crate::movement_native::Value)>>,
     /// Live-carrier readiness reported by the plugin: 0 = none, 1 = staged/building, 2 = live.
     carrier_state: u8,
     /// The carrier battle object exists and is active — the real "can spawn now" signal.
@@ -1412,11 +1435,13 @@ struct Shared {
 const FULL_REPLACE_MARKERS: &[&str] = &[
     "\"collision_view\":",
     "\"trait_rules\":",
+    "\"wavedash_mechanics\":",
     "\"spawn_rules\":",
     "\"hitbox_rules\":",
     "\"hurtbox_geometry_rules\":",
     "\"cancel_rules\":",
     "\"cancel_rules_scoped\":",
+    "\"recovery_rules_scoped\":",
     "\"effect_control_rules\":",
     "\"effect_aliases\":",
     "\"donor_effs\":",
@@ -1518,6 +1543,19 @@ impl Default for Shared {
             status: LinkStatus::Disconnected,
             client_id: None,
             scoped_cancels_supported: false,
+            collision_opacity_supported: false,
+            general_cancels_supported: false,
+            scoped_recovery_supported: false,
+            wavedash_mechanics_supported: false,
+            ledge_hogging_supported: false,
+            observed_recovery_supported: false,
+            observed_early_recovery_supported: false,
+            forced_descent_supported: false,
+            manual_recovery_supported: false,
+            special_reuse_supported: false,
+            recovery_catalog: Default::default(),
+            recovery_catalog_path: None,
+            recovery_catalog_error: None,
             scoped_acmd_supported: false,
             scoped_hurtbox_ranges_supported: false,
             scoped_aliases_supported: false,
@@ -1528,6 +1566,8 @@ impl Default for Shared {
             capture_claimed_runs: BTreeMap::new(),
             captures_seq: 0,
             capture_debug: BTreeMap::new(),
+            movement_native: BTreeMap::new(),
+            movement_native_settings: BTreeMap::new(),
             carrier_state: 0,
             carrier_spawned: false,
             carrier_kinds: 0,
@@ -1581,6 +1621,28 @@ impl Default for GameLink {
 }
 
 impl GameLink {
+    pub fn with_recovery_catalog(path: Option<std::path::PathBuf>) -> Self {
+        let link = Self::default();
+        if let Some(path) = path {
+            let mut shared = link.shared.lock().unwrap();
+            match crate::recovery_catalog::Catalog::load(&path) {
+                Ok(catalog) => {
+                    shared.recovery_catalog = catalog;
+                    shared.recovery_catalog_path = Some(path);
+                }
+                // Do not overwrite an unreadable or incompatible catalog.
+                Err(error) => {
+                    shared.recovery_catalog_error = Some(format!("Recovery catalog not loaded: {error}"));
+                }
+            }
+        }
+        link
+    }
+
+    pub fn recovery_catalog_error(&self) -> Option<String> {
+        self.shared.lock().ok().and_then(|s| s.recovery_catalog_error.clone())
+    }
+
     /// Temporarily hold live rule replacements while a project is materialized. The editor
     /// builds each move through the ordinary pushers, but the plugin must receive only the
     /// final flattened replacement for each rule family.
@@ -1616,6 +1678,7 @@ impl GameLink {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
+        skyline_logger::start();
         let shared = Arc::clone(&self.shared);
         std::thread::Builder::new()
             .name("game-link".into())
@@ -1673,8 +1736,13 @@ impl GameLink {
         self.send_scoped_acmd_payload("hurtbox_geometry_rules", rules, valid)
     }
 
-    /// Small session-only flags, independent of the hurtbox reference geometry.
-    pub fn send_collision_view(&self, epoch: u64, flags: [bool; 4], revision: u64) -> bool {
+    pub fn supports_collision_opacity(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.collision_opacity_supported)
+    }
+
+    /// Small session-only display settings, independent of the hurtbox reference geometry.
+    pub fn send_collision_view(&self, epoch: u64, flags: [bool; 4], opacity: [u8; 4], revision: u64) -> bool {
         if self.sends_suppressed() {
             return false;
         }
@@ -1683,7 +1751,7 @@ impl GameLink {
         if s.status != LinkStatus::Connected || s.connection_epoch != epoch {
             return false;
         }
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "collision_view": {
                 "client_id": client_id,
                 "revision": revision,
@@ -1693,6 +1761,9 @@ impl GameLink {
                 "invincible": flags[3],
             }
         });
+        if s.collision_opacity_supported {
+            payload["collision_view"]["opacity"] = serde_json::json!(opacity.map(|value| value.min(100)));
+        }
         queue_latest_full_replace(&mut s.outbox, format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"));
         true
     }
@@ -1732,6 +1803,35 @@ impl GameLink {
         let frame = format!("{prefix}\"client_id\":{client_id},\"revision\":{revision},\"volumes\":{geometry}}}}}</TCP_MESSAGE>");
         s.outbox.retain(|message| !message.starts_with(&prefix));
         push_outbox_capped(&mut s.outbox, frame);
+        true
+    }
+
+    pub fn supports_wavedash_mechanics(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.wavedash_mechanics_supported)
+    }
+
+    pub fn supports_ledge_hogging(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.ledge_hogging_supported)
+    }
+
+    pub fn send_wavedash_mechanics(&self, snapshot: &crate::mod_project::wavedash_config::Snapshot) -> bool {
+        if self.sends_suppressed() || !snapshot.valid() { return false; }
+        let Ok(mut shared) = self.shared.lock() else { return false; };
+        let Some(client) = shared.client_id else { return false; };
+        if shared.status != LinkStatus::Connected
+            || !(shared.wavedash_mechanics_supported || shared.ledge_hogging_supported) {
+            return false;
+        }
+        // Older plugins deny unknown snapshot fields; send only their supported settings.
+        let mut snapshot = snapshot.clone();
+        if !shared.ledge_hogging_supported { snapshot.ledge_hogging = false; }
+        let Ok(payload) = serde_json::to_string(&serde_json::json!({
+            "mechanics_client": client, "wavedash_mechanics": snapshot
+        })) else { return false; };
+        queue_latest_full_replace(&mut shared.outbox, format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"));
+        shared.edits_tx += 1;
         true
     }
 
@@ -1789,6 +1889,10 @@ impl GameLink {
         if shared.status != LinkStatus::Connected
             || shared.client_id.is_none()
             || !shared.scoped_cancels_supported
+            || (!shared.general_cancels_supported && rules.iter().any(|rule| {
+                !rule.target.legacy_compatible() || rule.end_frame > 60
+                    || rule.condition == crate::cancel_rules::CancelCondition::OnWhiff
+            }))
         {
             return false;
         }
@@ -1797,11 +1901,77 @@ impl GameLink {
         true
     }
 
+    pub fn supports_recovery(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.scoped_recovery_supported)
+    }
+
+    pub fn supports_observed_recovery(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.scoped_recovery_supported && s.observed_recovery_supported)
+    }
+
+    pub fn supports_observed_early_recovery(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.observed_early_recovery_supported)
+    }
+
+    pub fn supports_forced_descent(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.forced_descent_supported)
+    }
+
+    pub fn supports_manual_recovery(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.manual_recovery_supported)
+    }
+
+    pub fn supports_special_reuse(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.status == LinkStatus::Connected
+            && s.client_id.is_some() && s.special_reuse_supported)
+    }
+
+    pub fn recovery_sources(&self, kind: i32, costume: u8, motion: u64)
+        -> Vec<crate::recovery_policy::ObservedSource> {
+        self.shared.lock().map(|s| s.recovery_catalog.sources(kind, costume, motion))
+            .unwrap_or_default()
+    }
+
+    pub fn send_recovery_rules(&self, rules: &[crate::recovery_policy::RuleWire]) -> bool {
+        if self.sends_suppressed() { return false; }
+        let Ok(mut shared) = self.shared.lock() else { return false; };
+        let Some(client) = shared.client_id else { return false; };
+        if shared.status != LinkStatus::Connected || !shared.scoped_recovery_supported {
+            return false;
+        }
+        let valid = crate::recovery_policy::valid_snapshot(rules);
+        let rules: Vec<_> = if valid {
+            rules.iter().filter(|rule| (shared.observed_recovery_supported || rule.audited() || rule.requires_manual() || rule.requires_reuse())
+                && (shared.observed_early_recovery_supported || !rule.requires_observed_early())
+                && (shared.forced_descent_supported || !rule.requires_forced_descent())
+                && (shared.manual_recovery_supported || !rule.requires_manual())
+                && (shared.special_reuse_supported || !rule.requires_reuse())).collect()
+        } else { Vec::new() };
+        let Ok(payload) = serde_json::to_string(&serde_json::json!({
+            "recovery_client": client, "recovery_rules_scoped": rules
+        })) else { return false; };
+        queue_latest_full_replace(&mut shared.outbox, format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"));
+        shared.edits_tx += 1;
+        valid
+    }
+
     pub fn supports_scoped_cancels(&self) -> bool {
         self.shared.lock().is_ok_and(|s| {
             s.status == LinkStatus::Connected
                 && s.client_id.is_some()
                 && s.scoped_cancels_supported
+        })
+    }
+
+    pub fn supports_general_cancels(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| {
+            s.status == LinkStatus::Connected && s.client_id.is_some()
+                && s.scoped_cancels_supported && s.general_cancels_supported
         })
     }
 
@@ -2089,6 +2259,17 @@ impl GameLink {
         v
     }
 
+    #[cfg(test)]
+    pub fn movement_native(&self, kind: i32, costume: u8, motion: u64) -> Option<crate::movement_native::Trace> {
+        self.shared.lock().ok()?.movement_native.get(&(kind, costume, motion)).cloned()
+    }
+
+    pub fn movement_native_snapshot(&self, kind: i32, costume: u8, motion: u64) -> (Option<crate::movement_native::Trace>, Vec<(crate::movement_native::Route, crate::movement_native::Value)>) {
+        let Ok(s) = self.shared.lock() else { return (None, Vec::new()); };
+        let key = (kind, costume, motion);
+        (s.movement_native.get(&key).cloned(), s.movement_native_settings.get(&key).cloned().unwrap_or_default())
+    }
+
     /// The exact captured costume, not a guess based on the newest run of the engine fighter.
     pub fn latest_run_for_costume(&self, motion: u64, kind: i32, costume: u8) -> Vec<CaptureLine> {
         let Ok(s) = self.shared.lock() else { return Vec::new(); };
@@ -2126,6 +2307,8 @@ impl GameLink {
     /// claims. A game-thread acknowledgement clears any old line already in flight.
     pub fn clear_captures(&self) {
         if let Ok(mut s) = self.shared.lock() {
+            s.movement_native.clear();
+            s.movement_native_settings.clear();
             s.captures.clear();
             s.capture_claimed_runs.clear();
             s.capture_debug.clear();
@@ -2146,6 +2329,8 @@ impl GameLink {
     pub fn forget_captures_for_kind(&self, kind: i32) {
         if let Ok(mut s) = self.shared.lock() {
             s.ignored_capture_kinds.insert(kind);
+            s.movement_native.retain(|(k, _, _), _| *k != kind);
+            s.movement_native_settings.retain(|(k, _, _), _| *k != kind);
             for lines in s.captures.values_mut() {
                 lines.retain(|line| line.kind != kind);
             }
@@ -2430,7 +2615,17 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             let mut s = shared.lock().unwrap();
             s.status = LinkStatus::Connecting;
             s.client_id = None;
+            s.collision_opacity_supported = false;
             s.scoped_cancels_supported = false;
+            s.general_cancels_supported = false;
+            s.scoped_recovery_supported = false;
+            s.wavedash_mechanics_supported = false;
+            s.ledge_hogging_supported = false;
+            s.observed_recovery_supported = false;
+            s.observed_early_recovery_supported = false;
+            s.forced_descent_supported = false;
+            s.manual_recovery_supported = false;
+            s.special_reuse_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2452,7 +2647,17 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.status = LinkStatus::Disconnected;
                 s.last_error = reason;
                 s.client_id = None;
+                s.collision_opacity_supported = false;
                 s.scoped_cancels_supported = false;
+                s.general_cancels_supported = false;
+                s.scoped_recovery_supported = false;
+            s.wavedash_mechanics_supported = false;
+            s.ledge_hogging_supported = false;
+                s.observed_recovery_supported = false;
+                s.observed_early_recovery_supported = false;
+                s.forced_descent_supported = false;
+                s.manual_recovery_supported = false;
+                s.special_reuse_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2464,7 +2669,17 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.status = LinkStatus::Disconnected;
                 s.last_error = Some(format!("connect to {addr}: {e}{hint}"));
                 s.client_id = None;
+                s.collision_opacity_supported = false;
                 s.scoped_cancels_supported = false;
+                s.general_cancels_supported = false;
+                s.scoped_recovery_supported = false;
+            s.wavedash_mechanics_supported = false;
+            s.ledge_hogging_supported = false;
+                s.observed_recovery_supported = false;
+                s.observed_early_recovery_supported = false;
+                s.forced_descent_supported = false;
+                s.manual_recovery_supported = false;
+                s.special_reuse_supported = false;
                 s.scoped_acmd_supported = false;
                 s.scoped_hurtbox_ranges_supported = false;
                 s.scoped_aliases_supported = false;
@@ -2511,11 +2726,18 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
             if !s.scoped_cancels_supported {
                 pending.retain(|frame| !frame.contains("\"cancel_rules_scoped\":"));
             }
+            if !(s.wavedash_mechanics_supported || s.ledge_hogging_supported) {
+                pending.retain(|frame| !frame.contains("\"wavedash_mechanics\":"));
+            }
+            if !s.scoped_recovery_supported {
+                pending.retain(|frame| !frame.contains("\"recovery_rules_scoped\":"));
+            }
             if !s.scoped_acmd_supported {
                 pending.retain(|frame| ![
                     "\"hitbox_rules_scoped\":",
                     "\"spawn_rules_scoped\":",
                     "\"effect_control_rules_scoped\":",
+                    "\"hurtbox_geometry_rules_scoped\":",
                 ].iter().any(|marker| frame.contains(marker)));
             }
             if !s.scoped_aliases_supported {
@@ -2741,6 +2963,59 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 }
             }
         }
+        "RecoverySource" => {
+            if !s.observed_recovery_supported { return; }
+            let Some(data) = body.get("RecoverySource") else { return; };
+            let Ok(observation) = serde_json::from_value::<crate::recovery_policy::SourceObservation>(data.clone())
+                else { return; };
+            if s.client_id != Some(observation.client) || !observation.source.valid() {
+                return;
+            }
+            if s.recovery_catalog.remember(observation) {
+                if let Some(path) = s.recovery_catalog_path.clone() {
+                    let catalog = s.recovery_catalog.clone();
+                    // Disk I/O stays off the game and UI threads and outside the shared lock.
+                    drop(s);
+                    let error = catalog.save(&path).err().map(|error|
+                        format!("Recovery catalog not saved: {error}"));
+                    if let Ok(mut s) = shared.lock() {
+                        s.recovery_catalog_error = error;
+                    }
+                }
+            }
+        }
+        "MovementNative" => {
+            let Some(data) = body.get("MovementNative") else { return; };
+            let Ok(trace) = serde_json::from_value::<crate::movement_native::Trace>(data.clone()) else { return; };
+            if s.client_id != Some(trace.client) || !trace.valid()
+                || s.ignored_capture_kinds.contains(&trace.kind) { return; }
+            let key = trace.key();
+            if s.movement_native.get(&key).is_some_and(|old| old.sequence > trace.sequence
+                || (old.sequence == trace.sequence && old.complete && !trace.complete)) { return; }
+            if s.movement_native.len() >= crate::movement_native::MAX_TRACES && !s.movement_native.contains_key(&key) {
+                if let Some(old) = s.movement_native.iter().min_by_key(|(_, t)| t.sequence).map(|(key, _)| *key) {
+                    s.movement_native.remove(&old);
+                    s.movement_native_settings.remove(&old);
+                }
+            }
+            // Keep recognized settings across visits, not the physical samples.
+            // A new status invalidates the catalog; a newly observed ambiguous
+            // route is removed rather than silently retaining a stale baseline.
+            let status_changed = s.movement_native.get(&key).is_some_and(|old| old.status != trace.status);
+            let settings = s.movement_native_settings.entry(key).or_default();
+            if status_changed { settings.clear(); }
+            let editable = crate::movement_native::editable_reads(&trace);
+            settings.retain(|(route, _)| !trace.reads.iter().any(|r| crate::movement_native::Route::from_read(r) == *route)
+                || editable.iter().any(|(new, _)| new == route));
+            for (route, value) in editable {
+                if let Some((_, old)) = settings.iter_mut().find(|(old, _)| *old == route) {
+                    *old = value;
+                } else if settings.len() < crate::movement_native::MAX_READS {
+                    settings.push((route, value));
+                }
+            }
+            s.movement_native.insert(key, trace);
+        }
         "AcmdCapture" => {
             let Some(c) = body.get("AcmdCapture") else {
                 return;
@@ -2799,6 +3074,8 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             }
             if s.capture_completed_runs.insert((kind as i32, motion, run)) {
                 *s.capture_ends.entry((kind as i32, motion)).or_insert(0) += 1;
+                // Donor consumers also need to observe the transition from partial to complete.
+                s.captures_seq += 1;
             }
         }
         "AcmdCaptureDebug" => {
@@ -2817,6 +3094,8 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             // The acknowledgement is emitted only after the game thread has discarded its
             // pending queue and ownership claims. Clear again here so no pre-command line that
             // was already in flight can repopulate the editor after the user requested reset.
+            s.movement_native.clear();
+            s.movement_native_settings.clear();
             s.captures.clear();
             s.capture_claimed_runs.clear();
             s.capture_debug.clear();
@@ -2948,6 +3227,8 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
         }
         "GiveClientId" => {
             s.collision_requests.clear();
+            s.movement_native.clear();
+            s.movement_native_settings.clear();
             let client_id = body
                 .get("GiveClientId")
                 .and_then(|g| g.get("client_id"))
@@ -2956,12 +3237,51 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 s.connection_epoch = s.connection_epoch.wrapping_add(1).max(1);
             }
             s.client_id = client_id;
+            s.collision_opacity_supported = client_id.is_some()
+                && body.get("GiveClientId").and_then(|data| data.get("collision_opacity_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
             s.scoped_cancels_supported = client_id.is_some()
                 && body
                     .get("GiveClientId")
                     .and_then(|data| data.get("scoped_cancels"))
                     .and_then(|value| value.as_bool())
                     == Some(true);
+            s.general_cancels_supported = s.scoped_cancels_supported
+                && body.get("GiveClientId")
+                    .and_then(|data| data.get("general_cancels_v3"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            s.wavedash_mechanics_supported = client_id.is_some()
+                && body.get("GiveClientId").and_then(|data| data.get("wavedash_mechanics_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            s.ledge_hogging_supported = client_id.is_some()
+                && body.get("GiveClientId").and_then(|data| data.get("ledge_hogging_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            s.outbox.retain(|frame| !frame.contains("\"wavedash_mechanics\":"));
+            s.scoped_recovery_supported = client_id.is_some()
+                && body.get("GiveClientId")
+                    .and_then(|data| data.get("scoped_recovery_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            s.observed_recovery_supported = s.scoped_recovery_supported
+                && body.get("GiveClientId").and_then(|data| data.get("observed_recovery_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            s.observed_early_recovery_supported = s.observed_recovery_supported
+                && body.get("GiveClientId").and_then(|data| data.get("observed_early_recovery_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            s.forced_descent_supported = s.scoped_recovery_supported
+                && body.get("GiveClientId").and_then(|data| data.get("forced_descent_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            s.manual_recovery_supported = s.scoped_recovery_supported
+                && body.get("GiveClientId").and_then(|data| data.get("manual_recovery_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            s.special_reuse_supported = s.scoped_recovery_supported
+                && body.get("GiveClientId").and_then(|data| data.get("special_reuse_v1"))
+                    .and_then(|value| value.as_bool()) == Some(true);
+            // Old recovery snapshots include the previous socket's client id.
+            s.outbox.retain(|frame| !frame.contains("\"recovery_rules_scoped\":"));
+            // A queued snapshot must not be sent to a different engine after reconnect.
+            if !s.general_cancels_supported {
+                s.outbox.retain(|frame| !frame.contains("\"cancel_rules_scoped\":"));
+            }
             s.scoped_acmd_supported = client_id.is_some()
                 && body
                     .get("GiveClientId")
@@ -2987,14 +3307,109 @@ mod plugin_rule_scope;
 pub(crate) use plugin_rule_scope::LEGACY_GLOBAL_EFFECTS_ENABLED;
 
 #[cfg(test)]
+use plugin_rule_scope::RuntimeTarget;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../plugins/slight_replica/src/slight/hitbox_viewer/rule_match.rs"]
+mod plugin_hitbox_rules;
+
+/// Exercise the plugin lifetime selector using scoped editor wire rules.
+#[cfg(test)]
+pub(crate) fn test_preserved_attack_ids(
+    rules: &[(i32, &[u8], &HitboxRuleWire)], motion: u64, frame: f32,
+    fighter_kind: i32, costume: i32,
+) -> Vec<i32> {
+    let scoped: Vec<_> = rules.iter().map(|(fighter_kind, costume_slots, rule)| ScopedHitboxRuleWire {
+        fighter_kind: *fighter_kind, costume_slots: *costume_slots, rule: *rule,
+    }).collect();
+    let payload = serde_json::json!({"hitbox_rules_scoped": scoped});
+    let received: Vec<plugin_hitbox_rules::HitboxRule> = serde_json::from_value(
+        plugin_rule_scope::acmd_snapshot(&payload, "hitbox_rules").unwrap(),
+    ).unwrap();
+    plugin_hitbox_rules::attack_ids_to_preserve(&received, RuntimeTarget { fighter_kind, costume }, motion, frame)
+}
+
+/// Exercise the real plugin decoder and matcher with the editor's scoped wire payload.
+#[cfg(test)]
+pub(crate) fn test_attack_rule(
+    rules: &[HitboxRuleWire], motion: u64, id: u64, frame: f32,
+    args: &[LuaArgWire], func: &str, injected: bool, fighter_kind: i32, costume: i32,
+) -> Option<(bool, Option<f32>)> {
+    let scoped: Vec<_> = rules.iter().map(|rule| ScopedHitboxRuleWire {
+        fighter_kind: 0, costume_slots: &[0], rule,
+    }).collect();
+    let payload = serde_json::json!({"hitbox_rules_scoped": scoped});
+    let received: Vec<plugin_hitbox_rules::HitboxRule> = serde_json::from_value(
+        plugin_rule_scope::acmd_snapshot(&payload, "hitbox_rules").unwrap(),
+    ).unwrap();
+    let native: Vec<plugin_hitbox_rules::LuaArg> = serde_json::from_value(
+        serde_json::to_value(args).unwrap(),
+    ).unwrap();
+    plugin_hitbox_rules::select_attack_rule(
+        &received, RuntimeTarget { fighter_kind, costume }, motion, id, frame, &native, func, injected,
+    ).map(|rule| (rule.suppress, rule.overrides.as_ref().and_then(|o| o.damage)))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    // Source-contract checks must not depend on the checkout's line endings.
+    fn read_source(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+        std::fs::read_to_string(path).map(|source| source.replace("\r\n", "\n"))
+    }
+
 
     /// Byte-exact replica of the plugin's `emit()`: body is a JSON-escaped *string*.
     fn plugin_frame(header: &str, body: &serde_json::Value) -> String {
         let body_str = serde_json::to_string(body).unwrap();
         let body_esc = serde_json::to_string(&body_str).unwrap();
         format!("<TCP_MESSAGE>{{\"header\":\"{header}\",\"body\":{body_esc}}}</TCP_MESSAGE>")
+    }
+
+    #[test]
+    fn ledge_hogging_capability_and_legacy_snapshot() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let mut snapshot = crate::mod_project::wavedash_config::Snapshot::default();
+        snapshot.ledge_hogging = true;
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4, "wavedash_mechanics_v1": true}
+        }))]);
+        assert!(!link.supports_ledge_hogging());
+        assert!(link.send_wavedash_mechanics(&snapshot));
+        assert!(!link.shared.lock().unwrap().outbox[0].contains("ledge_hogging"));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 5, "ledge_hogging_v1": true}
+        }))]);
+        assert!(link.supports_ledge_hogging());
+        assert!(link.send_wavedash_mechanics(&snapshot));
+        assert!(link.shared.lock().unwrap().outbox[0].contains(r#""ledge_hogging":true"#));
+        snapshot.ledge_hogging = false;
+        assert!(link.send_wavedash_mechanics(&snapshot));
+        let shared = link.shared.lock().unwrap();
+        assert_eq!(shared.outbox.len(), 1);
+        assert!(!shared.outbox[0].contains("ledge_hogging"));
+        assert!(shared.outbox[0].contains(r#""mechanics_client":5"#));
+    }
+
+    #[test]
+    fn wavedash_mechanics_requires_capability_and_coalesces() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let mut snapshot = crate::mod_project::wavedash_config::Snapshot::default();
+        assert!(!link.send_wavedash_mechanics(&snapshot));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4, "wavedash_mechanics_v1": true}
+        }))]);
+        assert!(link.supports_wavedash_mechanics());
+        snapshot.global.traction_percent = 50;
+        assert!(link.send_wavedash_mechanics(&snapshot));
+        assert!(link.send_wavedash_mechanics(&Default::default()));
+        let shared = link.shared.lock().unwrap();
+        assert_eq!(shared.outbox.len(), 1);
+        assert!(shared.outbox[0].contains(r#""traction_percent":100"#));
+        assert!(shared.outbox[0].contains(r#""mechanics_client":4"#));
     }
 
     #[test]
@@ -3037,7 +3452,7 @@ mod tests {
 
     #[test]
     fn scoped_acmd_plugin_hurtbox_rules_match_runtime_identity() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hurtbox_geometry.rs")
         ).unwrap();
@@ -3052,8 +3467,8 @@ mod tests {
     fn scoped_acmd_hurtbox_tracking_survives_fight_start() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight");
-        let dispatch = std::fs::read_to_string(root.join("agent_extender/mod.rs")).unwrap();
-        let geometry = std::fs::read_to_string(root.join("hurtbox_geometry.rs")).unwrap();
+        let dispatch = read_source(root.join("agent_extender/mod.rs")).unwrap();
+        let geometry = read_source(root.join("hurtbox_geometry.rs")).unwrap();
         let fight_start = dispatch.split("if !after_win && !FIGHT_STARTED.swap")
             .nth(1).unwrap().split("crate::slight::main_smash::on_fighter_frame()")
             .next().unwrap();
@@ -3091,6 +3506,212 @@ mod tests {
         }))]);
         assert!(!link.supports_scoped_cancels());
         assert!(!link.send_scoped_cancel_rules(&[]));
+    }
+
+    #[test]
+    fn special_reuse_is_filtered_without_its_capability() {
+        use crate::recovery_policy::{Freefall, ReuseSource, Source, Special, Trigger};
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let reuse = Source::Reuse(ReuseSource { fighter_kind: 0x47, motion: 0x123456789, target: Special::Up })
+            .wire(vec![0], Freefall::Native, Trigger::ReuseOnAir, Some(Special::Up));
+        let native = Source::WolfSide.wire(vec![0], Freefall::Remove, Trigger::NaturalEnd, None);
+        for (client, supported) in [(1, false), (2, true), (3, false)] {
+            feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+                "GiveClientId": {"client_id": client, "scoped_recovery_v1": true,
+                    "special_reuse_v1": supported}
+            }))]);
+            assert_eq!(link.supports_special_reuse(), supported);
+            assert!(link.send_recovery_rules(&[reuse.clone(), native.clone()]));
+            let shared = link.shared.lock().unwrap();
+            assert!(shared.outbox[0].contains(&native.motions[0].to_string()));
+            assert_eq!(shared.outbox[0].contains("reuse_on_air"), supported);
+        }
+    }
+
+    #[test]
+    fn manual_recovery_is_filtered_without_its_capability() {
+        use crate::recovery_policy::{Freefall, ManualSource, Source, Trigger};
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let manual = Source::Manual(ManualSource { fighter_kind: 24, motion: 0xc3a4e2597 })
+            .wire(vec![0], Freefall::AddLimited(20), Trigger::ManualTicks(5), None);
+        let native = Source::WolfSide.wire(vec![0], Freefall::Remove, Trigger::NaturalEnd, None);
+        for (client, supported) in [(1, false), (2, true), (3, false)] {
+            feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+                "GiveClientId": {"client_id": client, "scoped_recovery_v1": true,
+                    "manual_recovery_v1": supported}
+            }))]);
+            assert_eq!(link.supports_manual_recovery(), supported);
+            assert!(link.send_recovery_rules(&[manual.clone(), native.clone()]));
+            let shared = link.shared.lock().unwrap();
+            assert!(shared.outbox[0].contains(&native.motions[0].to_string()));
+            assert_eq!(shared.outbox[0].contains("manual_ticks"), supported);
+        }
+    }
+
+    #[test]
+    fn forced_descent_is_filtered_without_its_capability() {
+        use crate::recovery_policy::{Freefall, Source, Trigger};
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let descent = Source::KirbyUpDescent.wire(vec![0], Freefall::Limit(20), Trigger::ForcedDescent, None);
+        let normal = Source::WolfSide.wire(vec![0], Freefall::Remove, Trigger::NaturalEnd, None);
+        for (client, supported) in [(1, false), (2, true), (3, false)] {
+            feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+                "GiveClientId": {"client_id": client, "scoped_recovery_v1": true,
+                    "observed_recovery_v1": true, "forced_descent_v1": supported}
+            }))]);
+            assert_eq!(link.supports_forced_descent(), supported);
+            assert!(link.send_recovery_rules(&[descent.clone(), normal.clone()]));
+            let shared = link.shared.lock().unwrap();
+            assert!(shared.outbox[0].contains(&normal.motions[0].to_string()));
+            assert_eq!(shared.outbox[0].contains("forced_descent"), supported);
+        }
+    }
+
+    #[test]
+    fn recovery_requires_current_handshake_and_replaces_snapshot() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        assert!(!link.send_recovery_rules(&[]));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4, "scoped_recovery_v1": true}
+        }))]);
+        assert!(link.supports_recovery());
+        assert!(link.send_recovery_rules(&[]));
+        assert!(link.send_recovery_rules(&[]));
+        {
+            let shared = link.shared.lock().unwrap();
+            assert_eq!(shared.outbox.len(), 1);
+            assert!(shared.outbox[0].contains(r#""recovery_client":4"#));
+        }
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 5}
+        }))]);
+        assert!(!link.supports_recovery());
+        assert!(!link.send_recovery_rules(&[]));
+        assert!(link.shared.lock().unwrap().outbox.is_empty());
+    }
+
+    #[test]
+    fn observed_early_rules_require_the_new_capability() {
+        use crate::recovery_policy::{Fall, Freefall, ObservedSource, Source, Trigger};
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let early = Source::Observed(ObservedSource {
+            fighter_kind: 24, status: 0x36, motion: 0xa12345678, expected: Fall::Normal,
+        }).wire(vec![0], Freefall::Add, Trigger::AtFrame(20), None);
+        let natural = Source::WolfSide.wire(vec![0], Freefall::Limit(20), Trigger::NaturalEnd, None);
+        let rules = [early.clone(), natural.clone()];
+        for (client, supported) in [(1, false), (2, true), (3, false)] {
+            feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+                "GiveClientId": {"client_id": client, "scoped_recovery_v1": true,
+                    "observed_recovery_v1": true, "observed_early_recovery_v1": supported}
+            }))]);
+            assert_eq!(link.supports_observed_early_recovery(), supported);
+            assert!(link.send_recovery_rules(&rules));
+            let shared = link.shared.lock().unwrap();
+            assert_eq!(shared.outbox.len(), 1);
+            assert!(shared.outbox[0].contains(&natural.motions[0].to_string()));
+            assert_eq!(shared.outbox[0].contains(&early.motions[0].to_string()), supported);
+        }
+    }
+
+    #[test]
+    fn observed_recovery_is_scoped_to_the_current_socket_and_costume() {
+        use crate::recovery_policy::{Fall, Freefall, ObservedSource, Source, SourceObservation, Trigger};
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let source = ObservedSource { fighter_kind: 47, status: 0x1e2, motion: 0xfb29587f1, expected: Fall::Special };
+        let observed = Source::Observed(source).wire(vec![1], Freefall::Limit(20), Trigger::NaturalEnd, None);
+        let known = Source::WolfSide.wire(vec![1], Freefall::Limit(20), Trigger::NaturalEnd, None);
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4, "scoped_recovery_v1": true}
+        }))]);
+        assert!(!link.supports_observed_recovery());
+        assert!(link.send_recovery_rules(&[known.clone(), observed.clone()]));
+        assert!(!link.shared.lock().unwrap().outbox[0].contains(&source.motion.to_string()));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 5, "scoped_recovery_v1": true, "observed_recovery_v1": true}
+        }))]);
+        assert!(link.supports_observed_recovery());
+        assert!(link.send_recovery_rules(&[known, observed]));
+        assert!(link.shared.lock().unwrap().outbox[0].contains(&source.motion.to_string()));
+        let mut observation = SourceObservation { client: 4, costume: 1, source };
+        feed(&link, &[plugin_frame("RecoverySource", &serde_json::json!({"RecoverySource": observation}))]);
+        assert!(link.recovery_sources(47, 1, source.motion).is_empty());
+        observation.client = 5;
+        let frame = plugin_frame("RecoverySource", &serde_json::json!({"RecoverySource": observation}));
+        feed(&link, &[frame.clone(), frame]);
+        assert_eq!(link.recovery_sources(47, 1, source.motion), vec![source]);
+        assert!(link.recovery_sources(47, 0, source.motion).is_empty());
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 6, "scoped_recovery_v1": true, "observed_recovery_v1": true}
+        }))]);
+        assert_eq!(link.recovery_sources(47, 1, source.motion), vec![source]);
+        observation.costume = 2;
+        feed(&link, &[plugin_frame("RecoverySource", &serde_json::json!({"RecoverySource": observation}))]);
+        assert!(link.recovery_sources(47, 2, source.motion).is_empty());
+        link.shared.lock().unwrap().status = LinkStatus::Disconnected;
+        assert_eq!(link.recovery_sources(47, 1, source.motion), vec![source]);
+    }
+
+    #[test]
+    fn discovery_catalog_is_saved_and_reloaded_without_gameplay_rules() {
+        use crate::recovery_policy::{Fall, ObservedSource, SourceObservation};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::recovery_catalog::FILE_NAME);
+        let link = GameLink::with_recovery_catalog(Some(path.clone()));
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let source = ObservedSource { fighter_kind: 47, status: 0x1e2, motion: 0xfb29587f1, expected: Fall::Special };
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 1, "scoped_recovery_v1": true, "observed_recovery_v1": true}
+        }))]);
+        let observation = SourceObservation { client: 1, costume: 0, source };
+        feed(&link, &[plugin_frame("RecoverySource", &serde_json::json!({"RecoverySource": observation}))]);
+        assert!(path.is_file());
+        assert!(link.recovery_catalog_error().is_none());
+        let reopened = GameLink::with_recovery_catalog(Some(path.clone()));
+        assert_eq!(reopened.recovery_sources(47, 0, source.motion), vec![source]);
+        assert!(reopened.shared.lock().unwrap().outbox.is_empty());
+
+        std::fs::write(&path, "broken").unwrap();
+        let broken = GameLink::with_recovery_catalog(Some(path.clone()));
+        assert!(broken.recovery_catalog_error().is_some());
+        assert!(broken.shared.lock().unwrap().recovery_catalog_path.is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "broken");
+    }
+
+    #[test]
+    fn general_cancel_wires_require_the_new_handshake() {
+        use crate::cancel_rules::{CancelRule, CancelTarget};
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let scope = crate::roster::edit_scope::EditScope {
+            key: crate::roster::RosterKey::fighter("mario"),
+            fighter: "mario".into(), slots: vec![0],
+        };
+        let rule = CancelRule { enabled: true, targets: vec![CancelTarget::Jab],
+            ..Default::default() };
+        let wires = crate::cancel_rules::scoped_wires("mario", "attack_s3_s", &[rule], &scope).unwrap();
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4, "scoped_cancels": true, "general_cancels": true, "general_cancels_v2": true}
+        }))]);
+        assert!(!link.supports_general_cancels());
+        assert!(!link.send_scoped_cancel_rules(&wires));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 5, "scoped_cancels": true, "general_cancels_v3": true}
+        }))]);
+        assert!(link.supports_general_cancels());
+        assert!(link.send_scoped_cancel_rules(&wires));
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 6, "scoped_cancels": true}
+        }))]);
+        assert!(!link.supports_general_cancels());
+        assert!(!link.send_scoped_cancel_rules(&wires));
+        assert!(link.shared.lock().unwrap().outbox.iter()
+            .all(|frame| !frame.contains("\"cancel_rules_scoped\":")));
     }
 
     #[test]
@@ -3136,6 +3757,33 @@ mod tests {
         let mut combined = vec![old, clear.clone()];
         retain_latest_full_replace(&mut combined);
         assert_eq!(combined, vec![clear]);
+    }
+
+    #[test]
+    fn collision_opacity_is_negotiated_and_coalesced() {
+        let link = GameLink::default();
+        { link.shared.lock().unwrap().status = LinkStatus::Connected; }
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 4}
+        }))]);
+        let epoch = link.connection_epoch().unwrap();
+        assert!(!link.supports_collision_opacity());
+        assert!(link.send_collision_view(epoch, [true; 4], [0, 25, 50, 100], 1));
+        assert!(!link.shared.lock().unwrap().outbox.iter().any(|message| message.contains("\"opacity\"")));
+
+        feed(&link, &[plugin_frame("GiveClientId", &serde_json::json!({
+            "GiveClientId": {"client_id": 5, "collision_opacity_v1": true}
+        }))]);
+        let epoch = link.connection_epoch().unwrap();
+        assert!(link.supports_collision_opacity());
+        assert!(link.send_collision_view(epoch, [true; 4], [10, 25, 50, 100], 1));
+        assert!(link.send_collision_view(epoch, [true; 4], [0, 25, 50, 100], 1));
+        let shared = link.shared.lock().unwrap();
+        let pending: Vec<_> = shared.outbox.iter()
+            .filter(|message| message.starts_with("<TCP_MESSAGE>{\"collision_view\":"))
+            .collect();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].contains("\"opacity\":[0,25,50,100]"));
     }
 
     #[test]
@@ -3481,6 +4129,63 @@ mod tests {
     /// A plugin build without run ids sends no `run` field at all. Everything then shares run
     /// 0 and behaves exactly as it did before — one bucket, no crash, no empty load.
     #[test]
+    fn movement_observations_are_client_and_costume_scoped_and_not_acmd_donors() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().client_id = Some(7);
+        let make = |client, costume, sequence| plugin_frame("MovementNative", &serde_json::json!({
+            "MovementNative": {
+                "client": client, "sequence": sequence, "kind": 0, "costume": costume,
+                "motion": 1234, "status": 477, "samples": [], "reads": [{
+                    "motion": 1234, "status": 477, "frame": 0.0, "changing": false,
+                    "parent": 0xfea97fe73u64, "child": 1, "value": {"type":"Int","value":12}, "count":1
+                }], "complete": true, "truncated":false, "rules_active":false
+            }
+        }));
+        feed(&link, &[make(7, 0, 3), make(7, 4, 5), make(7, 4, 2), make(6, 4, 99)]);
+        assert_eq!(link.movement_native(0, 0, 1234).unwrap().sequence, 3);
+        assert_eq!(link.movement_native(0, 4, 1234).unwrap().sequence, 5);
+        assert!(link.movement_native(0, 1, 1234).is_none());
+        assert!(link.latest_run_for_costume(1234, 0, 4).is_empty());
+        link.clear_captures();
+        assert!(link.movement_native(0, 4, 1234).is_none());
+    }
+
+    #[test]
+    fn movement_catalog_keeps_entry_reads_but_not_stale_samples_or_ambiguous_values() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().client_id = Some(7);
+        let motion = crate::movement_native::GW_BUCKET;
+        let entry = serde_json::json!({
+            "motion": crate::movement_native::GW_BUCKET_START, "status": 484, "frame": 4.0,
+            "changing": true, "parent": 0x1018dfb2f4u64, "child": 0x0f18fe813eu64,
+            "value":{"type":"Float","value":1.0}, "count":1
+        });
+        let hold = serde_json::json!({
+            "motion": motion, "status":484, "frame":0.0, "changing":false,
+            "parent":0x1018dfb2f4u64,"child":0x0efa42dfa9u64,"value":{"type":"Int","value":25},"count":14
+        });
+        let make = |sequence, reads: Vec<serde_json::Value>| plugin_frame("MovementNative", &serde_json::json!({
+            "MovementNative": {
+                "client":7,"sequence":sequence,"kind":28,"costume":0,"motion":motion,"status":484,
+                "samples":[{"frame":0.0,"situation":2,"kinetic":53,"energies":[null,null,null,null]}],
+                "reads":reads,"complete":true,"truncated":false,"rules_active":false
+            }
+        }));
+        feed(&link, &[make(1, vec![entry.clone(), hold.clone()]), make(2, vec![hold.clone()])]);
+        let (latest, rows) = link.movement_native_snapshot(28, 0, motion);
+        assert_eq!(latest.unwrap().reads.len(), 1);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|(route, value)| route.entry && *value == crate::movement_native::Value::Float(1.0)));
+        assert!(link.movement_native_snapshot(28, 1, motion).1.is_empty());
+        let mut conflicting = entry.clone();
+        conflicting["value"]["value"] = serde_json::json!(2.0);
+        feed(&link, &[make(3, vec![entry, conflicting, hold])]);
+        assert_eq!(link.movement_native_snapshot(28, 0, motion).1.len(), 1);
+        link.clear_captures();
+        assert!(link.movement_native_snapshot(28, 0, motion).1.is_empty());
+    }
+
+    #[test]
     fn scoped_acmd_captures_keep_costume_runs_separate() {
         let link = GameLink::default();
         let motion = 0x1234;
@@ -3606,7 +4311,7 @@ mod tests {
 
     #[test]
     fn capture_debug_window_uses_only_character_kinds_present_in_the_cache() {
-        let app = std::fs::read_to_string(
+        let app = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app.rs"),
         )
         .expect("read the desktop app");
@@ -3809,11 +4514,12 @@ mod tests {
     fn scoped_acmd_plugin_live_matchers_require_fighter_and_costume() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight");
-        let hitbox = std::fs::read_to_string(root.join("hitbox_viewer/mod.rs")).unwrap();
-        let spawn = std::fs::read_to_string(root.join("effect_viewer/spawn_rules.rs")).unwrap();
-        let control = std::fs::read_to_string(root.join("effect_viewer/control_rules.rs")).unwrap();
-        let hooks = std::fs::read_to_string(root.join("effect_viewer/acmd_hooks.rs")).unwrap();
-        assert!(hitbox.contains("target.matches(self.fighter_kind, self.costume_slots.as_deref())"));
+        let hitbox = read_source(root.join("hitbox_viewer/mod.rs")).unwrap();
+        let spawn = read_source(root.join("effect_viewer/spawn_rules.rs")).unwrap();
+        let control = read_source(root.join("effect_viewer/control_rules.rs")).unwrap();
+        let hooks = read_source(root.join("effect_viewer/acmd_hooks.rs")).unwrap();
+        let matcher = read_source(root.join("hitbox_viewer/rule_match.rs")).unwrap();
+        assert!(matcher.contains("target.matches(self.fighter_kind, self.costume_slots.as_deref())"));
         assert!(hitbox.contains("target.matches(r.fighter_kind, r.costume_slots.as_deref())"));
         assert!(hitbox.contains("FIGHTER_INSTANCE_WORK_ID_INT_COLOR"));
         assert!(spawn.contains("target.matches(self.fighter_kind, self.costume_slots.as_deref())"));
@@ -4119,7 +4825,7 @@ mod tests {
     fn plugin_sound_hooks_source() -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer/sound_hooks.rs");
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        read_source(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
     }
 
     /// The plugin's copy of the sound arity table still says what the editor's says.
@@ -4188,7 +4894,7 @@ mod tests {
         let source = plugin_sound_hooks_source();
         assert!(source.contains("pub(super) fn normalize_injection_args"));
         assert!(source.contains("*arg = LuaArg::Int(hash as i64)"));
-        let inject_tick = std::fs::read_to_string(
+        let inject_tick = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4205,7 +4911,7 @@ mod tests {
     /// the common check.
     #[test]
     fn the_plugin_tags_common_agent_captures_instead_of_dropping_them() {
-        let hooks = std::fs::read_to_string(
+        let hooks = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/effect_viewer/acmd_hooks.rs"),
         )
@@ -4228,7 +4934,7 @@ mod tests {
             "record and the injection boundary must run before the common check, not inside it"
         );
 
-        let capture = std::fs::read_to_string(
+        let capture = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4287,7 +4993,7 @@ mod tests {
     /// game never made.
     #[test]
     fn the_plugin_resumes_a_capture_claim_held_by_the_same_object() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4318,7 +5024,7 @@ mod tests {
     /// The archive is durable and unbounded; only the live delivery queue remains in memory.
     #[test]
     fn the_plugin_archives_capture_history_and_skips_no_destination_serialization() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4331,7 +5037,7 @@ mod tests {
             "capture history must be archived instead of dropping complete old runs"
         );
 
-        let archive = std::fs::read_to_string(
+        let archive = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/capture_archive.rs"),
         )
@@ -4344,7 +5050,7 @@ mod tests {
         );
 
         let server =
-            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            read_source(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
                 "plugins/slight_replica/src/rust_extender/debugging/debuggable_server/mod.rs",
             ))
             .expect("read the plugin's debuggable server");
@@ -4363,7 +5069,7 @@ mod tests {
     /// one held motion frame while the per-agent completion callback touches the same state.
     #[test]
     fn the_plugin_capture_cache_never_parks_a_game_worker() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4427,18 +5133,20 @@ mod tests {
             "reporting a capture failure must remain fixed-size, atomic, and non-blocking"
         );
 
-        let facade = std::fs::read_to_string(
+        let facade = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/main_smash/facades/debuggable_server.rs"),
         )
         .expect("read the plugin's debuggable facade");
         assert!(
-            facade.contains("take_capture_debug(MAX_NOTIFY_PER_TICK)")
+            facade.contains("capture_budget(MAX_NOTIFY_PER_TICK)")
+                && facade.contains("if available == MAX_NOTIFY_PER_TICK")
+                && facade.contains("take_capture_debug(available)")
                 && facade.contains("notify_acmd_capture_debug(&snapshot)"),
             "capture outcomes must leave hook workers through the throttled facade"
         );
 
-        let archive = std::fs::read_to_string(
+        let archive = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/capture_archive.rs"),
         )
@@ -4451,7 +5159,7 @@ mod tests {
             "archive handoff from a capture hook must drop under contention instead of waiting"
         );
 
-        let server = std::fs::read_to_string(
+        let server = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/rust_extender/net/simple_server.rs"),
         )
@@ -4470,7 +5178,7 @@ mod tests {
     /// skip its native-query path entirely when no structural retime exists.
     #[test]
     fn the_plugin_acmd_scheduler_never_parks_without_live_retimes() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/effect_viewer/acmd_hooks.rs"),
         )
@@ -4516,7 +5224,7 @@ mod tests {
     /// direct capture and rule, including `AttackModule::clear_all`.
     #[test]
     fn direct_acmd_calls_do_not_depend_on_an_expired_coroutine_guard() {
-        let source = std::fs::read_to_string(
+        let source = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
@@ -4560,7 +5268,7 @@ mod tests {
     fn the_plugin_does_not_patch_collision_dispatch() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/systems/skyline_hook.rs");
-        let source = std::fs::read_to_string(&path)
+        let source = read_source(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         for needle in [
             "COLLISION_HOOK mode=disabled reason=unused-and-unsafe",
@@ -4587,7 +5295,7 @@ mod tests {
 
         let diag_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/diag.rs");
-        let diag_source = std::fs::read_to_string(&diag_path)
+        let diag_source = read_source(&diag_path)
             .unwrap_or_else(|e| panic!("read {}: {e}", diag_path.display()));
         for needle in [
             "static COLLISION_HITS: AtomicU64",
@@ -4624,7 +5332,7 @@ mod tests {
     fn the_plugin_effect_kill_hook_preserves_the_native_return() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/effect_viewer/mod.rs");
-        let source = std::fs::read_to_string(&path)
+        let source = read_source(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let start = source
             .find("fn hook_kill(")
@@ -4658,7 +5366,8 @@ mod tests {
     fn the_motion_rate_category_and_override_match_the_plugin() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(
             module.contains(&format!(
                 "pub const CAT_MOTION_RATE: u8 = {CAT_MOTION_RATE};"
@@ -4680,11 +5389,11 @@ mod tests {
             );
         }
         assert!(
-            module.contains("pub motion_rate: Option<f32>,"),
+            wire.contains("pub motion_rate: Option<f32>,"),
             "the plugin's HbOverrides has no motion_rate field to deserialise into"
         );
 
-        let hooks = std::fs::read_to_string(root.join("rate_hooks.rs")).expect("read rate_hooks");
+        let hooks = read_source(root.join("rate_hooks.rs")).expect("read rate_hooks");
         assert!(
             hooks.contains("replace = smash::app::sv_animcmd::FT_MOTION_RATE"),
             "the plugin no longer hooks sv_animcmd::FT_MOTION_RATE"
@@ -4702,9 +5411,9 @@ mod tests {
     #[test]
     fn live_speed_ranges_use_native_motion_setter() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let editor = std::fs::read_to_string(root.join("src/app/recovery_rate.rs"))
+        let editor = read_source(root.join("src/app/recovery_rate.rs"))
             .expect("read recovery-rate editor");
-        let plugin = std::fs::read_to_string(
+        let plugin = read_source(
             root.join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs"),
         )
         .expect("read plugin hitbox viewer");
@@ -4714,7 +5423,7 @@ mod tests {
         assert!(editor.contains("LuaArgWire::Num(speed)"));
         assert!(editor.contains("const MIN_SPEED: f32 = 0.1;"));
         assert!(editor.contains("const MAX_SPEED: f32 = 10.0;"));
-        assert!(editor.contains("speed_range_rules(motion, &ranges)"));
+        assert!(editor.contains("speed_range_rules(edit.motion, &edit.ranges)"));
         assert!(editor.contains("start.frame_end = Some(range.end as f32);"));
 
         let callback = plugin
@@ -4831,7 +5540,7 @@ mod tests {
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/effect_viewer");
-        let rules = std::fs::read_to_string(root.join("spawn_rules.rs"))
+        let rules = read_source(root.join("spawn_rules.rs"))
             .expect("read the plugin's spawn rules");
         assert!(
             rules.contains("pub camera_offset: Option<f32>,")
@@ -4842,7 +5551,7 @@ mod tests {
                 && rules.contains("pub fn scale_w_for"),
             "the plugin no longer exposes the camera-flat rule field and lookup"
         );
-        let hooks = std::fs::read_to_string(root.join("acmd_hooks.rs"))
+        let hooks = read_source(root.join("acmd_hooks.rs"))
             .expect("read the plugin's ACMD hooks");
         assert!(
             hooks.contains(
@@ -4910,11 +5619,11 @@ mod tests {
         // optional field is absent.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/effect_viewer/spawn_rules.rs");
-        let plugin = std::fs::read_to_string(root).expect("read plugin spawn rules");
+        let plugin = read_source(root).expect("read plugin spawn rules");
         assert!(plugin.contains("#[serde(default)]\n    pub color_inject: Option<SpawnInject>"));
         assert!(plugin.contains("#[serde(default)]\n    pub stop_func: Option<String>"));
 
-        let hooks = std::fs::read_to_string(
+        let hooks = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/effect_viewer/acmd_hooks.rs"),
         )
@@ -5029,7 +5738,7 @@ mod tests {
             "wait-boundary injection must run after the script reaches its target"
         );
 
-        let spawn_rules = std::fs::read_to_string(
+        let spawn_rules = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/effect_viewer/spawn_rules.rs"),
         )
@@ -5038,7 +5747,7 @@ mod tests {
         assert!(spawn_rules.contains("PENDING_RULES"));
         assert!(spawn_rules.contains("pub fn service_pending"));
 
-        let control_rules = std::fs::read_to_string(
+        let control_rules = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/effect_viewer/control_rules.rs"),
         )
@@ -5046,7 +5755,7 @@ mod tests {
         assert!(control_rules.contains("PENDING_RULES"));
         assert!(control_rules.contains("pub fn service_pending"));
 
-        let server = std::fs::read_to_string(
+        let server = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/rust_extender/net/simple_server.rs"),
         )
@@ -5054,13 +5763,13 @@ mod tests {
         assert!(server.contains("apply_timing_rules_from_network"));
 
         let debugger =
-            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            read_source(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
                 "plugins/slight_replica/src/rust_extender/debugging/debuggable_server/mod.rs",
             ))
             .expect("read plugin debug server");
         assert!(debugger.contains("pub fn apply_timing_rules_from_network"));
 
-        let agent_extender = std::fs::read_to_string(
+        let agent_extender = read_source(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/slight_replica/src/slight/agent_extender/mod.rs"),
         )
@@ -5077,12 +5786,12 @@ mod tests {
         // here for the CPU-match regression: every agent receives a Main callback, but only one
         // stable fighter is allowed to run the complete global fighter/weapon dispatch.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let extender = std::fs::read_to_string(
+        let extender = read_source(
             root.join("plugins/slight_replica/src/slight/agent_extender/mod.rs"),
         )
         .expect("read plugin agent extender");
         let agents =
-            std::fs::read_to_string(root.join("plugins/slight_replica/src/slight/agents.rs"))
+            read_source(root.join("plugins/slight_replica/src/slight/agents.rs"))
                 .expect("read plugin agent registry");
 
         assert!(agents.contains("pub fn is_frame_driver(boid: u32) -> bool"));
@@ -5192,9 +5901,9 @@ mod tests {
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/effect_viewer");
-        let rules = std::fs::read_to_string(root.join("control_rules.rs"))
+        let rules = read_source(root.join("control_rules.rs"))
             .expect("read the plugin's effect control rules");
-        let hooks = std::fs::read_to_string(root.join("acmd_hooks.rs"))
+        let hooks = read_source(root.join("acmd_hooks.rs"))
             .expect("read the plugin's ACMD hooks");
         assert!(
             rules.contains("pub struct ControlRule")
@@ -5213,7 +5922,7 @@ mod tests {
     fn the_sound_wire_category_matches_the_plugin() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer/mod.rs");
-        let source = std::fs::read_to_string(path).expect("read the plugin's hitbox_viewer");
+        let source = read_source(path).expect("read the plugin's hitbox_viewer");
         assert!(
             source.contains(&format!("pub const CAT_SOUND: u8 = {CAT_SOUND};")),
             "plugin's CAT_SOUND disagrees with the editor's {CAT_SOUND}"
@@ -5302,9 +6011,10 @@ mod tests {
     fn the_expression_category_and_hooks_match_the_plugin() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(module.contains(&format!("pub const CAT_EXPRESSION: u8 = {CAT_EXPRESSION};")));
-        assert!(module.contains("pub expression_args: Option<Vec<LuaArg>>,"));
+        assert!(wire.contains("pub expression_args: Option<Vec<LuaArg>>,"));
         assert!(module.contains("CAT_EXPRESSION => match inj.command.as_deref()"));
         assert!(module.contains("control_set_rumble_native_args(&args)"));
         assert!(module.contains("any_rules() && !is_injecting()"));
@@ -5336,7 +6046,7 @@ mod tests {
     fn the_reverse_lr_category_and_hook_match_the_plugin() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
         assert!(module.contains(&format!("pub const CAT_REVERSE_LR: u8 = {CAT_REVERSE_LR};")));
         assert!(module.contains("replace = smash::app::sv_animcmd::REVERSE_LR"));
         assert!(module.contains("hook_reverse_lr"));
@@ -5364,12 +6074,13 @@ mod tests {
     fn the_set_speed_ex_category_and_hook_match_the_plugin() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(module.contains(&format!("pub const CAT_SPEED_EX: u8 = {CAT_SPEED_EX};")));
         assert!(module.contains("SET_SPEED_EX"));
         assert!(module.contains("hook_set_speed_ex"));
-        assert!(module.contains("pub speed_x: Option<f32>"));
-        assert!(module.contains("pub speed_y: Option<f32>"));
+        assert!(wire.contains("pub speed_x: Option<f32>"));
+        assert!(wire.contains("pub speed_y: Option<f32>"));
         for other in [
             0,
             CAT_SEARCH,
@@ -5386,7 +6097,8 @@ mod tests {
     fn the_speed_addition_and_correction_categories_match_the_plugin() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         assert!(module.contains(&format!(
             "pub const CAT_ADD_SPEED_NO_LIMIT: u8 = {CAT_ADD_SPEED_NO_LIMIT};"
         )));
@@ -5395,7 +6107,7 @@ mod tests {
         assert!(module.contains("replace = smash::app::sv_animcmd::CORRECT"));
         assert!(module.contains("hook_add_speed_no_limit"));
         assert!(module.contains("hook_correct"));
-        assert!(module.contains("pub correct_kind: Option<i64>"));
+        assert!(wire.contains("pub correct_kind: Option<i64>"));
         assert!(module.contains(&format!("pub const CAT_SPEED: u8 = {CAT_SPEED};")));
         assert!(module.contains("replace = smash::app::sv_animcmd::SET_SPEED"));
         assert!(module.contains("hook_set_speed"));
@@ -5404,8 +6116,8 @@ mod tests {
         )));
         assert!(module.contains("replace = smash::app::sv_animcmd::FT_CATCH_STOP"));
         assert!(module.contains("hook_ft_catch_stop"));
-        assert!(module.contains("pub ft_catch_stop_arg1: Option<f32>"));
-        assert!(module.contains("pub ft_catch_stop_arg2: Option<f32>"));
+        assert!(wire.contains("pub ft_catch_stop_arg1: Option<f32>"));
+        assert!(wire.contains("pub ft_catch_stop_arg2: Option<f32>"));
         assert!(module.contains(&format!(
             "pub const CAT_FT_START_ADJUST_MOTION_FRAME: u8 = {CAT_FT_START_ADJUST_MOTION_FRAME};"
         )));
@@ -5413,7 +6125,7 @@ mod tests {
             module.contains("replace = smash::app::sv_animcmd::FT_START_ADJUST_MOTION_FRAME_arg1")
         );
         assert!(module.contains("hook_ft_start_adjust_motion_frame"));
-        assert!(module.contains("pub ft_start_adjust_motion_frame_value: Option<f32>"));
+        assert!(wire.contains("pub ft_start_adjust_motion_frame_value: Option<f32>"));
         for (category, other) in [
             (CAT_ADD_SPEED_NO_LIMIT, CAT_SPEED_EX),
             (CAT_CORRECT, CAT_SPEED_EX),
@@ -5476,9 +6188,10 @@ mod tests {
     fn kinetic_point_categories_and_overrides_match_plugin_wire_fields() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/slight_replica/src/slight/hitbox_viewer");
-        let module = std::fs::read_to_string(root.join("mod.rs")).expect("read hitbox_viewer");
+        let module = read_source(root.join("mod.rs")).expect("read hitbox_viewer");
+        let wire = read_source(root.join("rule_match.rs")).expect("read hitbox wire types");
         let rate_hooks =
-            std::fs::read_to_string(root.join("rate_hooks.rs")).expect("read rate hooks");
+            read_source(root.join("rate_hooks.rs")).expect("read rate hooks");
         assert!(module.contains(&format!("pub const CAT_CLR_SPEED: u8 = {CAT_CLR_SPEED};")));
         assert!(module.contains(&format!("pub const CAT_SET_AIR: u8 = {CAT_SET_AIR};")));
         assert!(module.contains(&format!(
@@ -5527,23 +6240,23 @@ mod tests {
         assert!(module.contains(&format!(
             "pub const CAT_MOTION_MODULE_SET_FRAME_PARTIAL: u8 = {CAT_MOTION_MODULE_SET_FRAME_PARTIAL};"
         )));
-        assert!(module.contains("pub clr_speed_kinetic_kind: Option<i64>"));
-        assert!(module.contains("pub change_kinetic_type: Option<i64>"));
-        assert!(module.contains("pub kinetic_energy_id: Option<i64>"));
-        assert!(module.contains("pub kinetic_ground_friction: Option<bool>"));
-        assert!(module.contains("pub kinetic_ground_friction_energy: Option<i64>"));
-        assert!(module.contains("pub work_flag: Option<i64>"));
-        assert!(module.contains("pub work_transition_term: Option<i64>"));
-        assert!(module.contains("pub work_module_inc_int_slot: Option<i64>"));
-        assert!(module.contains("pub work_module_set_int_value: Option<i64>"));
-        assert!(module.contains("pub work_module_set_int64_value: Option<i64>"));
-        assert!(module.contains("pub work_module_set_float_value: Option<f32>"));
-        assert!(module.contains("pub work_module_set_slot: Option<i64>"));
-        assert!(module.contains("pub motion_module_rate: Option<f32>"));
-        assert!(module.contains("pub motion_module_helper_calculation: Option<bool>"));
-        assert!(module.contains("pub motion_module_rate_partial: Option<f32>"));
-        assert!(module.contains("pub motion_module_frame_partial: Option<f32>"));
-        assert!(module.contains("pub motion_module_frame_partial_sync: Option<bool>"));
+        assert!(wire.contains("pub clr_speed_kinetic_kind: Option<i64>"));
+        assert!(wire.contains("pub change_kinetic_type: Option<i64>"));
+        assert!(wire.contains("pub kinetic_energy_id: Option<i64>"));
+        assert!(wire.contains("pub kinetic_ground_friction: Option<bool>"));
+        assert!(wire.contains("pub kinetic_ground_friction_energy: Option<i64>"));
+        assert!(wire.contains("pub work_flag: Option<i64>"));
+        assert!(wire.contains("pub work_transition_term: Option<i64>"));
+        assert!(wire.contains("pub work_module_inc_int_slot: Option<i64>"));
+        assert!(wire.contains("pub work_module_set_int_value: Option<i64>"));
+        assert!(wire.contains("pub work_module_set_int64_value: Option<i64>"));
+        assert!(wire.contains("pub work_module_set_float_value: Option<f32>"));
+        assert!(wire.contains("pub work_module_set_slot: Option<i64>"));
+        assert!(wire.contains("pub motion_module_rate: Option<f32>"));
+        assert!(wire.contains("pub motion_module_helper_calculation: Option<bool>"));
+        assert!(wire.contains("pub motion_module_rate_partial: Option<f32>"));
+        assert!(wire.contains("pub motion_module_frame_partial: Option<f32>"));
+        assert!(wire.contains("pub motion_module_frame_partial_sync: Option<bool>"));
         assert!(module.contains("replace = smash::app::sv_kinetic_energy::clear_speed"));
         assert!(module.contains("replace = smash::app::sv_animcmd::SET_AIR"));
         assert!(module.contains("replace = smash::app::lua_bind::KineticModule::change_kinetic"));
@@ -7009,6 +7722,50 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_drops_stale_scoped_geometry_before_handshake() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let link = scoped_acmd_link();
+        let geometry = HurtboxGeometryWire {
+            fighter_kind: 25,
+            costume_slots: vec![8, 9],
+            index: 2,
+            bone: 0x1234,
+            endpoint1: [0.0; 3],
+            endpoint2: [1.0, 0.0, 0.0],
+            radius: 3.0,
+            status: 0,
+            disabled: true,
+            apply_geometry: false,
+        };
+        assert!(link.send_hurtbox_geometry_rules(&[geometry]));
+        assert!(link.send_scoped_hitbox_rules(&[]));
+        let command = r#"<TCP_MESSAGE>{"command":"clear_acmd_captures"}</TCP_MESSAGE>"#.to_string();
+        {
+            let mut shared = link.shared.lock().unwrap();
+            assert_eq!(shared.outbox.len(), 2);
+            // New socket, before GiveClientId, as in link_thread.
+            shared.client_id = None;
+            shared.scoped_acmd_supported = false;
+            shared.scoped_cancels_supported = false;
+            shared.general_cancels_supported = false;
+            shared.scoped_hurtbox_ranges_supported = false;
+            shared.scoped_aliases_supported = false;
+            shared.outbox.push(command.clone());
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        let reason = serve_connection(&link.shared, server);
+        assert!(reason.as_deref().is_some_and(|message| message.starts_with("send:")));
+        assert_eq!(link.shared.lock().unwrap().outbox, vec![command],
+            "EC09: obsolete scoped geometry must not be sent or requeued before the new handshake");
+        drop(client);
+    }
+
+    #[test]
     fn successful_flush_writes_pending_frames_in_order() {
         use std::net::{TcpListener, TcpStream};
 
@@ -7141,3 +7898,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "game_link/live_performance.rs"]
+mod live_performance;

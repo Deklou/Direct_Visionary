@@ -12,11 +12,18 @@ titleid = "01006A800016E000"
 name = "_effect_viewer"
 crate-type = ["cdylib"]
 
+[features]
+standalone-probe = []
+standalone-runtime = []
+effect-transform-test = []
+standalone-source-effects = ["standalone-runtime", "dep:smash_script"]
+
 [dependencies]
 skyline = { version = "0.6", features = ["std"] }
 skyline_smash = { git = "https://github.com/ultimate-research/skyline-smash.git" }
 smash-arc = { git = "https://github.com/jam1garner/smash-arc", features = ["smash-runtime", "rust-zstd"] }
 smashline = { git = "https://github.com/HDR-Development/smashline" }
+smash_script = { git = "https://github.com/WuBoytH/smash-script", rev = "24c5b69b79c7d7b041c3993ecd766ceccf950c2b", optional = true }
 nnsdk = { git = "https://github.com/ultimate-research/nnsdk-rs" }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }

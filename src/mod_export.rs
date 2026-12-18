@@ -66,7 +66,44 @@ pub struct GeneratedSource {
 /// Convert every ACMD/effect-call record in a saved project into one buildable Skyline source
 /// project. Effect-call deltas are not sufficient by themselves because the generated script
 /// replaces the entire original effect script.
+/// Materialize derived expression timing only for generated source, never in the saved
+/// authored project. A saved expression replacement is explicit and always wins.
+fn automatic_rumble_exports(project: &mut ModProjectFile) {
+    fn apply(
+        acmd: &HashMap<String, crate::data::EditRecord>,
+        sources: &HashMap<String, crate::mod_project::MoveSourceSnapshot>,
+        expressions: &mut HashMap<String, crate::data::AcmdScript>,
+    ) {
+        for (name, record) in acmd {
+            if expressions.contains_key(name) || record.script.branch_count() != 0 {
+                continue;
+            }
+            let Some(snapshot) = sources.get(name) else { continue; };
+            let source = crate::acmd::parse_expression_script(&snapshot.body);
+            let advances = source.hit_rumble_advances(&record.hitboxes_pristine, &record.hitboxes);
+            if let Some(script) = source.with_hit_rumble_advances(&advances) {
+                expressions.insert(name.clone(), script);
+            }
+        }
+    }
+    for fighter in project.fighters.values_mut() {
+        apply(&fighter.acmd, &fighter.move_sources, &mut fighter.expression_scripts);
+        for bank in &mut fighter.scoped_acmd {
+            apply(&bank.edits.acmd, &bank.edits.move_sources, &mut bank.edits.expression_scripts);
+        }
+    }
+}
+
 pub fn source_project(project: &ModProjectFile) -> Result<Option<GeneratedSource>> {
+    if project.fighters.values().any(|fighter| !fighter.movement.is_empty()) {
+        anyhow::bail!("Movement edits are live-only in this build; standalone source export is not implemented.");
+    }
+    if project.fighters.values().any(|fighter| !fighter.animation_speed.is_empty()) {
+        anyhow::bail!("Animation speed ranges are live-only in this build; standalone source export is not implemented.");
+    }
+    if project.fighters.values().any(|fighter| !fighter.additional_hitstun.is_empty()) {
+        anyhow::bail!("Additional hitstun is live-only in this build; standalone source export is not implemented.");
+    }
     if project.fighters.values().any(|fighter| !fighter.attacker_hitlag.is_empty()) {
         anyhow::bail!("Independent attacker hitlag is live-only in this build; standalone source export is not implemented.");
     }
@@ -79,10 +116,12 @@ pub fn source_project(project: &ModProjectFile) -> Result<Option<GeneratedSource
     if project.fighters.values().any(|fighter| !fighter.self_damage.is_empty()) {
         anyhow::bail!("Self Damage edits are live-only in this build; standalone source export is not implemented.");
     }
-    if project.fighters.values().any(|fighter| fighter.scoped_acmd.iter().any(|bank| bank.edits.has_edits())) {
-        return source_project_scoped(project);
+    let mut effective = project.clone();
+    automatic_rumble_exports(&mut effective);
+    if effective.fighters.values().any(|fighter| fighter.scoped_acmd.iter().any(|bank| bank.edits.has_edits())) {
+        return source_project_scoped(&effective);
     }
-    source_project_legacy(project)
+    source_project_legacy(&effective)
 }
 
 fn source_project_legacy(project: &ModProjectFile) -> Result<Option<GeneratedSource>> {
@@ -835,7 +874,45 @@ pub fn validate_project(project: &ModProjectFile) -> Result<()> {
     let mut pushback_count = 0;
     let mut hitlag_claims: std::collections::HashMap<(i32, u8, u64, u32), Vec<(u32, u32)>> = std::collections::HashMap::new();
     let mut hitlag_count = 0;
+    let mut hitstun_count = 0;
+    let mut hitstun_claims: std::collections::HashMap<(i32, u8, u64, u32), Vec<&crate::mod_project::AdditionalHitstunEdit>> = std::collections::HashMap::new();
+    let mut animation_claims = std::collections::HashSet::new();
+    let mut animation_count = 0;
+    let mut movement_claims = std::collections::HashSet::new();
+    let mut movement_count = 0;
     for (fighter, edits) in &project.fighters {
+        for edit in &edits.movement {
+            movement_count += edit.points.len() + edit.native.len() + usize::from(edit.cape_timing.is_some())
+                + usize::from(edit.control_tuning.is_some());
+            let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown movement fighter {fighter}"); };
+            if movement_count > 2048 || !edit.valid()
+                || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
+                || !edit.binding.scope.slots.iter().all(|slot| movement_claims.insert((kind, *slot, edit.motion)))
+            { bail!("invalid or overlapping movement edits for {fighter}"); }
+        }
+        for edit in &edits.animation_speed {
+            animation_count += edit.ranges.len();
+            let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown animation speed fighter {fighter}"); };
+            if animation_count > 2048 || !edit.valid()
+                || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
+                || !edit.binding.scope.slots.iter().all(|slot| animation_claims.insert((kind, *slot, edit.motion)))
+            {
+                bail!("invalid or overlapping animation speed edits for {fighter}");
+            }
+        }
+        for edit in &edits.additional_hitstun {
+            hitstun_count += 1;
+            let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown additional hitstun fighter {fighter}"); };
+            if hitstun_count > 2048 || edit.wire().is_none()
+                || !edit.binding.scope.fighter.eq_ignore_ascii_case(fighter)
+                || !edit.binding.scope.slots.iter().all(|slot| {
+                    let claims = hitstun_claims.entry((kind, *slot, edit.motion, edit.hitbox_id)).or_default();
+                    if claims.iter().any(|other| edit.overlaps(other)) { return false; }
+                    claims.push(edit);
+                    true
+                })
+            { bail!("invalid or overlapping additional hitstun edits for {fighter}"); }
+        }
         for edit in &edits.attacker_hitlag {
             hitlag_count += 1;
             let Some(kind) = crate::app::fighter_kind_id(fighter) else { bail!("unknown attacker hitlag fighter {fighter}"); };

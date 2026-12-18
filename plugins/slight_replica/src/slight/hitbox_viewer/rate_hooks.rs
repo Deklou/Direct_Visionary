@@ -72,6 +72,11 @@ fn rate_arg(arg: &LuaArg) -> Option<f32> {
 /// two are indistinguishable: both look like "the edit did not apply". This is the third time
 /// that shape has cost a game boot on this project.
 fn rate_action(target: super::RuntimeTarget, motion: u64, frame: f32) -> Option<(bool, Option<HbOverrides>)> {
+    if super::rule_match::custom_speed_range_active(
+        &super::RULES.lock(), target, motion, frame, super::is_injecting(),
+    ) {
+        return Some((true, None));
+    }
     let hit = super::action_for_target(target, CAT_MOTION_RATE, motion, 0, frame);
     if hit.is_none() && MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MISS_BUDGET {
         let loaded: Vec<String> = {
@@ -197,9 +202,21 @@ unsafe fn hook_motion_module_set_rate(
 ) {
     let args = [LuaArg::Num(rate)];
     record_for_boma(boma, "MotionModule::set_rate", &args);
+    // The range's own start/restore setters must bypass native point rules.
+    if super::is_injecting() {
+        original!()(boma, rate);
+        return;
+    }
     if super::any_direct_rules(boma) {
         let motion = smash::app::lua_bind::MotionModule::motion_kind(boma);
         let frame = smash::app::lua_bind::MotionModule::frame(boma);
+        if let Some(target) = super::rule_target(boma) {
+            if super::rule_match::custom_speed_range_active(
+                &super::RULES.lock(), target, motion, frame, false,
+            ) {
+                return;
+            }
+        }
         let key = super::numeric_point_key("MotionModule::set_rate", &[rate]);
         if let Some((suppress, overrides)) =
             super::action_for(boma, CAT_MOTION_MODULE_SET_RATE, motion, key, frame)

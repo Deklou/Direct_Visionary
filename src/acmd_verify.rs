@@ -1953,11 +1953,10 @@ mod tests {
     /// oracle hide it. Everything else
     /// still has to be a faithful inverse of the parser across a thousand real functions.
     #[test]
+    #[ignore = "requires a populated local ACMD script cache"]
     fn every_cached_script_survives_its_own_export() {
         let cache = crate::scratch_dirs::app_storage_root().join("script-cache");
-        if !cache.is_dir() {
-            return;
-        }
+        assert!(cache.is_dir(), "missing script cache: {}", cache.display());
         let mut report = Report::default();
         let mut checked = 0;
         for fighter in std::fs::read_dir(&cache).into_iter().flatten().flatten() {

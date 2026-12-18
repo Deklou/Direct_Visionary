@@ -143,6 +143,11 @@ pub fn has_initialized(boid: u32) -> bool {
     crate::slight::systems::dynamic_memory::has_agent(boid)
 }
 
+pub fn try_fighter_ids() -> Option<Vec<u32>> {
+    let registry = AGENTS.try_lock()?;
+    Some(registry.by_boid.values().filter(|rec| rec.category == 0).map(|rec| rec.boid).collect())
+}
+
 pub fn all_records() -> Vec<AgentRecord> {
     AGENTS.lock().by_boid.values().cloned().collect()
 }

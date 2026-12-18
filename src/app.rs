@@ -2,12 +2,18 @@ use crate::data::{fighter_display_name, AppState, Hitbox, MoveEntry};
 use crate::renderer::{HitboxRenderState, ViewportCallback};
 use egui::{Color32, RichText, ScrollArea, Ui};
 mod recovery_rate;
+mod recovery;
 mod self_damage;
+mod movement_trial;
 mod shieldstun;
 mod attacker_hitlag;
+mod additional_hitstun;
 mod cancels;
 mod acmd_banks;
+mod standalone_runtime;
 mod hitbox_lifetime;
+#[cfg(test)]
+mod edit_consistency_tests;
 /// Main egui application for Visionary.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
@@ -579,6 +585,19 @@ struct EditSnapshot {
     sound_script_edit: Option<Vec<u8>>,
     expression_script_edit: Option<Vec<u8>>,
     edit_record: Option<Vec<u8>>,
+    live_target: Option<(crate::cancel_rules::CancelBinding, u64)>,
+    live_edits: MoveLiveEdits,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct MoveLiveEdits {
+    movement_edits: Vec<crate::mod_project::MovementEdit>,
+    self_damage_edits: Vec<crate::self_damage::Edit>,
+    shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
+    shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
+    attacker_hitlag_edits: Vec<crate::mod_project::AttackerHitlagEdit>,
+    additional_hitstun_edits: Vec<crate::mod_project::AdditionalHitstunEdit>,
+    animation_speed_edits: Vec<crate::mod_project::AnimationSpeedEdit>,
 }
 
 #[derive(Debug, Clone)]
@@ -1760,6 +1779,22 @@ fn set_persistent_collapsing_open(ui: &Ui, salt: impl Hash, open: bool) {
     state.store(ui.ctx());
 }
 
+fn sidebar_fighter_height(budget: f32, fraction: f32) -> f32 {
+    let budget = budget.max(2.0);
+    let minimum = 48.0_f32.min(budget / 2.0);
+    (budget * fraction).clamp(minimum, budget - minimum)
+}
+
+#[cfg(test)]
+#[test]
+fn sidebar_split_keeps_both_lists_accessible() {
+    assert_eq!(sidebar_fighter_height(400.0, 0.5), 200.0);
+    assert_eq!(sidebar_fighter_height(400.0, 0.25), 100.0);
+    assert_eq!(sidebar_fighter_height(400.0, -1.0), 48.0);
+    assert_eq!(sidebar_fighter_height(400.0, 2.0), 352.0);
+    assert_eq!(sidebar_fighter_height(20.0, 0.9), 10.0);
+}
+
 /// Allocate a scroll viewport from the space that remains in its parent rather than letting a
 /// fixed pixel height dominate small windows or leave a large unused strip in tall ones.
 fn adaptive_scroll_height(available_height: f32, fraction: f32, minimum: f32, maximum: f32) -> f32 {
@@ -1909,7 +1944,7 @@ fn angle_short_label(angle: i32) -> String {
 
 /// Draw an angle picker: a special-angle dropdown + a circular drag widget.
 /// Smash Ultimate angle convention: 0=right, 90=up, 180=left, 270=down.
-fn angle_picker(ui: &mut egui::Ui, angle: &mut i32) {
+fn angle_picker(ui: &mut egui::Ui, angle: &mut i32, original: OriginalNumber<i32>) {
     let special_label = SPECIAL_ANGLES
         .iter()
         .find(|&&(_, v)| v == *angle)
@@ -1956,7 +1991,9 @@ fn angle_picker(ui: &mut egui::Ui, angle: &mut i32) {
                 }
             },
         );
-        ui.add(egui::DragValue::new(angle).range(0..=368).suffix("°"));
+        draw_modified_number(ui, angle, original, |ui, value| {
+            ui.add(egui::DragValue::new(value).range(0..=368).suffix("°"))
+        });
     });
 
     // ── Circle diagram ────────────────────────────────────────────────────
@@ -2020,7 +2057,11 @@ fn angle_picker(ui: &mut egui::Ui, angle: &mut i32) {
         egui::Align2::CENTER_TOP,
         &label_text,
         egui::FontId::monospace(10.0),
-        egui::Color32::from_gray(200),
+        if !is_special && original.changed(*angle) {
+            modified_number_color(ui)
+        } else {
+            egui::Color32::from_gray(200)
+        },
     );
 
     // Drag/click to set angle — only for non-special angles
@@ -2690,20 +2731,181 @@ fn hitbox_color(hitbox_type: u32) -> Color32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OriginalNumber<T> {
+    Unknown,
+    Added,
+    Value(T),
+}
+
+impl<T: Copy + PartialEq> OriginalNumber<T> {
+    fn changed(self, current: T) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::Added => true,
+            Self::Value(original) => current != original,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CollisionOriginal<'a> {
+    Unknown,
+    Added,
+    Value(&'a crate::data::Hitbox),
+}
+
+impl CollisionOriginal<'_> {
+    fn number<T>(self, read: impl FnOnce(&crate::data::Hitbox) -> Option<T>) -> OriginalNumber<T> {
+        match self {
+            Self::Unknown => OriginalNumber::Unknown,
+            Self::Added => OriginalNumber::Added,
+            Self::Value(hitbox) => read(hitbox).map_or(OriginalNumber::Added, OriginalNumber::Value),
+        }
+    }
+}
+
+fn same_collision_family(a: &crate::data::Hitbox, b: &crate::data::Hitbox) -> bool {
+    if a.category != b.category {
+        return false;
+    }
+    match a.category {
+        crate::data::CAT_ABS => {
+            a.abs.as_ref().map(|abs| abs.kind.as_str()) == b.abs.as_ref().map(|abs| abs.kind.as_str())
+        }
+        2 => {
+            a.wind.as_ref().map(|wind| wind.command.as_str())
+                == b.wind.as_ref().map(|wind| wind.command.as_str())
+        }
+        _ => true,
+    }
+}
+
+// Match unchanged rows first, then mutually unique source occurrences. Never use a
+// list index as an identity: deleting or inserting a collision can shift every row.
+fn collision_originals<'a>(
+    pristine: &'a [crate::data::Hitbox],
+    current: &[crate::data::Hitbox],
+    source_known: bool,
+) -> Vec<CollisionOriginal<'a>> {
+    if !source_known {
+        return vec![CollisionOriginal::Unknown; current.len()];
+    }
+
+    let mut matched = vec![None; current.len()];
+    let mut used = vec![false; pristine.len()];
+    for (i, hitbox) in current.iter().enumerate() {
+        if let Some(j) = pristine.iter().enumerate().position(|(j, original)| {
+            !used[j] && original == hitbox
+        }) {
+            matched[i] = Some(j);
+            used[j] = true;
+        }
+    }
+
+    // Allow one edited identity component only if the occurrence is unique in both directions.
+    for relaxed in [false, true] {
+        let matches = |a: &crate::data::Hitbox, b: &crate::data::Hitbox| {
+            if !same_collision_family(a, b) {
+                return false;
+            }
+            let same_id = a.id == b.id;
+            let same_part = a.part == b.part;
+            let same_start = a.active_start == b.active_start;
+            if relaxed {
+                (same_id && same_part) || (same_id && same_start) || (same_part && same_start)
+            } else {
+                same_id && same_part && same_start
+            }
+        };
+        let pairs: Vec<_> = current.iter().enumerate().filter_map(|(i, hitbox)| {
+            if matched[i].is_some() {
+                return None;
+            }
+            let mut candidates = pristine.iter().enumerate().filter(|(j, original)| {
+                !used[*j] && matches(hitbox, original)
+            });
+            let (j, original) = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+            let reverse_count = current.iter().enumerate().filter(|(k, candidate)| {
+                matched[*k].is_none() && matches(candidate, original)
+            }).count();
+            (reverse_count == 1).then_some((i, j))
+        }).collect();
+
+        for (i, j) in pairs {
+            matched[i] = Some(j);
+            used[j] = true;
+        }
+    }
+
+    current.iter().enumerate().map(|(i, hitbox)| {
+        if let Some(j) = matched[i] {
+            CollisionOriginal::Value(&pristine[j])
+        } else if pristine.iter().enumerate().any(|(j, original)| {
+            !used[j] && original.category == hitbox.category
+        }) {
+            CollisionOriginal::Unknown
+        } else {
+            CollisionOriginal::Added
+        }
+    }).collect()
+}
+
+fn modified_number_color(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(100, 175, 255)
+    } else {
+        Color32::from_rgb(0, 85, 180)
+    }
+}
+
+fn draw_modified_number<T: Copy + PartialEq + std::fmt::Display>(
+    ui: &mut Ui,
+    value: &mut T,
+    original: OriginalNumber<T>,
+    draw: impl FnOnce(&mut Ui, &mut T) -> egui::Response,
+) -> egui::Response {
+    let modified = original.changed(*value);
+    let response = if modified {
+        let previous = ui.visuals().override_text_color;
+        let color = modified_number_color(ui);
+        ui.visuals_mut().override_text_color = Some(color);
+        let response = draw(ui, value);
+        ui.visuals_mut().override_text_color = previous;
+        match original {
+            OriginalNumber::Value(before) => response.on_hover_text(format!("Original: {before}")),
+            OriginalNumber::Added => response.on_hover_text("Added value"),
+            OriginalNumber::Unknown => response,
+        }
+    } else {
+        draw(ui, value)
+    };
+    if response.changed() {
+        ui.ctx().request_repaint();
+    }
+    response
+}
+
 /// Sliders that DON'T clamp typed input to the visual range — drag within the range, but
-/// double-click and type any value (bigger or negative) to override it. Used across the
-/// hitbox property editor so the ranges are just handles, not hard limits.
+/// double-click and type any value (bigger or negative) to override it.
 fn wide_slider_f32(
     ui: &mut Ui,
     v: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     text: &str,
+    original: OriginalNumber<f32>,
 ) -> egui::Response {
-    ui.add(
-        egui::Slider::new(v, range)
+    let label_color = ui.visuals().text_color();
+    let modified = original.changed(*v);
+    draw_modified_number(ui, v, original, |ui, value| {
+        let slider = egui::Slider::new(value, range)
             .text(text)
-            .clamping(egui::SliderClamping::Never),
-    )
+            .clamping(egui::SliderClamping::Never);
+        ui.add(if modified { slider.text(egui::RichText::new(text).color(label_color)) } else { slider })
+    })
 }
 
 fn wide_slider_i32(
@@ -2711,12 +2913,16 @@ fn wide_slider_i32(
     v: &mut i32,
     range: std::ops::RangeInclusive<i32>,
     text: &str,
+    original: OriginalNumber<i32>,
 ) -> egui::Response {
-    ui.add(
-        egui::Slider::new(v, range)
+    let label_color = ui.visuals().text_color();
+    let modified = original.changed(*v);
+    draw_modified_number(ui, v, original, |ui, value| {
+        let slider = egui::Slider::new(value, range)
             .text(text)
-            .clamping(egui::SliderClamping::Never),
-    )
+            .clamping(egui::SliderClamping::Never);
+        ui.add(if modified { slider.text(egui::RichText::new(text).color(label_color)) } else { slider })
+    })
 }
 
 fn wide_slider_u32(
@@ -2724,12 +2930,70 @@ fn wide_slider_u32(
     v: &mut u32,
     range: std::ops::RangeInclusive<u32>,
     text: &str,
+    original: OriginalNumber<u32>,
 ) -> egui::Response {
-    ui.add(
-        egui::Slider::new(v, range)
+    let label_color = ui.visuals().text_color();
+    let modified = original.changed(*v);
+    draw_modified_number(ui, v, original, |ui, value| {
+        let slider = egui::Slider::new(value, range)
             .text(text)
-            .clamping(egui::SliderClamping::Never),
-    )
+            .clamping(egui::SliderClamping::Never);
+        ui.add(if modified { slider.text(egui::RichText::new(text).color(label_color)) } else { slider })
+    })
+}
+
+#[cfg(test)]
+mod collision_highlight_tests {
+    use super::*;
+    use crate::data::Hitbox;
+
+    fn hitbox(id: u32, start: u32, damage: f32) -> Hitbox {
+        Hitbox { id, active_start: start, damage, ..Hitbox::default() }
+    }
+
+    #[test]
+    fn compares_individual_values_and_restored_values() {
+        let pristine = [hitbox(0, 3, 10.0)];
+        let current = [hitbox(0, 3, 14.0)];
+        let original = collision_originals(&pristine, &current, true)[0];
+        let damage = original.number(|h| Some(h.damage));
+        assert!(damage.changed(14.0));
+        assert!(!damage.changed(10.0));
+        assert!(!original.number(|h| Some(h.angle)).changed(current[0].angle));
+        assert!(original.number(|h| h.capsule_end.map(|p| p[0])).changed(0.0));
+    }
+
+    #[test]
+    fn deletion_and_addition_do_not_shift_the_source() {
+        let pristine = [hitbox(0, 3, 8.0), hitbox(1, 3, 10.0)];
+        let mut current = vec![pristine[1].clone(), hitbox(2, 8, 12.0)];
+        current[0].damage = 14.0;
+        let originals = collision_originals(&pristine, &current, true);
+        assert_eq!(originals[0], CollisionOriginal::Value(&pristine[1]));
+        assert_eq!(originals[1], CollisionOriginal::Unknown);
+
+        let current = [pristine[0].clone(), pristine[1].clone(), hitbox(2, 8, 12.0)];
+        let originals = collision_originals(&pristine, &current, true);
+        assert_eq!(originals[2], CollisionOriginal::Added);
+    }
+
+    #[test]
+    fn repeated_ids_and_unique_retiming_are_matched_by_occurrence() {
+        let pristine = [hitbox(0, 3, 8.0), hitbox(0, 9, 10.0)];
+        let current = [hitbox(0, 3, 14.0), hitbox(0, 10, 10.0)];
+        let originals = collision_originals(&pristine, &current, true);
+        assert_eq!(originals[0], CollisionOriginal::Value(&pristine[0]));
+        assert_eq!(originals[1], CollisionOriginal::Value(&pristine[1]));
+    }
+
+    #[test]
+    fn ambiguous_or_missing_source_does_not_claim_a_change() {
+        let pristine = [hitbox(0, 3, 8.0), hitbox(0, 3, 10.0)];
+        let current = [hitbox(0, 3, 14.0)];
+        assert_eq!(collision_originals(&pristine, &current, true), vec![CollisionOriginal::Unknown]);
+        assert_eq!(collision_originals(&[], &current, false), vec![CollisionOriginal::Unknown]);
+        assert_eq!(collision_originals(&[], &current, true), vec![CollisionOriginal::Added]);
+    }
 }
 
 /// Preview color by collision family: attack keeps the per-type palette, grab = cyan,
@@ -3206,16 +3470,22 @@ pub struct VisionaryApp {
     hurtbox_original_volumes: Vec<crate::data::HurtboxVolume>,
     // Project-owned rules retain the exact verified logical owner that created them.
     hurtbox_geometry_rules: Vec<(crate::cancel_rules::CancelBinding, crate::game_link::HurtboxGeometryWire)>,
+    movement_edits: Vec<crate::mod_project::MovementEdit>,
+    movement_trial_draft: movement_trial::Draft,
+    movement_trial_draft_key: Option<(crate::cancel_rules::CancelBinding, u64)>,
     self_damage_edits: Vec<crate::self_damage::Edit>,
     shieldstun_edits: Vec<crate::mod_project::ShieldstunEdit>,
     shield_pushback_edits: Vec<crate::mod_project::ShieldPushbackEdit>,
     attacker_hitlag_edits: Vec<crate::mod_project::AttackerHitlagEdit>,
+    additional_hitstun_edits: Vec<crate::mod_project::AdditionalHitstunEdit>,
+    animation_speed_edits: Vec<crate::mod_project::AnimationSpeedEdit>,
     hurtbox_warnings: Vec<crate::data::HurtboxLoadWarning>,
     /// Persistent viewport preference; it remains true across fighters even when a fighter has
     /// no parameter data, while the checkbox itself is disabled for that fighter.
     show_hurtboxes: bool,
     live_collision_flags: [bool; 4],
-    live_collision_sent: Option<(u64, [bool; 4], u64)>,
+    live_collision_opacity: [u8; 4],
+    live_collision_sent: Option<(u64, [bool; 4], [u8; 4], u64)>,
     live_collision_revision: u64,
     live_collision_paths: BTreeMap<i32, PathBuf>,
     live_collision_catalog: BTreeMap<i32, Vec<crate::game_link::CollisionReferenceWire>>,
@@ -3255,6 +3525,7 @@ pub struct VisionaryApp {
     /// Fighters the user has forgotten from the sidebar. Their source files remain on disk;
     /// this is the persisted roster filter used by the right-click "Forget fighter" action.
     forgotten_fighters: BTreeSet<String>,
+    favorite_fighters: BTreeSet<String>,
     /// The selected fighter's resolved ef_*.eff — re-queued when the Eff Editor opens.
     current_eff_path: Option<PathBuf>,
     /// Effs opened from outside the game data root (most-recent first), persisted.
@@ -3269,6 +3540,7 @@ pub struct VisionaryApp {
     pin_sync_prompt: Option<Vec<(u64, crate::game_link::LiveKind)>>,
     /// Last complete fighter-trait snapshot sent to the plugin; only weight and air speed.
     last_live_trait_rules: Vec<crate::game_link::TraitRuleWire>,
+    last_live_mechanics: Option<(u64, crate::mod_project::wavedash_config::Snapshot)>,
     /// Live hitbox rules per "fighter/move" (the plugin gets the flattened union).
     hitbox_rules_store: HashMap<String, Vec<crate::game_link::HitboxRuleWire>>,
     /// Live effect spawn rules per "fighter/move" (suppress + per-spawn transform); the
@@ -3361,6 +3633,8 @@ pub struct VisionaryApp {
     /// the donor (GitHub scripts, disk-cached) — not just moves already played/opened.
     use_scan: Option<UseScan>,
     fighter_search: String,
+    sidebar_fighter_fraction: f32,
+    sidebar_middle_height: f32,
     move_search: String,
     /// Open/closed move categories captured immediately before move search mode began.
     move_expansion_before_search: Option<BTreeMap<crate::move_kinds::MoveGroup, bool>>,
@@ -3384,6 +3658,7 @@ pub struct VisionaryApp {
     /// TCP client to the slight_replica plugin (:7878).
     game_link: crate::game_link::GameLink,
     cancel_rules_store: HashMap<String, HashMap<String, Vec<crate::cancel_rules::CancelRule>>>,
+    recovery_edits: Vec<crate::recovery_rules::RecoveryEdit>,
     cancel_base_slots: BTreeMap<String, Vec<u8>>,
     /// Debounced live-pin push for an edited effect call (index, last edit time).
     /// Shared per-kind runtime overrides (Effects panel + Eff Editor game panel).
@@ -3405,6 +3680,7 @@ pub struct VisionaryApp {
     /// The open project's `modproject.json` path. `None` means in-memory only
     /// ("Browse without project"). Persisted so the hub can Resume last.
     project_path: Option<PathBuf>,
+    last_edited_move: Option<EditorResumeTarget>,
     /// Last saved editable snapshot (move sources cleared), for the autosave
     /// pass. `None` means "never saved this session" — dirty iff non-empty.
     last_saved_snapshot: Option<serde_json::Value>,
@@ -3628,194 +3904,18 @@ impl VisionaryApp {
             }
         });
 
-        let mut app = Self {
-            #[cfg(target_os = "linux")]
-            _wayland_icon: wayland_icon,
-            state: AppState::default(),
-            move_list: Vec::new(),
-            capture_motion_names: HashMap::new(),
-            fetching_acmd: false,
-            acmd_error: None,
-            show_add_hitbox: false,
-            add_hitbox_category: 0,
-            add_wind_radial: false,
-            add_bone: "top".to_string(),
-            add_size: 4.5,
-            add_damage: 10.0,
-            add_angle: 361,
-            add_kb_base: 50,
-            add_kb_scaling: 100,
-            selected_hitbox: None,
-            selected_hurtbox: None,
-            hurtbox_editor_selection: None,
-            hurtbox_editor_seed: None,
-            hurtbox_edit_start: FIRST_GAME_FRAME,
-            hurtbox_edit_end: FIRST_GAME_FRAME,
-            hurtbox_edit_status: crate::data::HurtboxStatus::Normal,
-            hurtbox_condition_edit_start: FIRST_GAME_FRAME,
-            hurtbox_condition_edit_end: FIRST_GAME_FRAME,
-            hurtbox_condition_edit_mode: "*DAMAGE_NO_REACTION_MODE_ALWAYS".into(),
-            hurtbox_condition_edit_value: "0".into(),
-            primary_tab: PrimaryEditorTab::Collisions,
-            timeline_filters: load_timeline_filters(),
-            timeline_multi: Vec::new(),
-            timeline_multi_move: None,
-            timeline_drag: None,
-            timeline_clipboard: Vec::new(),
-            selected_command: None,
-            show_effect_advanced: false,
-            edit_history: HashMap::new(),
-            history_before_frame: None,
-            history_suppress_frame: false,
-            pending_history_action: None,
-            current_model_dir: None,
-            current_anim_path: None,
-            current_default_eyelid_path: None,
-            current_skel_path: None,
-            pending_model_load: None,
-            last_frame_time: std::time::Instant::now(),
-            playback_speed: 1.0,
-            playback_frames: 0,
-            fps_meter: FpsMeter::default(),
-            sound_enabled: load_config_flag("timeline_sound"),
-            sound_player: crate::sound_bank::SoundPlayer::default(),
-            move_list_receiver: None,
-            motion_list_doc: None,
-            show_motion_list: false,
-            show_articles: false,
-            articles: Default::default(),
-            motion_list_stash: std::collections::HashMap::new(),
-            motion_list_rect: None,
-            pending_project_move_selection: None,
-            acmd_receiver: None,
-            move_source_cache: HashMap::new(),
-            active_acmd_binding: None,
-            parked_legacy_acmd: None,
-            legacy_acmd_costumes: HashMap::new(),
-            scoped_acmd_banks: HashMap::new(),
-            parked_live_acmd: Vec::new(),
-            source_mismatch_prompt: None,
-            pending_project_script: None,
-            bone_names: Vec::new(),
-            hurtbox_volumes: Vec::new(),
-            hurtbox_original_volumes: Vec::new(),
-            hurtbox_geometry_rules: Vec::new(),
-            self_damage_edits: Vec::new(),
-            shieldstun_edits: Vec::new(),
-            shield_pushback_edits: Vec::new(),
-            attacker_hitlag_edits: Vec::new(),
-            hurtbox_warnings: Vec::new(),
-            show_hurtboxes: load_hurtbox_visibility(),
-            live_collision_flags: [false; 4],
-            live_collision_sent: None,
-            live_collision_revision: 0,
-            live_collision_paths: BTreeMap::new(),
-            live_collision_catalog: BTreeMap::new(),
-            show_debug: false,
-            show_capture_debug: false,
-            capture_debug_kind: None,
-            credits: crate::credits::CreditsWindow::default(),
-            show_edit_log: false,
-            show_workspace: false,
-            workspace_asset_slot: 0,
-            workspace_copy_rx: None,
-            workspace_asset_sent_slot: None,
-            workspace_asset_cache_root: None,
-            workspace_asset_reclaimed: 0,
-            workspace_asset_generation: 0,
-            export_dir: saved_export_dir,
-            extra_roots: resolved_mod_roots,
-            roster,
-            selected_costume_slot: 0,
-            effect_resolver: crate::eff_runtime::EffectResolver::default(),
-            effect_meshes: crate::eff_mesh::MeshLibrary::default(),
-            effect_quad_planes: crate::eff_runtime::QuadPlanes::default(),
-            undecodable_textures: std::collections::HashSet::new(),
-            sync_report: None,
-            forgotten_fighters: load_forgotten_fighters(),
-            current_eff_path: None,
-            recent_effs: load_recent_effs(),
-            export_build: None,
-            pin_sync_client: None,
-            pin_sync_wait: None,
-            pin_sync_prompt: None,
-            hitbox_rules_store: HashMap::new(),
-            effect_rules_store: HashMap::new(),
-            effect_control_rules_store: HashMap::new(),
-            rebuilding_project_live: false,
-            replay_missing_capture: BTreeSet::new(),
-            replay_missing_constant: BTreeSet::new(),
-            hitbox_watch: None,
-            hitbox_dirty_at: None,
-            captures_seen_seq: 0,
-            pending_capture: None,
-            effect_pool: None,
-            show_transplant: false,
-            transplant_search: String::new(),
-            transplant_expansion_before_search: None,
-            transplant_search_opened: BTreeSet::new(),
-            transplant_search_touched: BTreeSet::new(),
-            effect_pick_search: String::new(),
-            effect_pick_open: false,
-            effect_pick_available_only: true,
+        let mut app = Self::initial_state(
+            cc.egui_ctx.clone(),
             ui_theme,
-            hide_effects: load_config_flag("viewport_hide_effects"),
-            hide_effect_markers: load_config_flag("viewport_hide_effect_markers"),
-            hide_hitboxes: load_config_flag("viewport_hide_hitboxes"),
-            hidden_effect_calls: HashSet::new(),
-            hidden_effect_names: BTreeSet::new(),
-            viewport_bar_rect: None,
-            transplant_sel: None,
-            transplant_new_name: String::new(),
-            transplant_target: None,
-            one_slot_slots: std::collections::BTreeSet::new(),
-            transplant_replace: None,
-            transplant_replace_search: String::new(),
-            redirect_prompt: None,
-            live_eff_deployed: std::collections::HashSet::new(),
-            merged_build_failed: std::collections::HashSet::new(),
-            live_eff_probe_due: None,
-            param_labels_rx: Some(crate::param_labels::spawn_fetch()),
-            downloaded_labels: HashMap::new(),
-            use_scan: None,
-            fighter_search: String::new(),
-            move_search: String::new(),
-            move_expansion_before_search: None,
-            move_search_opened: BTreeSet::new(),
-            move_search_touched: BTreeSet::new(),
-            acmd_src: None,
-            linked_acmd_root: None,
-            show_acmd_src: false,
-            acmd_src_buffer: None,
-            acmd_src_view: SourceView::Source,
-            eff_editor: crate::eff_editor::EffEditor::default(),
-            game_link: crate::game_link::GameLink::default(),
-            cancel_rules_store: HashMap::new(),
-            cancel_base_slots: BTreeMap::new(),
-            last_live_trait_rules: Vec::new(),
-            live_overrides: crate::game_link::LiveOverrides::default(),
-            parked_legacy_tweaks: HashMap::new(),
-            eff_mods: HashMap::new(),
-            carrier_push_callers: Vec::new(),
-            project_name: "unnamed_mod".into(),
-            project_path: None,
-            last_saved_snapshot: None,
-            project_autosave_pending_since: None,
-            project_autosave_last_check: std::time::Instant::now(),
-            project_autosave_error: None,
-            project_hub: crate::project_hub::HubState::cold_start(
-                &app_config_dir().unwrap_or_else(|| std::path::PathBuf::from(".")),
-            ),
-            hub_pending: None,
-            import_report: None,
-            egui_ctx: cc.egui_ctx.clone(),
-            window_geometry: load_window_geometry(),
-            geometry_dirty: false,
-            geometry_saved_at: std::time::Instant::now(),
-            main_geometry_restored: false,
-            transplant_geometry: None,
-            perf: FrameProfiler::new(),
-        };
+            saved_export_dir,
+            resolved_mod_roots,
+            roster,
+            true,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            app._wayland_icon = wayland_icon;
+        }
 
         // Keep capture memory consistent with the persisted roster filter even if the user
         // forgot a fighter in an earlier session and then starts the game before restoring it.
@@ -3877,6 +3977,228 @@ impl VisionaryApp {
         }
 
         app
+    }
+
+    // Build the editor state without starting the GUI or touching the emulator.
+    // Tests use the same initializer but omit persisted preferences and background fetching.
+    fn initial_state(
+        egui_ctx: egui::Context,
+        ui_theme: crate::theme::Theme,
+        saved_export_dir: Option<PathBuf>,
+        resolved_mod_roots: Vec<PathBuf>,
+        roster: crate::roster::window::RosterWindow,
+        load_preferences: bool,
+    ) -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            _wayland_icon: None,
+            state: AppState::default(),
+            move_list: Vec::new(),
+            capture_motion_names: HashMap::new(),
+            fetching_acmd: false,
+            acmd_error: None,
+            show_add_hitbox: false,
+            add_hitbox_category: 0,
+            add_wind_radial: false,
+            add_bone: "top".to_string(),
+            add_size: 4.5,
+            add_damage: 10.0,
+            add_angle: 361,
+            add_kb_base: 50,
+            add_kb_scaling: 100,
+            selected_hitbox: None,
+            selected_hurtbox: None,
+            hurtbox_editor_selection: None,
+            hurtbox_editor_seed: None,
+            hurtbox_edit_start: FIRST_GAME_FRAME,
+            hurtbox_edit_end: FIRST_GAME_FRAME,
+            hurtbox_edit_status: crate::data::HurtboxStatus::Normal,
+            hurtbox_condition_edit_start: FIRST_GAME_FRAME,
+            hurtbox_condition_edit_end: FIRST_GAME_FRAME,
+            hurtbox_condition_edit_mode: "*DAMAGE_NO_REACTION_MODE_ALWAYS".into(),
+            hurtbox_condition_edit_value: "0".into(),
+            primary_tab: PrimaryEditorTab::Collisions,
+            timeline_filters: if load_preferences { load_timeline_filters() } else { Default::default() },
+            timeline_multi: Vec::new(),
+            timeline_multi_move: None,
+            timeline_drag: None,
+            timeline_clipboard: Vec::new(),
+            selected_command: None,
+            show_effect_advanced: false,
+            edit_history: HashMap::new(),
+            history_before_frame: None,
+            history_suppress_frame: false,
+            pending_history_action: None,
+            current_model_dir: None,
+            current_anim_path: None,
+            current_default_eyelid_path: None,
+            current_skel_path: None,
+            pending_model_load: None,
+            last_frame_time: std::time::Instant::now(),
+            playback_speed: 1.0,
+            playback_frames: 0,
+            fps_meter: FpsMeter::default(),
+            sound_enabled: load_preferences && load_config_flag("timeline_sound"),
+            sound_player: crate::sound_bank::SoundPlayer::default(),
+            move_list_receiver: None,
+            motion_list_doc: None,
+            show_motion_list: false,
+            show_articles: false,
+            articles: Default::default(),
+            motion_list_stash: std::collections::HashMap::new(),
+            motion_list_rect: None,
+            pending_project_move_selection: None,
+            acmd_receiver: None,
+            move_source_cache: HashMap::new(),
+            active_acmd_binding: None,
+            parked_legacy_acmd: None,
+            legacy_acmd_costumes: HashMap::new(),
+            scoped_acmd_banks: HashMap::new(),
+            parked_live_acmd: Vec::new(),
+            source_mismatch_prompt: None,
+            pending_project_script: None,
+            bone_names: Vec::new(),
+            hurtbox_volumes: Vec::new(),
+            hurtbox_original_volumes: Vec::new(),
+            hurtbox_geometry_rules: Vec::new(),
+            movement_edits: Vec::new(),
+            movement_trial_draft: Default::default(),
+            movement_trial_draft_key: None,
+            self_damage_edits: Vec::new(),
+            shieldstun_edits: Vec::new(),
+            shield_pushback_edits: Vec::new(),
+            attacker_hitlag_edits: Vec::new(),
+            additional_hitstun_edits: Vec::new(),
+            animation_speed_edits: Vec::new(),
+            hurtbox_warnings: Vec::new(),
+            show_hurtboxes: load_preferences && load_hurtbox_visibility(),
+            live_collision_flags: [false; 4],
+            live_collision_opacity: if load_preferences { load_collision_opacity() } else { DEFAULT_COLLISION_OPACITY },
+            live_collision_sent: None,
+            live_collision_revision: 0,
+            live_collision_paths: BTreeMap::new(),
+            live_collision_catalog: BTreeMap::new(),
+            show_debug: false,
+            show_capture_debug: false,
+            capture_debug_kind: None,
+            credits: crate::credits::CreditsWindow::default(),
+            show_edit_log: false,
+            show_workspace: false,
+            workspace_asset_slot: 0,
+            workspace_copy_rx: None,
+            workspace_asset_sent_slot: None,
+            workspace_asset_cache_root: None,
+            workspace_asset_reclaimed: 0,
+            workspace_asset_generation: 0,
+            export_dir: saved_export_dir,
+            extra_roots: resolved_mod_roots,
+            roster,
+            selected_costume_slot: 0,
+            effect_resolver: crate::eff_runtime::EffectResolver::default(),
+            effect_meshes: crate::eff_mesh::MeshLibrary::default(),
+            effect_quad_planes: crate::eff_runtime::QuadPlanes::default(),
+            undecodable_textures: std::collections::HashSet::new(),
+            sync_report: None,
+            forgotten_fighters: if load_preferences { load_forgotten_fighters() } else { Default::default() },
+            favorite_fighters: if load_preferences {
+                config_path("favorite_fighters")
+                    .map(|path| load_favorite_fighters(&path))
+                    .unwrap_or_default()
+            } else { Default::default() },
+            current_eff_path: None,
+            recent_effs: if load_preferences { load_recent_effs() } else { Default::default() },
+            export_build: None,
+            pin_sync_client: None,
+            pin_sync_wait: None,
+            pin_sync_prompt: None,
+            hitbox_rules_store: HashMap::new(),
+            effect_rules_store: HashMap::new(),
+            effect_control_rules_store: HashMap::new(),
+            rebuilding_project_live: false,
+            replay_missing_capture: BTreeSet::new(),
+            replay_missing_constant: BTreeSet::new(),
+            hitbox_watch: None,
+            hitbox_dirty_at: None,
+            captures_seen_seq: 0,
+            pending_capture: None,
+            effect_pool: None,
+            show_transplant: false,
+            transplant_search: String::new(),
+            transplant_expansion_before_search: None,
+            transplant_search_opened: BTreeSet::new(),
+            transplant_search_touched: BTreeSet::new(),
+            effect_pick_search: String::new(),
+            effect_pick_open: false,
+            effect_pick_available_only: true,
+            ui_theme,
+            hide_effects: load_preferences && load_config_flag("viewport_hide_effects"),
+            hide_effect_markers: load_preferences && load_config_flag("viewport_hide_effect_markers"),
+            hide_hitboxes: load_preferences && load_config_flag("viewport_hide_hitboxes"),
+            hidden_effect_calls: HashSet::new(),
+            hidden_effect_names: BTreeSet::new(),
+            viewport_bar_rect: None,
+            transplant_sel: None,
+            transplant_new_name: String::new(),
+            transplant_target: None,
+            one_slot_slots: std::collections::BTreeSet::new(),
+            transplant_replace: None,
+            transplant_replace_search: String::new(),
+            redirect_prompt: None,
+            live_eff_deployed: std::collections::HashSet::new(),
+            merged_build_failed: std::collections::HashSet::new(),
+            live_eff_probe_due: None,
+            param_labels_rx: load_preferences.then(crate::param_labels::spawn_fetch),
+            downloaded_labels: HashMap::new(),
+            use_scan: None,
+            fighter_search: String::new(),
+            sidebar_fighter_fraction: if load_preferences { load_sidebar_fighter_fraction() } else { 0.5 },
+            sidebar_middle_height: 112.0,
+            move_search: String::new(),
+            move_expansion_before_search: None,
+            move_search_opened: BTreeSet::new(),
+            move_search_touched: BTreeSet::new(),
+            acmd_src: None,
+            linked_acmd_root: None,
+            show_acmd_src: false,
+            acmd_src_buffer: None,
+            acmd_src_view: SourceView::Source,
+            eff_editor: crate::eff_editor::EffEditor::default(),
+            game_link: crate::game_link::GameLink::with_recovery_catalog(
+                if load_preferences { config_path(crate::recovery_catalog::FILE_NAME) } else { None },
+            ),
+            cancel_rules_store: HashMap::new(),
+            recovery_edits: Vec::new(),
+            cancel_base_slots: BTreeMap::new(),
+            last_live_trait_rules: Vec::new(),
+            last_live_mechanics: None,
+            live_overrides: crate::game_link::LiveOverrides::default(),
+            parked_legacy_tweaks: HashMap::new(),
+            eff_mods: HashMap::new(),
+            carrier_push_callers: Vec::new(),
+            project_name: "unnamed_mod".into(),
+            project_path: None,
+            last_edited_move: None,
+            last_saved_snapshot: None,
+            project_autosave_pending_since: None,
+            project_autosave_last_check: std::time::Instant::now(),
+            project_autosave_error: None,
+            project_hub: if load_preferences {
+                crate::project_hub::HubState::cold_start(
+                    &app_config_dir().unwrap_or_else(|| std::path::PathBuf::from(".")),
+                )
+            } else {
+                Default::default()
+            },
+            hub_pending: None,
+            import_report: None,
+            egui_ctx,
+            window_geometry: if load_preferences { load_window_geometry() } else { Default::default() },
+            geometry_dirty: false,
+            geometry_saved_at: std::time::Instant::now(),
+            main_geometry_restored: false,
+            transplant_geometry: None,
+            perf: FrameProfiler::new(),
+        }
     }
 
     /// Resolve a project-relative eff path ("effect/fighter/mario/ef_mario.eff") to a file on
@@ -4167,10 +4489,14 @@ impl VisionaryApp {
         self.hurtbox_geometry_rules.retain(|(binding, _)| {
             !binding.scope.fighter.eq_ignore_ascii_case(&fighter)
         });
+        self.movement_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
+        self.movement_trial_draft_key = None;
         self.self_damage_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shieldstun_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.shield_pushback_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.attacker_hitlag_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
+        self.additional_hitstun_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
+        self.animation_speed_edits.retain(|edit| !edit.binding.scope.fighter.eq_ignore_ascii_case(&fighter));
         self.send_live_hitbox_rules();
         self.send_live_hurtbox_rules();
         self.legacy_acmd_costumes.remove(&fighter);
@@ -4286,6 +4612,7 @@ impl VisionaryApp {
 
         self.state.fighters.remove(index);
         self.publish_cancel_rules();
+        self.publish_recovery_rules();
         if was_selected {
             self.state.selected_fighter = None;
             self.state.selected_move = None;
@@ -4434,6 +4761,8 @@ impl VisionaryApp {
             ui.menu_button("Game", |ui| self.game_menu(ui));
             ui.menu_button("View", |ui| self.view_menu(ui));
             ui.menu_button("Options", |ui| self.options_menu(ui));
+            ui.menu_button("Status", |ui| self.status_menu(ui))
+                .response.on_hover_text("Latest operation, ACMD source and project save status");
             ui.separator();
             // the two things done most, one click away
             if ui
@@ -4479,6 +4808,30 @@ impl VisionaryApp {
                     .unwrap_or_else(|| "In memory: File → Save As… to autosave".into());
                 ui.label(RichText::new(name).strong()).on_hover_text(where_);
             });
+        });
+    }
+
+    fn status_menu(&self, ui: &mut Ui) {
+        ui.set_width(420.0);
+        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+            ui.add(egui::Label::new(&self.state.status).wrap().selectable(true));
+            if !self.state.acmd_source.is_empty() {
+                ui.separator();
+                ui.add(egui::Label::new(format!("Source: {}", self.state.acmd_source)).wrap().selectable(true));
+            }
+            ui.separator();
+            if let Some(error) = &self.project_autosave_error {
+                ui.add(egui::Label::new(RichText::new(error).color(ui.visuals().warn_fg_color)).wrap());
+            } else if self.project_autosave_pending_since.is_some() {
+                ui.weak("Saving…");
+            } else if self.project_path.is_some() {
+                ui.weak("Autosaved");
+            }
+            if let Some(path) = &self.project_path {
+                ui.add(egui::Label::new(format!("Project: {}", path.display())).wrap().selectable(true));
+            } else {
+                ui.weak("Project: in memory (File → Save As… to autosave)");
+            }
         });
     }
 
@@ -4544,6 +4897,20 @@ impl VisionaryApp {
                 .clicked()
             {
                 self.export_full_mod();
+                ui.close();
+            }
+            if ui.add_enabled(self.export_build.is_none(), egui::Button::new("Standalone Mod (test)…"))
+                .on_hover_text("Build the embedded runtime NRO via Skyline and export resources in one mod folder")
+                .clicked()
+            {
+                self.export_standalone_package();
+                ui.close();
+            }
+            if ui.button("Runtime Rules (test)…")
+                .on_hover_text("Export scoped damage, movement, cancel and combat modifier rules for the experimental standalone NRO")
+                .clicked()
+            {
+                self.export_runtime_rules();
                 ui.close();
             }
             if ui.button("Developer Files…")
@@ -4612,6 +4979,7 @@ impl VisionaryApp {
             return;
         };
         let flags = self.live_collision_flags;
+        let opacity = self.live_collision_opacity;
         // The plugin prefetches only the fighters present in training, even with the overlay off.
         let paths: BTreeMap<_, _> = self.state.fighters.iter()
             .filter_map(|fighter| {
@@ -4624,11 +4992,11 @@ impl VisionaryApp {
             self.live_collision_revision = self.live_collision_revision.wrapping_add(1);
         }
         let revision = self.live_collision_revision;
-        if self.live_collision_sent != Some((epoch, flags, revision)) {
-            if !self.game_link.send_collision_view(epoch, flags, revision) {
+        if self.live_collision_sent != Some((epoch, flags, opacity, revision)) {
+            if !self.game_link.send_collision_view(epoch, flags, opacity, revision) {
                 return;
             }
-            self.live_collision_sent = Some((epoch, flags, revision));
+            self.live_collision_sent = Some((epoch, flags, opacity, revision));
         }
         let requests = self.game_link.take_collision_requests(epoch);
         for (kind, requested_revision) in requests {
@@ -4663,13 +5031,26 @@ impl VisionaryApp {
         ui.menu_button("Live collision display (Training)", |ui| {
             ui.small("In-game markers; hurtbox shapes are parameter references, not runtime readback.");
             let old = self.live_collision_flags;
-            ui.checkbox(&mut self.live_collision_flags[0], "Hitboxes — red");
-            ui.checkbox(&mut self.live_collision_flags[1], "Normal hurtboxes — gray");
-            ui.checkbox(&mut self.live_collision_flags[2], "Intangible — blue");
-            ui.checkbox(&mut self.live_collision_flags[3], "Invincible — green");
+            let old_opacity = self.live_collision_opacity;
+            let supports_opacity = self.game_link.supports_collision_opacity();
+            egui::Grid::new("live_collision_display_settings").show(ui, |ui| {
+                for (index, label) in ["Hitboxes — red", "Normal hurtboxes — gray", "Intangible — blue", "Invincible — green"].into_iter().enumerate() {
+                    ui.checkbox(&mut self.live_collision_flags[index], label);
+                    ui.add(egui::DragValue::new(&mut self.live_collision_opacity[index])
+                        .range(0..=100).speed(1).suffix("%"))
+                        .on_hover_text("In-game opacity: 0% invisible, 100% maximum opacity");
+                    ui.end_row();
+                }
+            });
+            if !supports_opacity {
+                ui.weak("Opacity requires the updated live plugin.");
+            }
             ui.small("All loaded fighters use parameter geometry and experimental live status.");
             ui.small(format!("Hurtbox references cached: {} fighters.", self.live_collision_catalog.values().filter(|v| !v.is_empty()).count()));
-            if self.live_collision_flags != old {
+            if self.live_collision_opacity != old_opacity {
+                save_collision_opacity(self.live_collision_opacity);
+            }
+            if self.live_collision_flags != old || self.live_collision_opacity != old_opacity {
                 self.send_live_collision_view();
             }
         });
@@ -5416,7 +5797,6 @@ impl VisionaryApp {
         self.hurtbox_condition_edit_end = FIRST_GAME_FRAME;
         self.state.selected_effect_call = None;
         self.selected_command = None;
-        self.primary_tab = PrimaryEditorTab::Collisions;
         self.show_add_hitbox = false;
         // The frame count is parsed here rather than when the list was built. Reading ~460
         // `.nuanmb` files up front is what the old six-substring family filter existed to avoid,
@@ -6125,12 +6505,14 @@ impl VisionaryApp {
         let expression_edited = self
             .current_move_key()
             .is_some_and(|key| self.state.expression_script_edits.contains_key(&key));
-        if show_category("expression") && expression_edited {
+        let automatic_expression = self.automatic_hit_rumble_script().map(|(script, _)| script);
+        if show_category("expression") && (expression_edited || automatic_expression.is_some()) {
+            let expression = automatic_expression.as_ref().unwrap_or(&self.state.expression_script);
             let emitted =
-                crate::acmd::preview_expression_fn(&self.state.expression_script, &script_move);
+                crate::acmd::preview_expression_fn(expression, &script_move);
             crate::acmd_verify::verify_expression_move(
                 &move_name,
-                &self.state.expression_script,
+                expression,
                 &emitted,
                 &mut report,
             );
@@ -8240,6 +8622,7 @@ impl VisionaryApp {
                 self.state.ft_catch_stop_pristine = Vec::new();
                 self.state.ft_start_adjust_motion_frame_pristine = Vec::new();
                 self.state.motion_module_set_rate_pristine = Vec::new();
+                self.state.motion_rate_pristine = Vec::new();
                 self.state.motion_module_set_rate_partial_pristine = Vec::new();
                 self.state.motion_module_set_frame_partial_pristine = Vec::new();
                 self.state.clr_speed_pristine = Vec::new();
@@ -9404,7 +9787,7 @@ impl VisionaryApp {
             window = window.default_pos([g.x, g.y]);
         }
         let edits_response = window.show(ctx, |ui| {
-            if fighters.is_empty() {
+            if fighters.is_empty() && !self.roster.has_edits() {
                 ui.label(egui::RichText::new("No edits recorded yet.").color(egui::Color32::GRAY));
                 return;
             }
@@ -9423,6 +9806,7 @@ impl VisionaryApp {
                 let images: usize =
                     roster.ui_images.values().map(|m| m.len()).sum();
                 let row_patches = roster.chara_overrides.len();
+                let mechanics = roster.mechanics.edit_count();
                 let authored = roster.authored.clone();
                 // Snapshots: the frame below mutates the roster (jumps and
                 // reverts), so nothing here may hold its borrow.
@@ -9435,6 +9819,7 @@ impl VisionaryApp {
                     + costume_names
                     + images
                     + row_patches
+                    + mechanics
                     + authored.len();
                 if total > 0 {
                     egui::Frame::new()
@@ -9472,6 +9857,7 @@ impl VisionaryApp {
                                 ("✎  per-costume names", costume_names, Some(crate::roster::window::RosterLogClear::CostumeNames)),
                                 ("🖼  portraits/stocks", images, Some(crate::roster::window::RosterLogClear::Images)),
                                 ("▦  roster row fields", row_patches, Some(crate::roster::window::RosterLogClear::RowPatches)),
+                                ("⚙  live mechanics profiles", mechanics, Some(crate::roster::window::RosterLogClear::Mechanics)),
                             ];
                             for (label, count, clear) in rows {
                                 if count == 0 {
@@ -9493,7 +9879,11 @@ impl VisionaryApp {
                                         .clicked()
                                     {
                                         self.roster.open = true;
-                                        self.roster.focus_character_select();
+                                        if clear == Some(crate::roster::window::RosterLogClear::Mechanics) {
+                                            self.roster.focus_mechanics();
+                                        } else {
+                                            self.roster.focus_character_select();
+                                        }
                                     }
                                 });
                             }
@@ -10068,6 +10458,10 @@ impl VisionaryApp {
                 Clear::CostumeNames => self.roster.project.per_costume_names.clear(),
                 Clear::Images => self.roster.project.ui_images.clear(),
                 Clear::RowPatches => self.roster.project.chara_overrides.clear(),
+                Clear::Mechanics => {
+                    self.roster.project.mechanics = Default::default();
+                    self.sync_live_mechanics();
+                }
             }
         }
         if let Some((fighter, move_name)) = export_move {
@@ -10154,6 +10548,57 @@ impl VisionaryApp {
     /// Snapshot the current hitboxes/script into the edit log for the active fighter+move —
     /// but only when they actually DIFFER from the pristine load (the log is an edit tree,
     /// not a browsing history).
+    fn should_commit_game_edits(state: &crate::data::AppState, already_logged: bool) -> bool {
+        let hurtbox_states_edited = state.script.to_hurtboxes()
+            != state.hurtboxes_pristine
+            || state.script.to_hurtbox_conditions() != state.hurtbox_conditions_pristine;
+        let script_points_edited = state.script.to_attack_mods() != state.attack_mods_pristine
+            || state.script.motion_rate_events()
+            != state.motion_rate_pristine
+            || state.script.to_reverse_lr_events() != state.reverse_lr_pristine
+            || state.script.to_speed_ex_events() != state.speed_ex_pristine
+            || state.script.to_speed_events() != state.speed_pristine
+            || state.script.to_add_speed_no_limit_events()
+                != state.add_speed_no_limit_pristine
+            || state.script.to_correct_events() != state.correct_pristine
+            || state.script.to_ft_catch_stop_events() != state.ft_catch_stop_pristine
+            || state.script.to_ft_start_adjust_motion_frame_events()
+                != state.ft_start_adjust_motion_frame_pristine
+            || state.script.to_motion_module_set_rate_events()
+                != state.motion_module_set_rate_pristine
+            || state
+                .script
+                .to_motion_module_set_helper_calculation_events()
+                != state.motion_module_set_helper_calculation_pristine
+            || state.script.to_motion_module_set_rate_partial_events()
+                != state.motion_module_set_rate_partial_pristine
+            || state
+                .script
+                .to_motion_module_set_frame_partial_events()
+                != state.motion_module_set_frame_partial_pristine
+            || state.script.to_clr_speed_events() != state.clr_speed_pristine
+            || state.script.to_set_air_events() != state.set_air_pristine
+            || state.script.to_change_kinetic_events() != state.change_kinetic_pristine
+            || state.script.to_kinetic_add_speed_events()
+                != state.kinetic_add_speed_pristine
+            || state.script.to_work_flag_events() != state.work_flag_pristine
+            || state.script.to_work_transition_term_events()
+                != state.work_transition_term_pristine
+            || state.script.to_work_module_inc_int_events()
+                != state.work_module_inc_int_pristine
+            || state.script.to_work_module_set_events() != state.work_module_set_pristine
+            || state.script.to_kinetic_clear_speed_all_events()
+                != state.kinetic_clear_speed_all_pristine
+            || state
+                .script
+                .to_kinetic_set_consider_ground_friction_events()
+                != state.kinetic_set_consider_ground_friction_pristine;
+        state.hitboxes != state.hitboxes_pristine
+            || hurtbox_states_edited
+            || script_points_edited
+            || already_logged
+    }
+
     fn commit_current_edits(&mut self) {
         let fighter = match self
             .state
@@ -10167,7 +10612,9 @@ impl VisionaryApp {
             Some(m) => m.name.clone(),
             None => return,
         };
-        if self.state.script.stmts.is_empty() && self.state.hitboxes.is_empty() {
+        if self.state.script.stmts.is_empty() && self.state.hitboxes.is_empty()
+            && self.state.hitboxes_pristine.is_empty()
+        {
             return;
         }
         let already_logged = self
@@ -10177,56 +10624,7 @@ impl VisionaryApp {
             .get(&fighter.name)
             .map(|m| m.contains_key(&move_name))
             .unwrap_or(false);
-        let hurtbox_states_edited = self.state.script.to_hurtboxes()
-            != self.state.hurtboxes_pristine
-            || self.state.script.to_hurtbox_conditions() != self.state.hurtbox_conditions_pristine;
-        let script_points_edited = self.state.script.to_reverse_lr_events()
-            != self.state.reverse_lr_pristine
-            || self.state.script.to_speed_ex_events() != self.state.speed_ex_pristine
-            || self.state.script.to_speed_events() != self.state.speed_pristine
-            || self.state.script.to_add_speed_no_limit_events()
-                != self.state.add_speed_no_limit_pristine
-            || self.state.script.to_correct_events() != self.state.correct_pristine
-            || self.state.script.to_ft_catch_stop_events() != self.state.ft_catch_stop_pristine
-            || self.state.script.to_ft_start_adjust_motion_frame_events()
-                != self.state.ft_start_adjust_motion_frame_pristine
-            || self.state.script.to_motion_module_set_rate_events()
-                != self.state.motion_module_set_rate_pristine
-            || self
-                .state
-                .script
-                .to_motion_module_set_helper_calculation_events()
-                != self.state.motion_module_set_helper_calculation_pristine
-            || self.state.script.to_motion_module_set_rate_partial_events()
-                != self.state.motion_module_set_rate_partial_pristine
-            || self
-                .state
-                .script
-                .to_motion_module_set_frame_partial_events()
-                != self.state.motion_module_set_frame_partial_pristine
-            || self.state.script.to_clr_speed_events() != self.state.clr_speed_pristine
-            || self.state.script.to_set_air_events() != self.state.set_air_pristine
-            || self.state.script.to_change_kinetic_events() != self.state.change_kinetic_pristine
-            || self.state.script.to_kinetic_add_speed_events()
-                != self.state.kinetic_add_speed_pristine
-            || self.state.script.to_work_flag_events() != self.state.work_flag_pristine
-            || self.state.script.to_work_transition_term_events()
-                != self.state.work_transition_term_pristine
-            || self.state.script.to_work_module_inc_int_events()
-                != self.state.work_module_inc_int_pristine
-            || self.state.script.to_work_module_set_events() != self.state.work_module_set_pristine
-            || self.state.script.to_kinetic_clear_speed_all_events()
-                != self.state.kinetic_clear_speed_all_pristine
-            || self
-                .state
-                .script
-                .to_kinetic_set_consider_ground_friction_events()
-                != self.state.kinetic_set_consider_ground_friction_pristine;
-        if self.state.hitboxes == self.state.hitboxes_pristine
-            && !hurtbox_states_edited
-            && !script_points_edited
-            && !already_logged
-        {
+        if !Self::should_commit_game_edits(&self.state, already_logged) {
             return;
         }
         // Capture-sourced moves have no base script text — synthesize one from the hitboxes
@@ -10290,6 +10688,90 @@ impl VisionaryApp {
         }
     }
 
+    fn draw_fighter_row(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        list_width: f32,
+        forget_fighter: &mut Option<String>,
+    ) {
+        let fighter = self.state.fighters[index].clone();
+        let selected = self.state.selected_fighter == Some(index);
+        let key = fighter.name.to_ascii_lowercase();
+        let favorite = self.favorite_fighters.contains(&key);
+        let mut label = fighter.display_name.clone();
+        let slot_count = fighter.slots.len();
+        if fighter.is_modded() {
+            label.push_str("  [mod]");
+        }
+        if slot_count != crate::data::VANILLA_SLOT_COUNT as usize {
+            label.push_str(&format!("  ({slot_count} skins)"));
+        }
+        let mut hover = format!("{label}\n{slot_count} costume slot(s), base c{:02}", fighter.base_slot());
+        if fighter.is_modded() {
+            hover.push_str("\nModded character (not in the vanilla roster)");
+        }
+
+        ui.push_id(&key, |ui| {
+            ui.horizontal(|ui| {
+                let height = ui.spacing().interact_size.y;
+                let width = ui.available_width().min(list_width).max(1.0);
+                let label_width = (width - height - ui.spacing().item_spacing.x).max(1.0);
+                let response = ui.add_sized(
+                    egui::vec2(label_width, height),
+                    egui::Button::selectable(selected, &label).truncate().right_text(""),
+                ).on_hover_text(hover);
+                let clicked = response.clicked();
+                let (star_rect, star) = ui.allocate_exact_size(
+                    egui::vec2(height, height),
+                    egui::Sense::click(),
+                );
+                if favorite || response.hovered() || star.hovered() || star.has_focus() {
+                    ui.painter().text(
+                        star_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if favorite { "★" } else { "☆" },
+                        egui::FontId::proportional(14.0),
+                        if favorite { Color32::from_rgb(235, 190, 90) } else { ui.visuals().text_color() },
+                    );
+                }
+                if star.clicked() {
+                    if favorite {
+                        self.favorite_fighters.remove(&key);
+                    } else {
+                        self.favorite_fighters.insert(key.clone());
+                    }
+                    if let Some(path) = config_path("favorite_fighters") {
+                        let _ = save_favorite_fighters(&path, &self.favorite_fighters);
+                    }
+                    ui.ctx().request_repaint();
+                }
+                star.on_hover_text(if favorite { "Remove from favorites" } else { "Add to favorites" });
+                response.context_menu(|ui| {
+                    editor_subsection_heading(
+                        ui,
+                        "Cached fighter data",
+                        "Scripts, edits, and live-preview data Visionary has remembered for this fighter during editing.",
+                    );
+                    ui.label(
+                        egui::RichText::new(concat!(
+                            "Clears cached scripts, edits, and live effect previews. ",
+                            "Source files stay on disk."
+                        ))
+                        .small(),
+                    );
+                    if ui.button("Forget fighter").clicked() {
+                        *forget_fighter = Some(fighter.name.clone());
+                        ui.close();
+                    }
+                });
+                if clicked && !selected {
+                    self.select_fighter(index);
+                }
+            });
+        });
+    }
+
     fn draw_left_panel(&mut self, ui: &mut Ui) {
         if self.state.data_root.is_none() {
             if ui
@@ -10303,11 +10785,6 @@ impl VisionaryApp {
             }
             return;
         }
-
-        let available = ui.available_height();
-        // Keep both lists proportional to the panel while retaining a usable minimum when the
-        // window is compressed below its normal height.
-        let half = ((available - 80.0) / 2.0).max(1.0);
 
         let mut restore_forgotten = false;
         let mut forget_fighter: Option<String> = None;
@@ -10333,80 +10810,91 @@ impl VisionaryApp {
             "Search fighters…",
         );
         let fighter_query = self.fighter_search.trim().to_lowercase();
+        let list_budget = (ui.available_height() - self.sidebar_middle_height).max(2.0);
+        let fighter_height = sidebar_fighter_height(list_budget, self.sidebar_fighter_fraction);
         ScrollArea::both()
             .id_salt("fighters")
-            .max_height(half)
+            .min_scrolled_height(1.0)
+            .max_height(fighter_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // (index, internal name, label, modded, slot count, base slot) — modded fighters and
-                // non-vanilla skin counts are called out so an added-character mod is
-                // visibly picked up rather than silently indistinguishable from vanilla.
-                let fighters: Vec<(usize, String, String, bool, usize, u8)> = self
-                    .state
-                    .fighters
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| {
+                let fighters: Vec<usize> = self.state.fighters.iter().enumerate()
+                    .filter(|(_, fighter)| {
                         fighter_query.is_empty()
-                            || f.display_name.to_lowercase().contains(&fighter_query)
-                            || f.name.to_lowercase().contains(&fighter_query)
+                            || fighter.display_name.to_lowercase().contains(&fighter_query)
+                            || fighter.name.to_lowercase().contains(&fighter_query)
                     })
-                    .map(|(i, f)| {
-                        (
-                            i,
-                            f.name.clone(),
-                            f.display_name.clone(),
-                            f.is_modded(),
-                            f.slots.len(),
-                            f.base_slot(),
-                        )
-                    })
+                    .map(|(index, _)| index)
                     .collect();
-                if fighters.is_empty() {
-                    ui.weak("No matching fighters");
+                let favorites: Vec<usize> = fighters.iter().copied()
+                    .filter(|&index| self.favorite_fighters.contains(
+                        &self.state.fighters[index].name.to_ascii_lowercase()
+                    ))
+                    .collect();
+                let list_width = ui.available_width();
+                let searching = !fighter_query.is_empty();
+
+                if !searching || !favorites.is_empty() {
+                    egui::CollapsingHeader::new(format!("Favorites ({})", favorites.len()))
+                        .id_salt("favorite_fighters_section")
+                        .default_open(true)
+                        .open(searching.then_some(true))
+                        .show_unindented(ui, |ui| {
+                            if favorites.is_empty() {
+                                ui.weak("Hover a fighter to add it.");
+                            }
+                            for index in favorites {
+                                self.draw_fighter_row(ui, index, list_width, &mut forget_fighter);
+                            }
+                        });
+                    ui.separator();
                 }
-                for (i, fighter_name, name, modded, slot_count, base) in fighters {
-                    let selected = self.state.selected_fighter == Some(i);
-                    let mut label = name.clone();
-                    if modded {
-                        label.push_str("  [mod]");
-                    }
-                    if slot_count != crate::data::VANILLA_SLOT_COUNT as usize {
-                        label.push_str(&format!("  ({slot_count} skins)"));
-                    }
-                    let mut hover = format!("{slot_count} costume slot(s), base c{base:02}");
-                    if modded {
-                        hover.push_str("\nModded character (not in the vanilla roster)");
-                    }
-                    let response = ui.selectable_label(selected, &label).on_hover_text(hover);
-                    let clicked = response.clicked();
-                    response.context_menu(|ui| {
-                        editor_subsection_heading(
-                            ui,
-                            "Cached fighter data",
-                            "Scripts, edits, and live-preview data Visionary has remembered for this fighter during editing.",
-                        );
-                        ui.label(
-                            egui::RichText::new(concat!(
-                                "Clears cached scripts, edits, and live effect previews. ",
-                                "Source files stay on disk."
-                            ))
-                            .small(),
-                        );
-                        if ui.button("Forget fighter").clicked() {
-                            forget_fighter = Some(fighter_name.clone());
-                            ui.close();
+                egui::CollapsingHeader::new("All fighters")
+                    .id_salt("all_fighters_section")
+                    .default_open(true)
+                    .open(searching.then_some(true))
+                    .show_unindented(ui, |ui| {
+                        if fighters.is_empty() {
+                            ui.weak("No matching fighters");
+                        }
+                        for index in fighters {
+                            self.draw_fighter_row(ui, index, list_width, &mut forget_fighter);
                         }
                     });
-                    if clicked && !selected {
-                        self.select_fighter(i);
-                    }
-                }
             });
         if let Some(fighter) = forget_fighter {
             self.forget_fighter(&fighter);
         } else if restore_forgotten {
             self.restore_forgotten_fighters();
+        }
+
+        let middle_start = ui.available_rect_before_wrap().top();
+        let (handle, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.0), 8.0),
+            egui::Sense::drag(),
+        );
+        let response = response.on_hover_cursor(egui::CursorIcon::ResizeVertical)
+            .on_hover_text("Drag to resize Fighters and Moves");
+        let stroke = if response.hovered() || response.dragged() {
+            ui.visuals().widgets.hovered.fg_stroke
+        } else {
+            ui.visuals().widgets.inactive.bg_stroke
+        };
+        ui.painter().line_segment(
+            [egui::pos2(handle.left(), handle.center().y),
+             egui::pos2(handle.right(), handle.center().y)],
+            stroke,
+        );
+        if response.dragged() {
+            let height = sidebar_fighter_height(
+                list_budget,
+                (fighter_height + response.drag_delta().y) / list_budget,
+            );
+            self.sidebar_fighter_fraction = height / list_budget;
+            ui.ctx().request_repaint();
+        }
+        if response.drag_stopped() {
+            save_sidebar_fighter_fraction(self.sidebar_fighter_fraction);
         }
 
         // Costume slot picker: the viewport and move list only ever show ONE slot's data, and
@@ -10453,9 +10941,17 @@ impl VisionaryApp {
         crate::ui::search_field(ui, "move_search", &mut self.move_search, "Search moves…");
         let move_query = self.move_search.trim().to_lowercase();
         let move_searching = !move_query.trim().is_empty();
+        // Account for wrapped costume buttons and conditional ACMD warnings at the current width.
+        let middle_height = (ui.available_rect_before_wrap().top() - middle_start).max(0.0);
+        if (self.sidebar_middle_height - middle_height).abs() > 0.5 {
+            self.sidebar_middle_height = middle_height;
+            ui.ctx().request_repaint();
+        }
+        let moves_height = ui.available_height().max(1.0);
         ScrollArea::both()
             .id_salt("moves")
-            .max_height(half)
+            .min_scrolled_height(1.0)
+            .max_height(moves_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Group the (filtered) moves into the familiar move families, preserving order.
@@ -10467,11 +10963,7 @@ impl VisionaryApp {
                     .collect();
                 let mut groups: Vec<Vec<MoveEntry>> = order.iter().map(|_| Vec::new()).collect();
                 for m in self.move_list.iter().filter(|m| {
-                    move_query.is_empty()
-                        || m.name.to_lowercase().contains(&move_query)
-                        || format_move_name(&m.name)
-                            .to_lowercase()
-                            .contains(&move_query)
+                    move_matches_query(&m.name, &move_query)
                 }) {
                     let g = m.group();
                     let idx = order
@@ -10777,7 +11269,7 @@ impl VisionaryApp {
                 ui.add(egui::Slider::new(&mut self.add_size, 0.1..=50.0).text(size_label));
                 if self.add_hitbox_category == 0 {
                     ui.add(egui::Slider::new(&mut self.add_damage, 0.0..=50.0).text("Damage"));
-                    angle_picker(ui, &mut self.add_angle);
+                    angle_picker(ui, &mut self.add_angle, OriginalNumber::Unknown);
                     ui.add(egui::Slider::new(&mut self.add_kb_base, 0..=200).text("KB Base"));
                     ui.add(egui::Slider::new(&mut self.add_kb_scaling, 0..=200).text("KB Scaling"));
                 }
@@ -11011,6 +11503,7 @@ impl VisionaryApp {
                     .min_scrolled_height(1.0)
                     .max_height(detail_height)
                     .show(ui, |ui| {
+                        self.draw_attack_mod_section(ui);
                         // Property editor for selected hitbox — fields shown depend on the collision
                         // family. Its detail scroll stays independent from the master list above.
                         if let Some(idx) = self.selected_hitbox {
@@ -11057,6 +11550,13 @@ impl VisionaryApp {
                                 ))
                                 .max(FIRST_GAME_FRAME);
                             let mut hitlag = self.attacker_hitlag_controls(idx);
+                            let mut hitstun = self.additional_hitstun_controls(idx);
+                            let originals = collision_originals(
+                                &self.state.hitboxes_pristine,
+                                &self.state.hitboxes,
+                                !self.state.hitboxes_pristine.is_empty() || !self.state.acmd_source.is_empty(),
+                            );
+                            let original = originals.get(idx).copied().unwrap_or(CollisionOriginal::Unknown);
                             if let Some(hb) = self.state.hitboxes.get_mut(idx) {
                                 ui.separator();
                                 let (cat_label, cat_color, cat_description) = match hb.category {
@@ -11147,7 +11647,9 @@ impl VisionaryApp {
                                     }
                                     ui.horizontal(|ui| {
                                         ui.label("ID:");
-                                        ui.add(egui::DragValue::new(&mut hb.id));
+                                        draw_modified_number(ui, &mut hb.id, original.number(|h| Some(h.id)), |ui, value| {
+                                            ui.add(egui::DragValue::new(value))
+                                        });
                                     });
                                 }
                                 // Wind areas are object-relative 2D regions rather than bone-local attack
@@ -11175,7 +11677,9 @@ impl VisionaryApp {
                                     }
                                     ui.horizontal(|ui| {
                                         ui.label("ID:");
-                                        ui.add(egui::DragValue::new(&mut hb.id));
+                                        draw_modified_number(ui, &mut hb.id, original.number(|h| Some(h.id)), |ui, value| {
+                                            ui.add(egui::DragValue::new(value))
+                                        });
                                         // `SEARCH` takes a part slot too, and the write-back keys on it —
                                         // so it has to be visible here, or a box could never be told apart
                                         // from another with the same id.
@@ -11184,7 +11688,9 @@ impl VisionaryApp {
                                             || hb.category == crate::data::CAT_ATTACK_FP
                                         {
                                             ui.label("Part:");
-                                            ui.add(egui::DragValue::new(&mut hb.part));
+                                            draw_modified_number(ui, &mut hb.part, original.number(|h| Some(h.part)), |ui, value| {
+                                            ui.add(egui::DragValue::new(value))
+                                        });
                                         }
                                     });
                                 }
@@ -11210,11 +11716,35 @@ impl VisionaryApp {
                                 "ATTACK_IGNORE_THROW still hits a fighter who is already being \
                              thrown. Everything else about the two is identical.",
                             );
-                                    wide_slider_f32(ui, &mut hb.damage, 0.0..=50.0, "Damage");
-                                    angle_picker(ui, &mut hb.angle);
-                                    wide_slider_i32(ui, &mut hb.kb_base, 0..=200, "KB Base");
-                                    wide_slider_i32(ui, &mut hb.kb_scaling, 0..=200, "KB Scaling");
-                                    wide_slider_i32(ui, &mut hb.fkb, 0..=200, "Fixed KB");
+                                    wide_slider_f32(
+                                        ui,
+                                        &mut hb.damage,
+                                        0.0..=50.0,
+                                        "Damage",
+                                        original.number(|h| Some(h.damage)),
+                                    );
+                                    angle_picker(ui, &mut hb.angle, original.number(|h| Some(h.angle)));
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_base,
+                                        0..=200,
+                                        "KB Base",
+                                        original.number(|h| Some(h.kb_base)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_scaling,
+                                        0..=200,
+                                        "KB Scaling",
+                                        original.number(|h| Some(h.kb_scaling)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.fkb,
+                                        0..=200,
+                                        "Fixed KB",
+                                        original.number(|h| Some(h.fkb)),
+                                    );
                                 }
 
                                 // ATTACK_FP keeps its own complete payload and has no proven bone-local
@@ -11225,11 +11755,35 @@ impl VisionaryApp {
                                     ui.weak(
                             "ATTACK_FP geometry is preserved but not shown as a bone-local volume.",
                         );
-                                    wide_slider_f32(ui, &mut hb.damage, 0.0..=50.0, "Damage");
-                                    angle_picker(ui, &mut hb.angle);
-                                    wide_slider_i32(ui, &mut hb.kb_base, 0..=200, "KB Base");
-                                    wide_slider_i32(ui, &mut hb.kb_scaling, 0..=200, "KB Scaling");
-                                    wide_slider_i32(ui, &mut hb.fkb, 0..=200, "Fixed KB");
+                                    wide_slider_f32(
+                                        ui,
+                                        &mut hb.damage,
+                                        0.0..=50.0,
+                                        "Damage",
+                                        original.number(|h| Some(h.damage)),
+                                    );
+                                    angle_picker(ui, &mut hb.angle, original.number(|h| Some(h.angle)));
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_base,
+                                        0..=200,
+                                        "KB Base",
+                                        original.number(|h| Some(h.kb_base)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_scaling,
+                                        0..=200,
+                                        "KB Scaling",
+                                        original.number(|h| Some(h.kb_scaling)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.fkb,
+                                        0..=200,
+                                        "Fixed KB",
+                                        original.number(|h| Some(h.fkb)),
+                                    );
                                     editor_collapsing(
                                         ui,
                                         "Editable hit behavior",
@@ -11240,18 +11794,19 @@ impl VisionaryApp {
                                             &mut hb.hitlag_mult,
                                             0.0..=5.0,
                                             "Hitlag Mult",
+                                            original.number(|h| Some(h.hitlag_mult)),
                                         );
                                         wide_slider_f32(
                                             ui,
                                             &mut hb.sdi_mult,
                                             0.0..=5.0,
                                             "SDI Mult",
+                                            original.number(|h| Some(h.sdi_mult)),
                                         );
                                         lr_check_combo(ui, &mut hb.lr_check, "fp_lr_check");
-                                        ui.add(
-                                            egui::DragValue::new(&mut hb.ground_or_air)
-                                                .prefix("Rehit: "),
-                                        );
+                                        draw_modified_number(ui, &mut hb.ground_or_air, original.number(|h| Some(h.ground_or_air)), |ui, value| {
+                                            ui.add(egui::DragValue::new(value).prefix("Rehit: "))
+                                        });
                                         ui.checkbox(&mut hb.is_clang, "Clang");
                                         ui.checkbox(&mut hb.is_reflectable, "Reflectable");
                                         ui.checkbox(&mut hb.is_absorbable, "Absorbable");
@@ -11278,12 +11833,45 @@ impl VisionaryApp {
                                 // only one member of this family. These are genuinely the same arguments,
                                 // in a different slot order, which is why the family gets its own table.
                                 if hb.category == crate::data::CAT_ABS {
-                                    wide_slider_f32(ui, &mut hb.damage, 0.0..=50.0, "Damage");
-                                    angle_picker(ui, &mut hb.angle);
-                                    wide_slider_i32(ui, &mut hb.kb_base, 0..=200, "KB Base");
-                                    wide_slider_i32(ui, &mut hb.kb_scaling, 0..=200, "KB Scaling");
-                                    wide_slider_i32(ui, &mut hb.fkb, 0..=200, "Fixed KB");
-                                    wide_slider_f32(ui, &mut hb.hitlag_mult, 0.0..=5.0, "Hitlag");
+                                    if let Some(controls) = hitstun.as_mut() {
+                                        controls.draw(ui, hb);
+                                    }
+                                    wide_slider_f32(
+                                        ui,
+                                        &mut hb.damage,
+                                        0.0..=50.0,
+                                        "Damage",
+                                        original.number(|h| Some(h.damage)),
+                                    );
+                                    angle_picker(ui, &mut hb.angle, original.number(|h| Some(h.angle)));
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_base,
+                                        0..=200,
+                                        "KB Base",
+                                        original.number(|h| Some(h.kb_base)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.kb_scaling,
+                                        0..=200,
+                                        "KB Scaling",
+                                        original.number(|h| Some(h.kb_scaling)),
+                                    );
+                                    wide_slider_i32(
+                                        ui,
+                                        &mut hb.fkb,
+                                        0..=200,
+                                        "Fixed KB",
+                                        original.number(|h| Some(h.fkb)),
+                                    );
+                                    wide_slider_f32(
+                                        ui,
+                                        &mut hb.hitlag_mult,
+                                        0.0..=5.0,
+                                        "Hitlag",
+                                        original.number(|h| Some(h.hitlag_mult)),
+                                    );
                                     lr_check_combo(ui, &mut hb.lr_check, "abs_lr_check");
                                     editor_collapsing(
                                         ui,
@@ -11315,9 +11903,9 @@ impl VisionaryApp {
                                         ui.horizontal(|ui| {
                                             ui.label("ID:");
                                             let mut id = wind.id();
-                                            if ui
-                                                .add(egui::DragValue::new(&mut id).range(0..=255))
-                                                .changed()
+                                            if draw_modified_number(ui, &mut id, original.number(|h| h.wind.as_ref().map(|w| w.id())), |ui, value| {
+                                                ui.add(egui::DragValue::new(value).range(0..=255))
+                                            }).changed()
                                             {
                                                 wind.args[0] = id as f32;
                                             }
@@ -11332,6 +11920,7 @@ impl VisionaryApp {
                                                 &mut wind.args[1],
                                                 0.0..=5.0,
                                                 "Strength",
+                                                original.number(|h| h.wind.as_ref()?.args.get(1).copied()),
                                             );
                                             let second = if radial {
                                                 "Radial Falloff"
@@ -11343,18 +11932,21 @@ impl VisionaryApp {
                                                 &mut wind.args[2],
                                                 -360.0..=360.0,
                                                 second,
+                                                original.number(|h| h.wind.as_ref()?.args.get(2).copied()),
                                             );
                                             wide_slider_f32(
                                                 ui,
                                                 &mut wind.args[3],
                                                 0.0..=1000.0,
                                                 "Speed Limit",
+                                                original.number(|h| h.wind.as_ref()?.args.get(3).copied()),
                                             );
                                             wide_slider_f32(
                                                 ui,
                                                 &mut wind.args[4],
                                                 0.0..=5.0,
                                                 "Acceleration",
+                                                original.number(|h| h.wind.as_ref()?.args.get(4).copied()),
                                             );
                                             },
                                         );
@@ -11368,12 +11960,14 @@ impl VisionaryApp {
                                                 &mut wind.args[5],
                                                 -50.0..=50.0,
                                                 "Offset X",
+                                                original.number(|h| h.wind.as_ref()?.args.get(5).copied()),
                                             );
                                             wide_slider_f32(
                                                 ui,
                                                 &mut wind.args[6],
                                                 -50.0..=50.0,
                                                 "Offset Y",
+                                                original.number(|h| h.wind.as_ref()?.args.get(6).copied()),
                                             );
                                             if radial {
                                                 wide_slider_f32(
@@ -11381,6 +11975,7 @@ impl VisionaryApp {
                                                     &mut wind.args[7],
                                                     0.1..=100.0,
                                                     "Radius",
+                                                    original.number(|h| h.wind.as_ref()?.args.get(7).copied()),
                                                 );
                                             } else {
                                                 wide_slider_f32(
@@ -11388,12 +11983,14 @@ impl VisionaryApp {
                                                     &mut wind.args[7],
                                                     0.1..=100.0,
                                                     "Width",
+                                                    original.number(|h| h.wind.as_ref()?.args.get(7).copied()),
                                                 );
                                                 wide_slider_f32(
                                                     ui,
                                                     &mut wind.args[8],
                                                     0.1..=100.0,
                                                     "Height",
+                                                    original.number(|h| h.wind.as_ref()?.args.get(8).copied()),
                                                 );
                                             }
                                             },
@@ -11405,6 +12002,7 @@ impl VisionaryApp {
                                                 &mut wind.args[last],
                                                 0.0..=600.0,
                                                 "Lifetime",
+                                                original.number(|h| h.wind.as_ref()?.args.get(last).copied()),
                                             );
                                         } else {
                                             ui.label(
@@ -11444,7 +12042,13 @@ impl VisionaryApp {
                                 } else if hb.category != crate::data::CAT_ABS
                                     && hb.category != crate::data::CAT_ATTACK_FP
                                 {
-                                    wide_slider_f32(ui, &mut hb.size, 0.1..=20.0, "Size");
+                                    wide_slider_f32(
+                                        ui,
+                                        &mut hb.size,
+                                        0.1..=20.0,
+                                        "Size",
+                                        original.number(|h| Some(h.size)),
+                                    );
                                     editor_collapsing(
                                         ui,
                                         "Shape & position",
@@ -11455,18 +12059,21 @@ impl VisionaryApp {
                                             &mut hb.offset_x,
                                             -20.0..=20.0,
                                             "Offset X",
+                                            original.number(|h| Some(h.offset_x)),
                                         );
                                         wide_slider_f32(
                                             ui,
                                             &mut hb.offset_y,
                                             -20.0..=20.0,
                                             "Offset Y",
+                                            original.number(|h| Some(h.offset_y)),
                                         );
                                         wide_slider_f32(
                                             ui,
                                             &mut hb.offset_z,
                                             -20.0..=20.0,
                                             "Offset Z",
+                                            original.number(|h| Some(h.offset_z)),
                                         );
                                         let is_capsule = hb.capsule_end.is_some();
                                         let mut toggle = is_capsule;
@@ -11478,9 +12085,27 @@ impl VisionaryApp {
                                             hb.capsule_end = None;
                                         }
                                         if let Some(ref mut end) = hb.capsule_end {
-                                            wide_slider_f32(ui, &mut end[0], -20.0..=20.0, "End X");
-                                            wide_slider_f32(ui, &mut end[1], -20.0..=20.0, "End Y");
-                                            wide_slider_f32(ui, &mut end[2], -20.0..=20.0, "End Z");
+                                            wide_slider_f32(
+                                                ui,
+                                                &mut end[0],
+                                                -20.0..=20.0,
+                                                "End X",
+                                                original.number(|h| h.capsule_end.map(|p| p[0])),
+                                            );
+                                            wide_slider_f32(
+                                                ui,
+                                                &mut end[1],
+                                                -20.0..=20.0,
+                                                "End Y",
+                                                original.number(|h| h.capsule_end.map(|p| p[1])),
+                                            );
+                                            wide_slider_f32(
+                                                ui,
+                                                &mut end[2],
+                                                -20.0..=20.0,
+                                                "End Z",
+                                                original.number(|h| h.capsule_end.map(|p| p[2])),
+                                            );
                                         }
                                         },
                                     );
@@ -11494,6 +12119,9 @@ impl VisionaryApp {
                                         "How the attack interacts after contact: hitlag, SDI, rehit timing, facing checks, clanging, reflection, absorption, shields, and finish-camera behavior.",
                                         |ui| {
                                         if let Some(controls) = hitlag.as_mut() {
+                                            controls.draw(ui, hb, original.number(|h| Some(h.hitlag_mult)));
+                                        }
+                                        if let Some(controls) = hitstun.as_mut() {
                                             controls.draw(ui, hb);
                                         }
                                         wide_slider_f32(
@@ -11501,17 +12129,18 @@ impl VisionaryApp {
                                             &mut hb.sdi_mult,
                                             0.0..=5.0,
                                             "SDI Mult",
+                                            original.number(|h| Some(h.sdi_mult)),
                                         );
                                         wide_slider_f32(
                                             ui,
                                             &mut hb.hitbox_attr,
                                             -10.0..=10.0,
                                             "Hitbox Attr",
+                                            original.number(|h| Some(h.hitbox_attr)),
                                         );
-                                        ui.add(
-                                            egui::DragValue::new(&mut hb.ground_or_air)
-                                                .prefix("Rehit: "),
-                                        );
+                                        draw_modified_number(ui, &mut hb.ground_or_air, original.number(|h| Some(h.ground_or_air)), |ui, value| {
+                                            ui.add(egui::DragValue::new(value).prefix("Rehit: "))
+                                        });
 
                                         setoff_combo(ui, &mut hb.setoff_kind, "setoff_kind");
                                         lr_check_combo(ui, &mut hb.lr_check, "lr_check");
@@ -11627,69 +12256,100 @@ impl VisionaryApp {
                                     &mut hb.active_start,
                                     FIRST_GAME_FRAME..=max_frame,
                                     "Start Frame",
+                                    original.number(|h| Some(h.active_start)),
                                 );
                                 wide_slider_u32(
                                     ui,
                                     &mut hb.active_end,
                                     FIRST_GAME_FRAME..=max_frame,
                                     "End Frame",
+                                    original.number(|h| Some(h.active_end)),
                                 );
                             }
                             if let Some(controls) = hitlag {
                                 self.apply_attacker_hitlag(idx, controls);
                             }
+                            if let Some(controls) = hitstun {
+                                self.apply_additional_hitstun(idx, controls);
+                            }
                         }
                     });
             });
-            self.draw_attack_mod_section(ui);
         }
         if matches!(self.primary_tab, PrimaryEditorTab::MotionState) {
-            // A few structural command editors stay visible on any loaded game script or move
-            // with hitboxes so the user can add the first point. Include that add surface in the
-            // group even when the current script has no typed movement command yet.
-            let has_movement_edit_surface =
-                !self.state.script.stmts.is_empty() || !self.state.hitboxes.is_empty();
-            if has_movement_edit_surface {
-                ui.separator();
-                editor_section_heading_with_badge(
-                    ui,
-                    "Motion & state commands",
-                    "Facing, velocity, kinetic, animation-timing, ground/air, and stored script-state commands from the game_ script. Each command family below keeps its exact native name beside the plain-language section name.",
-                    egui::Color32::from_rgb(175, 195, 225),
-                    "game_ script",
-                );
-            }
-            self.draw_reverse_lr_section(ui);
-            self.draw_speed_section(ui);
-            self.draw_speed_ex_section(ui);
-            self.draw_add_speed_no_limit_section(ui);
-            self.draw_correct_section(ui);
-            self.draw_ft_catch_stop_section(ui);
-            self.draw_ft_start_adjust_motion_frame_section(ui);
-            self.draw_motion_module_set_rate_section(ui);
-            self.draw_motion_module_set_rate_partial_section(ui);
-            self.draw_motion_module_set_frame_partial_section(ui);
-            self.draw_motion_module_set_helper_calculation_section(ui);
-            self.draw_clr_speed_section(ui);
-            self.draw_change_kinetic_section(ui);
-            self.draw_kinetic_energy_section(ui);
-            self.draw_kinetic_add_speed_section(ui);
-            self.draw_kinetic_clear_speed_all_section(ui);
-            self.draw_kinetic_set_consider_ground_friction_section(ui);
-            self.draw_set_air_section(ui);
-            self.draw_work_flag_section(ui);
-            self.draw_work_transition_term_section(ui);
-            self.draw_work_module_inc_int_section(ui);
-            self.draw_work_module_set_section(ui);
-            self.draw_recovery_rate_section(ui);
-            self.draw_motion_rate_section(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("motion_state_panel")
+                .auto_shrink([false, false])
+                .max_height(ui.available_height().max(1.0))
+                .show(ui, |ui| {
+                    ui.collapsing("Movement", |ui| {
+                        self.draw_native_movement(ui);
+                        ui.collapsing("Source commands (editable)", |ui| {
+                            self.draw_speed_section(ui);
+                            self.draw_speed_ex_section(ui);
+                            self.draw_add_speed_no_limit_section(ui);
+                            self.draw_correct_section(ui);
+                            self.draw_clr_speed_section(ui);
+                            self.draw_change_kinetic_section(ui);
+                            self.draw_kinetic_energy_section(ui);
+                            self.draw_kinetic_add_speed_section(ui);
+                            self.draw_kinetic_clear_speed_all_section(ui);
+                            self.draw_kinetic_set_consider_ground_friction_section(ui);
+                            self.draw_set_air_section(ui);
+                        });
+                        self.draw_movement_trial(ui);
+                    });
+                    // A few structural command editors stay visible on any loaded game script or move
+                    // with hitboxes so the user can add the first point. Include that add surface in the
+                    // group even when the current script has no typed movement command yet.
+                    let has_movement_edit_surface =
+                        !self.state.script.stmts.is_empty() || !self.state.hitboxes.is_empty();
+                    if has_movement_edit_surface {
+                        ui.separator();
+                        editor_section_heading_with_badge(
+                            ui,
+                            "Motion & state commands",
+                            "Facing, velocity, kinetic, animation-timing, ground/air, and stored script-state commands from the game_ script. Each command family below keeps its exact native name beside the plain-language section name.",
+                            egui::Color32::from_rgb(175, 195, 225),
+                            "game_ script",
+                        );
+                    }
+                    self.draw_reverse_lr_section(ui);
+                    self.draw_ft_catch_stop_section(ui);
+                    self.draw_ft_start_adjust_motion_frame_section(ui);
+                    self.draw_motion_module_set_rate_section(ui);
+                    self.draw_motion_module_set_rate_partial_section(ui);
+                    self.draw_motion_module_set_frame_partial_section(ui);
+                    self.draw_motion_module_set_helper_calculation_section(ui);
+                    self.draw_work_flag_section(ui);
+                    self.draw_work_transition_term_section(ui);
+                    self.draw_work_module_inc_int_section(ui);
+                    self.draw_work_module_set_section(ui);
+                    self.draw_recovery_rate_section(ui);
+                    self.draw_motion_rate_section(ui);
+                });
         }
         if matches!(self.primary_tab, PrimaryEditorTab::Cancels) {
-            self.draw_cancel_rules_section(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("cancels_panel")
+                .auto_shrink([false, false])
+                .max_height(ui.available_height())
+                .show(ui, |ui| {
+                    self.draw_recovery_section(ui);
+                    ui.separator();
+                    self.draw_cancel_rules_section(ui);
+                });
         }
         if matches!(self.primary_tab, PrimaryEditorTab::AudioFeedback) {
-            self.draw_sound_section(ui);
-            self.draw_expression_section(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("audio_feedback_panel")
+                .auto_shrink([false, false])
+                .max_height(ui.available_height().max(1.0))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
+                    self.draw_sound_section(ui);
+                    self.draw_expression_section(ui);
+                });
         }
         if matches!(self.primary_tab, PrimaryEditorTab::Effects) {
             let t = self.perf.start();
@@ -12631,6 +13291,200 @@ impl VisionaryApp {
         (rules, unrepresentable)
     }
 
+    /// Authored expression scripts (including an explicit choice of the native frame) take
+    /// priority. Automatic timing is derived, never written into the user's edit history.
+    fn automatic_hit_rumble_script(&self) -> Option<(crate::data::AcmdScript, Vec<(usize, u32, u32)>)> {
+        let key = self.current_move_key()?;
+        if self.state.expression_script_edits.contains_key(&key)
+            || self.state.script.branch_count() != 0
+        {
+            return None;
+        }
+        let advances = self.state.expression_script.hit_rumble_advances(
+            &self.state.hitboxes_pristine, &self.state.hitboxes,
+        );
+        let script = self.state.expression_script.with_hit_rumble_advances(&advances)?;
+        Some((script, advances))
+    }
+
+    /// Verify the actual captured call, accepting Lua's integer representation of Hash40.
+    /// The suppression must use the original wire types; only the injected call is normalized.
+    fn automatic_rumble_rules_for(
+        motion: u64,
+        hitboxes: &[crate::data::Hitbox],
+        hitbox_rules: &[crate::game_link::HitboxRuleWire],
+        pristine: &[crate::data::ExpressionEvent],
+        advances: &[(usize, u32, u32)],
+        captures: &[crate::game_link::CaptureLine],
+    ) -> Result<Vec<crate::game_link::HitboxRuleWire>, &'static str> {
+        use crate::game_link::{HitboxRuleWire, InjectRuleWire, LuaArgWire as A, CAT_EXPRESSION};
+        let mut rules = Vec::new();
+        for &(site, from, to) in advances {
+            let event = pristine.iter().find(|event| event.site == site && event.frame == from)
+                .ok_or("native expression event missing")?;
+            let args = Self::expression_injection_args(&event.call)
+                .ok_or("unsupported rumble arguments")?;
+            let [A::Hash(hash), A::Int(value)] = args.as_slice() else {
+                return Err("unsupported rumble arguments");
+            };
+            let mut candidates = captures.iter().filter(|line| line.func == "RUMBLE_HIT"
+                && Self::motion_to_script_frame(line.frame) == from);
+            let donor = candidates.next().ok_or("native rumble capture missing")?;
+            if donor.common || candidates.next().is_some() {
+                return Err("ambiguous native rumble capture");
+            }
+            // Hash40 is represented as either Hash or Int in actual Lua captures.
+            // Do not compare the normalized injection vector to the raw donor vector.
+            let matches = match donor.args.as_slice() {
+                [kind, A::Int(argument)] => kind.as_hash() == Some(*hash) && argument == value,
+                [kind, A::Num(argument)] => kind.as_hash() == Some(*hash)
+                    && argument.is_finite() && f64::from(*argument) == *value as f64,
+                _ => false,
+            };
+            if !matches {
+                return Err("native rumble capture does not match the source");
+            }
+            if !captures.iter().any(|line| !line.common
+                && matches!(line.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+                && Self::motion_to_script_frame(line.frame) == from)
+            {
+                return Err("native attack capture missing");
+            }
+            let mut early = hitboxes.iter().filter(|hit| hit.category == 0 && hit.active_start == to)
+                .peekable();
+            if early.peek().is_none() || !early.all(|hit| hitbox_rules.iter().any(|rule| {
+                rule.category == crate::game_link::wire_category(0)
+                    && rule.inject.as_ref().is_some_and(|inj| {
+                        inj.command.as_deref() == Some(hit.func.as_str())
+                            && inj.frame == Self::script_to_motion_frame(to)
+                            && inj.args.first().and_then(|arg| arg.as_i64()) == Some(hit.id as i64)
+                            && inj.args.get(1).and_then(|arg| arg.as_i64()) == Some(hit.part as i64)
+                    })
+            })) {
+                return Err("early attack injection missing");
+            }
+            let (frame_start, frame_end) = Self::rule_frame_window(from);
+            rules.push(HitboxRuleWire {
+                motion, category: CAT_EXPRESSION,
+                hitbox_id: Some(crate::game_link::expression_key("RUMBLE_HIT", &donor.args)),
+                suppress: true, frame_start, frame_end, overrides: None, inject: None,
+                func: Some("RUMBLE_HIT".into()),
+            });
+            rules.push(HitboxRuleWire {
+                motion, category: CAT_EXPRESSION,
+                hitbox_id: Some(Self::expression_injection_key(site)),
+                suppress: false, frame_start: None, frame_end: None, overrides: None,
+                inject: Some(InjectRuleWire {
+                    frame: Self::script_to_motion_frame(to), args,
+                    command: Some("RUMBLE_HIT".into()),
+                }),
+                func: Some("RUMBLE_HIT".into()),
+            });
+        }
+        Ok(rules)
+    }
+
+    fn automatic_rumble_live_rules(
+        &mut self,
+        key: &str,
+        motion: u64,
+        advances: &[(usize, u32, u32)],
+        captures: &[crate::game_link::CaptureLine],
+    ) -> Result<Vec<crate::game_link::HitboxRuleWire>, &'static str> {
+        let build = |donors: &[crate::game_link::CaptureLine]| {
+            Self::automatic_rumble_rules_for(
+                motion, &self.state.hitboxes,
+                self.hitbox_rules_store.get(key).map(Vec::as_slice).unwrap_or_default(),
+                &self.state.expressions_pristine, advances, donors,
+            )
+        };
+        let result = build(captures);
+        if result.is_ok() {
+            // Save a complete, verified run without replacing the source script or adopting
+            // captured hitboxes. The project replay path must not depend on a live connection.
+            if let Some(first) = captures.first() {
+                let fighter = key.split_once('/').map(|(fighter, _)| fighter).unwrap_or("");
+                if self.game_link.capture_run_complete(Some(first.kind), motion, first.run)
+                    && !self.verified_acmd_donors(fighter, motion, captures).is_empty()
+                    && self.move_source_cache.get(key).is_some_and(|snapshot| snapshot.captures != captures)
+                {
+                    if let Some(snapshot) = self.move_source_cache.get_mut(key) {
+                        snapshot.captures = captures.to_vec();
+                    }
+                }
+            }
+            return result;
+        }
+        // A newly streaming run may not yet have reached the native expression. Keep a
+        // verified saved donor in that case, but never mask a conflicting observed rumble.
+        if advances.iter().all(|&(_, from, _)| !captures.iter().any(|line| {
+            line.func == "RUMBLE_HIT" && Self::motion_to_script_frame(line.frame) == from
+        })) {
+            if let Some((fighter, _)) = key.split_once('/') {
+                if let Some(snapshot) = self.move_source_cache.get(key) {
+                    let stored = self.verified_acmd_donors(fighter, motion, &snapshot.captures);
+                    if !stored.is_empty() {
+                        return build(&stored);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn update_expression_call_rules(
+        &mut self,
+        mv_key: &str,
+        motion: u64,
+        captures: &[crate::game_link::CaptureLine],
+    ) -> (bool, usize) {
+        let automatic = self.automatic_hit_rumble_script();
+        let (structural, rules, unrepresentable) = if let Some((_, advances)) = automatic {
+            match self.automatic_rumble_live_rules(mv_key, motion, &advances, captures) {
+                Ok(rules) => (true, rules, 0),
+                Err(reason) => {
+                    self.state.status = format!("Automatic hit rumble pending: {reason}.");
+                    (true, Vec::new(), 1)
+                }
+            }
+        } else {
+            let structural = Self::expression_structure_changed(
+                &self.state.expressions_pristine, &self.state.expressions,
+            );
+            let (rules, missing) = Self::expression_rules_for(
+                motion, captures, &self.state.expressions_pristine, &self.state.expressions,
+            );
+            (structural, rules, missing)
+        };
+        let key = format!("{mv_key}#expression");
+        if rules.is_empty() {
+            self.hitbox_rules_store.remove(&key);
+        } else {
+            self.hitbox_rules_store.insert(key, rules);
+        }
+        (structural, unrepresentable)
+    }
+
+    fn reset_expression_to_automatic(&mut self, key: &str) {
+        // Prefer the actual loaded source, not a reconstruction that would lose raw statements.
+        let source = crate::acmd::parse_expression_script(&self.state.loaded_body);
+        let valid = |script: &crate::data::AcmdScript| {
+            script.to_expression_events() == self.state.expressions_pristine
+                && script.to_motion_module_set_rate_partial_events()
+                    == self.state.expression_motion_module_set_rate_partial_pristine
+                && script.to_motion_module_set_frame_partial_events()
+                    == self.state.expression_motion_module_set_frame_partial_pristine
+        };
+        if !valid(&source) {
+            self.state.status = "Original expression script unavailable: expression edits were kept.".into();
+            return;
+        }
+        self.state.expression_script = source;
+        self.state.expressions = self.state.expression_script.to_expression_events();
+        self.state.expression_script_edits.remove(key);
+        self.push_expression_rules();
+    }
+
     /// Send changed camera/rumble arguments or safe structural replacements to the plugin,
     /// keyed on the pristine Lua call when one exists.
     fn push_expression_rules(&mut self) {
@@ -12641,22 +13495,7 @@ impl VisionaryApp {
             return;
         };
         let captures = self.captures_for_selected_fighter(motion);
-        let structural = Self::expression_structure_changed(
-            &self.state.expressions_pristine,
-            &self.state.expressions,
-        );
-        let (rules, unrepresentable) = Self::expression_rules_for(
-            motion,
-            &captures,
-            &self.state.expressions_pristine,
-            &self.state.expressions,
-        );
-        let key = format!("{mv_key}#expression");
-        if rules.is_empty() {
-            self.hitbox_rules_store.remove(&key);
-        } else {
-            self.hitbox_rules_store.insert(key, rules);
-        }
+        let (structural, unrepresentable) = self.update_expression_call_rules(&mv_key, motion, &captures);
         let expression_partial_pristine = &self
             .state
             .expression_motion_module_set_rate_partial_pristine;
@@ -12731,9 +13570,10 @@ impl VisionaryApp {
     fn draw_expression_section(&mut self, ui: &mut Ui) {
         use crate::data::ExpressionCall;
 
-        if self.current_move_key().is_none() {
-            return;
-        }
+        let Some(move_key) = self.current_move_key() else { return; };
+        let manual_expression = self.state.expression_script_edits.contains_key(&move_key);
+        let auto_advances = self.automatic_hit_rumble_script()
+            .map(|(_, moves)| moves).unwrap_or_default();
         let raw_partial_frames = self.state.expression_script.to_raw_partial_frame_events();
         let partial_rate_events = self
             .state
@@ -12751,6 +13591,22 @@ impl VisionaryApp {
             egui::Color32::from_rgb(210, 180, 245),
             "expression_ script",
         );
+        if manual_expression {
+            ui.label("Manual expression edits take priority over automatic hit-rumble timing.");
+            if ui.button("Reset expression edits (automatic timing)")
+                .on_hover_text("Restore the complete original expression script, including camera and timed rumble edits. Hitbox edits are kept.")
+                .clicked()
+            {
+                self.reset_expression_to_automatic(&move_key);
+                return;
+            }
+        } else if !auto_advances.is_empty() {
+            let active = self.hitbox_rules_store.get(&format!("{move_key}#expression"))
+                .is_some_and(|rules| rules.iter().any(|rule| rule.inject.is_some()));
+            for &(_, from, to) in &auto_advances {
+                ui.label(format!("Automatic hit rumble: f{from} → f{to}{}", if active { "" } else { " (live capture required)" }));
+            }
+        }
 
         let mut partial_rate_edit: Option<(usize, f32)> = None;
         if !partial_rate_events.is_empty() {
@@ -12980,7 +13836,12 @@ impl VisionaryApp {
                             },
                             if active { "◆" } else { "◇" },
                         );
-                        ui.label(format!("{frame_label} · {call_title}"))
+                        let automatic_frame = auto_advances.iter()
+                            .find(|&&(site, _, _)| site == event.site)
+                            .map(|&(_, _, to)| to);
+                        let visible_frame = automatic_frame.map(|frame| format!("f{frame} (auto, {frame_label} native)"))
+                            .unwrap_or_else(|| frame_label.clone());
+                        ui.label(format!("{visible_frame} · {call_title}"))
                             .on_hover_text(format!(
                                 "Native call: {} · source call #{}",
                                 call.func(),
@@ -12992,7 +13853,7 @@ impl VisionaryApp {
                             .expression_site_is_flat(event.site);
                         if ui
                             .add_enabled(
-                                flat && event.frame != self.state.current_frame,
+                                flat && (automatic_frame.is_some() || event.frame != self.state.current_frame),
                                 egui::Button::new("Move"),
                             )
                             .on_hover_text(if flat {
@@ -18250,7 +19111,61 @@ If you step every basis for a                          type and NONE of them mat
         serde_json::to_vec(value).unwrap_or_default()
     }
 
+    fn history_live_target(&self) -> Option<(crate::cancel_rules::CancelBinding, u64)> {
+        self.self_damage_context().map(|(binding, _, motion)| (binding, motion))
+    }
+
+    fn capture_move_live_edits(
+        &self,
+        target: Option<&(crate::cancel_rules::CancelBinding, u64)>,
+    ) -> MoveLiveEdits {
+        let Some((binding, motion)) = target else {
+            return MoveLiveEdits::default();
+        };
+        MoveLiveEdits {
+            movement_edits: self.movement_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            self_damage_edits: self.self_damage_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            shieldstun_edits: self.shieldstun_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            shield_pushback_edits: self.shield_pushback_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            attacker_hitlag_edits: self.attacker_hitlag_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            additional_hitstun_edits: self.additional_hitstun_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+            animation_speed_edits: self.animation_speed_edits.iter()
+                .filter(|e| &e.binding == binding && e.motion == *motion).cloned().collect(),
+        }
+    }
+
+    fn replace_move_live_edits(
+        &mut self,
+        binding: &crate::cancel_rules::CancelBinding,
+        motion: u64,
+        edits: &MoveLiveEdits,
+    ) {
+        self.movement_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.movement_edits.extend(edits.movement_edits.iter().cloned());
+        self.movement_trial_draft_key = None;
+        self.self_damage_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.self_damage_edits.extend(edits.self_damage_edits.iter().cloned());
+        self.shieldstun_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.shieldstun_edits.extend(edits.shieldstun_edits.iter().cloned());
+        self.shield_pushback_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.shield_pushback_edits.extend(edits.shield_pushback_edits.iter().cloned());
+        self.attacker_hitlag_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.additional_hitstun_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.attacker_hitlag_edits.extend(edits.attacker_hitlag_edits.iter().cloned());
+        self.additional_hitstun_edits.extend(edits.additional_hitstun_edits.iter().cloned());
+        self.animation_speed_edits.retain(|e| !(&e.binding == binding && e.motion == motion));
+        self.animation_speed_edits.extend(edits.animation_speed_edits.iter().cloned());
+    }
+
     fn capture_edit_snapshot(&self, key: &str) -> EditSnapshot {
+        let live_target = self.history_live_target();
+        let live_edits = self.capture_move_live_edits(live_target.as_ref());
         let effect_call_edits = self.state.effect_call_edits.get(key).map(Self::json_bytes);
         let effect_call_full = self.state.effect_call_full.get(key).map(Self::json_bytes);
         let effect_dropped_lines = self
@@ -18291,6 +19206,8 @@ If you step every basis for a                          type and NONE of them mat
             sound_script_edit,
             expression_script_edit,
             edit_record,
+            live_target,
+            live_edits,
         }
     }
 
@@ -18307,6 +19224,10 @@ If you step every basis for a                          type and NONE of them mat
     /// existing rule builders.  Undo must take this same path as a normal edit; directly copying
     /// a displayed event list would otherwise make the export and game disagree with the panel.
     fn restore_edit_snapshot(&mut self, key: &str, snapshot: &EditSnapshot) -> bool {
+        // A history entry must never restore into another logical character or motion.
+        if self.history_live_target() != snapshot.live_target {
+            return false;
+        }
         let Some(script) = Self::decode_json(&snapshot.script) else {
             return false;
         };
@@ -18319,6 +19240,7 @@ If you step every basis for a                          type and NONE of them mat
         let Some(expression_script) = Self::decode_json(&snapshot.expression_script) else {
             return false;
         };
+        let previous_rates = self.state.script.motion_rate_sites();
         self.state.hitboxes = snapshot.hitboxes.clone();
         self.state.script = script;
         self.state.effect_script = effect_script;
@@ -18385,10 +19307,16 @@ If you step every basis for a                          type and NONE of them mat
             key,
             snapshot.expression_script_edit.as_deref(),
         );
+        if let Some((binding, motion)) = &snapshot.live_target {
+            self.replace_move_live_edits(binding, *motion, &snapshot.live_edits);
+        }
         self.normalize_effect_call_storage();
         self.hitbox_watch = Some((key.to_string(), self.state.hitboxes.clone()));
         self.hitbox_dirty_at = None;
         self.refresh_current_live_rules();
+        if previous_rates != self.state.script.motion_rate_sites() {
+            self.push_motion_rate_rules();
+        }
         true
     }
 
@@ -18599,6 +19527,19 @@ If you step every basis for a                          type and NONE of them mat
             .collect()
     }
 
+    fn sync_live_mechanics(&mut self) {
+        let Some(epoch) = self.game_link.connection_epoch() else {
+            self.last_live_mechanics = None;
+            return;
+        };
+        let snapshot = self.roster.project.mechanics.wire();
+        if self.last_live_mechanics.as_ref() != Some(&(epoch, snapshot.clone()))
+            && self.game_link.send_wavedash_mechanics(&snapshot)
+        {
+            self.last_live_mechanics = Some((epoch, snapshot));
+        }
+    }
+
     fn sync_live_traits(&mut self) {
         let rules = self.live_trait_rules();
         if self.last_live_trait_rules != rules {
@@ -18621,9 +19562,12 @@ If you step every basis for a                          type and NONE of them mat
 
     fn send_live_hitbox_rules(&self) {
         let mut extra = self.self_damage_wire_rules();
+        extra.extend(self.movement_trial_wire_rules());
         extra.extend(self.shieldstun_wire_rules());
         extra.extend(self.shield_pushback_wire_rules());
         extra.extend(self.attacker_hitlag_wire_rules());
+        extra.extend(self.additional_hitstun_wire_rules());
+        extra.extend(self.animation_speed_wire_rules());
         self.send_scoped_acmd_union(&self.hitbox_rules_store, |bank| &bank.hitboxes, |rules| {
             let mut union: Vec<(i32, &[u8], &crate::game_link::HitboxRuleWire)> = rules.to_vec();
             union.extend(extra.iter().map(|(kind, slots, rule)| (*kind, *slots, rule)));
@@ -18635,10 +19579,12 @@ If you step every basis for a                          type and NONE of them mat
     /// Project loading calls this only after its all-family send barrier is lifted; ordinary
     /// rebuilds use it after their narrower rule batch ends.
     fn publish_live_rule_union(&self) {
+        self.game_link.send_wavedash_mechanics(&self.roster.project.mechanics.wire());
         self.send_live_hitbox_rules();
         self.send_live_spawn_rules();
         self.send_live_effect_control_rules();
         self.publish_cancel_rules();
+        self.publish_recovery_rules();
         self.send_live_hurtbox_rules();
     }
 
@@ -18775,6 +19721,28 @@ If you step every basis for a                          type and NONE of them mat
         report
     }
 
+    fn remember_last_edited_move(&mut self) {
+        let Some(fighter) = self.state.selected_fighter
+            .and_then(|index| self.state.fighters.get(index)) else { return; };
+        let Some(motion) = self.state.selected_move.as_ref() else { return; };
+        if !self.active_acmd_binding.as_ref().is_some_and(|binding| {
+            binding.scope.matches(&fighter.name, Some(self.selected_costume_slot))
+        }) {
+            return;
+        }
+        let target = (fighter.name.clone(), self.selected_costume_slot, motion.name.clone());
+        if self.last_edited_move.as_ref() != Some(&target) {
+            self.last_edited_move = Some(target);
+            self.persist_last_edited_move();
+        }
+    }
+
+    fn persist_last_edited_move(&self) {
+        if let (Some(project), Some(config_dir)) = (&self.project_path, app_config_dir()) {
+            let _ = save_project_resume_target(&config_dir, project, self.last_edited_move.as_ref());
+        }
+    }
+
     fn queue_history_action(&mut self, action: HistoryAction) {
         self.pending_history_action = Some(action);
         self.history_suppress_frame = true;
@@ -18808,6 +19776,7 @@ If you step every basis for a                          type and NONE of them mat
                     HistoryAction::Redo => history.undo.push(entry),
                 }
             }
+            self.remember_last_edited_move();
             self.state.status = match action {
                 HistoryAction::Undo => format!("Undid {entry_label}."),
                 HistoryAction::Redo => format!("Redid {entry_label}."),
@@ -18848,7 +19817,9 @@ If you step every basis for a                          type and NONE of them mat
             self.history_suppress_frame = false;
             return;
         };
-        if !self.history_suppress_frame && before_key == after_key && before != after {
+        if !self.history_suppress_frame && before_key == after_key
+            && before.live_target == after.live_target && before != after
+        {
             let history = self.edit_history.entry(before_key).or_default();
             history.undo.push(HistoryEntry {
                 label: "Move edit".into(),
@@ -18859,6 +19830,7 @@ If you step every basis for a                          type and NONE of them mat
                 history.undo.remove(0);
             }
             history.redo.clear();
+            self.remember_last_edited_move();
         }
         self.history_suppress_frame = false;
     }
@@ -18879,10 +19851,13 @@ If you step every basis for a                          type and NONE of them mat
         let Some(key) = self.current_move_key() else {
             return false;
         };
-        self.self_damage_context().is_some_and(|(binding, _, motion)| self.self_damage_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+        self.self_damage_context().is_some_and(|(binding, _, motion)| self.movement_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+            || self.self_damage_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.shieldstun_edits.iter().any(|e| e.binding == binding && e.motion == motion)
             || self.shield_pushback_edits.iter().any(|e| e.binding == binding && e.motion == motion)
-            || self.attacker_hitlag_edits.iter().any(|e| e.binding == binding && e.motion == motion))
+            || self.attacker_hitlag_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+            || self.additional_hitstun_edits.iter().any(|e| e.binding == binding && e.motion == motion)
+            || self.animation_speed_edits.iter().any(|e| e.binding == binding && e.motion == motion))
             || self.state.hitboxes != self.state.hitboxes_pristine
             || self.state.effects != self.state.effects_pristine
             || self.state.sounds != self.state.sounds_pristine
@@ -18910,13 +19885,10 @@ If you step every basis for a                          type and NONE of them mat
         let Some(key) = self.current_move_key() else {
             return;
         };
-        if let Some((binding, _, motion)) = self.self_damage_context() {
-            self.self_damage_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.shieldstun_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.shield_pushback_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.attacker_hitlag_edits.retain(|e| !(e.binding == binding && e.motion == motion));
-            self.send_live_hitbox_rules();
+        if let Some((binding, motion)) = self.history_live_target() {
+             self.replace_move_live_edits(&binding, motion, &MoveLiveEdits::default());
         }
+        let previous_rates = self.state.script.motion_rate_sites();
         // Capture-only moves do not retain an original source body. The first history entry is
         // nevertheless an exact baseline for edits made during this session, including motion
         // statements that cannot be reconstructed from the hitbox list alone.
@@ -18979,7 +19951,10 @@ If you step every basis for a                          type and NONE of them mat
                 .expression_script
                 .to_motion_module_set_frame_partial_events();
             self.record_dropped_effect_lines();
-        } else if let Some(baseline) = session_baseline {
+        } else if let Some(mut baseline) = session_baseline {
+            // The first session snapshot may include edits loaded from a saved project.
+            // Reset clears specialized live overlays rather than restoring those saved edits.
+            baseline.live_edits = MoveLiveEdits::default();
             if !self.restore_edit_snapshot(&key, &baseline) {
                 self.state.hitboxes = self.state.hitboxes_pristine.clone();
                 self.state.effects = self.state.effects_pristine.clone();
@@ -18998,6 +19973,9 @@ If you step every basis for a                          type and NONE of them mat
         self.hitbox_watch = Some((key.clone(), self.state.hitboxes.clone()));
         self.hitbox_dirty_at = None;
         self.refresh_current_live_rules();
+        if previous_rates != self.state.script.motion_rate_sites() {
+            self.push_motion_rate_rules();
+        }
         self.state.status = "Restored this move to its loaded source or capture baseline.".into();
     }
 
@@ -19193,6 +20171,7 @@ If you step every basis for a                          type and NONE of them mat
         if self.state.hitboxes_pristine.is_empty() && !record.hitboxes_pristine.is_empty() {
             self.state.hitboxes_pristine = record.hitboxes_pristine;
         }
+        let source_attack_mods = self.state.script.to_attack_mods();
         let source_reverse = self.state.script.to_reverse_lr_events();
         let source_hurtboxes = self.state.script.to_hurtboxes();
         let source_hurtbox_conditions = self.state.script.to_hurtbox_conditions();
@@ -19203,6 +20182,7 @@ If you step every basis for a                          type and NONE of them mat
         let source_ft_catch_stop = self.state.script.to_ft_catch_stop_events();
         let source_ft_start_adjust_motion_frame =
             self.state.script.to_ft_start_adjust_motion_frame_events();
+        let source_motion_rate = self.state.script.motion_rate_events();
         let source_motion_module_set_rate = self.state.script.to_motion_module_set_rate_events();
         let source_motion_module_set_helper_calculation = self
             .state
@@ -19239,6 +20219,7 @@ If you step every basis for a                          type and NONE of them mat
             // represented as live injections instead of being mistaken for pristine calls.
             self.state.hurtboxes_pristine = source_hurtboxes;
             self.state.hurtbox_conditions_pristine = source_hurtbox_conditions;
+            self.state.attack_mods_pristine = source_attack_mods;
             self.state.reverse_lr_pristine = source_reverse;
             self.state.speed_ex_pristine = source_speed_ex;
             self.state.speed_pristine = source_speed;
@@ -19247,6 +20228,7 @@ If you step every basis for a                          type and NONE of them mat
             self.state.ft_catch_stop_pristine = source_ft_catch_stop;
             self.state.ft_start_adjust_motion_frame_pristine = source_ft_start_adjust_motion_frame;
             self.state.motion_module_set_rate_pristine = source_motion_module_set_rate;
+            self.state.motion_rate_pristine = source_motion_rate;
             self.state.motion_module_set_helper_calculation_pristine =
                 source_motion_module_set_helper_calculation;
             self.state.motion_module_set_rate_partial_pristine =
@@ -19309,6 +20291,9 @@ If you step every basis for a                          type and NONE of them mat
             project.fighters.entry(binding.scope.fighter.clone()).or_default()
                 .hurtbox_geometry.push((binding.clone(), rule.clone()));
         }
+        for edit in &self.movement_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().movement.push(edit.clone());
+        }
         for edit in &self.self_damage_edits {
             project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().self_damage.push(edit.clone());
         }
@@ -19320,6 +20305,12 @@ If you step every basis for a                          type and NONE of them mat
         }
         for edit in &self.attacker_hitlag_edits {
             project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().attacker_hitlag.push(edit.clone());
+        }
+        for edit in &self.additional_hitstun_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().additional_hitstun.push(edit.clone());
+        }
+        for edit in &self.animation_speed_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().animation_speed.push(edit.clone());
         }
         // Trait edits are authored in the Roster window and have no edit-log entry, so a
         // fighter whose only change is a value edit would otherwise be absent from the project
@@ -19340,6 +20331,9 @@ If you step every basis for a                          type and NONE of them mat
         }
         for (fighter, moves) in &self.cancel_rules_store {
             project.fighters.entry(fighter.clone()).or_default().cancel_rules = moves.clone();
+        }
+        for edit in &self.recovery_edits {
+            project.fighters.entry(edit.binding.scope.fighter.clone()).or_default().recovery_rules.push(edit.clone());
         }
         // Legacy scopes are retained from the saved file, never inferred from whichever
         // costume happens to be previewed while saving another character's edits.
@@ -19615,6 +20609,7 @@ If you step every basis for a                          type and NONE of them mat
         project: &crate::mod_project::ModProjectFile,
     ) {
         self.project_path = Some(path.to_path_buf());
+        self.persist_last_edited_move();
         self.last_saved_snapshot = Some(Self::snapshot_for_dirty(project));
         self.project_autosave_pending_since = None;
         self.project_autosave_error = None;
@@ -19870,6 +20865,8 @@ If you step every basis for a                          type and NONE of them mat
         self.roster.clear_edit_target();
         self.roster.params.clear();
         self.edit_history.clear();
+        self.history_before_frame = None;
+        self.last_edited_move = None;
         self.game_link.end_project_batch();
         self.game_link.send_reset_pins();
         self.publish_live_rule_union();
@@ -20956,6 +21953,13 @@ If you step every basis for a                          type and NONE of them mat
         if project.fighters.values().any(|f| !f.hurtbox_geometry.is_empty()) {
             warnings.push("Hurtbox geometry is saved in modproject.json but is not installed by standalone mod export.".into());
         }
+        if project.fighters.values().any(|f| !f.recovery_rules.is_empty()) {
+            warnings.push("Special fall settings are saved in modproject.json but require the live plugin; standalone mod export does not install them.".into());
+        }
+
+        if !project.roster.mechanics.is_empty() {
+            warnings.push("Gameplay mechanics are saved in modproject.json but require the live plugin; standalone mod export does not install them.".into());
+        }
 
         // `run_export` has no generated source to create the destination for an overlay-only
         // project. Create it after verification succeeds, preserving the all-or-nothing refusal
@@ -20970,6 +21974,7 @@ If you step every basis for a                          type and NONE of them mat
         // export tree. They are written after `run_export` succeeds so a refused
         // ACMD/effect export leaves nothing behind, and their warnings join the
         // same report rather than a second channel nobody reads.
+        let mut has_roster_files = false;
         match self.roster.export_into(
             &dest,
             &project.roster,
@@ -20978,6 +21983,7 @@ If you step every basis for a                          type and NONE of them mat
         ) {
             Ok(roster_report) => {
                 if !roster_report.files.is_empty() {
+                    has_roster_files = true;
                     // Separate, tree-like Roster section — counts first, then the files
                     let order = project.roster.order.len();
                     let hidden = project.roster.hidden.len();
@@ -21082,17 +22088,15 @@ If you step every basis for a                          type and NONE of them mat
             }
         }
 
-        // A binary-overlay-only export has neither generated EFF nor ACMD source, so
-        // `run_export` correctly has no generated-data reason to write this descriptor. It is
-        // still an ARCropolis mod folder and needs a descriptor to be discoverable.
-        if !developer && has_workspace_overlay && !dest.join("info.toml").is_file() {
+        // Resource-only exports still need the same mod descriptor as EFF/ACMD exports.
+        if !developer && (has_workspace_overlay || has_roster_files) && !dest.join("info.toml").is_file() {
             let display_name = serde_json::to_string(&self.project_name)
                 .unwrap_or_else(|_| "\"Visionary mod\"".into());
             let info = format!(
-                "display_name = {display_name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Model, animation, and other binary assets exported by Visionary\"\ncategory = \"Misc\"\n"
+                "display_name = {display_name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Exported by Visionary\"\ncategory = \"Misc\"\n"
             );
             if let Err(error) = std::fs::write(dest.join("info.toml"), info) {
-                errors.push(format!("workspace overlay info.toml: {error}"));
+                errors.push(format!("resource export info.toml: {error}"));
             }
         }
 
@@ -21217,6 +22221,7 @@ If you step every basis for a                          type and NONE of them mat
             return;
         }
 
+        self.history_before_frame = None;
         // Loading is replacement, not an undocumented merge. Clear the previous project's
         // runtime rules/carrier first, then replace every local edit store so saving immediately
         // after a load reproduces exactly the file that was opened. The project barrier covers
@@ -21267,10 +22272,13 @@ If you step every basis for a                          type and NONE of them mat
         let mut n_eff = 0;
         for (fighter, mut fm) in project.fighters {
             self.hurtbox_geometry_rules.append(&mut fm.hurtbox_geometry);
+            self.movement_edits.append(&mut fm.movement);
             self.self_damage_edits.append(&mut fm.self_damage);
             self.shieldstun_edits.append(&mut fm.shieldstun);
             self.shield_pushback_edits.append(&mut fm.shield_pushback);
             self.attacker_hitlag_edits.append(&mut fm.attacker_hitlag);
+            self.additional_hitstun_edits.append(&mut fm.additional_hitstun);
+            self.animation_speed_edits.append(&mut fm.animation_speed);
             if !fm.costume_slots.is_empty() {
                 self.legacy_acmd_costumes.insert(fighter.clone(), fm.costume_slots.clone());
             }
@@ -21280,6 +22288,7 @@ If you step every basis for a                          type and NONE of them mat
             if !fm.cancel_rules.is_empty() {
                 self.cancel_rules_store.insert(fighter.clone(), std::mem::take(&mut fm.cancel_rules));
             }
+            self.recovery_edits.extend(std::mem::take(&mut fm.recovery_rules));
             for (move_name, snapshot) in &fm.move_sources {
                 self.move_source_cache
                     .insert(Self::move_key(&fighter, move_name), snapshot.clone());
@@ -21417,7 +22426,13 @@ If you step every basis for a                          type and NONE of them mat
         // when the JSON was opened.
         self.normalize_effect_call_storage();
         let live_report = self.rebuild_all_saved_live_rules();
-        let resume_target = live_report.resume_target.clone();
+        self.last_edited_move = app_config_dir()
+            .and_then(|dir| load_project_resume_target(&dir, path))
+            .filter(|(fighter, slot, _)| {
+                self.state.fighters.iter().any(|entry| entry.name.eq_ignore_ascii_case(fighter))
+                    && self.acmd_binding_for_slot(fighter, *slot).is_some()
+            });
+        let resume_target = self.last_edited_move.clone().or_else(|| live_report.resume_target.clone());
         self.push_effect_aliases();
         // Rebuild merged views for every fighter with transplant ops so the eff editor and
         // viewport show them (character-centric overlays survive project reloads).
@@ -21790,19 +22805,29 @@ If you step every basis for a                          type and NONE of them mat
     }
 
     fn clear_all_game_edits(&mut self) {
+        self.roster.project.mechanics = Default::default();
+        self.last_live_mechanics = None;
+        self.game_link.send_wavedash_mechanics(&Default::default());
         self.game_link.send_reset_pins();
         self.effect_rules_store.clear();
         self.effect_control_rules_store.clear();
         self.hitbox_rules_store.clear();
         self.hurtbox_geometry_rules.clear();
+        self.movement_edits.clear();
+        self.movement_trial_draft = Default::default();
+        self.movement_trial_draft_key = None;
         self.self_damage_edits.clear();
         self.shieldstun_edits.clear();
         self.shield_pushback_edits.clear();
         self.attacker_hitlag_edits.clear();
+        self.additional_hitstun_edits.clear();
+        self.animation_speed_edits.clear();
         self.hurtbox_volumes = self.hurtbox_original_volumes.clone();
         self.game_link.send_hurtbox_geometry_rules(&[]);
         self.parked_live_acmd.clear();
         self.cancel_rules_store.clear();
+        self.recovery_edits.clear();
+        self.game_link.send_recovery_rules(&[]);
         self.game_link.clear_cancel_rules();
         self.game_link.send_trait_rules(&[]);
         self.send_live_spawn_rules();
@@ -21893,7 +22918,9 @@ If you step every basis for a                          type and NONE of them mat
     /// and the neighbouring frames' spawns do not.
     fn rule_frame_window(script_frame: u32) -> (Option<f32>, Option<f32>) {
         let motion = Self::script_to_motion_frame(script_frame);
-        (Some(motion - 0.5), Some(motion + 0.5))
+        // The wire matcher uses inclusive bounds. The greatest representable f32
+        // below the upper boundary preserves the half-open rounding bucket.
+        (Some(motion - 0.5), Some((motion + 0.5).next_down()))
     }
 
     /// Sparse live rules for the structural `REVERSE_LR` point family.
@@ -22180,6 +23207,25 @@ If you step every basis for a                          type and NONE of them mat
         let lines = self.game_link.captures_count_for_costume(motion, kind, costume);
         if lines == 0 {
             return;
+        }
+        // Source-backed moves do not auto-adopt live scripts. They still need a chance to
+        // finish a pending automatic rumble and persist the measured donor once the run ends.
+        if let (Some(key), Some((_, advances))) =
+            (self.current_move_key(), self.automatic_hit_rumble_script())
+        {
+            let expression_key = format!("{key}#expression");
+            let already_active = self.hitbox_rules_store.contains_key(&expression_key);
+            let needs_snapshot = self.move_source_cache.get(&key)
+                .is_some_and(|snapshot| snapshot.captures.is_empty());
+            if !already_active || (needs_snapshot && self.game_link.capture_run_complete(Some(kind), motion, run)) {
+                let captures = self.captures_for_selected_fighter(motion);
+                if let Ok(rules) = self.automatic_rumble_live_rules(&key, motion, &advances, &captures) {
+                    self.hitbox_rules_store.insert(expression_key, rules);
+                    if !already_active {
+                        self.send_live_hitbox_rules();
+                    }
+                }
+            }
         }
         let now = std::time::Instant::now();
         match &mut self.pending_capture {
@@ -24580,14 +25626,21 @@ If you step every basis for a                          type and NONE of them mat
     ///   * pristine occurrence with no current match → frame-scoped suppress (deleted/retimed),
     ///   * current occurrence with no pristine match → inject (added/retimed),
     ///     each suppress/override windowed to its own frame so the other hits are untouched.
-    fn push_hitbox_rules(&mut self) {
-        let Some(mv_key) = self.current_move_key() else {
-            return;
-        };
-        let Some(motion) = self.current_motion_hash() else {
-            return;
-        };
-        let captures = self.captures_for_selected_fighter(motion);
+    /// One collision planner for live editing, saved project replay and offline export.
+    fn absolute_rule_key(hit: &crate::data::Hitbox) -> Option<u64> {
+        match hit.abs.as_ref()?.kind.trim().trim_start_matches('*') {
+            "FIGHTER_ATTACK_ABSOLUTE_KIND_THROW" => Some(0),
+            "FIGHTER_ATTACK_ABSOLUTE_KIND_CATCH" => Some(1),
+            _ => None,
+        }
+    }
+
+    fn collision_rules_for(
+        motion: u64,
+        pristine: &[crate::data::Hitbox],
+        current: &[crate::data::Hitbox],
+        captures: &[crate::game_link::CaptureLine],
+    ) -> (Vec<crate::game_link::HitboxRuleWire>, bool, Option<&'static str>, bool) {
         // Donor capture (for injecting added/retimed collisions) matched by family + id.
         let fam_prefix = |cat: u8| match cat {
             1 => "CATCH",
@@ -24622,8 +25675,6 @@ If you step every basis for a                          type and NONE of them mat
         // rule match two frames and could not tell adjacent hits apart.
         let win = Self::rule_frame_window;
 
-        let pristine = self.state.hitboxes_pristine.clone();
-        let current = self.state.hitboxes.clone();
         let mut cur_used = vec![false; current.len()];
         let mut pri_used = vec![false; pristine.len()];
         let mut rules: Vec<crate::game_link::HitboxRuleWire> = Vec::new();
@@ -24637,6 +25688,8 @@ If you step every basis for a                          type and NONE of them mat
                     && h.category == p.category
                     && h.id == p.id
                     && h.active_start == p.active_start
+                    && (p.category != crate::data::CAT_ABS
+                        || h.abs.as_ref().map(|a| &a.kind) == p.abs.as_ref().map(|a| &a.kind))
             }) {
                 cur_used[ci] = true;
                 pri_used[pi] = true;
@@ -24660,19 +25713,31 @@ If you step every basis for a                          type and NONE of them mat
                         } else {
                             win(p.active_start)
                         };
+                        let overrides = Self::scoped_attack_overrides(h, p, pristine, current);
+                        let func = (overrides.source_attack.is_some() || p.func == "ATTACK_IGNORE_THROW")
+                            .then(|| p.func.clone());
+                        let target_id = if p.category == crate::data::CAT_ABS {
+                            let Some(kind) = Self::absolute_rule_key(p) else {
+                                missing_donor = true;
+                                continue;
+                            };
+                            kind
+                        } else {
+                            p.id as u64
+                        };
                         rules.push(crate::game_link::HitboxRuleWire {
                             motion,
                             category: crate::game_link::wire_category(p.category),
-                            hitbox_id: Some(p.id as u64),
+                            hitbox_id: Some(target_id),
                             suppress: false,
                             frame_start: fs,
                             frame_end: fe,
-                            overrides: Some(Self::hitbox_overrides(h, p)),
+                            overrides: Some(overrides),
                             inject: None,
-                            func: None,
+                            func,
                         });
                         if p.category == 0 {
-                            match Self::attack_lifetime_rules(motion, p, h, &current) {
+                            match Self::attack_lifetime_rules(motion, p, h, current) {
                                 Ok(extra) => rules.extend(extra),
                                 Err(error) => lifetime_error = Some(error),
                             }
@@ -24684,14 +25749,14 @@ If you step every basis for a                          type and NONE of them mat
 
         // Re-injected ATTACKs need the same lifetime rules as edits at a fixed start.
         let mut retimed = Self::plan_retimed_attack_lifetimes(
-            motion, &pristine, &pri_used, &current, &cur_used,
+            motion, pristine, &pri_used, current, &cur_used,
         );
         if let Some(error) = retimed.error {
             lifetime_error = Some(error);
         }
         // Validate the replacement before generating any suppression for its source.
-        let refused_retime = retimed.block_missing_retimed_donors(&current, |h| {
-            Self::retimed_attack_args(h, &captures).is_some()
+        let refused_retime = retimed.block_missing_retimed_donors(current, |h| {
+            Self::retimed_attack_args(h, captures).is_some()
         });
 
         // Phase 2 — unmatched pristine → suppress that specific hit (deleted or retimed away).
@@ -24702,18 +25767,14 @@ If you step every basis for a                          type and NONE of them mat
             if p.category == 0 && retimed.skipped_ids.contains(&p.id) {
                 continue;
             }
-            let (fs, fe) = win(p.active_start);
-            rules.push(crate::game_link::HitboxRuleWire {
-                motion,
-                category: crate::game_link::wire_category(p.category),
-                hitbox_id: Some(p.id as u64),
-                suppress: true,
-                frame_start: fs,
-                frame_end: fe,
-                overrides: None,
-                inject: None,
-                func: None,
-            });
+            if p.category == crate::data::CAT_ABS {
+                missing_donor = true;
+                continue;
+            }
+            rules.push(Self::collision_suppression_rule(motion, p, pristine));
+            if let Some(clear) = Self::deleted_attack_phase_clear_rule(motion, p, pristine, current) {
+                rules.push(clear);
+            }
         }
 
         // Phase 3 — unmatched current → inject at its frame (added or retimed here).
@@ -24722,6 +25783,10 @@ If you step every basis for a                          type and NONE of them mat
                 continue;
             }
             if h.category == 0 && retimed.skipped_ids.contains(&h.id) {
+                continue;
+            }
+            if h.category == crate::data::CAT_ABS {
+                missing_donor = true;
                 continue;
             }
             // Build the inject arg vector for this collision family.
@@ -24733,11 +25798,11 @@ If you step every basis for a                          type and NONE of them mat
                     Self::build_attack_fp_args(h, donor_for(crate::data::CAT_ATTACK_FP, h.id))
                 }
                 0 if !retimed.rules_by_index[ci].is_empty() => {
-                    Self::retimed_attack_args(h, &captures)
+                    Self::retimed_attack_args(h, captures)
                 }
-                0 => Self::build_attack_args(
+                0 => Self::added_attack_args(
                     h,
-                    Self::exact_attack_donor(&captures, h.id).or_else(|| donor_for(0, h.id)),
+                    Self::exact_attack_donor(captures, h.id).or_else(|| donor_for(0, h.id)),
                 ),
                 _ => Self::build_attack_args(h, donor_for(0, h.id)),
             };
@@ -24760,7 +25825,12 @@ If you step every basis for a                          type and NONE of them mat
                         func: None,
                     });
                     if h.category == 0 {
-                        rules.extend(std::mem::take(&mut retimed.rules_by_index[ci]));
+                        let lifetime = std::mem::take(&mut retimed.rules_by_index[ci]);
+                        if lifetime.is_empty() {
+                            rules.extend(Self::added_attack_lifetime_rules(motion, h, pristine, current));
+                        } else {
+                            rules.extend(lifetime);
+                        }
                     }
                     if let Some(end) = Self::collision_end_injection(h) {
                         rules.push(crate::game_link::HitboxRuleWire {
@@ -24780,11 +25850,27 @@ If you step every basis for a                          type and NONE of them mat
             }
         }
 
+        (rules, missing_donor, lifetime_error, refused_retime)
+    }
+
+    fn push_hitbox_rules(&mut self) {
+        let Some(mv_key) = self.current_move_key() else {
+            return;
+        };
+        let Some(motion) = self.current_motion_hash() else {
+            return;
+        };
+        let captures = self.captures_for_selected_fighter(motion);
+        let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_for(
+            motion, &self.state.hitboxes_pristine, &self.state.hitboxes, &captures,
+        );
+
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&mv_key);
         } else {
-            self.hitbox_rules_store.insert(mv_key, rules);
+            self.hitbox_rules_store.insert(mv_key.clone(), rules);
         }
+        self.update_expression_call_rules(&mv_key, motion, &captures);
         self.send_live_hitbox_rules();
         if missing_donor {
             self.state.status =
@@ -25002,17 +26088,17 @@ If you step every basis for a                          type and NONE of them mat
         })
     }
 
-    fn push_hurtbox_rules(&mut self) {
-        let Some(mv_key) = self.current_move_key() else {
-            return;
-        };
-        let Some(motion) = self.current_motion_hash() else {
-            return;
-        };
-        let (mut was_states, was_pris) = self.state.hurtboxes_pristine.clone();
-        let (mut states, pris) = self.state.script.to_hurtboxes();
-        let was_conditions = self.state.hurtbox_conditions_pristine.clone();
-        let conditions = self.state.script.to_hurtbox_conditions();
+    // Shared ACMD hurt-state planner; live keeps its existing best-effort behavior.
+    fn hurtbox_rules_for(
+        motion: u64,
+        mut was_states: Vec<crate::data::HurtboxState>,
+        was_pris: Vec<crate::data::ColPriState>,
+        was_conditions: Vec<crate::data::HurtboxConditionState>,
+        mut states: Vec<crate::data::HurtboxState>,
+        pris: Vec<crate::data::ColPriState>,
+        conditions: Vec<crate::data::HurtboxConditionState>,
+    ) -> (Vec<crate::game_link::HitboxRuleWire>, Option<&'static str>) {
+        let mut warning = None;
         let mut rules: Vec<crate::game_link::HitboxRuleWire> = Vec::new();
 
         let rule = |target_key: u64,
@@ -25122,7 +26208,7 @@ If you step every basis for a                          type and NONE of them mat
             planned_targets.insert(before.target.clone());
             match Self::native_hurtbox_range_rule(motion, &original, &edited) {
                 Ok(plan) => rules.push(plan),
-                Err(()) => self.state.status = "Ambiguous native hurtbox range: vanilla kept live.".into(),
+                Err(()) => warning = Some("Ambiguous native hurtbox range: vanilla kept live."),
             }
         }
         was_states.retain(|s| !planned_targets.contains(&s.target));
@@ -25150,9 +26236,7 @@ If you step every basis for a                          type and NONE of them mat
                     }
                     rules.push(rule);
                 } else {
-                    self.state.status =
-                        "A hurtbox edit uses an unknown status and was kept to export/source only."
-                            .into();
+                    warning = Some("A hurtbox edit uses an unknown status and was kept to export/source only.");
                 }
                 continue;
             };
@@ -25175,9 +26259,7 @@ If you step every basis for a                          type and NONE of them mat
                 if let Some(replacement) = Self::retimed_hurtbox_rules_for(motion, was, now) {
                     rules.extend(replacement);
                 } else {
-                    self.state.status =
-                        "A retimed hurtbox uses an unknown status and was kept to export/source only."
-                            .into();
+                    warning = Some("A retimed hurtbox uses an unknown status and was kept to export/source only.");
                 }
                 continue;
             }
@@ -25225,8 +26307,7 @@ If you step every basis for a                          type and NONE of them mat
                 if let Some(rule) = injected_condition(now) {
                     rules.push(rule);
                 } else {
-                    self.state.status =
-                        "An unknown damage-reaction mode was kept to export/source only.".into();
+                    warning = Some("An unknown damage-reaction mode was kept to export/source only.");
                 }
                 continue;
             };
@@ -25235,8 +26316,7 @@ If you step every basis for a                          type and NONE of them mat
                 continue;
             }
             let Some((mode, value)) = condition_wire(&now.condition) else {
-                self.state.status =
-                    "An unknown damage-reaction mode was kept to export/source only.".into();
+                warning = Some("An unknown damage-reaction mode was kept to export/source only.");
                 continue;
             };
             if was.active_start != now.active_start {
@@ -25301,6 +26381,26 @@ If you step every basis for a                          type and NONE of them mat
             ));
         }
 
+        (rules, warning)
+    }
+
+    fn push_hurtbox_rules(&mut self) {
+        let Some(mv_key) = self.current_move_key() else {
+            return;
+        };
+        let Some(motion) = self.current_motion_hash() else {
+            return;
+        };
+        let (was_states, was_pris) = self.state.hurtboxes_pristine.clone();
+        let (states, pris) = self.state.script.to_hurtboxes();
+        let was_conditions = self.state.hurtbox_conditions_pristine.clone();
+        let conditions = self.state.script.to_hurtbox_conditions();
+        let (rules, warning) = Self::hurtbox_rules_for(
+            motion, was_states, was_pris, was_conditions, states, pris, conditions,
+        );
+        if let Some(warning) = warning {
+            self.state.status = warning.into();
+        }
         let key = format!("{mv_key}#hurt");
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&key);
@@ -28566,11 +29666,24 @@ If you step every basis for a                          type and NONE of them mat
         let Some(motion) = self.current_motion_hash() else {
             return;
         };
-        let was_mods = self.state.attack_mods_pristine.clone();
-        let mods = self.state.script.to_attack_mods();
-        let mut rules: Vec<crate::game_link::HitboxRuleWire> = Vec::new();
+        let rules = Self::attack_mod_rules_for(motion,
+            &self.state.attack_mods_pristine, &self.state.script.to_attack_mods());
+        let key = format!("{mv_key}#atkmod");
+        if rules.is_empty() {
+            self.hitbox_rules_store.remove(&key);
+        } else {
+            self.hitbox_rules_store.insert(key, rules);
+        }
+        self.send_live_hitbox_rules();
+    }
 
-        for now in &mods {
+    fn attack_mod_rules_for(
+        motion: u64,
+        was_mods: &[crate::data::AttackModState],
+        mods: &[crate::data::AttackModState],
+    ) -> Vec<crate::game_link::HitboxRuleWire> {
+        let mut rules = Vec::new();
+        for now in mods {
             let Some(was) = was_mods.iter().find(|m| m.site == now.site) else {
                 // No baseline for this site: the list changed shape under us. The export path
                 // can add a call; this one only retunes, so it says nothing rather than
@@ -28605,13 +29718,7 @@ If you step every basis for a                          type and NONE of them mat
             });
         }
 
-        let key = format!("{mv_key}#atkmod");
-        if rules.is_empty() {
-            self.hitbox_rules_store.remove(&key);
-        } else {
-            self.hitbox_rules_store.insert(key, rules);
-        }
-        self.send_live_hitbox_rules();
+        rules
     }
 
     /// Rebuild live hitbox rules for every move in a loaded project, not just the move currently
@@ -28655,173 +29762,11 @@ If you step every basis for a                          type and NONE of them mat
                         Vec::new()
                     }
                 });
-            let family_prefix = |category: u8| match category {
-                1 => "CATCH",
-                2 => "AREA_WIND",
-                crate::data::CAT_SEARCH => "SEARCH",
-                crate::data::CAT_ATTACK_FP => "ATTACK_FP",
-                _ => "ATTACK",
-            };
-            let donor_for = |category: u8, id: u32| {
-                let prefix = family_prefix(category);
-                captures
-                    .iter()
-                    .find(|capture| {
-                        (category == crate::data::CAT_ATTACK_FP && capture.func == "ATTACK_FP"
-                            || category != crate::data::CAT_ATTACK_FP
-                                && capture.func.starts_with(prefix))
-                            && capture.args.first().and_then(|arg| arg.as_i64()) == Some(id as i64)
-                    })
-                    .or_else(|| {
-                        captures.iter().find(|capture| {
-                            if category == crate::data::CAT_ATTACK_FP {
-                                capture.func == "ATTACK_FP"
-                            } else {
-                                capture.func.starts_with(prefix)
-                            }
-                        })
-                    })
-            };
-            let pristine = &record.hitboxes_pristine;
-            let current = &record.hitboxes;
-            let mut current_used = vec![false; current.len()];
-            let mut pristine_used = vec![false; pristine.len()];
-            let mut rules = Vec::new();
-
-            for (pristine_index, original) in pristine.iter().enumerate() {
-                if let Some(current_index) =
-                    current.iter().enumerate().position(|(index, hitbox)| {
-                        !current_used[index]
-                            && hitbox.category == original.category
-                            && hitbox.id == original.id
-                            && hitbox.active_start == original.active_start
-                    })
-                {
-                    current_used[current_index] = true;
-                    pristine_used[pristine_index] = true;
-                    let edited = &current[current_index];
-                    if edited != original {
-                        if original.category == 2 {
-                            if !Self::append_wind_replacement_rules(
-                                &mut rules, motion, original, edited,
-                            ) {
-                                incomplete.insert(key.clone());
-                            }
-                        } else {
-                            let (frame_start, frame_end) =
-                                Self::rule_frame_window(original.active_start);
-                            rules.push(crate::game_link::HitboxRuleWire {
-                                motion,
-                                category: crate::game_link::wire_category(original.category),
-                                hitbox_id: Some(original.id as u64),
-                                suppress: false,
-                                frame_start,
-                                frame_end,
-                                overrides: Some(Self::hitbox_overrides(edited, original)),
-                                inject: None,
-                                func: None,
-                            });
-                            if original.category == 0 {
-                                match Self::attack_lifetime_rules(motion, original, edited, current) {
-                                    Ok(extra) => rules.extend(extra),
-                                    Err(_) => { incomplete.insert(key.clone()); },
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let mut retimed = Self::plan_retimed_attack_lifetimes(
-                motion, pristine, &pristine_used, current, &current_used,
+            let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_for(
+                motion, &record.hitboxes_pristine, &record.hitboxes, &captures,
             );
-            if retimed.error.is_some() {
+            if missing_donor || lifetime_error.is_some() || refused_retime {
                 incomplete.insert(key.clone());
-            }
-            if retimed.block_missing_retimed_donors(current, |h| {
-                Self::retimed_attack_args(h, &captures).is_some()
-            }) {
-                incomplete.insert(key.clone());
-            }
-            for (index, original) in pristine.iter().enumerate() {
-                if pristine_used[index] {
-                    continue;
-                }
-                if original.category == 0 && retimed.skipped_ids.contains(&original.id) {
-                    continue;
-                }
-                let (frame_start, frame_end) = Self::rule_frame_window(original.active_start);
-                rules.push(crate::game_link::HitboxRuleWire {
-                    motion,
-                    category: crate::game_link::wire_category(original.category),
-                    hitbox_id: Some(original.id as u64),
-                    suppress: true,
-                    frame_start,
-                    frame_end,
-                    overrides: None,
-                    inject: None,
-                    func: None,
-                });
-            }
-            for (index, edited) in current.iter().enumerate() {
-                if current_used[index] {
-                    continue;
-                }
-                if edited.category == 0 && retimed.skipped_ids.contains(&edited.id) {
-                    continue;
-                }
-                let args = match edited.category {
-                    1 => Self::build_catch_args(edited, donor_for(1, edited.id)),
-                    2 => Self::build_wind_args(edited),
-                    crate::data::CAT_ATTACK_FP => Self::build_attack_fp_args(
-                        edited,
-                        donor_for(crate::data::CAT_ATTACK_FP, edited.id),
-                    ),
-                    0 if !retimed.rules_by_index[index].is_empty() => {
-                        Self::retimed_attack_args(edited, &captures)
-                    }
-                    0 => Self::build_attack_args(
-                        edited,
-                        Self::exact_attack_donor(&captures, edited.id)
-                            .or_else(|| donor_for(0, edited.id)),
-                    ),
-                    _ => Self::build_attack_args(edited, donor_for(0, edited.id)),
-                };
-                let command = Self::inject_command(edited);
-                if let Some(args) = args {
-                    rules.push(crate::game_link::HitboxRuleWire {
-                        motion,
-                        category: crate::game_link::wire_category(edited.category),
-                        hitbox_id: None,
-                        suppress: false,
-                        frame_start: None,
-                        frame_end: None,
-                        overrides: None,
-                        inject: Some(crate::game_link::InjectRuleWire {
-                            frame: Self::script_to_motion_frame(edited.active_start),
-                            args,
-                            command,
-                        }),
-                        func: None,
-                    });
-                    if edited.category == 0 {
-                        rules.extend(std::mem::take(&mut retimed.rules_by_index[index]));
-                    }
-                    if let Some(end) = Self::collision_end_injection(edited) {
-                        rules.push(crate::game_link::HitboxRuleWire {
-                            motion,
-                            category: crate::game_link::wire_category(edited.category),
-                            hitbox_id: None,
-                            suppress: false,
-                            frame_start: None,
-                            frame_end: None,
-                            overrides: None,
-                            inject: Some(end),
-                            func: None,
-                        });
-                    }
-                } else {
-                    incomplete.insert(key.clone());
-                }
             }
             if rules.is_empty() {
                 self.hitbox_rules_store.remove(&key);
@@ -28840,6 +29785,75 @@ If you step every basis for a                          type and NONE of them mat
     /// fields are sent every time, editing Damage also destroys those sentinels. With a sparse
     /// diff, an explicitly edited value can replace a sentinel while every untouched slot keeps
     /// its exact Lua value and type.
+    fn attack_source_signature(hit: &crate::data::Hitbox) -> [f32; 5] {
+        [hit.damage, hit.angle as f32, hit.kb_scaling as f32, hit.fkb as f32, hit.kb_base as f32]
+    }
+
+    /// Preserve the normal frame window; custom playback may identify a distinct native
+    /// ATTACK phase by its original arguments, including a reused ID with a unique signature.
+    fn collision_suppression_rule(
+        motion: u64,
+        original: &crate::data::Hitbox,
+        pristine: &[crate::data::Hitbox],
+    ) -> crate::game_link::HitboxRuleWire {
+        let signature = Self::attack_source_signature(original);
+        let unique_native = original.category == 0
+            && matches!(original.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+            && signature.iter().all(|value| value.is_finite())
+            && pristine.iter().filter(|hit| hit.category == 0 && hit.id == original.id
+                && hit.func == original.func && Self::attack_source_signature(hit) == signature).count() == 1;
+        let (frame_start, frame_end) = Self::rule_frame_window(original.active_start);
+        crate::game_link::HitboxRuleWire {
+            motion,
+            category: crate::game_link::wire_category(original.category),
+            hitbox_id: Some(original.id as u64),
+            suppress: true,
+            frame_start,
+            frame_end,
+            overrides: unique_native.then_some(crate::game_link::HbOverridesWire {
+                source_attack: Some(signature),
+                ..Default::default()
+            }),
+            inject: None,
+            func: unique_native.then(|| original.func.clone()),
+        }
+    }
+
+    /// Only bypass frame matching when every original phase of this ID is distinguishable
+    /// and the edit has not added, removed or moved any of its ATTACK calls.
+    fn scoped_attack_overrides(
+        edited: &crate::data::Hitbox,
+        original: &crate::data::Hitbox,
+        pristine: &[crate::data::Hitbox],
+        current: &[crate::data::Hitbox],
+    ) -> crate::game_link::HbOverridesWire {
+        let mut overrides = Self::hitbox_overrides(edited, original);
+        if original.category != 0
+            || !matches!(original.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+        {
+            return overrides;
+        }
+        let originals: Vec<_> = pristine.iter()
+            .filter(|hit| hit.category == 0 && hit.id == original.id).collect();
+        let edits: Vec<_> = current.iter()
+            .filter(|hit| hit.category == 0 && hit.id == original.id).collect();
+        if originals.len() <= 1 || originals.len() != edits.len() {
+            return overrides;
+        }
+        let all_distinct = originals.iter().all(|hit| {
+            let signature = Self::attack_source_signature(hit);
+            matches!(hit.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
+                && signature.iter().all(|value| value.is_finite())
+                && originals.iter().filter(|other| Self::attack_source_signature(other) == signature).count() == 1
+                && originals.iter().filter(|other| other.active_start == hit.active_start).count() == 1
+                && edits.iter().filter(|other| other.active_start == hit.active_start && other.func == hit.func).count() == 1
+        });
+        if all_distinct {
+            overrides.source_attack = Some(Self::attack_source_signature(original));
+        }
+        overrides
+    }
+
     fn hitbox_overrides(
         h: &crate::data::Hitbox,
         p: &crate::data::Hitbox,
@@ -28856,6 +29870,7 @@ If you step every basis for a                          type and NONE of them mat
         };
         let capsule_changed = h.capsule_end != p.capsule_end;
         crate::game_link::HbOverridesWire {
+            source_attack: None,
             wind_args: (h.wind != p.wind)
                 .then(|| Self::build_wind_args(h))
                 .flatten(),
@@ -29076,6 +30091,13 @@ If you step every basis for a                          type and NONE of them mat
     ) -> Option<Vec<crate::game_link::LuaArgWire>> {
         Self::build_attack_args(h, Self::exact_attack_donor(captures, h.id))
             .or_else(|| Self::attack_args_from_hitbox(h))
+    }
+
+    fn added_attack_args(
+        h: &crate::data::Hitbox,
+        donor: Option<&crate::game_link::CaptureLine>,
+    ) -> Option<Vec<crate::game_link::LuaArgWire>> {
+        Self::build_attack_args(h, donor).or_else(|| Self::attack_args_from_hitbox(h))
     }
 
     fn build_attack_args(
@@ -33006,7 +34028,7 @@ If you step every basis for a                          type and NONE of them mat
             let scale_w_changed = pristine
                 .map(|p| p.scale_w != ec.scale_w)
                 .unwrap_or(ec.scale_w.is_some());
-            if moved || retuned || retinted || refaded || camera_offset_changed || scale_w_changed {
+            if moved || retuned || retinted || refaded || particle_retinted || camera_offset_changed || scale_w_changed {
                 rules.push(crate::game_link::SpawnRuleWire {
                     eff_hash: hash,
                     suppress: false,
@@ -36050,60 +37072,6 @@ impl eframe::App for VisionaryApp {
         egui::Panel::top("menu").show_inside(ui, |ui| self.top_bar(ui));
         self.perf.end("menu_bar", t_menu);
 
-        // Keep transient fetch/export/live-link messages out of the command row.  The narrow
-        // strip remains visible while the editor tabs and timeline resize, so the user can tell
-        // whether a value is merely staged or has reached the game without sacrificing a menu
-        // button to a long status sentence.
-        egui::Panel::bottom("status_strip")
-            .default_size(24.0)
-            .min_size(24.0)
-            .max_size(24.0)
-            .resizable(false)
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&self.state.status)
-                            .small()
-                            .color(Color32::LIGHT_GRAY),
-                    );
-                    if !self.state.acmd_source.is_empty() {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("Source: {}", self.state.acmd_source))
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    }
-                    // One current project holds every edit: always show where autosave goes.
-                    ui.separator();
-                    if let Some(err) = &self.project_autosave_error {
-                        ui.label(RichText::new(err.clone()).small().color(Color32::YELLOW));
-                        ui.separator();
-                    } else if self.project_autosave_pending_since.is_some() {
-                        ui.label(RichText::new("saving…").small().color(Color32::YELLOW));
-                        ui.separator();
-                    }
-                    if let Some(path) = &self.project_path {
-                        let suffix = if self.project_autosave_error.is_some() {
-                            ""
-                        } else {
-                            " · autosaved"
-                        };
-                        ui.label(
-                            RichText::new(format!("Project: {}{suffix}", path.display()))
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("Project: in memory (File → Save As… to autosave)")
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    }
-                });
-            });
-
         // Bottom timeline
         let t = self.perf.start();
         let total = self.timeline_total_frames();
@@ -36119,8 +37087,13 @@ impl eframe::App for VisionaryApp {
             timeline_row_count,
             (ui.available_height() * 0.55).max(100.0),
         );
-        egui::Panel::bottom("scrubber")
-            .default_size(180.0)
+        // Give the timeline the space previously reserved for the status strip, while
+        // retaining the user's previous timeline height as the starting point.
+        let timeline_default_height = egui::containers::panel::PanelState::load(
+            &ctx, egui::Id::new("scrubber"),
+        ).map_or(180.0, |state| state.size().y) + 24.0;
+        egui::Panel::bottom("scrubber_without_status")
+            .default_size(timeline_default_height)
             .min_size(72.0)
             .max_size(max_scrubber_height)
             .resizable(true)
@@ -36242,14 +37215,26 @@ impl eframe::App for VisionaryApp {
         // panel does not need its own copy of it.
         self.roster.authored_moves = self.roster.replaced_moves(&self.state.edit_log);
         let cancel_roster_before = self.roster.project.authored.clone();
+        self.roster.mechanics_live = self.game_link.supports_wavedash_mechanics();
+        self.roster.ledge_hogging_live = self.game_link.supports_ledge_hogging();
+        let favorites_before = self.roster.open.then(|| self.favorite_fighters.clone());
         self.roster.show(
             &ctx,
             &self.state.fighters,
             self.state.data_root.as_ref(),
             &self.state.labels,
             current_fighter.as_deref(),
+            &mut self.favorite_fighters,
         );
+        if favorites_before.is_some_and(|before| before != self.favorite_fighters) {
+            if let Some(path) = config_path("favorite_fighters") {
+                let _ = save_favorite_fighters(&path, &self.favorite_fighters);
+            }
+            ctx.request_repaint();
+        }
+        let roster_fighter_request = self.roster.take_fighter_request();
         self.sync_live_traits();
+        self.sync_live_mechanics();
         // Deploy stages from in-memory state, so flush the project alongside
         // it — `build_project` carries the roster edits (order, names, new
         // characters, traits), keeping the file on disk level with the SD.
@@ -36692,6 +37677,23 @@ impl eframe::App for VisionaryApp {
             // for — the answer is to say so, not to rebuild the carrier behind the user.
             self.eff_editor.mark_unsent();
             self.preview_transplant_result(&fighter);
+        }
+
+        // Apply roster navigation after draining EFF edits for the previous fighter.
+        if let Some(fighter) = roster_fighter_request {
+            if let Some(index) = self.state.fighters.iter().position(|entry| entry.name == fighter) {
+                if self.state.selected_fighter != Some(index) {
+                    self.select_fighter(index);
+                }
+            }
+            let actual = self.state.selected_fighter
+                .and_then(|index| self.state.fighters.get(index))
+                .map(|entry| entry.name.as_str());
+            self.roster.finish_fighter_request(&fighter, actual);
+            if actual != Some(fighter.as_str()) {
+                self.state.status = format!("Could not select {fighter} from Roster in the main editor.");
+            }
+            ctx.request_repaint();
         }
 
         // Left panel
@@ -39123,6 +40125,23 @@ fn rumble_kind_display(name: &str) -> String {
     }
 }
 
+fn matching_rumble_candidates<'a>(candidates: &'a [String], query: &str) -> Vec<&'a String> {
+    let query = query.to_lowercase();
+    let tokens: Vec<_> = query
+        .split(|c: char| c.is_whitespace() || matches!(c, '·' | '-' | '–' | '—'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    candidates
+        .iter()
+        .filter(|name| {
+            let raw = name.to_lowercase();
+            let label = rumble_kind_display(name).to_lowercase();
+            tokens.iter().all(|token| raw.contains(*token) || label.contains(*token))
+        })
+        .take(300)
+        .collect()
+}
+
 /// All labeled rumble patterns, with a few common offline fallbacks. This is intentionally a
 /// searchable suggestion list rather than a validator: a project can still type a custom
 /// `Hash40` expression when its pattern is not in the label dump.
@@ -39209,6 +40228,7 @@ fn rumble_kind_picker(
             .on_hover_text(hint);
         let mut selected_known = false;
         egui::ComboBox::from_id_salt(("rumble_selector", salt.0, salt.1))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .selected_text(if selected.is_empty() {
                 "Choose…"
             } else {
@@ -39219,11 +40239,14 @@ fn rumble_kind_picker(
                 ui.set_min_width(300.0);
                 if !known && !token.trim().is_empty() {
                     let current = token.clone();
-                    ui.selectable_value(token, current.clone(), format!("Custom · {current}"));
+                    if ui.selectable_value(token, current.clone(), format!("Custom · {current}")).clicked() {
+                        ui.close();
+                    }
                     ui.separator();
                 }
                 if ui.selectable_label(custom_mode, "Custom source…").clicked() {
                     custom_mode = true;
+                    ui.close();
                 }
                 ui.separator();
                 let filter_id = ui.make_persistent_id(("rumble_filter", salt.0, salt.1));
@@ -39237,7 +40260,7 @@ fn rumble_kind_picker(
                 if filter_response.changed() {
                     ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
                 }
-                let matches = matching_candidates(candidates, &filter);
+                let matches = matching_rumble_candidates(candidates, &filter);
                 ui.weak(format!(
                     "{} of {} labeled patterns",
                     matches.len(),
@@ -39258,6 +40281,7 @@ fn rumble_kind_picker(
                             if response.clicked() {
                                 *token = rumble_kind_source_token(candidate);
                                 selected_known = true;
+                                ui.close();
                             }
                         }
                     });
@@ -39419,6 +40443,7 @@ fn sound_name_picker(
     let filter_id = ui.make_persistent_id(("sound_filter", salt.0, salt.1));
     let mut filter: String = ui.data(|d| d.get_temp(filter_id).unwrap_or_default());
     egui::ComboBox::from_id_salt(("sound_browse", salt.0, salt.1))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .selected_text("Browse")
         .width(80.0)
         .show_ui(ui, |ui| {
@@ -39444,6 +40469,7 @@ fn sound_name_picker(
                         if ui.selectable_label(*cand == name, *cand).clicked() {
                             *name = (*cand).clone();
                             changed = true;
+                            ui.close();
                         }
                     }
                 });
@@ -39494,6 +40520,26 @@ fn sound_candidates(labels: &HashMap<u64, String>, fighter: &str) -> Vec<String>
     out.sort();
     out.dedup();
     out
+}
+
+fn move_matches_query(name: &str, query: &str) -> bool {
+    let raw = name.to_lowercase();
+    let label = format_move_name(name).to_lowercase();
+    query.split_whitespace().all(|word| {
+        raw.contains(word) || label.contains(word)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn move_search_matches_separated_words() {
+    assert!(move_matches_query("attack_air_s", "air s"));
+    assert!(move_matches_query("attack_air_r_s", "air s"));
+    assert!(move_matches_query("attack_air_r_s", "r   s"));
+    assert!(move_matches_query("attack_air_r_s", "attack_air"));
+    assert!(!move_matches_query("attack_air_n", "air s"));
+    assert!(!move_matches_query("attack_air_s", "throw"));
+    assert!(move_matches_query("attack_air_s", ""));
 }
 
 fn format_move_name(name: &str) -> String {
@@ -39978,6 +41024,118 @@ fn run_export(
 
 // ── Persistent config ─────────────────────────────────────────────────────────
 
+type EditorResumeTarget = (String, u8, String);
+
+// Editor navigation is local to this installation, not part of the mod's data.
+fn project_resume_key(project: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf())
+}
+
+fn project_resume_targets(config_dir: &std::path::Path) -> HashMap<PathBuf, EditorResumeTarget> {
+    std::fs::read(config_dir.join("project_resume_targets.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn load_project_resume_target(
+    config_dir: &std::path::Path,
+    project: &std::path::Path,
+) -> Option<EditorResumeTarget> {
+    project_resume_targets(config_dir).remove(&project_resume_key(project))
+}
+
+fn save_project_resume_target(
+    config_dir: &std::path::Path,
+    project: &std::path::Path,
+    target: Option<&EditorResumeTarget>,
+) -> std::io::Result<()> {
+    let mut targets = project_resume_targets(config_dir);
+    let key = project_resume_key(project);
+    if targets.get(&key) == target {
+        return Ok(());
+    }
+    if let Some(target) = target {
+        targets.insert(key, target.clone());
+    } else {
+        targets.remove(&key);
+    }
+    std::fs::create_dir_all(config_dir)?;
+    let bytes = serde_json::to_vec(&targets).map_err(std::io::Error::other)?;
+    std::fs::write(config_dir.join("project_resume_targets.json"), bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn editor_resume_target_is_project_specific() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.json");
+    let second = dir.path().join("second.json");
+    let mario = ("mario".to_string(), 3, "attack_air_n".to_string());
+    let luigi = ("luigi".to_string(), 0, "attack_11".to_string());
+
+    assert_eq!(load_project_resume_target(dir.path(), &first), None);
+    save_project_resume_target(dir.path(), &first, Some(&mario)).unwrap();
+    save_project_resume_target(dir.path(), &second, Some(&luigi)).unwrap();
+    assert_eq!(load_project_resume_target(dir.path(), &first), Some(mario));
+    assert_eq!(load_project_resume_target(dir.path(), &second), Some(luigi.clone()));
+    save_project_resume_target(dir.path(), &first, None).unwrap();
+    assert_eq!(load_project_resume_target(dir.path(), &first), None);
+    assert_eq!(load_project_resume_target(dir.path(), &second), Some(luigi));
+}
+
+fn load_sidebar_fighter_fraction() -> f32 {
+    config_path("sidebar_fighter_fraction")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|body| body.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 1.0))
+        .unwrap_or(0.5)
+}
+
+fn save_sidebar_fighter_fraction(fraction: f32) {
+    if let Some(path) = config_path("sidebar_fighter_fraction") {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, fraction.to_string());
+    }
+}
+
+const DEFAULT_COLLISION_OPACITY: [u8; 4] = [55, 25, 25, 25];
+
+fn parse_collision_opacity(body: &str) -> Option<[u8; 4]> {
+    let values: [u8; 4] = serde_json::from_str(body).ok()?;
+    values.iter().all(|value| *value <= 100).then_some(values)
+}
+
+fn load_collision_opacity() -> [u8; 4] {
+    config_path("live_collision_opacity")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|body| parse_collision_opacity(&body))
+        .unwrap_or(DEFAULT_COLLISION_OPACITY)
+}
+
+fn save_collision_opacity(values: [u8; 4]) {
+    if let Some(path) = config_path("live_collision_opacity") {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(body) = serde_json::to_string(&values) {
+            let _ = std::fs::write(path, body);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn collision_opacity_preferences_validate_all_four_values() {
+    assert_eq!(parse_collision_opacity("[0,25,55,100]"), Some([0,25,55,100]));
+    assert_eq!(parse_collision_opacity("[0,25,55,101]"), None);
+    assert_eq!(parse_collision_opacity("[0,25,55]"), None);
+    assert_eq!(parse_collision_opacity("invalid"), None);
+}
+
 fn load_config_flag(key: &str) -> bool {
     config_path(key)
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -40280,6 +41438,39 @@ fn load_mod_roots() -> Vec<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_dir())
         .collect()
+}
+
+fn load_favorite_fighters(path: &std::path::Path) -> BTreeSet<String> {
+    std::fs::read_to_string(path).unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn save_favorite_fighters(path: &std::path::Path, fighters: &BTreeSet<String>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, fighters.iter().map(String::as_str).collect::<Vec<_>>().join("\n"))
+}
+
+#[cfg(test)]
+#[test]
+fn favorite_fighters_persist_by_internal_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("favorite_fighters");
+    assert!(load_favorite_fighters(&path).is_empty());
+    let mut favorites = BTreeSet::from(["mario".to_string(), "eflame".to_string()]);
+    save_favorite_fighters(&path, &favorites).unwrap();
+    assert_eq!(load_favorite_fighters(&path), favorites);
+    favorites.remove("mario");
+    save_favorite_fighters(&path, &favorites).unwrap();
+    assert_eq!(load_favorite_fighters(&path), favorites);
+    favorites.clear();
+    save_favorite_fighters(&path, &favorites).unwrap();
+    assert!(load_favorite_fighters(&path).is_empty());
 }
 
 /// Fighters hidden from the sidebar, one canonical lowercase fighter name per line.
@@ -40932,6 +42123,69 @@ mod live_effect_capture_tests {
             args,
             run: 1,
             common: false,
+        }
+    }
+
+    #[test]
+    fn early_ganon_hit_rumble_uses_measured_native_identity_not_injection_tag() {
+        use crate::data::Hitbox;
+        use crate::game_link::{HitboxRuleWire, InjectRuleWire, CAT_EXPRESSION};
+        let expression = crate::acmd::parse_expression_script(r#"
+unsafe extern "C" fn expression_attackairhi(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 6.0);
+    if macros::is_excute(agent) {
+        ControlModule::set_rumble(agent.module_accessor, Hash40::new("rbkind_nohitm"), 0, false, 0x50000000);
+    }
+    frame(agent.lua_state_agent, 8.0);
+    if macros::is_excute(agent) {
+        macros::RUMBLE_HIT(agent, Hash40::new("rbkind_attackm"), 0);
+    }
+}
+"#);
+        let hit = |id, start, end| Hitbox {
+            id, active_start: start, active_end: end, ..Default::default()
+        };
+        let pristine = vec![hit(0, 8, 10), hit(1, 8, 10), hit(0, 11, 13),
+                            hit(1, 11, 13), hit(0, 14, 16), hit(1, 14, 16)];
+        let mut edited = pristine.clone();
+        edited.extend([hit(2, 7, 7), hit(3, 7, 7)]);
+        let advances = expression.hit_rumble_advances(&pristine, &edited);
+        assert_eq!(advances, vec![(1, 8, 7)]);
+        assert!(expression.with_hit_rumble_advances(&advances).is_some());
+        let motion = hash40::hash40("attack_air_hi").0;
+        let attack_rules: Vec<_> = [2, 3].into_iter().map(|id| HitboxRuleWire {
+            motion, category: 0, hitbox_id: None, suppress: false,
+            frame_start: None, frame_end: None, overrides: None, func: None,
+            inject: Some(InjectRuleWire {
+                frame: 6.0, args: vec![A::Int(id), A::Int(0)], command: Some("ATTACK".into()),
+            }),
+        }).collect();
+        let events = expression.to_expression_events();
+        let build = |captures: &[CaptureLine], attacks: &[HitboxRuleWire]| {
+            VisionaryApp::automatic_rumble_rules_for(
+                motion, &edited, attacks, &events, &advances, captures,
+            )
+        };
+        assert_eq!(build(&[], &attack_rules).unwrap_err(), "native rumble capture missing");
+        let hash = hash40::hash40("rbkind_attackm").0;
+        for raw in [A::Hash(hash), A::Int(hash as i64)] {
+            let mut captures = vec![
+                expression_capture("ATTACK", 7.0, vec![A::Int(0), A::Int(0)]),
+                expression_capture("RUMBLE_HIT", 7.0, vec![raw.clone(), A::Int(0)]),
+            ];
+            let rules = build(&captures, &attack_rules).unwrap();
+            assert_eq!(rules.len(), 2);
+            assert!(rules.iter().all(|rule| rule.category == CAT_EXPRESSION));
+            assert!(rules[0].suppress);
+            assert_eq!(rules[0].hitbox_id,
+                Some(crate::game_link::expression_key("RUMBLE_HIT", &[raw, A::Int(0)])));
+            let injection = rules[1].inject.as_ref().unwrap();
+            assert_eq!(injection.frame, 6.0);
+            assert_eq!(injection.args, vec![A::Hash(hash), A::Int(0)]);
+            assert_eq!(build(&captures, &attack_rules[..1]).unwrap_err(), "early attack injection missing");
+            captures[1].args[1] = A::Int(1);
+            assert_eq!(build(&captures, &attack_rules).unwrap_err(),
+                "native rumble capture does not match the source");
         }
     }
 
@@ -41598,7 +42852,7 @@ mod live_effect_capture_tests {
         );
         assert_eq!(
             rule.frame_end,
-            Some(VisionaryApp::script_to_motion_frame(6) + 0.5)
+            Some((VisionaryApp::script_to_motion_frame(6) + 0.5).next_down())
         );
         assert!(rule.inject.is_none());
     }
@@ -41873,6 +43127,21 @@ mod live_effect_capture_tests {
         let got = sound_candidates(&labels, "");
 
         assert_eq!(got, vec!["se_common_smash_start".to_string()]);
+    }
+
+    #[test]
+    fn rumble_filter_matches_visible_labels_and_native_names() {
+        let candidates: Vec<String> = [
+            "rbkind_attacks", "rbkind_attackl", "rbkind_nohits", "rbkind_special_large",
+        ].into_iter().map(str::to_owned).collect();
+        for query in ["attack sm", "Attack - small", "Attack · small", "ATTACK SMALL", "rbkind_attacks"] {
+            assert_eq!(matching_rumble_candidates(&candidates, query), vec![&candidates[0]]);
+        }
+        assert_eq!(matching_rumble_candidates(&candidates, "attack large"), vec![&candidates[1]]);
+        assert_eq!(matching_rumble_candidates(&candidates, "no hit small"), vec![&candidates[2]]);
+        assert_eq!(matching_rumble_candidates(&candidates, "special large"), vec![&candidates[3]]);
+        assert!(matching_rumble_candidates(&candidates, "unknown").is_empty());
+        assert_eq!(matching_rumble_candidates(&candidates, "").len(), candidates.len());
     }
 
     #[test]
@@ -42208,7 +43477,7 @@ mod live_effect_capture_tests {
         // `MotionModule::frame` against.
         let (start, end) = VisionaryApp::sound_rule_window(&events, events[0].site);
         assert_eq!(start, Some(4.5));
-        assert_eq!(end, Some(5.5));
+        assert_eq!(end, Some(5.5_f32.next_down()));
     }
 
     /// Kirby's up tilt: the exact rule a rename of its one sound goes out with.
@@ -42249,7 +43518,7 @@ mod live_effect_capture_tests {
         // neighbour does. **This is the assertion to check against `SND miss` output**: if the
         // game reports a frame outside 2.5..3.5 at this call, the conversion is the bug.
         assert_eq!(rule.frame_start, Some(2.5));
-        assert_eq!(rule.frame_end, Some(3.5));
+        assert_eq!(rule.frame_end, Some(3.5_f32.next_down()));
         assert_eq!(
             rule.overrides.as_ref().unwrap().sound_hashes,
             Some(vec![effect_name_hash("se_common_electric_l")])
@@ -44538,7 +45807,7 @@ mod live_effect_capture_tests {
         // replacement keeps the exact requested script-to-motion conversion, including motion
         // frames zero and one. This is the desktop half of the low-frame Main/Post regression.
         let pristine_window = VisionaryApp::rule_frame_window(calls[0].active_start);
-        assert_eq!(pristine_window, (Some(4.5), Some(5.5)));
+        assert_eq!(pristine_window, (Some(4.5), Some(5.5_f32.next_down())));
         for (script_frame, motion_frame) in [(3, 2.0), (2, 1.0), (1, 0.0)] {
             let mut edited = calls[0].clone();
             edited.active_start = script_frame;
@@ -46176,7 +47445,7 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
         assert_eq!(rule.stop_func.as_deref(), Some("EFFECT_OFF_KIND"));
         assert!(rule.suppress);
         assert_eq!(rule.eff_hash, hash40::hash40("moon_explosion").0);
-        assert_eq!((rule.frame_start, rule.frame_end), (Some(10.5), Some(11.5)));
+        assert_eq!((rule.frame_start, rule.frame_end), (Some(10.5), Some(11.5_f32.next_down())));
     }
 
     #[test]
@@ -46349,6 +47618,18 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
     }
 
     #[test]
+    fn adjacent_discrete_frame_windows_partition_representable_motion_frames() {
+        for script in [1u32, 2, 6, 60, 120, 9999] {
+            let (_, upper) = VisionaryApp::rule_frame_window(script);
+            let (next_lower, _) = VisionaryApp::rule_frame_window(script + 1);
+            let (upper, next_lower) = (upper.unwrap(), next_lower.unwrap());
+            assert_eq!(upper.next_up(), next_lower);
+            assert_eq!(VisionaryApp::motion_to_script_frame(upper), script);
+            assert_eq!(VisionaryApp::motion_to_script_frame(next_lower), script + 1);
+        }
+    }
+
+    #[test]
     fn reverse_lr_live_rules_separate_suppression_from_zero_arg_injection() {
         let pristine = vec![
             crate::data::ReverseLrEvent { frame: 3, site: 0 },
@@ -46374,7 +47655,7 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
         assert_eq!(suppress.hitbox_id, Some(0));
         assert_eq!(
             (suppress.frame_start, suppress.frame_end),
-            (Some(1.5), Some(2.5))
+            (Some(1.5), Some(2.5_f32.next_down()))
         );
 
         let injections: Vec<_> = rules.iter().filter(|rule| !rule.suppress).collect();
@@ -46635,6 +47916,33 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
         let boxes =
             VisionaryApp::hitboxes_from_captures(&[attack_capture(0, 9.0, bone)], &bones, &attrs);
         assert_eq!(boxes[0].active_end, 9999);
+    }
+
+    #[test]
+    fn repeated_attack_ids_use_distinct_pristine_signatures_only() {
+        let mut wind = Hitbox::default();
+        wind.func = "ATTACK".into();
+        wind.active_start = 6;
+        wind.damage = 0.0;
+        let mut explosion = wind.clone();
+        explosion.active_start = 60;
+        explosion.damage = 24.0;
+        let mut late = explosion.clone();
+        late.active_start = 62;
+        late.damage = 13.0;
+        let pristine = vec![wind, explosion.clone(), late];
+        let mut current = pristine.clone();
+        current[1].damage = 5.0;
+        let rule = VisionaryApp::scoped_attack_overrides(&current[1], &explosion, &pristine, &current);
+        assert_eq!(rule.damage, Some(5.0));
+        assert_eq!(rule.source_attack, Some(VisionaryApp::attack_source_signature(&explosion)));
+        current[2].active_start += 1;
+        assert!(VisionaryApp::scoped_attack_overrides(&current[1], &explosion, &pristine, &current).source_attack.is_none());
+        let mut ambiguous = pristine.clone();
+        ambiguous[2].damage = 24.0;
+        let mut edited = ambiguous.clone();
+        edited[1].damage = 5.0;
+        assert!(VisionaryApp::scoped_attack_overrides(&edited[1], &ambiguous[1], &ambiguous, &edited).source_attack.is_none());
     }
 
     /// Every control in the attack property editor must have a live-wire representation, and

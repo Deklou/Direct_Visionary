@@ -632,6 +632,7 @@ dependencies = [
  "skyline 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "skyline_smash",
  "smash-arc",
+ "smash_script",
  "smashline",
 ]
 
@@ -654,6 +655,15 @@ dependencies = [
  "parking_lot 0.11.2",
  "ruzstd",
  "thiserror",
+]
+
+[[package]]
+name = "smash_script"
+version = "0.1.0"
+source = "git+https://github.com/WuBoytH/smash-script?rev=24c5b69b79c7d7b041c3993ecd766ceccf950c2b#24c5b69b79c7d7b041c3993ecd766ceccf950c2b"
+dependencies = [
+ "skyline 0.6.0 (git+https://github.com/ultimate-research/skyline-rs)",
+ "skyline_smash",
 ]
 
 [[package]]

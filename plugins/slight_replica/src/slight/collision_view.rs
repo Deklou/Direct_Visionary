@@ -16,9 +16,8 @@ const RED: [f32; 3] = [1.0, 0.05, 0.05];
 const GRAY: [f32; 3] = [0.75, 0.75, 0.75];
 const BLUE: [f32; 3] = [0.1, 0.45, 1.0];
 const GREEN: [f32; 3] = [0.15, 1.0, 0.25];
-const ATTACK_ALPHA: f32 = 0.55;
-// Overlapping spheres compound opacity; use a lower alpha for body volumes.
-const HURTBOX_ALPHA: f32 = 0.25;
+// Overlapping spheres compound opacity; keep the existing lower default for body volumes.
+fn default_opacity() -> [u8; 4] { [55, 25, 25, 25] }
 
 #[derive(Clone, Debug, Deserialize)]
 struct ReferenceVolume {
@@ -29,7 +28,7 @@ struct ReferenceVolume {
     radius: f32,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Config {
     client_id: u64,
     revision: u64,
@@ -37,6 +36,8 @@ pub struct Config {
     hurtboxes: bool,
     intangible: bool,
     invincible: bool,
+    #[serde(default = "default_opacity")]
+    opacity: [u8; 4],
     #[serde(skip)]
     roster: HashMap<i32, Vec<ReferenceVolume>>,
     #[serde(skip)]
@@ -68,11 +69,21 @@ struct Sphere {
     pos: [f32; 3],
     radius: f32,
     color: [f32; 3],
+    opacity: u8,
 }
 
 impl Sphere {
     fn needs_refresh(self) -> bool {
         self.color == BLUE
+    }
+
+    fn same_geometry(self, other: Self) -> bool {
+        self.bone == other.bone && self.pos == other.pos
+            && self.radius == other.radius && self.color == other.color
+    }
+
+    fn alpha(self) -> f32 {
+        f32::from(self.opacity.min(100)) / 100.0
     }
 }
 
@@ -97,6 +108,7 @@ pub fn set_config(mut config: Config) {
     if config.client_id != client {
         return;
     }
+    config.opacity = config.opacity.map(|value| value.min(100));
     let mut slot = CONFIG.lock();
     if let Some((previous_client, previous)) = slot.as_mut() {
         if *previous_client == client && previous.revision == config.revision {
@@ -197,8 +209,8 @@ fn vec3(v: [f32; 3]) -> Vector3f {
 }
 
 fn append_capsule(out: &mut Vec<Sphere>, bone: u64, a: [f32; 3], b: [f32; 3],
-                  radius: f32, color: [f32; 3]) {
-    if !valid_geometry(bone, a, b, radius) {
+                  radius: f32, color: [f32; 3], opacity: u8) {
+    if opacity == 0 || !valid_geometry(bone, a, b, radius) {
         return;
     }
     let delta = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
@@ -213,7 +225,7 @@ fn append_capsule(out: &mut Vec<Sphere>, bone: u64, a: [f32; 3], b: [f32; 3],
         }
         let t = if count == 1 { 0.0 } else { i as f32 / (count - 1) as f32 };
         out.push(Sphere {
-            bone, radius, color,
+            bone, radius, color, opacity,
             pos: [a[0] + t * delta[0], a[1] + t * delta[1], a[2] + t * delta[2]],
         });
     }
@@ -276,7 +288,7 @@ unsafe fn desired(boma: *mut BattleObjectModuleAccessor, config: &Config) -> Vec
             let second = [data.x2, data.y2, data.z2];
             // The public AttackData binding has no verified shape discriminator.
             let b = if second == [0.0; 3] { a } else { second };
-            append_capsule(&mut out, data.node, a, b, data.size, RED);
+            append_capsule(&mut out, data.node, a, b, data.size, RED, config.opacity[0]);
         }
     }
     if !(config.hurtboxes || config.intangible || config.invincible) {
@@ -299,12 +311,12 @@ unsafe fn desired(boma: *mut BattleObjectModuleAccessor, config: &Config) -> Vec
         let status = effective_status(
             local, whole, *HIT_STATUS_OFF, *HIT_STATUS_XLU, *HIT_STATUS_INVINCIBLE,
         );
-        let color = if status == *HIT_STATUS_NORMAL && config.hurtboxes {
-            GRAY
+        let (color, opacity) = if status == *HIT_STATUS_NORMAL && config.hurtboxes {
+            (GRAY, config.opacity[1])
         } else if status == *HIT_STATUS_XLU && config.intangible {
-            BLUE
+            (BLUE, config.opacity[2])
         } else if status == *HIT_STATUS_INVINCIBLE && config.invincible {
-            GREEN
+            (GREEN, config.opacity[3])
         } else {
             continue;
         };
@@ -313,7 +325,7 @@ unsafe fn desired(boma: *mut BattleObjectModuleAccessor, config: &Config) -> Vec
             Some(None) => continue,
             None => (v.endpoint1, v.endpoint2, v.radius),
         };
-        append_capsule(&mut out, v.bone, a, b, radius, color);
+        append_capsule(&mut out, v.bone, a, b, radius, color, opacity);
     }
     out
 }
@@ -344,8 +356,7 @@ unsafe fn spawn(boma: *mut BattleObjectModuleAccessor, sphere: Sphere) -> Option
         return None;
     }
     EffectModule::set_rgb(boma, handle, sphere.color[0], sphere.color[1], sphere.color[2]);
-    let alpha = if sphere.color == RED { ATTACK_ALPHA } else { HURTBOX_ALPHA };
-    EffectModule::set_alpha(boma, handle, alpha);
+    EffectModule::set_alpha(boma, handle, sphere.alpha());
     EffectModule::set_rate(boma, handle, 8.0);
     Some(Marker { sphere, handle })
 }
@@ -391,11 +402,15 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     // Renew XLU markers while the native status requests them; cache other volumes as before.
     let mut next = Vec::with_capacity(want.len());
     for sphere in want {
-        if let Some(i) = old.iter().position(|m| m.sphere == sphere) {
-            let marker = old.swap_remove(i);
+        if let Some(i) = old.iter().position(|m| m.sphere.same_geometry(sphere)) {
+            let mut marker = old.swap_remove(i);
             if sphere.needs_refresh() {
                 kill(boma, marker);
             } else if EffectModule::is_exist_effect(boma, marker.handle) {
+                if marker.sphere.opacity != sphere.opacity {
+                    EffectModule::set_alpha(boma, marker.handle, sphere.alpha());
+                    marker.sphere = sphere;
+                }
                 next.push(marker);
                 continue;
             }
@@ -429,6 +444,7 @@ mod tests {
             r#"{"client_id":2,"revision":1,"attacks":true,"hurtboxes":false,"intangible":false,"invincible":false}"#,
         ).unwrap();
         assert!(flags.attacks);
+        assert_eq!(flags.opacity, [55, 25, 25, 25]);
         assert!(flags.roster.is_empty());
         let reply: RosterReply = serde_json::from_str(
             r#"{"kind":3,"client_id":2,"revision":1,"volumes":[[0,123,[1,2,3],[4,5,6],2.5]]}"#,
@@ -448,7 +464,7 @@ mod tests {
 
     #[test]
     fn only_intangible_markers_are_renewed() {
-        let mut sphere = Sphere { bone: 1, pos: [0.0; 3], radius: 2.0, color: BLUE };
+        let mut sphere = Sphere { bone: 1, pos: [0.0; 3], radius: 2.0, color: BLUE, opacity: 25 };
         assert!(sphere.needs_refresh());
         for color in [RED, GRAY, GREEN] {
             sphere.color = color;
@@ -457,9 +473,26 @@ mod tests {
     }
 
     #[test]
+    fn opacity_changes_keep_geometry_and_zero_skips_markers() {
+        let config: Config = serde_json::from_str(
+            r#"{"client_id":2,"revision":1,"attacks":true,"hurtboxes":true,"intangible":true,"invincible":true,"opacity":[0,10,50,100]}"#,
+        ).unwrap();
+        assert_eq!(config.opacity, [0, 10, 50, 100]);
+        let mut out = Vec::new();
+        append_capsule(&mut out, 1, [0.0; 3], [0.0; 3], 1.0, RED, 0);
+        assert!(out.is_empty());
+        append_capsule(&mut out, 1, [0.0; 3], [0.0; 3], 1.0, RED, 50);
+        let first = out[0];
+        let second = Sphere { opacity: 100, ..first };
+        assert!(first.same_geometry(second));
+        assert_eq!(first.alpha(), 0.5);
+        assert_eq!(second.alpha(), 1.0);
+    }
+
+    #[test]
     fn capsule_keeps_both_ends() {
         let mut out = Vec::new();
-        append_capsule(&mut out, 1, [0.0; 3], [10.0, 0.0, 0.0], 2.0, RED);
+        append_capsule(&mut out, 1, [0.0; 3], [10.0, 0.0, 0.0], 2.0, RED, 55);
         assert_eq!(out.first().unwrap().pos, [0.0; 3]);
         assert_eq!(out.last().unwrap().pos, [10.0, 0.0, 0.0]);
         assert!(out.len() <= MAX_PER_CAPSULE);
@@ -468,10 +501,10 @@ mod tests {
     #[test]
     fn invalid_geometry_and_total_budget() {
         let mut out = Vec::new();
-        append_capsule(&mut out, 1, [0.0; 3], [0.0; 3], f32::NAN, RED);
+        append_capsule(&mut out, 1, [0.0; 3], [0.0; 3], f32::NAN, RED, 55);
         assert!(out.is_empty());
         for _ in 0..MAX_MARKERS + 1 {
-            append_capsule(&mut out, 1, [0.0; 3], [0.0; 3], 1.0, RED);
+            append_capsule(&mut out, 1, [0.0; 3], [0.0; 3], 1.0, RED, 55);
         }
         assert_eq!(out.len(), MAX_MARKERS);
     }

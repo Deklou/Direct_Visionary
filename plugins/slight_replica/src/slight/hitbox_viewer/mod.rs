@@ -34,27 +34,19 @@ use smash::lib::{L2CValue, L2CValueType};
 
 mod capture_archive;
 mod rate_hooks;
-mod sound_hooks;
+pub(crate) mod sound_hooks;
 mod self_damage;
+mod movement_trial;
+mod movement_native;
+pub use movement_native::Trace as MovementNativeTrace;
 mod attacker_hitlag;
+mod additional_hitstun;
+mod throw_hitstun;
+mod rule_match;
+pub use rule_match::{CAT_ATTACK, HbOverrides, HitboxRule, InjectRule, LuaArg};
+use rule_match::{numeric_arg_f32, select_attack_rule};
 
 // ── Typed lua args (wire + capture form) ─────────────────────────────────────
-
-/// One lua argument, typed — losslessly round-trips capture → editor → inject.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "t", content = "v")]
-pub enum LuaArg {
-    #[serde(rename = "h")]
-    Hash(u64),
-    #[serde(rename = "n")]
-    Num(f32),
-    #[serde(rename = "i")]
-    Int(i64),
-    #[serde(rename = "b")]
-    Bool(bool),
-    #[serde(rename = "x")]
-    Nil,
-}
 
 impl LuaArg {
     fn from_l2c(v: &L2CValue) -> Self {
@@ -139,7 +131,6 @@ const WIND_ARGC_MAX: i32 = 12;
 
 /// Collision family a capture / rule belongs to. Kept in sync with the editor
 /// (`Hitbox.category`): 0 = attack, 1 = grab (CATCH), 2 = wind (AREA_WIND).
-pub const CAT_ATTACK: u8 = 0;
 pub const CAT_GRAB: u8 = 1;
 pub const CAT_WIND: u8 = 2;
 /// `ATTACK_ABS` — throw/catch damage with no volume. Its own family because the argument
@@ -297,6 +288,9 @@ pub const CAT_SELF_DAMAGE_ADD: u8 = 40;
 pub const CAT_SHIELDSTUN: u8 = 41;
 pub const CAT_SHIELD_PUSHBACK: u8 = 42;
 pub const CAT_ATTACKER_HITLAG: u8 = 43;
+pub const CAT_ADDITIONAL_HITSTUN: u8 = 44;
+pub const CAT_MOVEMENT_TRIAL: u8 = 45;
+pub const CAT_MOVEMENT_NATIVE_PARAM: u8 = 46;
 
 /// Targetless rule key for `SET_AIR`. Must equal `game_link::KINETIC_KEY_SET_AIR`.
 const KINETIC_KEY_SET_AIR: u64 = u64::MAX - 2;
@@ -987,6 +981,7 @@ fn clear_captures_if_requested() {
     clear_capture_debug();
     MOTION_WATCH_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
     capture_archive::clear();
+    movement_native::request_clear();
     // A fresh capture window is a fresh thing to debug. The archive is cleared in the same
     // game-thread transaction as the in-memory ownership state.
     CLAIM_DROPS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1376,201 +1371,7 @@ pub unsafe fn capture_tick(lua_state: u64) {
 
 // ── Rules (live modify / suppress / inject) ──────────────────────────────────
 
-/// Sparse per-slot overrides for an existing ATTACK (arg indices in the header comment).
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(default)]
-pub struct HbOverrides {
-    /// Complete typed AREA_WIND payload. Wind areas do not use ATTACK's slot layout.
-    pub wind_args: Option<Vec<LuaArg>>,
-    pub part: Option<i64>,
-    pub bone: Option<u64>,
-    pub damage: Option<f32>,
-    pub angle: Option<i64>,
-    pub kbg: Option<i64>,
-    pub fkb: Option<i64>,
-    pub bkb: Option<i64>,
-    pub size: Option<f32>,
-    pub x: Option<f32>,
-    pub y: Option<f32>,
-    pub z: Option<f32>,
-    pub x2: Option<f32>,
-    pub y2: Option<f32>,
-    pub z2: Option<f32>,
-    /// Explicit sphere/capsule state. `None` preserves compatibility with older editors;
-    /// `Some(false)` clears an existing capsule's second endpoint back to Lua nils.
-    pub capsule: Option<bool>,
-    pub hitlag: Option<f32>,
-    pub sdi: Option<f32>,
-    // ── Attribute slots 17..35 ───────────────────────────────────────────────
-    // Arrive as the raw lua numbers (the editor holds them as symbolic names and encodes
-    // them on the way out); `collision_attr` is a hash40. Absent = leave the script's value.
-    pub setoff: Option<i64>,
-    pub lr_check: Option<i64>,
-    pub clang: Option<bool>,
-    pub add_attack: Option<i64>,
-    pub hitbox_attr: Option<f32>,
-    pub ground_or_air: Option<i64>,
-    pub mtk: Option<bool>,
-    pub shield_disable: Option<bool>,
-    pub reflectable: Option<bool>,
-    pub absorbable: Option<bool>,
-    pub landing_attack: Option<bool>,
-    pub situation_mask: Option<i64>,
-    pub category_mask: Option<i64>,
-    pub part_mask: Option<i64>,
-    pub no_finish_camera: Option<bool>,
-    pub collision_attr: Option<u64>,
-    pub sound_level: Option<i64>,
-    pub sound_attr: Option<i64>,
-    pub attack_region: Option<i64>,
-    // ── Hurtbox state (CAT_HURT only) ────────────────────────────────────────
-    /// `HIT_STATUS_*` as a raw lua number, for `HIT_NODE` / `HIT_NO`.
-    pub hit_status: Option<i64>,
-    /// The bone hash or group number to retarget to. Rewriting this is what lets the editor
-    /// preview "make the knee intangible instead of the shin" without a rebuild.
-    pub hit_target: Option<LuaArg>,
-    /// `COL_PRI`'s priority number.
-    pub col_pri: Option<i64>,
-    /// `DAMAGE_NO_REACTION` mode/value for the fighter-wide damage-reaction hook.
-    pub hurt_condition_mode: Option<i64>,
-    pub hurt_condition_value: Option<f32>,
-    // ── Post-hoc hitbox tuning (CAT_ATK_POWER / CAT_ATK_SETOFF_MUL only) ──────
-    /// The hitbox id the modifier names — slot 0 for both members.
-    pub atk_mod_id: Option<i64>,
-    /// The modifier's value — slot 1 for both members. A float on the wire because the slot is
-    /// declared `ToF32`; the editor's exporter puts the vanilla integer spelling back.
-    pub atk_mod_value: Option<f32>,
-    // ── Sound (CAT_SOUND only) ───────────────────────────────────────────────
-    /// The sound hashes to play instead, positional into the call's leading `Hash40` slots.
-    ///
-    /// A list rather than one hash because two members take a pair — `PLAY_STEP_FLIPPABLE`
-    /// names the left and right footstep, `PLAY_FLY_VOICE` two alternative clips — and the
-    /// editor holds them as a list for the same reason. Applied only as far as the member
-    /// actually declares hash slots; see `sound_hooks::hash_slots`.
-    pub sound_hashes: Option<Vec<u64>>,
-    /// Replacement `FT_MOTION_RATE` argument.
-    ///
-    /// **Below 1.0 plays FASTER** — `game_frames = motion_frames * rate`. Rejected by the hook
-    /// if it is not finite and positive, because a zero rate freezes the animation and nothing
-    /// below the call would ever run.
-    pub motion_rate: Option<f32>,
-    /// Replacement `SET_SPEED_EX` or `ADD_SPEED_NO_LIMIT` x/y velocity components.
-    pub speed_x: Option<f32>,
-    pub speed_y: Option<f32>,
-    /// Replacement numeric `CORRECT` kind.
-    pub correct_kind: Option<i64>,
-    /// Replacement `FT_CATCH_STOP` numeric `ToF32` arguments.
-    pub ft_catch_stop_arg1: Option<f32>,
-    pub ft_catch_stop_arg2: Option<f32>,
-    /// Replacement `FT_START_ADJUST_MOTION_FRAME_arg1` numeric value.
-    pub ft_start_adjust_motion_frame_value: Option<f32>,
-    /// Replacement direct `MotionModule::set_rate` value. Kept separate from the
-    /// `FT_MOTION_RATE` field because the two hooks have different call semantics.
-    pub motion_module_rate: Option<f32>,
-    /// Replacement direct `MotionModule::set_helper_calculation` boolean.
-    pub motion_module_helper_calculation: Option<bool>,
-    /// Replacement direct `MotionModule::set_rate_partial` rate.
-    pub motion_module_rate_partial: Option<f32>,
-    /// Replacement direct `MotionModule::set_frame_partial` seek frame.
-    pub motion_module_frame_partial: Option<f32>,
-    /// Replacement direct `MotionModule::set_frame_partial` sync flag. The native binding always
-    /// carries this boolean even when the authored source omitted it.
-    pub motion_module_frame_partial_sync: Option<bool>,
-    /// Replacement numeric flag for direct `WorkModule::on_flag` / `off_flag` calls.
-    pub work_flag: Option<i64>,
-    /// Replacement numeric transition term for direct WorkModule transition-term calls.
-    pub work_transition_term: Option<i64>,
-    /// Replacement integer value for a direct `WorkModule::set_int` call.
-    pub work_module_set_int_value: Option<i64>,
-    /// Replacement exact 64-bit value for a direct `WorkModule::set_int64` call.
-    pub work_module_set_int64_value: Option<i64>,
-    /// Replacement WorkModule slot for a direct `WorkModule::inc_int` call.
-    pub work_module_inc_int_slot: Option<i64>,
-    /// Replacement float value for a direct `WorkModule::set_float` call.
-    pub work_module_set_float_value: Option<f32>,
-    /// Replacement WorkModule slot for either direct value setter.
-    pub work_module_set_slot: Option<i64>,
-    /// Replacement numeric kinetic-energy kind for `CLR_SPEED`.
-    pub clr_speed_kinetic_kind: Option<i64>,
-    /// Replacement numeric kinetic type for `KineticModule::change_kinetic`.
-    pub change_kinetic_type: Option<i64>,
-    /// Replacement numeric energy ID for direct suspend/resume kinetic calls.
-    pub kinetic_energy_id: Option<i64>,
-    /// Replacement bool for `KineticModule::set_consider_ground_friction`.
-    pub kinetic_ground_friction: Option<bool>,
-    /// Replacement resolved reserve attribute for `set_consider_ground_friction`.
-    pub kinetic_ground_friction_energy: Option<i64>,
-    /// Complete replacement argument vector for a measured expression primitive.
-    pub expression_args: Option<Vec<LuaArg>>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct InjectRule {
-    /// Motion frame at which to fire (once per motion playback).
-    pub frame: f32,
-    /// Complete typed argument vector for the selected collision family.
-    pub args: Vec<LuaArg>,
-    /// Exact AREA_WIND family function. Omitted for attack/grab injections and old editors.
-    #[serde(default)]
-    pub command: Option<String>,
-}
-
 use crate::slight::rule_scope::RuntimeTarget;
-
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct HitboxRule {
-    /// Runtime fighter kind. Missing in older TCP messages: safe no-op, never a wildcard.
-    #[serde(default)]
-    pub fighter_kind: Option<i32>,
-    #[serde(default)]
-    pub costume_slots: Option<Vec<u8>>,
-    /// hash40 of the motion name ("attack_air_n").
-    pub motion: u64,
-    /// Collision family this rule targets (0 attack / 1 grab / 2 wind). Old editors omit
-    /// it → defaults to attack, preserving prior behavior.
-    #[serde(default)]
-    pub category: u8,
-    /// ATTACK id this rule targets (None = any id in the motion). For injected sound calls this
-    /// is also an optional per-call discriminator, because two identical sounds may share a
-    /// frame and must both fire.
-    #[serde(default)]
-    pub hitbox_id: Option<u64>,
-    #[serde(default)]
-    pub suppress: bool,
-    /// Motion-frame window for suppress/override; None = any frame. Frame scoping keeps
-    /// multi-hit moves (which reuse the same id across frames) independent.
-    #[serde(default)]
-    pub frame_start: Option<f32>,
-    #[serde(default)]
-    pub frame_end: Option<f32>,
-    #[serde(default)]
-    pub overrides: Option<HbOverrides>,
-    #[serde(default)]
-    pub inject: Option<InjectRule>,
-    /// The exact ACMD macro this rule is for, when the category alone does not identify it.
-    ///
-    /// [`CAT_SOUND`] and [`CAT_EXPRESSION`] send it. Sound members share a category and all of
-    /// them carry a `Hash40` in slot 0, so without this a rule for one applies silently to
-    /// another. Expression members have different argument shapes, so their macro name is part
-    /// of the match for the same reason. Every other family either has a category per macro or
-    /// an argument layout that makes a cross-member write impossible.
-    ///
-    /// `None` matches any member, which is what an editor older than this build sends. Read
-    /// that way round on purpose: too broad is recoverable, silently dead is not.
-    #[serde(default)]
-    pub func: Option<String>,
-}
-
-impl HitboxRule {
-    fn matches(&self, target: RuntimeTarget, category: u8, motion: u64, id: u64, frame: f32) -> bool {
-        target.matches(self.fighter_kind, self.costume_slots.as_deref())
-            && self.category == category
-            && self.motion == motion
-            && self.hitbox_id.map(|h| h == id).unwrap_or(true)
-            && self.frame_start.map(|s| frame >= s).unwrap_or(true)
-            && self.frame_end.map(|e| frame <= e).unwrap_or(true)
-    }
-}
 
 #[cfg(test)]
 mod fighter_scope_tests {
@@ -1599,19 +1400,53 @@ static HAVE_SHIELDSTUN_RULES: std::sync::atomic::AtomicBool = std::sync::atomic:
 static HAVE_SHIELD_PUSHBACK_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_NATIVE_HURT_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static HAVE_ONESHOT_INJECTIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Full-list replace (same semantics as effect spawn rules).
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+pub(crate) fn validate_standalone_movement(rules: &[HitboxRule]) -> Result<(), &'static str> {
+    for rule in rules.iter().filter(|rule| rule.category == CAT_MOVEMENT_TRIAL) {
+        let kind = rule.fighter_kind.ok_or("missing fighter")?;
+        let slots = rule.costume_slots.as_deref().ok_or("missing costumes")?;
+        for &slot in slots {
+            movement_trial::events_from_rules(rules, RuntimeTarget {
+                fighter_kind: kind, costume: i32::from(slot),
+            }, rule.motion)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+pub(crate) fn validate_standalone_special_rule(rule: &HitboxRule) -> bool {
+    match rule.category {
+        CAT_SELF_DAMAGE_ACMD | CAT_SELF_DAMAGE_PARAM | CAT_SELF_DAMAGE_ADD => self_damage::validate_standalone_rule(rule),
+        CAT_MOVEMENT_NATIVE_PARAM => movement_native::validate_standalone_rule(rule),
+        _ => false,
+    }
+}
+
 pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
     let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);
     let have_shield_pushback = rules.iter().any(|rule| rule.category == CAT_SHIELD_PUSHBACK);
+    let have_oneshot_injections = rules.iter().any(|rule| matches!(rule.category, CAT_SOUND | CAT_EXPRESSION) && rule.inject.is_some());
     let have_native_ranges = rules.iter().any(|rule| rule.category == CAT_HURT
         && rule.inject.as_ref().is_some_and(is_native_hurtbox_rule));
     {
         let mut guard = RULES.lock();
         self_damage::note_rules(&rules);
+        movement_trial::note_rules(&rules);
+        movement_native::note_rules(&rules);
         attacker_hitlag::note_rules(&rules);
+        additional_hitstun::note_rules(&rules);
+        throw_hitstun::note_rules(&rules);
         *guard = rules;
+    }
+    HAVE_ONESHOT_INJECTIONS.store(have_oneshot_injections, std::sync::atomic::Ordering::Release);
+    if !have_oneshot_injections {
+        ONESHOT_PLAYBACK.lock().clear();
     }
     HAVE_NATIVE_HURT_RANGES.store(have_native_ranges, std::sync::atomic::Ordering::Release);
     if !have_native_ranges {
@@ -1677,9 +1512,12 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
                     CAT_SELF_DAMAGE_ACMD => "self_damage_acmd",
                     CAT_SELF_DAMAGE_PARAM => "self_damage_param",
                     CAT_SELF_DAMAGE_ADD => "self_damage_add",
+                    CAT_MOVEMENT_TRIAL => "movement_trial",
+                    CAT_MOVEMENT_NATIVE_PARAM => "movement_native_param",
                     CAT_SHIELDSTUN => "shieldstun",
                     CAT_SHIELD_PUSHBACK => "shield_pushback",
                     CAT_ATTACKER_HITLAG => "attacker_hitlag",
+                    CAT_ADDITIONAL_HITSTUN => "additional_hitstun",
                     _ => "unknown",
                 };
                 format!("{name}={count}")
@@ -1738,7 +1576,35 @@ unsafe fn action_for(
     id: u64,
     frame: f32,
 ) -> Option<(bool, Option<HbOverrides>)> {
-    action_for_target(rule_target(boma)?, category, motion, id, frame)
+    let action = action_for_target(rule_target(boma)?, category, motion, id, frame);
+    #[cfg(feature = "standalone-runtime")]
+    if action.is_some() && matches!(category, CAT_SPEED | CAT_SPEED_EX | CAT_ADD_SPEED_NO_LIMIT
+        | CAT_KINETIC_ADD_SPEED | CAT_FT_CATCH_STOP | CAT_FT_START_ADJUST_MOTION_FRAME
+        | CAT_MOTION_MODULE_SET_RATE | CAT_MOTION_MODULE_SET_HELPER_CALCULATION
+        | CAT_MOTION_MODULE_SET_RATE_PARTIAL | CAT_MOTION_MODULE_SET_FRAME_PARTIAL)
+    {
+        crate::slight::diag::note(format!(
+            "POINT hit category={category} motion={motion:#x} frame={frame:.4} key={id:#x}"
+        ));
+    }
+    action
+}
+
+/// Match distinct native ATTACK phases independently of the motion-frame rounding
+/// when custom playback ranges are present for this character and move.
+unsafe fn attack_action(
+    boma: *mut smash::app::BattleObjectModuleAccessor,
+    motion: u64,
+    id: u64,
+    frame: f32,
+    args: &[LuaArg],
+    func: &str,
+) -> Option<(bool, Option<HbOverrides>)> {
+    let target = rule_target(boma)?;
+    let injected = is_injecting();
+    let rules = RULES.lock();
+    select_attack_rule(&rules, target, motion, id, frame, args, func, injected)
+        .map(|r| (r.suppress, r.overrides.clone()))
 }
 
 /// As action_for, with the exact direct-call name as a second discriminator.
@@ -1817,14 +1683,6 @@ fn integer_point_key(func: &str, args: &[i64]) -> u64 {
     hash
 }
 
-fn numeric_arg_f32(arg: &LuaArg) -> Option<f32> {
-    match arg {
-        LuaArg::Int(value) => Some(*value as f32),
-        LuaArg::Num(value) => value.is_finite().then_some(*value),
-        _ => None,
-    }
-}
-
 unsafe fn expression_action(
     boma: *mut smash::app::BattleObjectModuleAccessor,
     motion: u64,
@@ -1834,16 +1692,22 @@ unsafe fn expression_action(
 ) -> Option<(bool, Option<HbOverrides>)> {
     let target = rule_target(boma)?;
     let key = expression_key(func, args);
-    let rules = RULES.lock();
-    rules
-        .iter()
-        .find(|rule| {
+    let action = {
+        let rules = RULES.lock();
+        rules.iter().find(|rule| {
             rule.inject.is_none()
                 && rule.category == CAT_EXPRESSION
                 && rule.func.as_deref() == Some(func)
                 && rule.matches(target, CAT_EXPRESSION, motion, key, frame)
-        })
-        .map(|rule| (rule.suppress, rule.overrides.clone()))
+        }).map(|rule| (rule.suppress, rule.overrides.clone()))
+    };
+    #[cfg(feature = "standalone-runtime")]
+    if let Some((suppress, _)) = &action {
+        crate::slight::diag::note(format!(
+            "EXPR hit {func} motion={motion:#x} frame={frame:.1} suppress={suppress}"
+        ));
+    }
+    action
 }
 
 unsafe fn rewrite_expression_args(
@@ -2849,7 +2713,11 @@ fn injections_for(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<(u64, u
                 && r.motion == motion
                 && r.inject.is_some()
                 && r.category != CAT_SELF_DAMAGE_ADD
-                && (!matches!(r.category, CAT_MOTION_MODULE_SET_RATE | CAT_ATTACK_LIFETIME)
+                && r.category != CAT_MOVEMENT_TRIAL
+                && r.category != CAT_MOVEMENT_NATIVE_PARAM
+                && (r.category != CAT_MOTION_MODULE_SET_RATE
+                    || r.frame_end.map(|end| frame < end + 1.0).unwrap_or(true))
+                && (r.category != CAT_ATTACK_LIFETIME
                     || r.frame_end.map(|end| frame <= end).unwrap_or(true))
         })
         .map(|rule| {
@@ -3293,6 +3161,7 @@ macro_rules! attack_hook {
             // sphere hitboxes push Void capsule slots mid-args.
             let args = read_args_exact(lua_state, ATTACK_ARGC);
             let mut shieldstun = None;
+            let mut additional_hitstun = None;
             if args.len() >= 12 {
                 // Capture the PRISTINE script line (even when suppressed/modified).
                 record(lua_state, $func, &args);
@@ -3308,7 +3177,7 @@ macro_rules! attack_hook {
                             _ => u64::MAX,
                         };
                         if let Some((suppress, overrides)) =
-                            action_for(boma, CAT_ATTACK, motion, id, frame)
+                            attack_action(boma, motion, id, frame, &args, $func)
                         {
                             if suppress {
                                 return; // hitbox never comes out
@@ -3320,12 +3189,18 @@ macro_rules! attack_hook {
                         if let Some(id) = args.first().and_then(shieldstun_id) {
                             shieldstun = shieldstun_multiplier(boma, motion, frame).map(|multiplier| (id, multiplier));
                         }
+                        if $func == "ATTACK" {
+                            additional_hitstun = additional_hitstun::value_for(boma, motion, &args);
+                        }
                     }
                 }
             }
             original!()(lua_state);
             if let Some((id, multiplier)) = shieldstun {
                 apply_shieldstun(lua_state, id, multiplier);
+            }
+            if let Some((id, frames)) = additional_hitstun {
+                additional_hitstun::apply(lua_state, id, frames);
             }
         }
     };
@@ -3381,20 +3256,8 @@ unsafe fn hook_attack_fp(lua_state: u64) {
 /// would be mostly clears.
 /// IDs whose edited lifetime must survive a native clear_all at this motion frame.
 /// Rules are separate from ATTACK overrides so they cannot intercept attack spawns.
-fn attack_ids_to_preserve(motion: u64, frame: f32) -> Vec<i32> {
-    let rules = RULES.lock();
-    rules
-        .iter()
-        .filter(|r| {
-            r.category == CAT_ATTACK_LIFETIME
-                && r.motion == motion
-                && r.inject.is_none()
-                && r.frame_start.is_some_and(|start| frame >= start)
-                && r.frame_end.is_some_and(|end| frame <= end)
-        })
-        .filter_map(|r| r.hitbox_id.and_then(|id| i32::try_from(id).ok()))
-        .filter(|id| (0..=7).contains(id))
-        .collect()
+fn attack_ids_to_preserve(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<i32> {
+    rule_match::attack_ids_to_preserve(&RULES.lock(), target, motion, frame)
 }
 
 #[skyline::hook(replace = smash::app::lua_bind::AttackModule::clear_all)]
@@ -3409,7 +3272,9 @@ unsafe fn hook_attack_clear_all(boma: *mut smash::app::BattleObjectModuleAccesso
     {
         let motion = smash::app::lua_bind::MotionModule::motion_kind(boma);
         let frame = smash::app::lua_bind::MotionModule::frame(boma);
-        let keep = attack_ids_to_preserve(motion, frame);
+        let keep = rule_target(boma)
+            .map(|target| attack_ids_to_preserve(target, motion, frame))
+            .unwrap_or_default();
         if keep.iter().any(|id| smash::app::lua_bind::AttackModule::is_attack(boma, *id, false)) {
             // clear_all cannot spare a particular ID. Clear the other attack slots individually.
             // Never leave a non-edited box active just because one other box was extended.
@@ -3607,7 +3472,8 @@ macro_rules! wind_hook {
             let args = read_args_typed(lua_state, WIND_ARGC_MAX);
             if !args.is_empty() {
                 record(lua_state, $func, &args);
-                if any_rules() {
+                // A replacement replay must not match its own native suppression.
+                if any_rules() && !is_injecting() {
                     let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
                         as *mut smash::app::BattleObjectModuleAccessor;
                     if !boma.is_null() {
@@ -3696,6 +3562,7 @@ unsafe fn hook_attack_abs(lua_state: u64) {
                 };
                 if let Some((suppress, overrides)) = action_for(boma, CAT_ABS, motion, kind, frame) {
                     if suppress {
+                        throw_hitstun::on_definition(lua_state, &args, false);
                         return;
                     }
                     if let Some(ov) = overrides {
@@ -3734,7 +3601,12 @@ unsafe fn hook_attack_abs(lua_state: u64) {
             }
         }
     }
-    original!()(lua_state)
+    original!()(lua_state);
+    throw_hitstun::on_definition(lua_state, &args, true);
+}
+
+pub fn throw_hitstun_tick() {
+    throw_hitstun::prune();
 }
 
 // ── Hurtbox state hooks ──────────────────────────────────────────────────────
@@ -4126,6 +3998,19 @@ struct NativeHurtRange {
     last: f32,
 }
 
+pub(crate) fn valid_standalone_hurt_range(rule: &HitboxRule) -> bool {
+    if rule.category != CAT_HURT || rule.suppress || rule.overrides.is_some()
+        || rule.frame_start.is_some() || rule.frame_end.is_some() { return false; }
+    let Some(inj) = rule.inject.as_ref() else { return false; };
+    let Some(plan) = NativeHurtRange::from_injection(inj) else { return false; };
+    match (plan.bone, plan.index, rule.func.as_deref()) {
+        (Some(bone), None, Some("HIT_NODE")) =>
+            rule.fighter_kind != Some(6) && rule.hitbox_id == Some(bone),
+        (None, Some(index), Some("HIT_NO")) => rule.hitbox_id == Some(index as u64),
+        _ => false,
+    }
+}
+
 impl NativeHurtRange {
     fn from_injection(inj: &InjectRule) -> Option<Self> {
         if inj.command.as_deref() != Some("HURT_RANGE_NATIVE") {
@@ -4261,6 +4146,52 @@ unsafe fn reapply_native_hurtbox_endpoints(boma: *mut smash::app::BattleObjectMo
 /// it a new fingerprint and applies it immediately; unchanged injections remain one-shot.
 static FIRED: LazyLock<Mutex<HashMap<(u32, u64), (u64, f32)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// Sound and expression calls must rearm when a fighter re-enters a motion.
+#[derive(Default)]
+struct OneShotPlayback {
+    motion: Option<u64>,
+    frame: f32,
+    identity: Option<(RuntimeTarget, usize)>,
+    fired: HashSet<u64>,
+}
+
+impl OneShotPlayback {
+    fn observe(&mut self, identity: (RuntimeTarget, usize), motion: u64, frame: f32) {
+        if self.identity != Some(identity) || self.motion != Some(motion) || frame < self.frame {
+            self.fired.clear();
+        }
+        self.identity = Some(identity);
+        self.motion = Some(motion);
+        self.frame = frame;
+    }
+}
+
+static ONESHOT_PLAYBACK: LazyLock<Mutex<HashMap<u32, OneShotPlayback>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+mod sound_playback_tests {
+    use super::{RuntimeTarget, OneShotPlayback};
+
+    #[test]
+    fn frame_zero_sound_rearms_after_idle_and_same_motion_restart() {
+        let identity = (RuntimeTarget { fighter_kind: 0, costume: 0 }, 1);
+        let mut playback = OneShotPlayback::default();
+        playback.observe(identity, 1, 0.0);
+        playback.fired.insert(42);
+        playback.observe(identity, 1, 0.0);
+        playback.observe(identity, 1, 3.0);
+        assert!(playback.fired.contains(&42));
+        playback.observe(identity, 2, 0.0);
+        playback.observe(identity, 1, 0.0);
+        assert!(playback.fired.is_empty());
+        playback.fired.insert(42);
+        playback.observe(identity, 1, 4.0);
+        playback.observe(identity, 1, 0.0);
+        assert!(playback.fired.is_empty());
+    }
+}
 
 /// Native ranges must follow motion *visits*, not just the last frame where an
 /// injection fired. A smash can enter its hold motion and resume past the start.
@@ -4430,10 +4361,18 @@ pub unsafe fn inject_tick(lua_state: u64) {
     if HAVE_NATIVE_HURT_RANGES.load(std::sync::atomic::Ordering::Acquire) {
         tick_native_hurtbox_endpoints(boma, target, motion, frame, &injections);
     }
+    let boid = (*boma).battle_object_id;
+    // Observe every visit, including motions with no injections (idle, walk, etc.).
+    if HAVE_ONESHOT_INJECTIONS.load(std::sync::atomic::Ordering::Acquire) {
+        let mut states = ONESHOT_PLAYBACK.lock();
+        let playback = states.entry(boid).or_default();
+        playback.observe((target, boma as usize), motion, frame);
+        playback.fired.retain(|fingerprint| injections.iter().any(|(id, category, _)|
+            matches!(*category, CAT_SOUND | CAT_EXPRESSION) && id == fingerprint));
+    }
     if injections.is_empty() {
         return;
     }
-    let boid = (*boma).battle_object_id;
     let live_fingerprints: HashSet<u64> = injections
         .iter()
         .map(|(fingerprint, _, _)| *fingerprint)
@@ -4452,7 +4391,9 @@ pub unsafe fn inject_tick(lua_state: u64) {
         }
         let key = (boid, fingerprint);
         let due = frame >= inj.frame;
-        let already = {
+        let already = if matches!(category, CAT_SOUND | CAT_EXPRESSION) {
+            ONESHOT_PLAYBACK.lock().get(&boid).is_some_and(|p| p.fired.contains(&fingerprint))
+        } else {
             let fired = FIRED.lock();
             fired
                 .get(&key)
@@ -4460,6 +4401,15 @@ pub unsafe fn inject_tick(lua_state: u64) {
                 .unwrap_or(false)
         };
         if due && !already {
+            #[cfg(feature = "standalone-runtime")]
+            if category == CAT_HURT && inj.command.as_deref() == Some("HIT_NO") {
+                let [LuaArg::Int(index), LuaArg::Int(_)] = inj.args.as_slice() else { continue; };
+                if !(0..128).contains(index)
+                    || crate::slight::hurtbox_geometry::native_range_index(boma, None, Some(*index as u32)).is_none()
+                {
+                    continue;
+                }
+            }
             let lifecycle_command = match (category, inj.command.as_deref()) {
                 (CAT_ATTACK_LIFETIME, Some("ATTACK_CLEAR_ID")) => {
                     let Some(LuaArg::Int(id)) = inj.args.first() else {
@@ -4850,13 +4800,26 @@ pub unsafe fn inject_tick(lua_state: u64) {
                 }
             }
             agent.clear_lua_stack();
-            FIRED.lock().insert(key, (motion, frame));
-            crate::slight::diag::note(format!(
-                "injected collision cat {category} (motion {motion:#x} frame {frame:.1})"
-            ));
+            if matches!(category, CAT_SOUND | CAT_EXPRESSION) {
+                let mut states = ONESHOT_PLAYBACK.lock();
+                let playback = states.entry(boid).or_default();
+                playback.observe((target, boma as usize), motion, frame);
+                playback.fired.insert(fingerprint);
+                drop(states);
+                crate::slight::diag::note(format!(
+                    "{} injected {} motion={motion:#x} frame={frame:.1}",
+                    if category == CAT_SOUND { "SND" } else { "EXPR" },
+                    inj.command.as_deref().unwrap_or_default()
+                ));
+            } else {
+                FIRED.lock().insert(key, (motion, frame));
+                crate::slight::diag::note(format!(
+                    "injected collision cat {category} (motion {motion:#x} frame {frame:.1})"
+                ));
+            }
         }
         // Reset the latch when the motion restarts (frame went backwards) or changed.
-        if !due {
+        if !due && !matches!(category, CAT_SOUND | CAT_EXPRESSION) {
             let mut fired = FIRED.lock();
             if let Some((m, f)) = fired.get(&key).copied() {
                 if m != motion || frame < f {
@@ -4869,6 +4832,20 @@ pub unsafe fn inject_tick(lua_state: u64) {
 
 pub unsafe fn self_damage_tick(boma: *mut smash::app::BattleObjectModuleAccessor) {
     self_damage::tick(boma);
+}
+
+pub unsafe fn movement_trial_tick(boma: *mut smash::app::BattleObjectModuleAccessor) {
+    movement_native::tick(boma);
+    movement_trial::tick(boma);
+}
+
+pub unsafe fn movement_trial_end(boma: *mut smash::app::BattleObjectModuleAccessor) {
+    movement_native::end(boma);
+    movement_trial::end(boma);
+}
+
+pub fn take_movement_native(max: usize) -> Vec<MovementNativeTrace> {
+    movement_native::take_pending(max)
 }
 
 pub fn install() {
@@ -4939,6 +4916,8 @@ pub fn install() {
     sound_hooks::install();
     rate_hooks::install();
     self_damage::install();
+    movement_trial::install();
+    movement_native::install();
     attacker_hitlag::install();
     // **After the hooks, not before.** This used to be the first statement in the function, which
     // was harmless while it only reported a stage — and became a lie the moment it started

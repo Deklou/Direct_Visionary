@@ -950,6 +950,15 @@ pub fn install_hooks() {
     } else {
         install_effect_module_hooks();
     }
+    // The test build explicitly opts into five spawn hooks even with the legacy
+    // full ACMD group disabled. Normal builds retain the original off.txt behavior.
+    #[cfg(feature = "effect-transform-test")]
+    if !crate::slight::smash_utils::subsystem_disabled("effect")
+        && !crate::slight::smash_utils::subsystem_disabled("acmdtransform")
+    {
+        acmd_hooks::install_transform_test();
+    }
+    #[cfg(not(feature = "effect-transform-test"))]
     if !crate::slight::smash_utils::subsystem_disabled("acmd") {
         acmd_hooks::install();
     }

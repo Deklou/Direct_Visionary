@@ -25,6 +25,14 @@ function Test-LastExit([string]$label) {
     }
 }
 
+function ConvertTo-WslArgument([string]$path) {
+    if ($path -notmatch '^[A-Za-z]:\\') {
+        throw "Le chemin doit etre sur un disque Windows : $path"
+    }
+    $linux = '/mnt/' + $path.Substring(0, 1).ToLowerInvariant() + '/' + $path.Substring(3).Replace('\', '/')
+    return "'" + $linux.Replace("'", "'\''") + "'"
+}
+
 function Start-Visionary {
     $edenDir = Join-Path $env:APPDATA "eden\load\$gameId\Arcropolis"
     if ((Test-Path Env:VISIONARY_EDEN_MOD_DIR) -or (Test-Path -LiteralPath $edenDir)) {
@@ -58,7 +66,7 @@ Push-Location $repo
 try {
     $branch = (& git branch --show-current).Trim()
     Test-LastExit 'git branch'
-    if ($branch -notin @('dev', 'test/tcp-communication', 'test/visualisation-collisions', 'test/cibles-edition', 'test/retiming-hurtboxes', 'test/self-damage-write', 'test/shieldstun', 'test/hitlag-split')) {
+    if ($branch -notin @('dev', 'test/tcp-communication', 'test/visualisation-collisions', 'test/cibles-edition', 'test/retiming-hurtboxes', 'test/self-damage-write', 'test/shieldstun', 'test/hitlag-split', 'test/animation-speed', 'test/edit-consistency', 'test/tcp-recovery', 'test/rumble', 'test/live-performance', 'test/general-cancels', 'test/hitstun', 'test/recovery-trace', 'test/throw-hitstun', 'test/wavedash-edge-cancel', 'test/ledge-hogging', 'test/added-hitbox-behavior', 'test/live-effect-build', 'test/byleth-ledge-hogging')) {
         throw "Branche '$branch' : compilation de test non autorisee."
     }
     if (Get-Process -Name visionary -ErrorAction SilentlyContinue) {
@@ -72,13 +80,10 @@ try {
     & cargo +stable build --release --locked
     Test-LastExit 'compilation Windows'
 
-    if ($repo -notmatch '^[A-Za-z]:\\') {
-        throw "Le dossier source doit etre sur un disque Windows : $repo"
-    }
-    $linuxRepo = '/mnt/' + $repo.Substring(0, 1).ToLowerInvariant() + '/' + $repo.Substring(3).Replace('\', '/')
-    $quotedRepo = "'" + $linuxRepo.Replace("'", "'\''") + "'"
+    $quotedRepo = ConvertTo-WslArgument $repo
+    $quotedOff = ConvertTo-WslArgument (Join-Path $portable 'sdcard\slight\debug\off.txt')
     Write-Host 'Compilation du plugin Skyline...'
-    & wsl.exe -- bash -lc "cd $quotedRepo && python3 plugins/slight_replica/tools/build_plugin.py"
+    & wsl.exe -- bash -lc "cd $quotedRepo && python3 plugins/slight_replica/tools/build_plugin.py --debug-off $quotedOff"
     Test-LastExit 'compilation Skyline'
 
     if (-not (Test-Path -LiteralPath $builtNro -PathType Leaf)) {

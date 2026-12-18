@@ -25,14 +25,16 @@ pub enum RosterTab {
     CharacterSelect,
     NewCharacter,
     Traits,
+    Mechanics,
 }
 
 impl RosterTab {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Library,
         Self::CharacterSelect,
         Self::NewCharacter,
         Self::Traits,
+        Self::Mechanics,
     ];
 
     fn icon(self) -> &'static str {
@@ -41,6 +43,7 @@ impl RosterTab {
             Self::CharacterSelect => "⧉",
             Self::NewCharacter => "＋",
             Self::Traits => "◈",
+            Self::Mechanics => "⚙",
         }
     }
 
@@ -50,6 +53,7 @@ impl RosterTab {
             Self::CharacterSelect => "Character select",
             Self::NewCharacter => "New character",
             Self::Traits => "Traits",
+            Self::Mechanics => "Mechanics",
         }
     }
 
@@ -67,6 +71,7 @@ impl RosterTab {
                 "Add a character to the roster as a costume slot on a donor fighter, and get a \
                  place to put your own model, animations, and moveset."
             }
+            Self::Mechanics => "Optional gameplay mechanics, globally or per engine fighter.",
             Self::Traits => {
                 "Fighter-wide values stored in the character's parameter files — weight, \
                  gravity, run speed, air acceleration, jumps, shield, and the rest."
@@ -109,6 +114,10 @@ impl RosterTab {
             }
             Self::NewCharacter => {
                 let n = window.project.authored.len();
+                (n > 0).then_some(n)
+            }
+            Self::Mechanics => {
+                let n = window.project.mechanics.edit_count();
                 (n > 0).then_some(n)
             }
             Self::Traits => {
@@ -166,6 +175,11 @@ pub struct RosterWindow {
     css: CssView,
     /// The trait tab.
     traits: TraitsView,
+    mechanics_fighter: Option<String>,
+    mechanics_fighter_search: String,
+    mechanics_fighter_request: Option<String>,
+    pub mechanics_live: bool,
+    pub ledge_hogging_live: bool,
     /// Previous main-editor selection, to avoid overriding a manual Traits choice every frame.
     last_main_fighter: Option<String>,
     was_open_last_frame: bool,
@@ -215,6 +229,11 @@ impl Default for RosterWindow {
             index: RosterIndex::default(),
             css: CssView::default(),
             traits: TraitsView::default(),
+            mechanics_fighter: None,
+            mechanics_fighter_search: String::new(),
+            mechanics_fighter_request: None,
+            mechanics_live: false,
+            ledge_hogging_live: false,
             last_main_fighter: None,
             was_open_last_frame: false,
             new_character: NewCharacterView::default(),
@@ -283,7 +302,7 @@ impl RosterWindow {
         fighters: &[FighterEntry],
         data_root: Option<&PathBuf>,
     ) -> anyhow::Result<super::export::RosterExport> {
-        if roster.is_empty()
+        if roster.file_edits_empty()
             && self
                 .params
                 .values()
@@ -396,6 +415,10 @@ impl RosterWindow {
     }
 
     /// Show the trait tab next time the window draws.
+    pub fn focus_mechanics(&mut self) {
+        self.tab = RosterTab::Mechanics;
+    }
+
     pub fn focus_traits(&mut self) {
         self.tab = RosterTab::Traits;
     }
@@ -479,6 +502,7 @@ impl RosterWindow {
     pub fn has_edits(&self) -> bool {
         let summary = self.export_summary();
         summary.order + summary.hidden + summary.names + summary.authored + summary.params > 0
+            || !self.project.mechanics.is_empty()
     }
 
     pub fn show(
@@ -488,6 +512,7 @@ impl RosterWindow {
         data_root: Option<&PathBuf>,
         labels: &std::collections::HashMap<u64, String>,
         main_fighter: Option<&str>,
+        favorites: &mut std::collections::BTreeSet<String>,
     ) {
         if !self.open {
             self.was_open_last_frame = false;
@@ -504,28 +529,7 @@ impl RosterWindow {
         self.poll_import(ctx);
         self.refresh(fighters, data_root);
 
-        // Pick the main editor's fighter on open or when it changes. Do not
-        // reset a fighter chosen manually in Traits on every redraw.
-        if !self.was_open_last_frame || self.last_main_fighter.as_deref() != main_fighter {
-            if let Some(fighter) = main_fighter {
-                let key = super::RosterKey::fighter(fighter);
-                let target = self.index.by_key(&key)
-                    .filter(|entry| entry.fighter.as_deref() == Some(fighter))
-                    .or_else(|| self.index.entries.iter().find(|entry| {
-                        entry.fighter.as_deref() == Some(fighter)
-                            && !entry.backing.shares_engine_fighter()
-                    }))
-                    .or_else(|| self.index.entries.iter().find(|entry| {
-                        entry.fighter.as_deref() == Some(fighter)
-                    }))
-                    .map(|entry| entry.key.clone());
-                if let Some(target) = target {
-                    self.traits.select_entry(target);
-                }
-            }
-        }
-        self.last_main_fighter = main_fighter.map(str::to_owned);
-        self.was_open_last_frame = true;
+        self.follow_main_fighter(main_fighter);
 
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("roster"),
@@ -537,7 +541,7 @@ impl RosterWindow {
                 .with_min_inner_size([860.0, 520.0]),
             |ui, class| {
                 egui::CentralPanel::default().show_inside(ui, |ui| {
-                    self.ui_contents(ui, fighters, data_root);
+                    self.ui_contents(ui, fighters, data_root, favorites);
                 });
                 if class != egui::ViewportClass::EmbeddedWindow
                     && ui.ctx().input(|i| i.viewport().close_requested())
@@ -548,7 +552,8 @@ impl RosterWindow {
         );
     }
 
-    fn ui_contents(&mut self, ui: &mut Ui, fighters: &[FighterEntry], data_root: Option<&PathBuf>) {
+    fn ui_contents(&mut self, ui: &mut Ui, fighters: &[FighterEntry], data_root: Option<&PathBuf>,
+        favorites: &mut std::collections::BTreeSet<String>) {
         // Larger type for the whole roster workspace, applied once here so
         // every tab inherits it without touching each label. `.small()` stays
         // relative — it still reads as secondary text, just legibly so.
@@ -613,11 +618,12 @@ impl RosterWindow {
                                 };
                                 self.handle_new_character(action);
                             }
+                            RosterTab::Mechanics => self.draw_mechanics(ui, fighters, favorites),
                             RosterTab::Traits => {
                                 let roots = self.roots.clone();
                                 let labels = std::mem::take(&mut self.labels);
                                 self.traits
-                                    .ui(ui, &roots, &labels, &self.index, &mut self.params, data_root);
+                                    .ui(ui, &roots, &labels, &self.index, &mut self.params, data_root, favorites);
                                 self.labels = labels;
                             }
                         }
@@ -630,6 +636,53 @@ impl RosterWindow {
                 ui.colored_label(Color32::from_rgb(120, 185, 235), "●");
                 ui.label(RichText::new(&self.status).small().weak());
             });
+        }
+    }
+
+    fn follow_main_fighter(&mut self, main_fighter: Option<&str>) {
+        // Follow changes, not redraws: Global can be selected independently.
+        if !self.was_open_last_frame || self.last_main_fighter.as_deref() != main_fighter {
+            if let Some(fighter) = main_fighter {
+                self.sync_fighter_selection(fighter, false);
+            }
+        }
+        self.last_main_fighter = main_fighter.map(str::to_owned);
+        self.was_open_last_frame = true;
+    }
+
+    fn sync_fighter_selection(&mut self, fighter: &str, preserve_traits_alias: bool) {
+        self.mechanics_fighter = Some(fighter.to_owned());
+        if preserve_traits_alias && self.traits.selected_fighter(&self.index) == Some(fighter) {
+            return;
+        }
+        let key = super::RosterKey::fighter(fighter);
+        let target = self.index.by_key(&key)
+            .filter(|entry| entry.fighter.as_deref() == Some(fighter))
+            .or_else(|| self.index.entries.iter().find(|entry| {
+                entry.fighter.as_deref() == Some(fighter)
+                    && !entry.backing.shares_engine_fighter()
+            }))
+            .or_else(|| self.index.entries.iter().find(|entry| {
+                entry.fighter.as_deref() == Some(fighter)
+            }))
+            .map(|entry| entry.key.clone());
+        if let Some(target) = target {
+            self.traits.select_entry(target);
+        }
+    }
+
+    pub fn take_fighter_request(&mut self) -> Option<String> {
+        let traits = self.traits.take_main_fighter_request();
+        self.mechanics_fighter_request.take().or(traits)
+    }
+
+    pub fn finish_fighter_request(&mut self, requested: &str, actual: Option<&str>) {
+        if actual == Some(requested) {
+            self.sync_fighter_selection(requested, true);
+            self.last_main_fighter = actual.map(str::to_owned);
+        } else {
+            // A rejected navigation must not leave the windows out of sync.
+            self.was_open_last_frame = false;
         }
     }
 
@@ -715,6 +768,102 @@ impl RosterWindow {
         );
     }
 
+    fn draw_mechanics(&mut self, ui: &mut Ui, fighters: &[FighterEntry],
+        favorites: &mut std::collections::BTreeSet<String>) {
+        ui.heading("Ledges");
+        ui.checkbox(&mut self.project.mechanics.ledge_hogging, "Ledge Hogging")
+            .on_hover_text("Prevent taking an occupied ledge. Tethers can attach and wait until it is free.");
+        ui.weak("Global setting for all fighters. Native ledge intangibility is unchanged.");
+        if !self.ledge_hogging_live {
+            ui.label("Connect the updated plugin to apply ledge hogging live.");
+        }
+        ui.separator();
+        ui.heading("Wavedash / Waveland");
+        ui.label("Optional settings. All defaults preserve vanilla gameplay.");
+        ui.weak("Live plugin only. Changes apply to the next wavedash; all costumes of an engine fighter share settings.");
+        if !self.mechanics_live {
+            ui.label("Connect the updated 13.0.5 plugin to apply changes.");
+        }
+        use super::fighter_picker::{self, Choice, Selection};
+        let mut seen = std::collections::BTreeSet::new();
+        let choices: Vec<_> = fighters.iter()
+            .filter(|f| crate::app::fighter_kind_id(&f.name).is_some() && seen.insert(f.name.clone()))
+            .map(|f| Choice {
+                key: RosterKey::fighter(&f.name), fighter: f.name.clone(), label: f.display_name.clone(),
+            }).collect();
+        let selected_key = self.mechanics_fighter.as_deref().map(RosterKey::fighter);
+        let selected = self.mechanics_fighter.as_deref().map(|name| {
+            choices.iter().find(|f| f.fighter == name)
+                .map(|f| f.label.as_str()).unwrap_or(name)
+        }).unwrap_or("Global");
+        match fighter_picker::draw(
+            ui, "mechanics_character_picker", &mut self.mechanics_fighter_search, selected,
+            selected_key.as_ref(), &choices, favorites, true,
+        ) {
+            Some(Selection::Global) => self.mechanics_fighter = None,
+            Some(Selection::Fighter(key)) => {
+                if let Some(choice) = choices.iter().find(|choice| choice.key == key) {
+                    self.mechanics_fighter = Some(choice.fighter.clone());
+                    self.mechanics_fighter_request = Some(choice.fighter.clone());
+                }
+            }
+            None => {}
+        }
+        let unavailable = self.mechanics_fighter.as_ref()
+            .is_some_and(|name| !choices.iter().any(|choice| &choice.fighter == name));
+        ui.separator();
+        let config = &mut self.project.mechanics;
+        if unavailable {
+            ui.weak("Mechanics unavailable for this fighter. Select a supported fighter or Global.");
+        } else if let Some(name) = self.mechanics_fighter.as_ref() {
+            let mut custom = config.fighters.contains_key(name);
+            if ui.checkbox(&mut custom, "Override global settings").changed() {
+                if custom {
+                    config.fighters.insert(name.clone(), config.global);
+                } else {
+                    config.fighters.remove(name);
+                }
+            }
+            if custom {
+                if let Some(settings) = config.fighters.get_mut(name) {
+                    Self::wavedash_settings(ui, settings);
+                }
+            } else {
+                let mut inherited = config.global;
+                ui.add_enabled_ui(false, |ui| Self::wavedash_settings(ui, &mut inherited));
+            }
+        } else {
+            Self::wavedash_settings(ui, &mut config.global);
+        }
+        ui.separator();
+        if ui.button("Reset all mechanics to vanilla").clicked() {
+            // Keep the action scoped to this tab, never reset other roster data.
+            *config = Default::default();
+        }
+    }
+
+    fn wavedash_settings(ui: &mut Ui, settings: &mut crate::mod_project::wavedash_config::Settings) {
+        ui.checkbox(&mut settings.edge_cancel, "Edge cancel")
+            .on_hover_text("Allow directional air-dodge landings to slide off an edge.");
+        ui.checkbox(&mut settings.early_cancel, "Early ground actions")
+            .on_hover_text("Enable native ground action transitions after the selected delay.");
+        ui.add_enabled_ui(settings.early_cancel, |ui| {
+            ui.add(egui::Slider::new(&mut settings.cancel_frames, 0..=20).text("Cancel delay (frames)"))
+                .on_hover_text("0 enables cancel at the first eligible fighter callback.");
+            ui.checkbox(&mut settings.allow_walk, "Allow walk during early cancel");
+            ui.checkbox(&mut settings.allow_turn, "Allow turn during early cancel");
+        });
+        ui.checkbox(&mut settings.preserve_momentum, "Preserve attack momentum")
+            .on_hover_text("Carry residual glide into jabs, tilts, grabs and smashes.");
+        ui.add(egui::Slider::new(&mut settings.traction_percent, 10..=200).text("Traction (%)"))
+            .on_hover_text("100% is native landing traction; lower values slide longer. Applies to eligible wavedashes and inherited attack momentum.");
+        ui.checkbox(&mut settings.ignore_staling, "Ignore wavedash staling (experimental)")
+            .on_hover_text("Attempts to compensate horizontal speed loss on recognized landings only; unrecognized curves retain vanilla speed.");
+        if ui.button("Reset to vanilla").clicked() {
+            *settings = Default::default();
+        }
+    }
+
     fn draw_top_bar(
         &mut self,
         ui: &mut Ui,
@@ -724,6 +873,8 @@ impl RosterWindow {
         let summary = self.export_summary();
         let total_edits =
             summary.order + summary.hidden + summary.names + summary.params + summary.authored;
+        let mechanics_edits = self.project.mechanics.edit_count();
+        let displayed_edits = total_edits + mechanics_edits;
         let lib_mods = self.library.mods.len();
         let enabled = self.library.mods.iter().filter(|m| m.enabled).count();
 
@@ -760,17 +911,17 @@ impl RosterWindow {
                             self.deploy_to_emulator(&owned, root.as_ref());
                         }
                         ui.label(
-                            RichText::new(if total_edits == 0 {
+                            RichText::new(if displayed_edits == 0 {
                                 "No edits".to_string()
                             } else {
                                 format!(
-                                    "{total_edits} edit{}",
-                                    if total_edits == 1 { "" } else { "s" }
+                                    "{displayed_edits} edit{}",
+                                    if displayed_edits == 1 { "" } else { "s" }
                                 )
                             })
                             .small()
                             .strong()
-                            .color(if total_edits == 0 {
+                            .color(if displayed_edits == 0 {
                                 ui.visuals().weak_text_color()
                             } else {
                                 Color32::from_rgb(240, 210, 130)
@@ -804,6 +955,9 @@ impl RosterWindow {
                         parts.push(format!("{} traits", summary.params));
                     }
                     context.push_str(&format!(" · will export {}", parts.join(" · ")));
+                }
+                if mechanics_edits > 0 {
+                    context.push_str(&format!(" · {mechanics_edits} live mechanics profile(s)"));
                 }
                 ui.label(RichText::new(context).small().weak());
             });
@@ -1573,6 +1727,7 @@ pub enum RosterLogClear {
     CostumeNames,
     Images,
     RowPatches,
+    Mechanics,
 }
 
 /// Prepare each import on a worker thread.
@@ -1629,4 +1784,49 @@ fn import_worker(paths: Vec<PathBuf>, sender: Sender<ImportMsg>) {
         }
     }
     let _ = sender.send(ImportMsg::Finished);
+}
+
+#[cfg(test)]
+mod fighter_selection_tests {
+    use super::*;
+
+    #[test]
+    fn fighter_navigation_updates_mechanics_without_a_return_request() {
+        let mut roster = RosterWindow::default();
+        assert_eq!(roster.mechanics_fighter, None);
+        for (i, fighter) in ["mario", "mariod"].into_iter().enumerate() {
+            roster.index.entries.push(super::super::RosterEntry {
+                id: super::super::RosterEntryId(i as u32),
+                key: RosterKey::fighter(fighter),
+                name_id: None,
+                backing: super::super::RosterBacking::Fighter,
+                fighter: Some(fighter.into()),
+                display_name: fighter.into(),
+                css_order: None,
+                providers: vec![],
+                origin: super::super::EntryOrigin::Vanilla,
+                hidden: false,
+                on_roster: true,
+            });
+        }
+        roster.follow_main_fighter(Some("mario"));
+        assert_eq!(roster.mechanics_fighter.as_deref(), Some("mario"));
+        assert_eq!(roster.traits.selected_fighter(&roster.index), Some("mario"));
+        assert_eq!(roster.take_fighter_request(), None);
+        roster.mechanics_fighter = None;
+        roster.follow_main_fighter(Some("mario"));
+        assert_eq!(roster.mechanics_fighter, None);
+        assert_eq!(roster.take_fighter_request(), None);
+        roster.follow_main_fighter(Some("mariod"));
+        assert_eq!(roster.mechanics_fighter.as_deref(), Some("mariod"));
+        assert_eq!(roster.traits.selected_fighter(&roster.index), Some("mariod"));
+        roster.mechanics_fighter_request = Some("mario".into());
+        assert_eq!(roster.take_fighter_request().as_deref(), Some("mario"));
+        assert_eq!(roster.take_fighter_request(), None);
+        roster.finish_fighter_request("mario", Some("mario"));
+        assert_eq!(roster.mechanics_fighter.as_deref(), Some("mario"));
+        assert_eq!(roster.traits.selected_fighter(&roster.index), Some("mario"));
+        assert_eq!(roster.last_main_fighter.as_deref(), Some("mario"));
+        assert_eq!(roster.take_fighter_request(), None);
+    }
 }

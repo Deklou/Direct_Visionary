@@ -6,6 +6,30 @@ mod catalog { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/self_dama
 
 fn valid_amount(v:f32)->bool {v.is_finite() && (0.0..=50.0).contains(&v)}
 
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+pub(super) fn validate_standalone_rule(rule: &HitboxRule) -> bool {
+    let Some(id) = rule.hitbox_id else { return false; };
+    let damage = rule.overrides.as_ref().and_then(|o| o.damage);
+    match rule.category {
+        CAT_SELF_DAMAGE_ACMD => rule.inject.is_none() && damage.is_some_and(valid_amount)
+            && rule.frame_start.zip(rule.frame_end).is_some_and(|(start, end)|
+                start.is_finite() && end.is_finite() && start >= -0.5 && end <= 10000.0 && start < end),
+        CAT_SELF_DAMAGE_PARAM => rule.inject.is_none() && rule.frame_start.is_none() && rule.frame_end.is_none()
+            && catalog::PARAMS.iter().any(|p| rule.fighter_kind == Some(p.kind) && rule.motion == p.motion
+                && id == integer_point_key("SELF_DAMAGE_PARAM", &[p.status as i64, p.parent as i64, p.child as i64, p.integer as i64])
+                && damage.is_some_and(|value| p.valid(value))),
+        CAT_SELF_DAMAGE_ADD => rule.overrides.is_none() && rule.frame_start.is_none() && rule.frame_end.is_none()
+            && rule.inject.as_ref().is_some_and(|inj| {
+                let [LuaArg::Num(amount), LuaArg::Int(interval), LuaArg::Int(count)] = inj.args.as_slice() else { return false; };
+                inj.command.as_deref() == Some("SELF_DAMAGE_ADD") && id != 0 && valid_amount(*amount)
+                    && (1..=600).contains(interval) && (1..=32).contains(count)
+                    && inj.frame.is_finite() && inj.frame.fract() == 0.0 && inj.frame >= 1.0
+                    && inj.frame + (*count - 1) as f32 * *interval as f32 <= 9999.0
+            }),
+        _ => false,
+    }
+}
+
 static TRACE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn trace(make: impl FnOnce()->String) {
     if TRACE_COUNT.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|n|(n<256).then_some(n+1)).is_ok(){crate::slight::diag::note(make());}
@@ -57,15 +81,28 @@ unsafe fn param_value(boma:*mut BattleObjectModuleAccessor,parent:u64,child:u64,
 #[skyline::hook(replace = WorkModule::get_param_float)]
 unsafe fn hook_param_float(boma:*mut BattleObjectModuleAccessor,parent:u64,child:u64)->f32 {
     let old=original!()(boma,parent,child);
-    param_value(boma,parent,child,false,old)
+    super::movement_native::param_read(boma,parent,child,super::movement_native::Value::Float(old));
+    let value = param_value(boma,parent,child,false,old);
+    if value != old { return value; }
+    let base = match super::movement_native::replacement(boma,parent,child,super::movement_native::Value::Float(old)) {
+        super::movement_native::Value::Float(v) => v,
+        _ => old,
+    };
+    super::movement_trial::gravity_param(boma,parent,child,base)
 }
 #[skyline::hook(replace = WorkModule::get_param_int)]
 unsafe fn hook_param_int(boma:*mut BattleObjectModuleAccessor,parent:u64,child:u64)->i32 {
     let old=original!()(boma,parent,child);
+    super::movement_native::param_read(boma,parent,child,super::movement_native::Value::Int(old));
     // Keep an unrelated integer intact, including values not representable as f32.
-    if !catalog::PARAMS.iter().any(|p|p.parent==parent && p.child==child && p.integer) {return old;}
-    let new=param_value(boma,parent,child,true,old as f32);
-    if new==old as f32 {old} else {new as i32}
+    if catalog::PARAMS.iter().any(|p|p.parent==parent && p.child==child && p.integer) {
+        let new=param_value(boma,parent,child,true,old as f32);
+        if new!=old as f32 { return new as i32; }
+    }
+    match super::movement_native::replacement(boma,parent,child,super::movement_native::Value::Int(old)) {
+        super::movement_native::Value::Int(v) => v,
+        _ => old,
+    }
 }
 
 #[derive(Default)]

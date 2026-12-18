@@ -60,6 +60,14 @@ pub fn install() {
         StatusLine::Main,
         fighter_line_main as *const (),
     );
+    if crate::slight::ver::is_13_0_5()
+        && !crate::slight::smash_utils::subsystem_disabled("movementtrial") {
+        api::install_line_callback(
+            Some(Hash40::new("fighter")),
+            StatusLine::End,
+            fighter_line_end as *const (),
+        );
+    }
     api::install_line_callback(
         Some(Hash40::new("weapon")),
         StatusLine::Main,
@@ -89,11 +97,24 @@ unsafe extern "C" fn fighter_line_main(agent: &mut L2CFighterBase) {
         crate::slight::hurtbox_geometry::tick(boma);
         crate::slight::collision_view::tick(boma);
         crate::slight::hitbox_viewer::self_damage_tick(boma);
+        crate::slight::hitbox_viewer::movement_trial_tick(boma);
     }
     // End-of-motion watch: tells the editor when a captured move's script has finished, so
     // its auto "live fetch" adopts the WHOLE script instead of the first few frames.
     crate::slight::hitbox_viewer::capture_tick(lua_state);
     handle_frame(lua_state);
+    if let Some(boma) = boma_from_lua(lua_state) {
+        crate::slight::recovery_trace::tick(boma);
+        crate::slight::wavedash_edge::tick(boma);
+        crate::slight::jab_cancel::tick(agent, boma);
+        crate::slight::recovery_trace::early_tick(boma);
+    }
+}
+
+unsafe extern "C" fn fighter_line_end(agent: &mut L2CFighterBase) {
+    if let Some(boma) = boma_from_lua(agent.agent.lua_state_agent) {
+        crate::slight::hitbox_viewer::movement_trial_end(boma);
+    }
 }
 
 /// Per-weapon/agent `StatusLine::Main` callback. Global work is deliberately driven only by a
@@ -195,6 +216,7 @@ fn run_one_frame() {
 
     crate::slight::main_smash::on_fighter_frame();
     crate::slight::main_smash::on_weapon_frame();
+    crate::slight::hitbox_viewer::throw_hitstun_tick();
 
     // DIAG heartbeat: periodic stats + buffer flush (file I/O only every 30 frames). The
     // STATS `frame=` field IS the driver heartbeat — if it never appears (or freezes) during

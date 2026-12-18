@@ -9,6 +9,9 @@ mod asset_snapshots;
 mod carrier_motion;
 mod carrier_support;
 mod cancel_rules;
+mod recovery_policy;
+mod recovery_catalog;
+mod recovery_rules;
 mod credits;
 mod data;
 mod eff_attrs;
@@ -33,6 +36,8 @@ mod game_link;
 mod mod_export;
 mod mod_import;
 mod mod_project;
+mod movement_trial_model;
+mod movement_native;
 mod motion_guess;
 mod motion_list_editor;
 mod sound_bank;
@@ -72,7 +77,9 @@ fn main() -> anyhow::Result<()> {
     // Best-effort auto-deploy the Skyline plugin to the local Eden install so the
     // user only has to run Eden + Visionary to test. This is non-blocking and
     // never fails the desktop launch — check stderr for "[visionary] Plugin auto-deploy".
-    plugin_deploy::spawn_background_check();
+    if std::env::var_os("VISIONARY_SKIP_AUTO_DEPLOY").is_none() {
+        plugin_deploy::spawn_background_check();
+    }
 
     // RADV can fail silently during wgpu's Linux auto-detection. Keep the working Vulkan
     // default there, while respecting an explicit user choice and leaving Windows to select

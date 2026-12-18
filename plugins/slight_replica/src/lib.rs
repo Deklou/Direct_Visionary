@@ -3,8 +3,17 @@
 // does not call directly. They are documented and audited in AUDIT.md.
 #![allow(dead_code)]
 
+#[cfg(all(feature = "standalone-probe", feature = "standalone-runtime"))]
+compile_error!("choose one standalone mode");
+
 mod rust_extender;
 mod slight;
+#[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+mod standalone_probe;
+#[cfg(feature = "standalone-source-effects")]
+mod standalone_effects {
+    include!(env!("VISIONARY_STANDALONE_SOURCE"));
+}
 
 pub const PLUGIN_VERSION: &str = "0.1.0-slight-replica";
 
@@ -14,6 +23,14 @@ pub fn smashline_install() {
     skyline::println!("[SLight] Start preinstall");
     slight::smash_utils::ensure_slight_dirs();
     slight::diag::start_session();
+    #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+    let snapshot = match standalone_probe::prepare() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            skyline::println!("[Visionary standalone] Refused: {error}");
+            return;
+        }
+    };
     // The disabled set belongs in the boot log, not diag.txt: diag only flushes from the
     // per-frame driver, so a boot that never reaches a match leaves no other record of which
     // subsystems this run actually installed.
@@ -33,10 +50,17 @@ pub fn smashline_install() {
     if !slight::smash_utils::subsystem_disabled("systems") {
         slight::main_smash::install_all();
         slight::jab_cancel::install();
+        slight::wavedash_edge::install();
+        slight::ledge_hogging::install();
         if !slight::smash_utils::subsystem_disabled("traits") {
             slight::fighter_traits::install();
         }
     }
+
+    #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+    if !standalone_probe::apply(snapshot) { return; }
+    #[cfg(feature = "standalone-source-effects")]
+    standalone_effects::install();
 
     skyline::println!(
         "[SLight] Mod powered using the SLight framework by Jorge Rico Vivas (replica v{PLUGIN_VERSION})"
