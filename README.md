@@ -15,6 +15,31 @@ If someone wants to make their own PR based on the changes here, I have no issue
 ---
 Visionary is a desktop editor for viewing and editing most things about fighters in Super Smash Bros. Ultimate, except for models and animations. Changes are previewed in the running game through the included Skyline plugin.
 
+## Install on Windows (Ryujinx)
+
+The prebuilt release is intended for Super Smash Bros. Ultimate **13.0.5** with [Ryujinx 1.1.1403 BSD](https://github.com/Deklou/Ryujinx_1403). Live editing has been tested on this configuration; other emulator builds and physical Switch hardware are not validated for this release.
+
+1. Download `visionary.exe` and the matching `lib_effect_viewer.nro` from the [release page](https://github.com/Deklou/Direct_Visionary/releases).
+2. Prepare Skyline, ARCropolis, NRO Hook and Smashline 2 as described in the [plugin guide](plugins/slight_replica/README.md#requirements).
+3. With the game closed, place `lib_effect_viewer.nro` in the emulator's SD card at `atmosphere/contents/01006A800016E000/romfs/skyline/plugins/`. Keep only one copy of this plugin in that directory; back up older builds elsewhere.
+4. For this BSD configuration, ensure that `slight/debug/off.txt` under the SD card root contains the token `acmd` (preserve any existing settings). The included reduced ACMD effect-hook build is intended for this configuration.
+5. Export the game's `fighter` and `effect` folders using ArcExplorer (see [Game data](#game-data)).
+6. Start the game and enter Training Mode. For a portable/custom Ryujinx installation, open PowerShell in the folder containing `visionary.exe` and set the SD card path:
+
+   ```powershell
+   $env:VISIONARY_SD_DIR = "C:\path\to\Ryujinx\portable\sdcard"
+   ```
+
+   Replace the example path with the actual SD card root, then launch:
+
+   ```powershell
+   .\visionary.exe
+   ```
+
+7. Select the exported game data root when prompted and confirm the live connection to the game.
+
+No source compilation is needed to launch the prebuilt editor. Building plugins or certain mod exports can still require the appropriate Rust toolchain.
+
 ## Components
 
 - `src/` contains the desktop application.
