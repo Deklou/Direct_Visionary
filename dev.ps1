@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('All', 'Build', 'Launch')]
+    [ValidateSet('All', 'Build', 'Launch', 'Editor', 'Plugin')]
     [string]$Action = 'All'
 )
 
@@ -58,27 +58,40 @@ if ($Action -eq 'Launch') {
     return
 }
 
+$buildEditor = $Action -in @('All', 'Build', 'Editor')
+$buildPlugin = $Action -in @('All', 'Build', 'Plugin')
+$deployPlugin = $Action -in @('All', 'Plugin')
+
 Test-Tool 'git'
-Test-Tool 'cargo'
-Test-Tool 'wsl.exe'
+if ($buildEditor) { Test-Tool 'cargo' }
+if ($buildPlugin) { Test-Tool 'wsl.exe' }
 
 Push-Location $repo
 try {
     $branch = (& git branch --show-current).Trim()
     Test-LastExit 'git branch'
-    if ($branch -notin @('dev', 'test/tcp-communication', 'test/visualisation-collisions', 'test/cibles-edition', 'test/retiming-hurtboxes', 'test/self-damage-write', 'test/shieldstun', 'test/hitlag-split', 'test/animation-speed', 'test/edit-consistency', 'test/tcp-recovery', 'test/rumble', 'test/live-performance', 'test/general-cancels', 'test/hitstun', 'test/recovery-trace', 'test/throw-hitstun', 'test/wavedash-edge-cancel', 'test/ledge-hogging', 'test/added-hitbox-behavior', 'test/live-effect-build', 'test/byleth-ledge-hogging')) {
+    if ($branch -cnotmatch '^test/.+') {
         throw "Branche '$branch' : compilation de test non autorisee."
     }
     if (Get-Process -Name visionary -ErrorAction SilentlyContinue) {
         throw 'Ferme Visionary avant de compiler.'
     }
-    if ($Action -eq 'All' -and -not (Test-Path -LiteralPath $target -PathType Leaf)) {
+    if ($Action -eq 'Plugin' -and -not (Test-Path -LiteralPath $gui -PathType Leaf)) {
+        throw 'Visionary introuvable : utilise All pour compiler les deux composants.'
+    }
+    if ($deployPlugin -and -not (Test-Path -LiteralPath $target -PathType Leaf)) {
         throw "NRO installe introuvable, aucun nouveau chemin cree : $target"
     }
 
-    Write-Host 'Compilation de Visionary...'
-    & cargo +stable build --release --locked
-    Test-LastExit 'compilation Windows'
+    if ($buildEditor) {
+        Write-Host 'Compilation de Visionary...'
+        & cargo +stable build --release --locked
+        Test-LastExit 'compilation Windows'
+    }
+    if (-not $buildPlugin) {
+        Start-Visionary
+        return
+    }
 
     $quotedRepo = ConvertTo-WslArgument $repo
     $quotedOff = ConvertTo-WslArgument (Join-Path $portable 'sdcard\slight\debug\off.txt')
@@ -94,6 +107,7 @@ try {
         return
     }
 
+    Write-Host "Cible NRO : $target"
     if (Get-Process -Name Ryujinx -ErrorAction SilentlyContinue) {
         [void](Read-Host 'Compilation terminee. Ferme Ryujinx, puis appuie sur Entree pour deployer le NRO')
         if (Get-Process -Name Ryujinx -ErrorAction SilentlyContinue) {
