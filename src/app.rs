@@ -2576,6 +2576,69 @@ pub(crate) fn fighter_kind_id(name: &str) -> Option<i32> {
     })
 }
 
+/// Exclude exact manager, sub-fighter and boss directory names, not playable Byleth (`master`).
+/// `element` and `ptrainer` are swap managers rather than standalone playable movesets.
+fn fighter_index_is_excluded(name: &str) -> bool {
+    matches!(
+        name,
+        "common"
+            | "element"
+            | "ptrainer"
+            | "ptrainer_low"
+            | "pfushigisou"
+            | "pzenigame"
+            | "plizardon"
+            | "nana"
+            | "popo"
+            | "miienemyf"
+            | "miienemyg"
+            | "miienemys"
+            | "koopag"
+            | "masterhand"
+            | "crazyhand"
+            | "crazy"
+    )
+}
+
+#[cfg(test)]
+mod fighter_index_tests {
+    use super::{fighter_index_is_excluded, fighter_kind_id};
+
+    #[test]
+    fn byleth_is_not_excluded_from_fighter_index() {
+        assert!(!fighter_index_is_excluded("master"));
+        assert_eq!(crate::data::fighter_display_name("master"), "Byleth");
+        assert_eq!(fighter_kind_id("master"), Some(0x56));
+    }
+
+    #[test]
+    fn excluded_sources_keep_exact_names() {
+        for name in [
+            "common",
+            "element",
+            "ptrainer",
+            "ptrainer_low",
+            "pfushigisou",
+            "pzenigame",
+            "plizardon",
+            "nana",
+            "popo",
+            "miienemyf",
+            "miienemyg",
+            "miienemys",
+            "koopag",
+            "masterhand",
+            "crazyhand",
+            "crazy",
+        ] {
+            assert!(fighter_index_is_excluded(name), "{name}");
+        }
+        for name in ["mario", "nanaex", "masterhand_custom", "crazyhand_custom"] {
+            assert!(!fighter_index_is_excluded(name), "{name}");
+        }
+    }
+}
+
 /// True when a persisted per-move key belongs to one fighter. Rule-store keys append a family
 /// suffix after the move name, so matching only the first path component also covers those keys.
 fn fighter_key_matches(key: &str, fighter: &str) -> bool {
@@ -4309,30 +4372,6 @@ impl VisionaryApp {
     /// on data-root change and whenever the mod-root set changes.
     fn reindex_fighters(&mut self) {
         self.park_acmd_before_reindex();
-        // Sub-fighters, bosses and enemies the roster list has never shown. This filters by
-        // exact vanilla name only, so a mod that happens to be called e.g. "nanaex" is kept.
-        // `element` is the Pyra/Mythra swap manager, not a playable moveset — the same role
-        // `ptrainer` plays for the Pokémon trio. Its select-screen presence is the shared
-        // Aegis cell the roster already collapses; listing it here produced a third,
-        // unloadable entry next to the real Pyra (`eflame`) and Mythra (`elight`).
-        let skip = [
-            "common",
-            "element",
-            "ptrainer",
-            "ptrainer_low",
-            "pfushigisou",
-            "pzenigame",
-            "plizardon",
-            "nana",
-            "popo",
-            "miienemyf",
-            "miienemyg",
-            "miienemys",
-            "koopag",
-            "master",
-            "crazy",
-        ];
-
         let roots = self.all_roots();
         self.state.fighters.clear();
         self.cancel_base_slots.clear();
@@ -4357,7 +4396,7 @@ impl VisionaryApp {
                     Some(n) => n.to_string(),
                     None => continue,
                 };
-                if skip.contains(&name.as_str())
+                if fighter_index_is_excluded(&name)
                     || self.forgotten_fighters.contains(&name.to_ascii_lowercase())
                     || !seen.insert(name.clone())
                 {
