@@ -75,61 +75,25 @@ fn segment_distance(a: Capsule, b: Capsule) -> f32 {
     dot(delta, delta).sqrt()
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Phase {
-    pub first: u8,
-    pub last: u8,
-    pub volume: Capsule,
-}
-
-const fn whip(first: u8, last: u8, y: f32, from: f32, to: f32, radius: f32) -> Phase {
-    Phase { first, last, volume: Capsule { a: [0.0, y, from], b: [0.0, y, to], radius } }
-}
-
-// Motion frames, not game ticks. Source: SpecialAirS (vanilla ACMD reference).
-// At 31-32 both finishers cover the central sphere of the held variant;
-// later branch-dependent hitboxes are intentionally excluded from the prototype.
-pub(super) const ZSS_PHASES: [Phase; 6] = [
-    whip(22, 25, 8.0, 9.0, 9.0, 3.0),
-    whip(22, 23, 8.0, 17.0, 19.0, 3.5),
-    whip(24, 25, 8.0, 17.0, 25.0, 3.5),
-    whip(26, 27, 8.0, 25.0, 28.0, 3.7),
-    whip(28, 29, 8.0, 28.0, 30.0, 4.0),
-    whip(31, 32, 8.0, 36.0, 36.0, 5.0),
-];
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Prediction {
-    pub frame: u8,
-    pub overlap: f32,
-}
-
-/// Positive only when both the stationary and extrapolated poses overlap with margin.
-/// Holding the ledge is safer than betting on an uncertain future collision.
+/// Estimate a hit only when both the measured local pose and its extrapolation
+/// overlap a currently vulnerable hurtbox with a margin.
 pub(super) fn predict(
-    phases: &[Phase], hurtboxes: &[Capsule], motion_frame: f32, rate: f32,
-    relative_speed: [f32; 3],
-) -> Option<Prediction> {
-    if !motion_frame.is_finite() || !(19.0..=21.5).contains(&motion_frame)
-        || !rate.is_finite() || !(0.95..=1.05).contains(&rate)
+    attacks: &[Capsule], hurtboxes: &[Capsule], ticks: f32, relative_speed: [f32; 3],
+) -> Option<f32> {
+    if !ticks.is_finite() || !(0.0..=6.0).contains(&ticks)
         || !relative_speed.iter().all(|v| v.is_finite() && v.abs() <= 3.0) {
         return None;
     }
-    let mut best: Option<Prediction> = None;
-    for phase in phases.iter().filter(|p| p.volume.valid()) {
-        for frame in phase.first..=phase.last {
-            let ticks = (f32::from(frame) - motion_frame) / rate;
-            if !(0.0..=12.0).contains(&ticks) { continue; }
-            let future = phase.volume.translated(mul(relative_speed, ticks));
-            // Experimental safety margin, increasing with time to contact.
-            let margin = 0.75 + 0.15 * ticks;
-            for hurt in hurtboxes.iter().filter(|h| h.valid()) {
-                let radii = phase.volume.radius + hurt.radius;
-                let overlap = radii - segment_distance(phase.volume, *hurt)
-                    .max(segment_distance(future, *hurt)) - margin;
-                if overlap > 0.0 && best.map_or(true, |p| overlap > p.overlap) {
-                    best = Some(Prediction { frame, overlap });
-                }
+    let margin = 1.25 + 0.20 * ticks;
+    let mut best: Option<f32> = None;
+    for attack in attacks.iter().filter(|a| a.valid()) {
+        let future = attack.translated(mul(relative_speed, ticks));
+        for hurt in hurtboxes.iter().filter(|h| h.valid()) {
+            let overlap = attack.radius + hurt.radius
+                - segment_distance(*attack, *hurt).max(segment_distance(future, *hurt))
+                - margin;
+            if overlap > 0.0 && best.map_or(true, |v| overlap > v) {
+                best = Some(overlap);
             }
         }
     }
@@ -144,10 +108,6 @@ mod tests {
         Capsule { a: p, b: p, radius }
     }
 
-    fn hit(target: Capsule, velocity: [f32; 3]) -> Option<Prediction> {
-        predict(&ZSS_PHASES, &[target], 20.0, 1.0, velocity)
-    }
-
     #[test]
     fn segment_intersections_and_spheres() {
         let horizontal = Capsule { a: [-4.0, 0.0, 0.0], b: [4.0, 0.0, 0.0], radius: 1.0 };
@@ -159,37 +119,22 @@ mod tests {
     }
 
     #[test]
-    fn targets_in_range_and_outside() {
-        assert_eq!(hit(sphere([0.0, 8.0, 18.0], 3.0), [0.0; 3]).unwrap().frame, 22);
-        assert!(hit(sphere([0.0, 8.0, -18.0], 3.0), [0.0; 3]).is_none());
-        assert!(hit(sphere([0.0, 8.0, 60.0], 3.0), [0.0; 3]).is_none());
-        assert!(hit(sphere([0.0, 40.0, 18.0], 3.0), [0.0; 3]).is_none());
-        assert!(hit(sphere([20.0, 8.0, 18.0], 3.0), [0.0; 3]).is_none());
+    fn measured_pose_in_range_and_outside() {
+        let attack = sphere([20.0, 30.0, 0.0], 5.0);
+        assert!(predict(&[attack], &[sphere([20.0, 30.0, 0.0], 2.0)], 2.0, [0.0; 3]).is_some());
+        assert!(predict(&[attack], &[sphere([-20.0, 30.0, 0.0], 2.0)], 2.0, [0.0; 3]).is_none());
+        assert!(predict(&[attack], &[sphere([20.0, 45.0, 0.0], 2.0)], 2.0, [0.0; 3]).is_none());
+        assert!(predict(&[attack], &[sphere([20.0, 30.0, 15.0], 2.0)], 2.0, [0.0; 3]).is_none());
     }
 
     #[test]
-    fn finishers_common_volume_is_used_but_branch_only_range_is_not() {
-        let p = hit(sphere([0.0, 8.0, 36.0], 1.0), [0.0; 3]).unwrap();
-        assert_eq!(p.frame, 31);
-        assert!(hit(sphere([0.0, 8.0, 44.0], 1.0), [0.0; 3]).is_none());
-    }
-
-    #[test]
-    fn margin_and_movement_are_conservative() {
-        assert!(hit(sphere([0.0, 8.0, 18.0], 1.0), [0.0, -3.0, 0.0]).is_none());
-        assert!(hit(sphere([0.0, 13.0, 18.0], 1.0), [0.0; 3]).is_none());
-        assert!(hit(sphere([0.0, 8.0, 18.0], 3.0), [f32::NAN, 0.0, 0.0]).is_none());
-        assert!(predict(&ZSS_PHASES, &[], 20.0, 1.0, [0.0; 3]).is_none());
-        assert!(predict(&ZSS_PHASES, &[sphere([0.0, 8.0, 18.0], 3.0)], 20.0, 2.0, [0.0; 3]).is_none());
-    }
-
-    #[test]
-    fn reflected_world_geometry_has_the_same_result() {
-        let reflect = |p: [f32; 3]| [p[0], p[1], -p[2]];
-        let phases: Vec<_> = ZSS_PHASES.iter().map(|p| Phase {
-            volume: Capsule { a: reflect(p.volume.a), b: reflect(p.volume.b), ..p.volume }, ..*p
-        }).collect();
-        let target = sphere([0.0, 8.0, -18.0], 3.0);
-        assert_eq!(predict(&phases, &[target], 20.0, 1.0, [0.0; 3]).unwrap().frame, 22);
+    fn fall_and_grazing_contact_keep_lasso() {
+        let attack = sphere([20.0, 30.0, 0.0], 5.0);
+        let target = sphere([20.0, 30.0, 0.0], 2.0);
+        assert!(predict(&[attack], &[target], 2.0, [0.0, -3.0, 0.0]).is_none());
+        assert!(predict(&[attack], &[sphere([26.0, 30.0, 0.0], 2.0)], 2.0, [0.0; 3]).is_none());
+        assert!(predict(&[attack], &[target], 7.0, [0.0; 3]).is_none());
+        assert!(predict(&[attack], &[target], 2.0, [f32::NAN, 0.0, 0.0]).is_none());
+        assert!(predict(&[], &[target], 2.0, [0.0; 3]).is_none());
     }
 }
