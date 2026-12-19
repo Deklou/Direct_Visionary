@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,14 +17,12 @@ class ValidationCopyTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.destination = Path(temporary.name).resolve()
-        self.env = dict(os.environ, TEMP=str(self.destination),
-                        TMP=str(self.destination), TMPDIR=str(self.destination))
 
     def invoke(self, *args, success=True):
         result = subprocess.run(
             [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-File", str(SCRIPT), *args],
-            cwd=ROOT, env=self.env, stdout=subprocess.PIPE,
+             "-File", str(SCRIPT), "-OutputRoot", str(self.destination), *args],
+            cwd=ROOT, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
             timeout=30,
         )
@@ -45,14 +42,23 @@ class ValidationCopyTests(unittest.TestCase):
                 before = reference.read_bytes()
                 first = Path(self.invoke("-Case", case)).resolve()
                 self.assertEqual(first.name, "modproject.json")
-                self.assertEqual(first.parent.parent, self.destination)
+                self.assertEqual(first.parent, self.destination / case)
                 self.assertEqual(first.read_bytes(), before)
                 first.write_text("changed by test")
                 second = Path(self.invoke("-Case", case)).resolve()
+                self.assertEqual(second.parent, self.destination / f"{case}-2")
                 self.assertNotEqual(first, second)
                 self.assertEqual(second.read_bytes(), before)
                 self.assertEqual(first.read_text(), "changed by test")
                 self.assertEqual(reference.read_bytes(), before)
+
+    def test_existing_folder_and_file_are_preserved(self):
+        (self.destination / "vanilla").mkdir()
+        (self.destination / "vanilla-2").write_text("keep")
+        project = Path(self.invoke("-Case", "vanilla")).resolve()
+        self.assertEqual(project.parent, self.destination / "vanilla-3")
+        self.assertEqual(list((self.destination / "vanilla").iterdir()), [])
+        self.assertEqual((self.destination / "vanilla-2").read_text(), "keep")
 
     def test_unknown_and_traversal_refused(self):
         self.invoke("-Case", "not-a-scenario", success=False)

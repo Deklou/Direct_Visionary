@@ -1,6 +1,7 @@
 param(
     [ValidatePattern('^[a-z0-9][a-z0-9-]*$')]
-    [string]$Case
+    [string]$Case,
+    [string]$OutputRoot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,7 +19,22 @@ if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
     throw "Scenario inconnu : $Case. Lance validation.ps1 sans argument pour la liste."
 }
 
-$folder = Join-Path ([System.IO.Path]::GetTempPath()) ("Visionary-validation-$Case-" + [guid]::NewGuid().ToString('N'))
+if (-not $OutputRoot) {
+    $desktop = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::DesktopDirectory)
+    if (-not $desktop -or -not (Test-Path -LiteralPath $desktop -PathType Container)) {
+        throw 'Bureau introuvable. Utilise -OutputRoot pour choisir un dossier.'
+    }
+    $OutputRoot = Join-Path $desktop 'Visionary_Validation'
+}
+
+New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
+$OutputRoot = (Resolve-Path -LiteralPath $OutputRoot).ProviderPath
+$folder = Join-Path $OutputRoot $Case
+$number = 2
+while (Test-Path -LiteralPath $folder) {
+    $folder = Join-Path $OutputRoot "$Case-$number"
+    $number++
+}
 New-Item -ItemType Directory -Path $folder | Out-Null
 $project = Join-Path $folder 'modproject.json'
 Copy-Item -LiteralPath $source -Destination $project

@@ -14,7 +14,7 @@ Créer une copie de travail (exemple) :
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\validation.ps1 -Case ledge-hogging
 ```
 
-Le script affiche le chemin du nouveau `modproject.json` dans un dossier temporaire unique. Ouvrir cette copie depuis Project Hub → Open ; ne jamais ouvrir directement la référence Git (autosave). Sauvegarder le projet personnel avant de changer de projet. Le script ne compile, ne déploie et ne modifie pas Ryujinx. Les copies sont jetables et peuvent être supprimées par le nettoyage des fichiers temporaires de Windows.
+Le script crée `Visionary_Validation` sur le Bureau et affiche le chemin du nouveau `modproject.json` (`Visionary_Validation/ledge-hogging/modproject.json` pour le premier essai). Les copies suivantes portent un suffixe `-2`, `-3`, etc., sans écraser les précédentes. `-OutputRoot` permet de choisir un autre dossier. Ouvrir cette copie depuis Project Hub → Open ; ne jamais ouvrir directement la référence Git (autosave). Sauvegarder le projet personnel avant de changer de projet. Le script ne compile, ne déploie et ne modifie pas Ryujinx. Les copies restent sur le Bureau tant que l’utilisateur ne les supprime pas.
 
 ## Scénarios
 
