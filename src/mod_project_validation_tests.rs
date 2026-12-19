@@ -86,3 +86,31 @@ fn validation_wavedash_banjo_is_fighter_scoped() {
     assert_eq!(wire.for_kind(banjo), expected);
     assert_eq!(wire.for_kind(mario), wavedash_config::Settings::default());
 }
+
+#[test]
+fn validation_wavedash_global_preserves_fighter_overrides() {
+    let project = load_case("wavedash-global");
+    assert!(!project.is_empty());
+    assert!(project.fighters.is_empty());
+    assert!(project.roster.file_edits_empty());
+    let wire = project.roster.mechanics.wire();
+    assert!(wire.valid());
+    assert!(!wire.ledge_hogging);
+    assert!(wire.active());
+    assert_eq!(wire.fighters.len(), 1);
+    let global = wavedash_config::Settings {
+        edge_cancel: true,
+        ..Default::default()
+    };
+    let override_settings = wavedash_config::Settings {
+        ignore_staling: true,
+        ..Default::default()
+    };
+    assert_eq!(wire.global, global);
+    let mario = crate::app::fighter_kind_id("mario").unwrap();
+    let mariod = crate::app::fighter_kind_id("mariod").unwrap();
+    let banjo = crate::app::fighter_kind_id("buddy").unwrap();
+    assert_eq!(wire.for_kind(mario), global);
+    assert_eq!(wire.for_kind(mariod), global);
+    assert_eq!(wire.for_kind(banjo), override_settings);
+}
