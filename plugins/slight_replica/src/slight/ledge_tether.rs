@@ -1,9 +1,9 @@
-//! Training-only prototype: conditional priority for aerial special tethers.
-use smash::app::lua_bind::{GroundModule, AttackModule, ControlModule, DamageModule, HitModule, KineticModule, ModelModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule};
+//! Conditional priority for aerial special tethers at occupied ledges.
+use smash::app::lua_bind::{GroundModule, ControlModule, HitModule, KineticModule, ModelModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule};
 use smash::app::{sv_battle_object, BattleObjectModuleAccessor};
 use smash::lib::lua_const::*;
 use smash::phx::{Hash40, Vector2f, Vector3f};
-use std::sync::{Mutex, atomic::{AtomicU32, Ordering}};
+use std::sync::Mutex;
 
 #[path = "ledge_tether_prediction.rs"]
 mod prediction;
@@ -47,29 +47,28 @@ unsafe fn speed(boma: *mut BattleObjectModuleAccessor) -> [f32; 3] {
     [KineticModule::get_sum_speed_x(boma, attr), KineticModule::get_sum_speed_y(boma, attr), 0.0]
 }
 
-const MAX_LOGS: u32 = 160;
-static LOGS: AtomicU32 = AtomicU32::new(0);
-
-fn report(line: impl FnOnce() -> String) {
-    if LOGS.load(Ordering::Relaxed) < MAX_LOGS
-        && LOGS.fetch_add(1, Ordering::Relaxed) < MAX_LOGS {
-        crate::slight::diag::note(line());
-    }
-}
-
+// Keep a successful prediction stable across repeated native checks, independently
+// for each player. Herbizarre is reevaluated on each check.
 #[derive(Clone, Copy)]
-struct Trial {
+struct Commitment {
     kind: Move,
     attacker: u32,
     owner: u32,
     start_frame: f32,
-    damage_before: f32,
-    max_damage: f32,
-    active: bool,
-    hit: bool,
 }
 
-static TRIAL: Mutex<Option<Trial>> = Mutex::new(None);
+static COMMITMENTS: Mutex<[Option<Commitment>; 8]> = Mutex::new([None; 8]);
+
+fn entry(id: u32) -> Option<usize> {
+    let entry = unsafe { sv_battle_object::entry_id(id) };
+    (0..8).contains(&entry).then_some(entry as usize)
+}
+
+pub(super) fn clear_commitments() {
+    if let Ok(mut slots) = COMMITMENTS.try_lock() {
+        *slots = [None; 8];
+    }
+}
 
 pub(super) unsafe fn supported(boma: *mut BattleObjectModuleAccessor) -> bool {
     fighter_move(boma).is_some()
@@ -105,92 +104,26 @@ unsafe fn root(boma: *mut BattleObjectModuleAccessor, lr: f32) -> Option<[f32; 3
     ((forward[0] - origin[0]) * lr >= 4.0).then_some(origin)
 }
 
-unsafe fn target_delta(boma: *mut BattleObjectModuleAccessor, owner: *mut BattleObjectModuleAccessor) -> Option<[f32; 3]> {
-    let top = Hash40::new("top").hash;
-    let a = point(boma, top, [0.0; 3])?;
-    let b = point(owner, top, [0.0; 3])?;
-    Some([b[0] - a[0], b[1] - a[1], b[2] - a[2]])
-}
-
-unsafe fn trial_tick(slot: &mut Option<Trial>, boma: *mut BattleObjectModuleAccessor) {
-    let Some(mut trial) = *slot else { return; };
-    if trial.attacker != (*boma).battle_object_id { return; }
-    let kind = trial.kind;
-    let id = trial.attacker;
-    let other = trial.owner;
-    if sv_battle_object::is_null(other) || !sv_battle_object::is_active(other)
-        || sv_battle_object::category(other) != *BATTLE_OBJECT_CATEGORY_FIGHTER {
-        report(|| format!("TETHER kind={kind:?} probe_end id={id} owner={other} reason=owner_missing"));
-        *slot = None;
-        return;
-    }
-    let owner = sv_battle_object::module_accessor(other);
-    if owner.is_null() || (*owner).battle_object_id != other {
-        *slot = None;
-        return;
-    }
+pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
+    let id = (*boma).battle_object_id;
+    let Some(index) = entry(id) else { return; };
+    let Ok(mut slots) = COMMITMENTS.try_lock() else { return; };
+    let Some(commitment) = slots[index] else { return; };
     let frame = MotionModule::frame(boma);
     let status = StatusModule::status_kind(boma);
-    let arm_reach = kind == Move::Arm && status == *FIGHTER_TANTAN_STATUS_KIND_SPECIAL_HI_AIR_REACH;
-    let same_move = if kind == Move::Arm {
-        arm_reach || status == *FIGHTER_TANTAN_STATUS_KIND_SPECIAL_HI_AIR
-    } else {
-        status == *FIGHTER_STATUS_KIND_SPECIAL_HI
-            && MotionModule::motion_kind(boma) == Hash40::new("special_air_hi").hash
+    let motion = MotionModule::motion_kind(boma);
+    let same_move = match commitment.kind {
+        Move::Vine | Move::Hook => status == *FIGHTER_STATUS_KIND_SPECIAL_HI
+            && motion == Hash40::new("special_air_hi").hash,
+        Move::Arm => status == *FIGHTER_TANTAN_STATUS_KIND_SPECIAL_HI_AIR
+            && motion == Hash40::new("special_air_hi_start").hash,
     };
-    let damage = DamageModule::damage(owner, 0);
-    if damage.is_finite() && trial.max_damage.is_finite() { trial.max_damage = trial.max_damage.max(damage); }
-    // Min Min's attack belongs to punch1. Do not report the fighter's hit flag as evidence.
-    if same_move && kind != Move::Arm {
-        let active = (0..5).any(|n| AttackModule::is_attack(boma, n, false));
-        trial.active |= active;
-        if trial.active { trial.hit |= AttackModule::is_infliction_status(boma, *COLLISION_KIND_MASK_HIT); }
+    if commitment.attacker != id || !same_move
+        || !(0.0..=3.0).contains(&(frame - commitment.start_frame))
+        || sv_battle_object::is_null(commitment.owner)
+        || !sv_battle_object::is_active(commitment.owner) {
+        slots[index] = None;
     }
-    let limit = if kind == Move::Hook { 27.0 } else { 20.0 };
-    if !same_move || !frame.is_finite() || (!arm_reach && frame < trial.start_frame) || frame > limit {
-        let change = trial.max_damage - trial.damage_before;
-        let hit = (kind != Move::Arm && trial.active).then_some(trial.hit);
-        report(|| format!("TETHER kind={kind:?} probe_end id={id} owner={other} hit_flag={hit:?} damage_delta={change:.2} end_frame={frame:.2}"));
-        *slot = None;
-    } else {
-        *slot = Some(trial);
-    }
-}
-
-// Record the full offensive extension, including Up Bs without a target.
-// Limit the extra trace so it cannot consume the decision log budget.
-static HOOK_POSE_LOGS: AtomicU32 = AtomicU32::new(0);
-static LAST_HOOK_POSE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
-
-unsafe fn trace_hook_pose(boma: *mut BattleObjectModuleAccessor) {
-    if HOOK_POSE_LOGS.load(Ordering::Relaxed) >= 48 { return; }
-    let Ok(mut last) = LAST_HOOK_POSE.try_lock() else { return; };
-    let id = (*boma).battle_object_id;
-    let frame = MotionModule::frame(boma);
-    let active = StatusModule::status_kind(boma) == *FIGHTER_STATUS_KIND_SPECIAL_HI
-        && MotionModule::motion_kind(boma) == Hash40::new("special_air_hi").hash
-        && !WorkModule::is_flag(boma, *FIGHTER_JACK_INSTANCE_WORK_ID_FLAG_DOYLE_EXIST)
-        && (18.0..=26.0).contains(&frame)
-        && AttackModule::is_attack(boma, 0, false);
-    if !active {
-        if last.map_or(false, |(previous, _)| previous == id) { *last = None; }
-        return;
-    }
-    let key = (id, frame.floor() as u32);
-    if *last == Some(key) { return; }
-    *last = Some(key);
-    if HOOK_POSE_LOGS.fetch_add(1, Ordering::Relaxed) >= 48 { return; }
-    let origin = point(boma, Hash40::new("top").hash, [0.0; 3]);
-    let center = point(boma, Hash40::new("throw").hash, [1.5, 2.0, 2.0]);
-    let capsule = AttackModule::is_attack(boma, 1, false);
-    let lr = PostureModule::lr(boma);
-    let speed = speed(boma);
-    crate::slight::diag::note(format!("TETHER kind=Hook actual_pose id={id} frame={frame:.2} lr={lr:.1} origin={origin:?} throw={center:?} capsule={capsule} speed={speed:?}"));
-}
-
-pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
-    if fighter_move(boma) == Some(Move::Hook) { trace_hook_pose(boma); }
-    if let Ok(mut slot) = TRIAL.try_lock() { trial_tick(&mut slot, boma); }
 }
 
 pub(super) unsafe fn should_attack(
@@ -204,26 +137,25 @@ pub(super) unsafe fn should_attack(
     let lr = PostureModule::lr(boma);
     let stick = ControlModule::get_stick_x(boma) * lr;
     let scale = PostureModule::scale(boma);
-    let delta = target_delta(boma, owner);
-    let decision = (|| -> Result<(u8, f32, f32, [f32; 3]), &'static str> {
-        if lr.abs() != 1.0 { return Err("facing"); }
+    let decision = (|| -> Option<f32> {
+        if lr.abs() != 1.0 { return None; }
         if !scale.is_finite() || ((scale - 1.0).abs() > 0.03
-            && (kind != Move::Vine || (scale - 1.14).abs() > 0.03)) { return Err("scale"); }
+            && (kind != Move::Vine || (scale - 1.14).abs() > 0.03)) { return None; }
         let angle = if kind == Move::Vine {
-            let aim = prediction::forward_angle(stick).ok_or("backward_or_invalid_aim")?;
+            let aim = prediction::forward_angle(stick)?;
             let native_angle = WorkModule::get_float(boma, *FIGHTER_PFUSHIGISOU_STATUS_SPECIAL_HI_FLOAT_ANGLE);
-            if !native_angle.is_finite() || native_angle.abs() > 1.0 { return Err("angle_already_set"); }
+            if !native_angle.is_finite() || native_angle.abs() > 1.0 { return None; }
             aim
         } else { 0.0 };
         if StatusModule::status_kind(owner) != *FIGHTER_STATUS_KIND_CLIFF_WAIT
             || StatusModule::is_changing(owner) || StopModule::is_stop(owner)
-            || HitModule::get_whole(owner, 0) != *HIT_STATUS_NORMAL { return Err("owner_status"); }
-        let origin = root(boma, lr).ok_or("origin")?;
+            || HitModule::get_whole(owner, 0) != *HIT_STATUS_NORMAL { return None; }
+        let origin = root(boma, lr)?;
         let target_scale = PostureModule::scale(owner);
-        if !(0.5..=2.0).contains(&target_scale) { return Err("scale"); }
+        if !(0.5..=2.0).contains(&target_scale) { return None; }
         let count = HitModule::get_part_size(owner, 0) as i32;
-        if !(1..=128).contains(&count) { return Err("hurtbox_count"); }
-        let target_origin = point(owner, Hash40::new("top").hash, [0.0; 3]).ok_or("owner_origin")?;
+        if !(1..=128).contains(&count) { return None; }
+        let target_origin = point(owner, Hash40::new("top").hash, [0.0; 3])?;
         let mut hurtboxes = Vec::with_capacity(count as usize);
         for index in 0..count {
             if HitModule::get_status(owner, index, 0) != *HIT_STATUS_NORMAL { continue; }
@@ -234,42 +166,33 @@ pub(super) unsafe fn should_attack(
                 }
             }
         }
-        if hurtboxes.is_empty() { return Err("hurtbox_geometry"); }
+        if hurtboxes.is_empty() { return None; }
         let own = speed(boma);
         let target = speed(owner);
         let relative = [own[0] - target[0], own[1] - target[1], 0.0];
         let rate = MotionModule::rate(boma);
-        let (active_frame, score) = if kind == Move::Vine {
+        let (_, score) = if kind == Move::Vine {
             prediction::ivy_score(origin, lr, scale, angle, frame, rate, relative, &hurtboxes)
         } else {
             let dragon = kind == Move::Arm && WorkModule::is_flag(boma, *FIGHTER_TANTAN_INSTANCE_WORK_ID_FLAG_DRAGONIZE_L);
             if kind == Move::Arm {
                 let from = Vector2f { x: origin[0], y: origin[1] };
                 let ray = Vector2f { x: lr * 7.5, y: 20.0 };
-                if GroundModule::ray_check(boma, &from, &ray, false) & 1 != 0 { return Err("terrain"); }
+                if GroundModule::ray_check(boma, &from, &ray, false) & 1 != 0 { return None; }
             }
             prediction::fixed_score(kind, origin, lr, frame, rate, relative, &hurtboxes, dragon)
-        }.ok_or("prediction")?;
-        Ok((active_frame, score, angle, relative))
+        }?;
+        Some(score)
     })();
-    match decision {
-        Ok((active_frame, score, angle, relative)) => {
-            let Ok(mut slot) = TRIAL.try_lock() else { return false; };
-            if let Some(t) = *slot {
-                if kind != Move::Vine && t.attacker == id && t.owner == other && t.kind == kind
-                    && (0.0..=3.0).contains(&(frame - t.start_frame)) { return true; }
-            }
-            let attack = score > 0.0;
-            report(|| format!("TETHER kind={kind:?} decision={} id={id} owner={other} frame={frame:.2} delta={delta:?} stick={stick:.3} angle={angle:.2} scale={scale:.3} active_frame={active_frame} score={score:.3} speed={relative:?}",
-                if attack { "attack" } else { "wait" }));
-            if !attack { return false; }
-            let damage = DamageModule::damage(owner, 0);
-            *slot = Some(Trial { kind, attacker: id, owner: other, start_frame: frame, damage_before: damage, max_damage: damage, active: false, hit: false });
-            true
-        }
-        Err(reason) => {
-            report(|| format!("TETHER kind={kind:?} decision=wait id={id} owner={other} frame={frame:.2} delta={delta:?} stick={stick:.3} scale={scale:.3} reason={reason}"));
-            false
-        }
+    let Some(score) = decision else { return false; };
+    if kind == Move::Vine { return score > 0.0; }
+    let Some(index) = entry(id) else { return false; };
+    let Ok(mut slots) = COMMITMENTS.try_lock() else { return false; };
+    if let Some(t) = slots[index] {
+        if t.attacker == id && t.owner == other && t.kind == kind
+            && (0.0..=3.0).contains(&(frame - t.start_frame)) { return true; }
     }
+    if !(score > 0.0) { return false; }
+    slots[index] = Some(Commitment { kind, attacker: id, owner: other, start_frame: frame });
+    true
 }

@@ -21,7 +21,7 @@ Le script affiche le chemin du nouveau `modproject.json` dans un dossier tempora
 | Cas | Vérification |
 |---|---|
 | `vanilla` | Roster → Mechanics : ledge hogging et options de wavedash désactivés, traction 100 %, aucune exception par fighter. Vérifier le retour au comportement natif après avoir chargé un projet de test actif. |
-| `ledge-hogging` | Même situation, rebord occupé : refus de la prise directe. Rebord libre : récupération normale. Byleth : vérifier l'alternative murale lorsque la géométrie le permet ; Joker sans Arsène : vérifier le comportement du grappin, puis la libération. Prototype Herbizarre : voir le test ciblé ci-dessous. Comparer avec `vanilla`. Wavedash inchangé. |
+| `ledge-hogging` | Même situation, rebord occupé : refus de la prise directe. Rebord libre : récupération normale. Byleth : vérifier l'alternative murale lorsque la géométrie le permet ; Joker sans Arsène : vérifier le comportement du grappin, puis la libération. Herbizarre, Joker et Min Min : voir les tests ciblés ci-dessous. Comparer avec `vanilla`. Wavedash inchangé. |
 | `wavedash-banjo` | Banjo uniquement : Ignore Staling actif. Faire des esquives directionnelles répétées en wavedash comparable (même angle et position de départ), comparer au même fighter dans `vanilla`. Mario comme contrôle : option inactive. Ledge hogging désactivé. |
 | `wavedash-global` | All fighters : Edge cancel actif par défaut. Sélectionner All fighters dans Mechanics, changer de fighter sur la page principale puis dans Traits et vérifier que Mechanics reste sur All fighters. Choisir Mario dans Mechanics : synchronisation rétablie, réglages globaux hérités. Banjo conserve son override (Ignore Staling actif, Edge cancel inactif). Ledge hogging désactivé. |
 
@@ -29,18 +29,12 @@ Utiliser le NRO live compatible déjà validé, Smash Ultimate 13.0.5 sur Ryujin
 
 Pour une nouvelle fonctionnalité, ajouter uniquement des projets ciblés (activé, référence/contrôle, cas limite pertinent), préciser les résultats observables, et ajouter des assertions de persistance et de règles runtime dans les tests Rust. Ne pas inventer de bindings ou de captures de jeu. Aucun fichier provenant du dump ni chemin personnel.
 
-## Prototype de priorité au Up B aérien
+## Priorité au Up B aérien
 
-Sur Ryujinx BSD, ouvrir la copie de validation `ledge-hogging` sans autres règles, en entraînement. Pas de calibration. Mettre Mario au rebord, attendre la fin de son intangibilité et le laisser immobile. Faire face au terrain et utiliser le Up B depuis le vide.
+Ouvrir la copie de validation `ledge-hogging` sans autres règles, sur Ryujinx BSD. Tester en entraînement puis en combat normal.
 
-- Joker sans Arsène puis Min Min : commencer sous Mario, légèrement décalé vers le large pour aligner le crochet ou le poing. Mario doit prendre des dégâts si le contact est prédit. Refaire en s'écartant horizontalement, toujours à portée du grappin mais hors de la trajectoire offensive. Le grappin doit accrocher le rebord et attendre.
-- Contrôles : reprendre le même rebord libre, vérifier le comportement natif avec l'option OFF, puis rejouer les cas proche et éloigné d'Herbizarre. Garder Byleth, Samus sans armure et les Zairs inchangés.
-- Comparer les lignes `TETHER` (Hook, Arm, Vine) du diag avec le résultat visible. Plusieurs contrôles par Up B sont possibles. Un score positif est une prédiction. Pour Min Min le poing porte l'attaque, donc le bilan utilise les dégâts de Mario sans attribuer le hit flag du fighter au poing.
+- Herbizarre, Joker sans Arsène et Min Min : attendre la fin de l'intangibilité de l'adversaire immobile au rebord. Faire face au terrain et utiliser le Up B depuis le vide, à portée de l'attaque. L'attaque doit avoir la priorité si le contact est prédit.
+- Refaire en s'écartant horizontalement, toujours à portée du grappin mais hors de la trajectoire offensive. Le grappin doit accrocher le rebord et attendre.
+- Contrôler le rebord libre, l'option OFF (`vanilla`), ainsi que Byleth, Samus sans armure, Marie et les Zairs : comportement inchangé.
 
-Hypothèses à vérifier : synchronisation de la pointe de Joker et du poing de Min Min, déplacement avant contact, bras Dragon. Le prototype omet la dernière extension estimée du câble et utilise le centre du poing pour limiter les faux positifs. Hors entraînement, aucune priorité offensive supplémentaire.
-
-### Ajustement Joker après diag(8)
-
-Les trois décisions offensives de Joker ont touché (6 % chacune), mais 11 recherches ont conservé l'accrochage. Min Min : 3 attaques à 10,8 % et 4 attentes. L'algorithme de Joker utilise désormais les positions mesurées aux frames runtime 19 et 20 et une extrapolation avec gravité et freinage. Seul le contact à la position future doit être positif, avec une marge de 0,60 + 0,08 × ticks. Les autres personnages conservent leur calcul. Une extension tardive non mesurée reste hors prédiction.
-
-Rejouer les cas Joker (sous le rebord en mouvement montant puis descendant ; à portée du grappin mais hors attaque). Vérifier que les décisions attack touchent effectivement et que les autres récupérations restent possibles. Depuis le vide loin du rebord, faire aussi un Up B sans cible, pour obtenir les positions des dernières frames actives dans les lignes actual_pose, sans calibration. Ne modifier ni les hitboxes ni la vitesse du move pour ce test.
+La prédiction est conservatrice et ne garantit pas chaque contact. Elle utilise uniquement les trajectoires validées : Herbizarre vers l'avant ou neutre, Joker sans Arsène (première extension offensive), Min Min (animation aérienne standard, rayon selon le bras). Les poses inconnues, tailles et timings non standard et hitboxes modifiées conservent le comportement précédent. Aucun changement de hitbox ni de timer.

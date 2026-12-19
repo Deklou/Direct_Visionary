@@ -17,7 +17,10 @@ pub fn supported() -> bool {
 }
 
 pub fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled && supported(), Ordering::Release);
+    let enabled = enabled && supported();
+    if ENABLED.swap(enabled, Ordering::AcqRel) && !enabled {
+        tether::clear_commitments();
+    }
 }
 
 unsafe fn in_scope(boma: *mut BattleObjectModuleAccessor) -> bool {
@@ -34,7 +37,7 @@ unsafe fn in_scope(boma: *mut BattleObjectModuleAccessor) -> bool {
 
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     if ENABLED.load(Ordering::Acquire) && !boma.is_null()
-        && tether::supported(boma) && in_scope(boma) && smash::app::smashball::is_training_mode() {
+        && tether::supported(boma) && in_scope(boma) {
         tether::tick(boma);
     }
 }
@@ -105,8 +108,7 @@ unsafe fn visionary_ledgehog_can_entry(boma: *mut BattleObjectModuleAccessor) ->
         && WorkModule::is_flag(boma, *FIGHTER_STATUS_AIR_LASSO_FLAG_CHECK);
     if tether_status(status) { return native; }
     if allow_occupied_search {
-        if tether::supported(boma)
-            && smash::app::smashball::is_training_mode() {
+        if tether::supported(boma) {
             if let Some(owner) = occupant_for(boma, GroundModule::get_cliff_id_uint32(boma)) {
                 if tether::should_attack(boma, owner) { return 0; }
             }
@@ -195,3 +197,4 @@ pub fn install() {
     skyline::install_hooks!(visionary_ledgehog_can_entry, visionary_ledgehog_can_entry_same, visionary_ledgehog_native_request);
     INSTALLED.store(true, Ordering::Release);
 }
+
