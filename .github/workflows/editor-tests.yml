@@ -3,12 +3,15 @@ name: Editor tests
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: editor-tests-${{ github.event.pull_request.number }}
+  group: editor-tests-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -40,13 +43,16 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/debug
-          key: editor-v1-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: editor-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            editor-v1-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-
+            editor-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-
       - name: Compile editor tests
         run: cargo +stable test --locked --no-run
+      - name: Editor tests
+        run: cargo +stable test --locked --no-fail-fast
+      # Warm the shared cache only from validated main builds.
       - name: Save Rust build cache
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -54,5 +60,3 @@ jobs:
             ~/.cargo/git
             target/debug
           key: ${{ steps.cache.outputs.cache-primary-key }}
-      - name: Editor tests
-        run: cargo +stable test --locked --no-fail-fast
