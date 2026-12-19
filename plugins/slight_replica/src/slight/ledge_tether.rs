@@ -1,5 +1,5 @@
 //! Conditional priority for aerial special tethers at occupied ledges.
-use smash::app::lua_bind::{GroundModule, ControlModule, HitModule, KineticModule, ModelModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule};
+use smash::app::lua_bind::{GroundModule, ControlModule, HitModule, KineticModule, ModelModule, MotionModule, PostureModule, StatusModule, StopModule, TeamModule, WorkModule};
 use smash::app::{sv_battle_object, BattleObjectModuleAccessor};
 use smash::lib::lua_const::*;
 use smash::phx::{Hash40, Vector2f, Vector3f};
@@ -8,6 +8,14 @@ use std::sync::Mutex;
 #[path = "ledge_tether_prediction.rs"]
 mod prediction;
 use prediction::{Capsule, Move};
+
+// Exported by 13.0.5, absent from the pinned skyline-smash bindings.
+extern "C" {
+    #[link_name = "\u{1}_ZN3app16global_parameter14is_team_battleEv"]
+    fn is_team_battle() -> bool;
+    #[link_name = "\u{1}_ZN3app16global_parameter30is_team_battle_and_team_attackEv"]
+    fn is_team_battle_and_team_attack() -> bool;
+}
 
 #[repr(C, align(16))]
 struct PaddedVector {
@@ -92,9 +100,14 @@ unsafe fn active_move(boma: *mut BattleObjectModuleAccessor, kind: Move) -> bool
         Move::Arm => status == *FIGHTER_TANTAN_STATUS_KIND_SPECIAL_HI_AIR
             && motion == Hash40::new("special_air_hi_start").hash,
     };
-    matching && StatusModule::situation_kind(boma) == *SITUATION_KIND_AIR
-        && !StatusModule::is_changing(boma) && !StopModule::is_stop(boma)
-        && !crate::slight::hitbox_viewer::any_direct_rules(boma)
+    if !matching || StatusModule::situation_kind(boma) != *SITUATION_KIND_AIR
+        || StatusModule::is_changing(boma) || StopModule::is_stop(boma) {
+        return false;
+    }
+    // Min Min checks the ledge during startup, before the next motion begins.
+    let motions = [motion, Hash40::new("special_air_hi").hash];
+    let phases = if kind == Move::Arm { 2 } else { 1 };
+    !crate::slight::hitbox_viewer::tether_conflict(boma, &motions[..phases])
 }
 
 unsafe fn root(boma: *mut BattleObjectModuleAccessor, lr: f32) -> Option<[f32; 3]> {
@@ -131,6 +144,19 @@ pub(super) unsafe fn should_attack(
 ) -> bool {
     let Some(kind) = fighter_move(boma) else { return false; };
     if !active_move(boma, kind) { return false; }
+    let teams = is_team_battle();
+    if teams && prediction::protected_ally(teams, is_team_battle_and_team_attack(),
+        TeamModule::team_no(boma) as i32, TeamModule::team_no(owner) as i32) {
+        return false;
+    }
+    let fighter = match kind {
+        Move::Vine => "pfushigisou",
+        Move::Hook => "jack",
+        Move::Arm => "tantan",
+    };
+    let Some(air) = crate::slight::fighter_traits::applied_air_motion(fighter) else { return false; };
+    // Only Joker has a model for non-uniform acceleration.
+    if kind != Move::Hook && air != Default::default() { return false; }
     let frame = MotionModule::frame(boma);
     let id = (*boma).battle_object_id;
     let other = (*owner).battle_object_id;
@@ -180,7 +206,13 @@ pub(super) unsafe fn should_attack(
                 let ray = Vector2f { x: lr * 7.5, y: 20.0 };
                 if GroundModule::ray_check(boma, &from, &ray, false) & 1 != 0 { return None; }
             }
-            prediction::fixed_score(kind, origin, lr, frame, rate, relative, &hurtboxes, dragon)
+            let base = prediction::VANILLA_HOOK;
+            let physics = prediction::HookPhysics {
+                gravity: air.gravity.unwrap_or(base.gravity),
+                fall_speed: air.fall_speed.unwrap_or(base.fall_speed),
+                brake: air.brake.unwrap_or(base.brake),
+            };
+            prediction::fixed_score(kind, origin, lr, frame, rate, relative, &hurtboxes, dragon, physics)
         }?;
         Some(score)
     })();

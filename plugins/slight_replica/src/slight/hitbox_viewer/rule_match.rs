@@ -216,6 +216,93 @@ impl HitboxRule {
     }
 }
 
+/// A ledge check precedes the active frames. Include scheduled changes in the
+/// whole move, even if they do not match the current frame or attack ID yet.
+pub(super) fn tether_conflict(rules: &[HitboxRule], target: RuntimeTarget, motions: &[u64]) -> bool {
+    use super::{CAT_ATTACK_FP, CAT_MOTION_RATE, CAT_REVERSE_LR, CAT_SPEED_EX,
+        CAT_MOTION_MODULE_SET_FRAME_PARTIAL, CAT_MOVEMENT_TRIAL, CAT_MOVEMENT_NATIVE_PARAM,
+        CAT_SEARCH};
+    rules.iter().any(|r| {
+        if !motions.contains(&r.motion) || !target.matches(r.fighter_kind, r.costume_slots.as_deref()) {
+            return false;
+        }
+        match r.category {
+            CAT_ATTACK | CAT_ATTACK_FP => r.suppress || r.inject.is_some()
+                || r.overrides.as_ref().is_some_and(|o| {
+                    o.bone.is_some() || o.size.is_some() || o.capsule.is_some()
+                        || o.x.is_some() || o.y.is_some() || o.z.is_some()
+                        || o.x2.is_some() || o.y2.is_some() || o.z2.is_some()
+                        || o.situation_mask.is_some() || o.category_mask.is_some()
+                        || o.part_mask.is_some() || o.ground_or_air.is_some()
+                }),
+            // Speed, kinetic, timing and WorkModule commands share this wire range.
+            CAT_SPEED_EX..=CAT_MOTION_MODULE_SET_FRAME_PARTIAL
+                | CAT_SEARCH | CAT_MOTION_RATE | CAT_REVERSE_LR | CAT_ATTACK_LIFETIME
+                | CAT_MOVEMENT_TRIAL | CAT_MOVEMENT_NATIVE_PARAM => true,
+            _ => false,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tether_tests {
+    use super::*;
+    const TARGET: RuntimeTarget = RuntimeTarget { fighter_kind: 24, costume: 0 };
+
+    fn attack() -> HitboxRule {
+        serde_json::from_str(r#"{"fighter_kind":24,"costume_slots":[0],"motion":123,
+            "frame_start":19,"hitbox_id":1,"overrides":{"size":6}}"#).unwrap()
+    }
+
+    #[test]
+    fn unrelated_project_edits_do_not_block_tethers() {
+        let mut rules = vec![attack(); 135];
+        for (i, r) in rules.iter_mut().enumerate() {
+            match i % 3 {
+                0 => r.fighter_kind = Some(1),
+                1 => r.costume_slots = Some(vec![1]),
+                _ => r.motion = 456,
+            }
+        }
+        assert!(!tether_conflict(&rules, TARGET, &[123]));
+        rules.push(attack());
+        assert!(tether_conflict(&rules, TARGET, &[123]));
+        assert!(tether_conflict(&rules, TARGET, &[789, 123]));
+    }
+
+    #[test]
+    fn damage_and_cosmetics_preserve_the_prediction() {
+        let mut r = attack();
+        r.overrides = Some(HbOverrides { damage: Some(12.0), angle: Some(80),
+            source_attack: Some([0.0; 5]), ..Default::default() });
+        for category in [CAT_ATTACK, super::super::CAT_SOUND, super::super::CAT_EXPRESSION,
+                         super::super::CAT_ATTACKER_HITLAG, super::super::CAT_SHIELDSTUN] {
+            r.category = category;
+            assert!(!tether_conflict(std::slice::from_ref(&r), TARGET, &[123]));
+        }
+    }
+
+    #[test]
+    fn pending_changes_to_contact_or_timing_keep_the_lasso() {
+        let mut r = attack();
+        let conflicts = |r: &HitboxRule| tether_conflict(std::slice::from_ref(r), TARGET, &[123]);
+        r.overrides = Some(HbOverrides { category_mask: Some(0), ..Default::default() });
+        assert!(conflicts(&r));
+        r.overrides = None;
+        r.suppress = true;
+        assert!(conflicts(&r));
+        r.suppress = false;
+        r.inject = Some(InjectRule { frame: 20.0, args: vec![], command: Some("ATTACK".into()) });
+        assert!(conflicts(&r));
+        r.inject = None;
+        for category in [CAT_ATTACK_LIFETIME, CAT_MOTION_MODULE_SET_RATE,
+                         super::super::CAT_KINETIC_ADD_SPEED, super::super::CAT_MOVEMENT_TRIAL] {
+            r.category = category;
+            assert!(conflicts(&r));
+        }
+    }
+}
+
 pub(super) fn numeric_arg_f32(arg: &LuaArg) -> Option<f32> {
     match arg {
         LuaArg::Int(value) => Some(*value as f32),

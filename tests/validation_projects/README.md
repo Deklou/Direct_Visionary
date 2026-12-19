@@ -37,4 +37,11 @@ Ouvrir la copie de validation `ledge-hogging` sans autres règles, sur Ryujinx B
 - Refaire en s'écartant horizontalement, toujours à portée du grappin mais hors de la trajectoire offensive. Le grappin doit accrocher le rebord et attendre.
 - Contrôler le rebord libre, l'option OFF (`vanilla`), ainsi que Byleth, Samus sans armure, Marie et les Zairs : comportement inchangé.
 
-La prédiction est conservatrice et ne garantit pas chaque contact. Elle utilise uniquement les trajectoires validées : Herbizarre vers l'avant ou neutre, Joker sans Arsène (première extension offensive), Min Min (animation aérienne standard, rayon selon le bras). Les poses inconnues, tailles et timings non standard et hitboxes modifiées conservent le comportement précédent. Aucun changement de hitbox ni de timer.
+La prédiction est conservatrice et ne garantit pas chaque contact. Elle utilise uniquement les trajectoires validées : Herbizarre vers l'avant ou neutre, Joker sans Arsène (première extension offensive), Min Min (animation aérienne standard, rayon selon le bras). Les poses inconnues, tailles et timings non standard et changements de géométrie offensive conservent le comportement précédent. Aucun changement de hitbox ni de timer.
+
+### Projet personnalisé
+
+- Refaire le test proche et éloigné avec Ledge Hogging activé dans le projet habituel. Des règles sur un autre combattant, costume ou coup, ou un changement de dégâts ou de son seul, doivent laisser la prédiction active.
+- Vérifier sur une copie que modifier la portée ou la durée de l’attaque du Up B concerné conserve le grappin. Pour Min Min, vérifier le démarrage et le mouvement suivant.
+- En équipe, un allié au rebord avec dégâts alliés désactivés ne doit pas déclencher la priorité offensive. Avec dégâts alliés activés, appliquer la même prédiction que pour un adversaire.
+- Joker utilise les changements appliqués de gravité, vitesse de chute et freinage horizontal. Pour Herbizarre et Min Min, une modification effective de ces paramètres conserve le grappin.

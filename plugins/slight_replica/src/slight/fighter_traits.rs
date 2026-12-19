@@ -43,8 +43,22 @@ static STATE: LazyLock<Mutex<LiveState>> = LazyLock::new(|| Mutex::new(LiveState
 struct LiveState {
     table: Option<(usize, usize)>,
     applied: Vec<AppliedValue>,
+    air_motion: BTreeMap<String, AirMotion>,
     dirty: bool,
     frames: u64,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct AirMotion {
+    pub gravity: Option<f32>,
+    pub fall_speed: Option<f32>,
+    pub brake: Option<f32>,
+}
+
+/// Only successful writes count. A saved field equal to its base value is inert.
+pub(super) fn applied_air_motion(fighter: &str) -> Option<AirMotion> {
+    let state = STATE.try_lock()?;
+    Some(state.air_motion.get(fighter).copied().unwrap_or_default())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +290,7 @@ pub fn tick() {
     }
     state.dirty = false;
 
+    state.air_motion.clear();
     let mut restored = 0;
     let mut back_to_base = 0;
     let mut conflicts = BTreeSet::new();
@@ -336,6 +351,15 @@ pub fn tick() {
                     "TRAITS {} {} +{:#x}: {:?} -> {:?}",
                     rule.fighter, key, spec.offset, original, wanted
                 ));
+            }
+            if let Bits::Float(bits) = wanted {
+                let value = Some(f32::from_bits(bits));
+                match spec.name {
+                    "air_accel_y" => state.air_motion.entry(rule.fighter.clone()).or_default().gravity = value,
+                    "air_speed_y_stable" => state.air_motion.entry(rule.fighter.clone()).or_default().fall_speed = value,
+                    "air_brake_x" => state.air_motion.entry(rule.fighter.clone()).or_default().brake = value,
+                    _ => {}
+                }
             }
             state.applied.push(AppliedValue { offset, original, written: wanted });
             written += 1;
