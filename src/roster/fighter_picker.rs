@@ -4,6 +4,8 @@ use egui::{Color32, RichText, Ui};
 
 use super::RosterKey;
 
+pub(super) const GLOBAL_LABEL: &str = "All fighters";
+
 pub(super) struct Choice {
     pub key: RosterKey,
     pub fighter: String,
@@ -54,8 +56,8 @@ pub(super) fn draw(
                 let starred: Vec<_> = entries.iter().copied()
                     .filter(|entry| favorites.contains(&entry.fighter.to_ascii_lowercase()))
                     .collect();
-                if allow_global && ui.selectable_label(selected.is_none(), "Global")
-                    .on_hover_text("Edit default mechanics for all fighters").clicked() {
+                if allow_global && ui.selectable_label(selected.is_none(), GLOBAL_LABEL)
+                    .on_hover_text("Edit default mechanics for fighters without an override").clicked() {
                     picked = Some(Selection::Global);
                 }
 
@@ -82,7 +84,7 @@ pub(super) fn draw(
                             });
                         ui.separator();
                     }
-                    egui::CollapsingHeader::new("All fighters")
+                    egui::CollapsingHeader::new(if allow_global { "Individual fighters" } else { "All fighters" })
                         .id_salt("all_fighters")
                         .default_open(true)
                         .open(searching.then_some(true))

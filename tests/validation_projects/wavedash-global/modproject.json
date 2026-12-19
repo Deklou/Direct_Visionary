@@ -1,0 +1,17 @@
+{
+  "version": 24,
+  "name": "Validation - Wavedash global",
+  "fighters": {},
+  "roster": {
+    "mechanics": {
+      "global": {
+        "edge_cancel": true
+      },
+      "fighters": {
+        "buddy": {
+          "ignore_staling": true
+        }
+      }
+    }
+  }
+}
