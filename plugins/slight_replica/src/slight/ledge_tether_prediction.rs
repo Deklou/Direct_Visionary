@@ -166,6 +166,66 @@ pub(super) fn score(
     best
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Move {
+    Vine,
+    Hook,
+    Arm,
+}
+
+// PL1_Have in the supplied c00 special_air_hi animation. The alternate
+// animation is about 2.87 units lower. Use the center of the fist only.
+const ARM: [(f32, f32); 9] = [
+    (3.30, 19.15), (4.87, 25.03), (6.37, 31.27),
+    (7.87, 37.50), (9.38, 43.74), (10.88, 49.97),
+    (11.80, 54.33), (12.31, 56.34), (12.48, 56.81),
+];
+
+pub(super) fn fixed_score(
+    kind: Move, origin: [f32; 3], lr: f32, frame: f32, rate: f32,
+    relative: [f32; 3], hurtboxes: &[Capsule], dragon: bool,
+) -> Option<(u8, f32)> {
+    if !origin.iter().all(|v| v.is_finite()) || lr.abs() != 1.0
+        || !(0.95..=1.05).contains(&rate)
+        || !relative.iter().all(|v| v.is_finite() && v.abs() <= 3.0)
+    { return None; }
+    let pos = |x: f32, y: f32| add(origin, [x * lr, y, 0.0]);
+    let mut best: Option<(u8, f32)> = None;
+    let mut check = |when: u8, attack: Capsule, uncertainty: f32| {
+        let ticks = (f32::from(when) - frame) / rate;
+        if !(0.0..=17.0).contains(&ticks) { return; }
+        // Require both the static and projected poses to reach the same target.
+        let future = attack.translated(mul(relative, ticks));
+        for &hurt in hurtboxes.iter().filter(|h| h.valid()) {
+            let distance = segment_distance(attack, hurt).max(segment_distance(future, hurt));
+            let value = attack.radius + hurt.radius - distance - uncertainty - 0.12 * ticks;
+            if value.is_finite() && best.map_or(true, |(_, v)| value > v) {
+                best = Some((when, value));
+            }
+        }
+    };
+    match kind {
+        Move::Hook if (10.0..=15.0).contains(&frame) => {
+            check(20, Capsule { a: pos(3.2, 22.0), b: pos(10.6, 38.0), radius: 2.7 }, 1.25);
+            // Estimated Throw center from HaveL and cable extension. Exclude
+            // the unverified last sample at full extension.
+            for (when, x, y) in [(20, 11.07, 39.72), (21, 19.44, 57.65)] {
+                let p = pos(x, y);
+                check(when, Capsule { a: p, b: p, radius: 2.7 }, 2.0);
+            }
+        }
+        Move::Arm if (3.0..=10.0).contains(&frame) => {
+            let radius = if dragon { 5.5 } else { 4.5 };
+            for (i, &(x, y)) in ARM.iter().enumerate() {
+                let p = pos(x, y);
+                check(12 + i as u8, Capsule { a: p, b: p, radius }, 1.65);
+            }
+        }
+        _ => return None,
+    }
+    best
+}
+
 #[cfg(test)]
 fn predict(attacks: &[Capsule], hurtboxes: &[Capsule], ticks: f32, relative_speed: [f32; 3]) -> Option<f32> {
     score(attacks, hurtboxes, ticks, relative_speed).filter(|v| *v > 0.0)
@@ -235,5 +295,38 @@ mod tests {
         assert!(predict(&[attack], &[target], 7.0, [0.0; 3]).is_none());
         assert!(predict(&[attack], &[target], 2.0, [f32::NAN, 0.0, 0.0]).is_none());
         assert!(predict(&[], &[target], 2.0, [0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn fixed_tethers_check_both_facings_and_reject_far_targets() {
+        for (kind, frame, x, y) in [(Move::Hook, 11.0, 6.9, 30.0), (Move::Arm, 6.0, 9.38, 43.74)] {
+            for lr in [-1.0, 1.0] {
+                let run = |x, v| fixed_score(kind, [5.0, -4.0, 0.0], lr, frame, 1.0, v,
+                    &[sphere([5.0 + lr * x, y - 4.0, 0.0], 3.0)], false).unwrap().1;
+                assert!(run(x, [0.0; 3]) > 0.0);
+                assert!(run(44.0, [0.0; 3]) < 0.0);
+                assert!(run(-x, [0.0; 3]) < 0.0);
+                assert!(run(x, [2.0, 0.0, 0.0]) < 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_tethers_guard_timing_and_motion() {
+        let test = |kind, frame, rate, speed| fixed_score(kind, [0.0; 3], 1.0, frame,
+            rate, [speed, 0.0, 0.0], &[sphere([19.44, 57.65, 0.0], 3.0)], false);
+        assert!(test(Move::Hook, 12.0, 1.0, 0.0).unwrap().1 > 0.0);
+        assert!(test(Move::Hook, 18.0, 1.0, 0.0).is_none());
+        assert!(test(Move::Arm, 6.0, 2.0, 0.0).is_none());
+        assert!(test(Move::Arm, 6.0, 1.0, f32::NAN).is_none());
+        assert!(test(Move::Vine, 12.0, 1.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn dragon_changes_radius_only() {
+        let arm = |dragon| fixed_score(Move::Arm, [0.0; 3], 1.0, 6.0, 1.0,
+            [0.0; 3], &[sphere([9.38, 43.74, 0.0], 3.0)], dragon).unwrap();
+        assert_eq!(arm(false).0, arm(true).0);
+        assert!((arm(true).1 - arm(false).1 - 1.0).abs() < 0.001);
     }
 }

@@ -6,8 +6,8 @@ use smash::app::{sv_battle_object, BattleObjectModuleAccessor};
 use smash::lib::lua_const::*;
 use smash::phx::Vector2f;
 
-#[path = "ledge_tether_ivy.rs"]
-mod tether_ivy;
+#[path = "ledge_tether.rs"]
+mod tether;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -34,9 +34,8 @@ unsafe fn in_scope(boma: *mut BattleObjectModuleAccessor) -> bool {
 
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     if ENABLED.load(Ordering::Acquire) && !boma.is_null()
-        && smash::app::utility::get_kind(&mut *boma) == *FIGHTER_KIND_PFUSHIGISOU
-        && in_scope(boma) {
-        tether_ivy::tick(boma);
+        && tether::supported(boma) && in_scope(boma) && smash::app::smashball::is_training_mode() {
+        tether::tick(boma);
     }
 }
 
@@ -106,10 +105,10 @@ unsafe fn visionary_ledgehog_can_entry(boma: *mut BattleObjectModuleAccessor) ->
         && WorkModule::is_flag(boma, *FIGHTER_STATUS_AIR_LASSO_FLAG_CHECK);
     if tether_status(status) { return native; }
     if allow_occupied_search {
-        if smash::app::utility::get_kind(&mut *boma) == *FIGHTER_KIND_PFUSHIGISOU
+        if tether::supported(boma)
             && smash::app::smashball::is_training_mode() {
             if let Some(owner) = occupant_for(boma, GroundModule::get_cliff_id_uint32(boma)) {
-                if tether_ivy::should_attack(boma, owner) { return 0; }
+                if tether::should_attack(boma, owner) { return 0; }
             }
         }
         return native;

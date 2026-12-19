@@ -29,10 +29,12 @@ Utiliser le NRO live compatible déjà validé, Smash Ultimate 13.0.5 sur Ryujin
 
 Pour une nouvelle fonctionnalité, ajouter uniquement des projets ciblés (activé, référence/contrôle, cas limite pertinent), préciser les résultats observables, et ajouter des assertions de persistance et de règles runtime dans les tests Rust. Ne pas inventer de bindings ou de captures de jeu. Aucun fichier provenant du dump ni chemin personnel.
 
-## Prototype conditionnel : Up B d'Herbizarre
+## Prototype de priorité au Up B aérien
 
-Utiliser la copie `ledge-hogging` sans autres règles, sur Ryujinx BSD en entraînement. Pas de calibration : la géométrie des cinq hitboxes aux frames runtime 14-16 est mesurée à partir des diagnostics précédents, puis orientée selon le stick (paramètres vanilla 13.0.5 et rotation ajustée à partir des essais). Les dimensions sont une approximation conservatrice, pas une lecture anticipée de l'animation.
+Sur Ryujinx BSD, ouvrir la copie de validation `ledge-hogging` sans autres règles, en entraînement. Pas de calibration. Mettre Mario au rebord, attendre la fin de son intangibilité et le laisser immobile. Faire face au terrain et utiliser le Up B depuis le vide.
 
-Mario accroché après expiration de son intangibilité : tester le Up B aérien d'Herbizarre proche, puis à la limite du grappin, avec input vertical ou orienté vers le rebord. Proche : si contact prédit avec marge, attaque native prioritaire ; hors portée ou incertitude : accrochage/attente rétablis. Tester aussi le rebord libre. Le stick orienté vers l'arrière n'est pas encore validé et conserve le comportement actuel. Les autres personnages et l'option OFF restent inchangés.
+- Joker sans Arsène puis Min Min : commencer sous Mario, légèrement décalé vers le large pour aligner le crochet ou le poing. Mario doit prendre des dégâts si le contact est prédit. Refaire en s'écartant horizontalement, toujours à portée du grappin mais hors de la trajectoire offensive. Le grappin doit accrocher le rebord et attendre.
+- Contrôles : reprendre le même rebord libre, vérifier le comportement natif avec l'option OFF, puis rejouer les cas proche et éloigné d'Herbizarre. Garder Byleth, Samus sans armure et les Zairs inchangés.
+- Comparer les lignes `TETHER` (Hook, Arm, Vine) du diag avec le résultat visible. Plusieurs contrôles par Up B sont possibles. Un score positif est une prédiction. Pour Min Min le poing porte l'attaque, donc le bilan utilise les dégâts de Mario sans attribuer le hit flag du fighter au poing.
 
-Conserver les lignes `TETHER_IVY` : decision=attack/wait, position relative, angle, score et raisons de refus. `probe_end` pour une décision offensive contient le hit flag et la variation de dégâts. Ne pas confondre le score avec un coup confirmé. Le prototype doit être validé en jeu avant toute fusion.
+Hypothèses à vérifier : synchronisation de la pointe de Joker et du poing de Min Min, déplacement avant contact, bras Dragon. Le prototype omet la dernière extension estimée du câble et utilise le centre du poing pour limiter les faux positifs. Hors entraînement, aucune priorité offensive supplémentaire.
