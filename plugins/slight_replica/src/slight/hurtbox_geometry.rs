@@ -144,6 +144,27 @@ unsafe fn native_capsule(boma: *mut BattleObjectModuleAccessor, index: u32) -> O
         && valid_capsule_geometry(capsule.geometry)).then_some(capsule)
 }
 
+/// Read-only collision volume for prediction. Unlike the editor, spheres are
+/// supported as zero-length capsules; unsupported shapes are not guessed.
+pub(super) unsafe fn native_collision_volume(
+    boma: *mut BattleObjectModuleAccessor, index: u32,
+) -> Option<(u64, [f32; 3], [f32; 3], f32)> {
+    let (_, _, record) = native_record(boma, index)?;
+    let bone: u64 = read_at(record, 0x28);
+    let a: [f32; 3] = read_at(record, 0x08);
+    let radius: f32 = read_at(record, 0x20);
+    let shape: i32 = read_at(record, 0x3c);
+    let b = if shape == *smash::lib::lua_const::COLLISION_SHAPE_TYPE_SPHERE {
+        a
+    } else if shape == *smash::lib::lua_const::COLLISION_SHAPE_TYPE_CAPSULE {
+        read_at(record, 0x14)
+    } else {
+        return None;
+    };
+    (bone > 0 && bone <= 0xffffffffff && valid_capsule_geometry((a, b, radius)))
+        .then_some((bone, a, b, radius))
+}
+
 /// Resolve a range target against the same verified group-zero records used by
 /// the geometry editor and overlay. A joint must identify exactly one capsule.
 pub(super) unsafe fn native_range_index(
