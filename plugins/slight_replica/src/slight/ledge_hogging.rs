@@ -109,7 +109,7 @@ unsafe fn visionary_ledgehog_can_entry(boma: *mut BattleObjectModuleAccessor) ->
         if smash::app::utility::get_kind(&mut *boma) == *FIGHTER_KIND_PFUSHIGISOU
             && smash::app::smashball::is_training_mode() {
             if let Some(owner) = occupant_for(boma, GroundModule::get_cliff_id_uint32(boma)) {
-                if tether_ivy::probe_occupied(boma, owner) { return 0; }
+                if tether_ivy::should_attack(boma, owner) { return 0; }
             }
         }
         return native;

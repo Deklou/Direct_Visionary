@@ -75,6 +75,72 @@ fn segment_distance(a: Capsule, b: Capsule) -> f32 {
     dot(delta, delta).sqrt()
 }
 
+// Vanilla 13.0.5 aerial Up B, measured in the user's diagnostic sessions.
+// Motion frames 14-16 correspond to active native attack IDs 0-4 in the runtime.
+// Coordinates are measured world offsets for the standard-size fighter facing left;
+// x is stored positive forward. The pivot per frame is fitted to angled poses.
+const CENTERS: [[[f32; 3]; 5]; 3] = [
+    [[5.730, 16.210, -0.289], [7.924, 22.260, 0.167], [9.830, 28.353, 0.877],
+     [10.806, 35.482, 2.248], [11.322, 50.898, 6.792]],
+    [[5.944, 16.217, -0.699], [8.113, 22.289, -0.521], [10.026, 28.403, 0.071],
+     [12.032, 35.351, 1.341], [15.473, 50.598, 5.116]],
+    [[6.023, 16.165, -0.803], [8.364, 22.177, -0.828], [10.550, 28.220, -0.833],
+     [13.631, 34.846, -0.050], [20.605, 49.133, 2.365]],
+];
+const PIVOTS: [[f32; 2]; 3] = [[2.495, 9.855], [2.810, 10.036], [2.981, 10.046]];
+const RADII: [f32; 5] = [5.0, 4.5, 4.0, 3.5, 5.5];
+
+// Vanilla param_special_hi[0]: valid_stick_x=0.25, angle_max_z_f=35.
+// The linear remapping matches the measured forward-aim poses; backward aim has
+// not been validated. Avoid guessing if the stick is out of the known direction.
+pub(super) fn forward_angle(stick: f32) -> Option<f32> {
+    if !stick.is_finite() || !(-0.25..=1.05).contains(&stick) { return None; }
+    Some(((stick - 0.25) / 0.75).clamp(0.0, 1.0) * 35.0)
+}
+
+fn pose(phase: usize, angle: f32, origin: [f32; 3], lr: f32, radius_scale: f32) -> [Capsule; 5] {
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let pivot = PIVOTS[phase];
+    let mut result = [Capsule { a: [0.0; 3], b: [0.0; 3], radius: 0.0 }; 5];
+    for (i, center) in CENTERS[phase].iter().enumerate() {
+        let x = center[0] - pivot[0];
+        let y = center[1] - pivot[1];
+        let p = [
+            origin[0] + (pivot[0] + x * cos + y * sin) * lr,
+            origin[1] + pivot[1] - x * sin + y * cos,
+            origin[2] - center[2] * lr,
+        ];
+        result[i] = Capsule { a: p, b: p, radius: RADII[i] * radius_scale };
+    }
+    result
+}
+
+/// For a given active frame, require contact at the predicted input and at
+/// both ends of a small angle uncertainty interval. No calibration at runtime.
+pub(super) fn ivy_score(
+    origin: [f32; 3], lr: f32, radius_scale: f32, angle: f32,
+    frame: f32, rate: f32, relative: [f32; 3], hurtboxes: &[Capsule],
+) -> Option<(u8, f32)> {
+    if !origin.iter().all(|v| v.is_finite()) || lr.abs() != 1.0
+        || !radius_scale.is_finite() || radius_scale <= 0.0
+        || !angle.is_finite() || !(0.0..=35.0).contains(&angle)
+        || !frame.is_finite() || !(11.0..=14.0).contains(&frame)
+        || !rate.is_finite() || !(0.95..=1.05).contains(&rate) { return None; }
+    let mut best: Option<(u8, f32)> = None;
+    for phase in 0..CENTERS.len() {
+        let active_frame = 14 + phase as u8;
+        let ticks = (f32::from(active_frame) - frame) / rate;
+        if !(0.0..=6.0).contains(&ticks) { continue; }
+        let mut robust = f32::INFINITY;
+        for aimed in [(angle - 4.0).max(0.0), angle, (angle + 4.0).min(35.0)] {
+            let attacks = pose(phase, aimed, origin, lr, radius_scale);
+            robust = robust.min(score(&attacks, hurtboxes, ticks, relative)?);
+        }
+        if best.map_or(true, |(_, previous)| robust > previous) { best = Some((active_frame, robust)); }
+    }
+    best
+}
+
 /// Signed overlap after the conservative margin. Positive only if both the
 /// measured local pose and its extrapolation overlap a vulnerable hurtbox.
 pub(super) fn score(
@@ -121,6 +187,32 @@ mod tests {
         assert_eq!(segment_distance(horizontal, sphere([0.0, 3.0, 0.0], 1.0)), 3.0);
         assert_eq!(segment_distance(horizontal, horizontal.translated([0.0, 2.0, 0.0])), 2.0);
         assert_eq!(segment_distance(sphere([0.0; 3], 1.0), sphere([0.0, 0.0, 4.0], 1.0)), 4.0);
+    }
+
+    #[test]
+    fn forward_angle_matches_observed_aim() {
+        assert_eq!(forward_angle(0.0), Some(0.0));
+        assert_eq!(forward_angle(0.25), Some(0.0));
+        assert!((forward_angle(2.0 / 3.0).unwrap() - 19.4444).abs() < 0.01);
+        assert_eq!(forward_angle(1.0), Some(35.0));
+        assert_eq!(forward_angle(-0.5), None);
+        let neutral = pose(0, 0.0, [0.0; 3], -1.0, 1.0);
+        let angled = pose(0, forward_angle(2.0 / 3.0).unwrap(), [0.0; 3], -1.0, 1.0);
+        assert!((neutral[0].a[0] + 5.73).abs() < 0.01);
+        // Observed first sphere in diag(5), forward stick 0.667.
+        assert!((angled[0].a[0] + 7.748).abs() < 0.3);
+        assert!((angled[0].a[1] - 14.676).abs() < 0.3);
+        let mirror = pose(0, 0.0, [0.0; 3], 1.0, 1.0);
+        assert_eq!(mirror[0].a, [-neutral[0].a[0], neutral[0].a[1], -neutral[0].a[2]]);
+    }
+
+    #[test]
+    fn ivy_measured_pose_and_far_ledge() {
+        let hit = sphere([-6.0, 16.0, 0.0], 3.0);
+        let far = sphere([-46.0, 16.0, 0.0], 3.0);
+        assert!(ivy_score([0.0; 3], -1.0, 1.0, 0.0, 12.0, 1.0, [0.0; 3], &[hit]).unwrap().1 > 0.0);
+        assert!(ivy_score([0.0; 3], -1.0, 1.0, 0.0, 12.0, 1.0, [0.0; 3], &[far]).unwrap().1 < 0.0);
+        assert!(ivy_score([0.0; 3], -1.0, 1.0, 0.0, 12.0, 2.0, [0.0; 3], &[hit]).is_none());
     }
 
     #[test]
