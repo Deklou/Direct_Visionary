@@ -66,7 +66,6 @@ struct Trial {
     damage_before: f32,
     max_damage: f32,
     active: bool,
-    last_pose_frame: f32,
     hit: bool,
 }
 
@@ -145,12 +144,6 @@ unsafe fn trial_tick(slot: &mut Option<Trial>, boma: *mut BattleObjectModuleAcce
     if same_move && kind != Move::Arm {
         let active = (0..5).any(|n| AttackModule::is_attack(boma, n, false));
         trial.active |= active;
-        if active && kind == Move::Hook && trial.last_pose_frame != frame.floor() {
-            trial.last_pose_frame = frame.floor();
-            let origin = point(boma, Hash40::new("top").hash, [0.0; 3]);
-            let center = point(boma, Hash40::new("throw").hash, [1.5, 2.0, 2.0]);
-            report(|| format!("TETHER kind={kind:?} actual_pose frame={frame:.2} origin={origin:?} throw={center:?}"));
-        }
         if trial.active { trial.hit |= AttackModule::is_infliction_status(boma, *COLLISION_KIND_MASK_HIT); }
     }
     let limit = if kind == Move::Hook { 27.0 } else { 20.0 };
@@ -164,7 +157,39 @@ unsafe fn trial_tick(slot: &mut Option<Trial>, boma: *mut BattleObjectModuleAcce
     }
 }
 
+// Record the full offensive extension, including Up Bs without a target.
+// Limit the extra trace so it cannot consume the decision log budget.
+static HOOK_POSE_LOGS: AtomicU32 = AtomicU32::new(0);
+static LAST_HOOK_POSE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+unsafe fn trace_hook_pose(boma: *mut BattleObjectModuleAccessor) {
+    if HOOK_POSE_LOGS.load(Ordering::Relaxed) >= 48 { return; }
+    let Ok(mut last) = LAST_HOOK_POSE.try_lock() else { return; };
+    let id = (*boma).battle_object_id;
+    let frame = MotionModule::frame(boma);
+    let active = StatusModule::status_kind(boma) == *FIGHTER_STATUS_KIND_SPECIAL_HI
+        && MotionModule::motion_kind(boma) == Hash40::new("special_air_hi").hash
+        && !WorkModule::is_flag(boma, *FIGHTER_JACK_INSTANCE_WORK_ID_FLAG_DOYLE_EXIST)
+        && (18.0..=26.0).contains(&frame)
+        && AttackModule::is_attack(boma, 0, false);
+    if !active {
+        if last.map_or(false, |(previous, _)| previous == id) { *last = None; }
+        return;
+    }
+    let key = (id, frame.floor() as u32);
+    if *last == Some(key) { return; }
+    *last = Some(key);
+    if HOOK_POSE_LOGS.fetch_add(1, Ordering::Relaxed) >= 48 { return; }
+    let origin = point(boma, Hash40::new("top").hash, [0.0; 3]);
+    let center = point(boma, Hash40::new("throw").hash, [1.5, 2.0, 2.0]);
+    let capsule = AttackModule::is_attack(boma, 1, false);
+    let lr = PostureModule::lr(boma);
+    let speed = speed(boma);
+    crate::slight::diag::note(format!("TETHER kind=Hook actual_pose id={id} frame={frame:.2} lr={lr:.1} origin={origin:?} throw={center:?} capsule={capsule} speed={speed:?}"));
+}
+
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
+    if fighter_move(boma) == Some(Move::Hook) { trace_hook_pose(boma); }
     if let Ok(mut slot) = TRIAL.try_lock() { trial_tick(&mut slot, boma); }
 }
 
@@ -239,7 +264,7 @@ pub(super) unsafe fn should_attack(
                 if attack { "attack" } else { "wait" }));
             if !attack { return false; }
             let damage = DamageModule::damage(owner, 0);
-            *slot = Some(Trial { kind, attacker: id, owner: other, start_frame: frame, damage_before: damage, max_damage: damage, active: false, last_pose_frame: f32::NAN, hit: false });
+            *slot = Some(Trial { kind, attacker: id, owner: other, start_frame: frame, damage_before: damage, max_damage: damage, active: false, hit: false });
             true
         }
         Err(reason) => {

@@ -38,3 +38,9 @@ Sur Ryujinx BSD, ouvrir la copie de validation `ledge-hogging` sans autres règl
 - Comparer les lignes `TETHER` (Hook, Arm, Vine) du diag avec le résultat visible. Plusieurs contrôles par Up B sont possibles. Un score positif est une prédiction. Pour Min Min le poing porte l'attaque, donc le bilan utilise les dégâts de Mario sans attribuer le hit flag du fighter au poing.
 
 Hypothèses à vérifier : synchronisation de la pointe de Joker et du poing de Min Min, déplacement avant contact, bras Dragon. Le prototype omet la dernière extension estimée du câble et utilise le centre du poing pour limiter les faux positifs. Hors entraînement, aucune priorité offensive supplémentaire.
+
+### Ajustement Joker après diag(8)
+
+Les trois décisions offensives de Joker ont touché (6 % chacune), mais 11 recherches ont conservé l'accrochage. Min Min : 3 attaques à 10,8 % et 4 attentes. L'algorithme de Joker utilise désormais les positions mesurées aux frames runtime 19 et 20 et une extrapolation avec gravité et freinage. Seul le contact à la position future doit être positif, avec une marge de 0,60 + 0,08 × ticks. Les autres personnages conservent leur calcul. Une extension tardive non mesurée reste hors prédiction.
+
+Rejouer les cas Joker (sous le rebord en mouvement montant puis descendant ; à portée du grappin mais hors attaque). Vérifier que les décisions attack touchent effectivement et que les autres récupérations restent possibles. Depuis le vide loin du rebord, faire aussi un Up B sans cible, pour obtenir les positions des dernières frames actives dans les lignes actual_pose, sans calibration. Ne modifier ni les hitboxes ni la vitesse du move pour ce test.

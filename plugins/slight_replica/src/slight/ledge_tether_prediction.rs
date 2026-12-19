@@ -181,6 +181,56 @@ const ARM: [(f32, f32); 9] = [
     (11.80, 54.33), (12.31, 56.34), (12.48, 56.81),
 ];
 
+// Joker's vanilla air-stop motion: gravity 0.127, fall speed 1.63,
+// horizontal brake 0.01. The frame-11 to frame-20 speed change in diag(8)
+// matches these values. The opponent is stationary in CLIFF_WAIT.
+fn hook_displacement(mut speed: [f32; 3], ticks: f32) -> [f32; 3] {
+    let mut displacement = [0.0; 3];
+    let mut remaining = ticks;
+    while remaining > 0.0 {
+        let dt = remaining.min(1.0);
+        speed[0] = speed[0].signum() * (speed[0].abs() - 0.01 * dt).max(0.0);
+        // Keep a faster initial fall from being artificially slowed.
+        let fall_limit = (-1.63_f32).min(speed[1]);
+        speed[1] = (speed[1] - 0.127 * dt).max(fall_limit);
+        displacement = add(displacement, mul(speed, dt));
+        remaining -= dt;
+    }
+    displacement
+}
+
+fn hook_score(
+    origin: [f32; 3], lr: f32, frame: f32, rate: f32,
+    relative: [f32; 3], hurtboxes: &[Capsule],
+) -> Option<(u8, f32)> {
+    if !(10.0..=15.0).contains(&frame) { return None; }
+    let pos = |x: f32, y: f32, z: f32| add(origin, [x * lr, y, z * lr]);
+    let mut best: Option<(u8, f32)> = None;
+    let mut check = |when: u8, attack: Capsule| {
+        let ticks = (f32::from(when) - frame) / rate;
+        if !(0.0..=11.0).contains(&ticks) { return; }
+        // Score the actual future pose. Requiring overlap before Joker has
+        // moved discarded attacks that reach their target while moving.
+        let future = attack.translated(hook_displacement(relative, ticks));
+        let margin = 0.60 + 0.08 * ticks;
+        for &hurt in hurtboxes.iter().filter(|h| h.valid()) {
+            let value = future.radius + hurt.radius - segment_distance(future, hurt) - margin;
+            if value.is_finite() && best.map_or(true, |(_, v)| value > v) {
+                best = Some((when, value));
+            }
+        }
+    };
+    // ACMD 20 corresponds to runtime frame 19 in diag(8).
+    check(19, Capsule { a: pos(3.2, 22.0, 0.0), b: pos(10.6, 38.0, 0.0), radius: 2.7 });
+    // Exact Throw offsets measured on three successful attacks. Later poses
+    // are still unverified, so they cannot veto a recovery yet.
+    for (when, x, y, z) in [(19, 10.715, 38.317, 0.141), (20, 16.834, 51.738, -0.128)] {
+        let p = pos(x, y, z);
+        check(when, Capsule { a: p, b: p, radius: 2.7 });
+    }
+    best
+}
+
 pub(super) fn fixed_score(
     kind: Move, origin: [f32; 3], lr: f32, frame: f32, rate: f32,
     relative: [f32; 3], hurtboxes: &[Capsule], dragon: bool,
@@ -189,6 +239,9 @@ pub(super) fn fixed_score(
         || !(0.95..=1.05).contains(&rate)
         || !relative.iter().all(|v| v.is_finite() && v.abs() <= 3.0)
     { return None; }
+    if kind == Move::Hook {
+        return hook_score(origin, lr, frame, rate, relative, hurtboxes);
+    }
     let pos = |x: f32, y: f32| add(origin, [x * lr, y, 0.0]);
     let mut best: Option<(u8, f32)> = None;
     let mut check = |when: u8, attack: Capsule, uncertainty: f32| {
@@ -205,15 +258,6 @@ pub(super) fn fixed_score(
         }
     };
     match kind {
-        Move::Hook if (10.0..=15.0).contains(&frame) => {
-            check(20, Capsule { a: pos(3.2, 22.0), b: pos(10.6, 38.0), radius: 2.7 }, 1.25);
-            // Estimated Throw center from HaveL and cable extension. Exclude
-            // the unverified last sample at full extension.
-            for (when, x, y) in [(20, 11.07, 39.72), (21, 19.44, 57.65)] {
-                let p = pos(x, y);
-                check(when, Capsule { a: p, b: p, radius: 2.7 }, 2.0);
-            }
-        }
         Move::Arm if (3.0..=10.0).contains(&frame) => {
             let radius = if dragon { 5.5 } else { 4.5 };
             for (i, &(x, y)) in ARM.iter().enumerate() {
@@ -314,7 +358,7 @@ mod tests {
     #[test]
     fn fixed_tethers_guard_timing_and_motion() {
         let test = |kind, frame, rate, speed| fixed_score(kind, [0.0; 3], 1.0, frame,
-            rate, [speed, 0.0, 0.0], &[sphere([19.44, 57.65, 0.0], 3.0)], false);
+            rate, [speed, 0.0, 0.0], &[sphere([16.834, 51.738 - 4.572, 0.0], 3.0)], false);
         assert!(test(Move::Hook, 12.0, 1.0, 0.0).unwrap().1 > 0.0);
         assert!(test(Move::Hook, 18.0, 1.0, 0.0).is_none());
         assert!(test(Move::Arm, 6.0, 2.0, 0.0).is_none());
@@ -328,5 +372,32 @@ mod tests {
             [0.0; 3], &[sphere([9.38, 43.74, 0.0], 3.0)], dragon).unwrap();
         assert_eq!(arm(false).0, arm(true).0);
         assert!((arm(true).1 - arm(false).1 - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn joker_motion_matches_measured_air_stop() {
+        let initial = [-0.7808336, 0.903, 0.0];
+        let d8 = hook_displacement(initial, 8.0);
+        let d9 = hook_displacement(initial, 9.0);
+        // Observed root change between runtime frames 19 and 20.
+        assert!(((d9[0] - d8[0]) + 0.69091).abs() < 0.001);
+        assert!(((d9[1] - d8[1]) + 0.24003).abs() < 0.001);
+        assert!((d8[1] - 2.652).abs() < 0.001);
+        let falling = hook_displacement([0.0, -1.63, 0.0], 8.0);
+        assert!((falling[1] + 13.04).abs() < 0.001);
+    }
+
+    #[test]
+    fn joker_can_hit_only_after_moving() {
+        for lr in [-1.0, 1.0] {
+            let speed = [0.9 * lr, 0.903, 0.0];
+            let d = hook_displacement(speed, 9.0);
+            let p = [16.834 * lr + d[0], 51.738 + d[1], -0.128 * lr];
+            let hurt = sphere(p, 2.0);
+            let score = fixed_score(Move::Hook, [0.0; 3], lr, 11.0, 1.0, speed, &[hurt], false).unwrap();
+            assert_eq!(score.0, 20);
+            assert!(score.1 > 0.0);
+            assert!(fixed_score(Move::Hook, [0.0; 3], lr, 11.0, 1.0, [-0.9 * lr, 0.903, 0.0], &[hurt], false).unwrap().1 < 0.0);
+        }
     }
 }
