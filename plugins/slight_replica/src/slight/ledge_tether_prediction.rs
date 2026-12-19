@@ -75,9 +75,9 @@ fn segment_distance(a: Capsule, b: Capsule) -> f32 {
     dot(delta, delta).sqrt()
 }
 
-/// Estimate a hit only when both the measured local pose and its extrapolation
-/// overlap a currently vulnerable hurtbox with a margin.
-pub(super) fn predict(
+/// Signed overlap after the conservative margin. Positive only if both the
+/// measured local pose and its extrapolation overlap a vulnerable hurtbox.
+pub(super) fn score(
     attacks: &[Capsule], hurtboxes: &[Capsule], ticks: f32, relative_speed: [f32; 3],
 ) -> Option<f32> {
     if !ticks.is_finite() || !(0.0..=6.0).contains(&ticks)
@@ -92,12 +92,17 @@ pub(super) fn predict(
             let overlap = attack.radius + hurt.radius
                 - segment_distance(*attack, *hurt).max(segment_distance(future, *hurt))
                 - margin;
-            if overlap > 0.0 && best.map_or(true, |v| overlap > v) {
+            if overlap.is_finite() && best.map_or(true, |v| overlap > v) {
                 best = Some(overlap);
             }
         }
     }
     best
+}
+
+#[cfg(test)]
+fn predict(attacks: &[Capsule], hurtboxes: &[Capsule], ticks: f32, relative_speed: [f32; 3]) -> Option<f32> {
+    score(attacks, hurtboxes, ticks, relative_speed).filter(|v| *v > 0.0)
 }
 
 #[cfg(test)]
@@ -122,7 +127,9 @@ mod tests {
     fn measured_pose_in_range_and_outside() {
         let attack = sphere([20.0, 30.0, 0.0], 5.0);
         assert!(predict(&[attack], &[sphere([20.0, 30.0, 0.0], 2.0)], 2.0, [0.0; 3]).is_some());
-        assert!(predict(&[attack], &[sphere([-20.0, 30.0, 0.0], 2.0)], 2.0, [0.0; 3]).is_none());
+        let far = sphere([-20.0, 30.0, 0.0], 2.0);
+        assert!(predict(&[attack], &[far], 2.0, [0.0; 3]).is_none());
+        assert!(score(&[attack], &[far], 2.0, [0.0; 3]).unwrap() < 0.0);
         assert!(predict(&[attack], &[sphere([20.0, 45.0, 0.0], 2.0)], 2.0, [0.0; 3]).is_none());
         assert!(predict(&[attack], &[sphere([20.0, 30.0, 15.0], 2.0)], 2.0, [0.0; 3]).is_none());
     }

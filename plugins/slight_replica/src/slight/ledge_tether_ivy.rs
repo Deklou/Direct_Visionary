@@ -1,6 +1,6 @@
 //! Training-only prototype for Vine Whip. Learn its animated pose from an actual unlatched Up B.
-use smash::app::lua_bind::{AttackModule, ControlModule, HitModule, KineticModule, ModelModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule};
-use smash::app::BattleObjectModuleAccessor;
+use smash::app::lua_bind::{AttackModule, ControlModule, DamageModule, HitModule, KineticModule, ModelModule, MotionModule, PostureModule, StatusModule, StopModule, WorkModule};
+use smash::app::{sv_battle_object, BattleObjectModuleAccessor};
 use smash::lib::lua_const::*;
 use smash::phx::{Hash40, Vector3f};
 use std::sync::{Mutex, atomic::{AtomicU32, Ordering}};
@@ -83,11 +83,24 @@ struct Sample {
     centers: [[f32; 3]; 5],
 }
 
+#[derive(Clone, Copy)]
+struct Trial {
+    attacker: u32,
+    owner: u32,
+    start_frame: f32,
+    damage_before: f32,
+    max_damage: f32,
+    active: bool,
+    last_pose_frame: f32,
+    hit: bool,
+}
+
 struct State {
     before: Option<Input>,
     sample: Option<Sample>,
+    trial: Option<Trial>,
 }
-static STATE: Mutex<State> = Mutex::new(State { before: None, sample: None });
+static STATE: Mutex<State> = Mutex::new(State { before: None, sample: None, trial: None });
 
 // Reference game_specialairhi only. Check active IDs before measuring bones;
 // never assume the frame-13 vine pose is already the frame-15 attack pose.
@@ -128,8 +141,87 @@ unsafe fn root(boma: *mut BattleObjectModuleAccessor, lr: f32) -> Option<[f32; 3
     ((forward[0] - origin[0]) * lr >= 4.0).then_some(origin)
 }
 
+unsafe fn target_delta(boma: *mut BattleObjectModuleAccessor, owner: *mut BattleObjectModuleAccessor) -> Option<[f32; 3]> {
+    let top = Hash40::new("top").hash;
+    let a = point(boma, top, [0.0; 3])?;
+    let b = point(owner, top, [0.0; 3])?;
+    Some([b[0] - a[0], b[1] - a[1], b[2] - a[2]])
+}
+
+// Deliberate diagnostic only: suppress the occupied ledge search, irrespective
+// of the prediction. Record what the native attack actually does instead.
+pub(super) unsafe fn probe_occupied(boma: *mut BattleObjectModuleAccessor, owner: *mut BattleObjectModuleAccessor) -> bool {
+    if !active_move(boma) { return false; }
+    let frame = MotionModule::frame(boma);
+    if !(11.0..=14.0).contains(&frame) { return false; }
+    let id = (*boma).battle_object_id;
+    let other = (*owner).battle_object_id;
+    let damage = DamageModule::damage(owner, 0);
+    {
+        let Ok(mut state) = STATE.try_lock() else { return false; };
+        if state.trial.map_or(false, |t| t.attacker == id && t.owner == other && (t.start_frame - frame).abs() <= 2.0) {
+            return true;
+        }
+        state.trial = Some(Trial { attacker: id, owner: other, start_frame: frame, damage_before: damage, max_damage: damage, active: false, last_pose_frame: f32::NAN, hit: false });
+    }
+    let delta = target_delta(boma, owner);
+    let lr = PostureModule::lr(boma);
+    let status = StatusModule::status_kind(owner);
+    let whole = HitModule::get_whole(owner, 0);
+    let angle = WorkModule::get_float(boma, *FIGHTER_PFUSHIGISOU_STATUS_SPECIAL_HI_FLOAT_ANGLE);
+    let stick = [ControlModule::get_stick_x(boma), ControlModule::get_stick_y(boma)];
+    report(|| format!("TETHER_IVY probe id={id} owner={other} frame={frame:.2} delta={delta:?} lr={lr} angle={angle:.2} stick={stick:?} owner_status={status} owner_hit_status={whole} damage_before={damage:.2} forced_attack=true"));
+    let _ = should_attack(boma, owner);
+    true
+}
+
+unsafe fn trial_tick(state: &mut State, boma: *mut BattleObjectModuleAccessor) {
+    let Some(mut trial) = state.trial else { return; };
+    if trial.attacker != (*boma).battle_object_id { return; }
+    let id = trial.attacker;
+    let other = trial.owner;
+    if sv_battle_object::is_null(other) || !sv_battle_object::is_active(other)
+        || sv_battle_object::category(other) != *BATTLE_OBJECT_CATEGORY_FIGHTER {
+        report(|| format!("TETHER_IVY probe_end id={id} owner={other} reason=owner_missing"));
+        state.trial = None;
+        return;
+    }
+    let owner = sv_battle_object::module_accessor(other);
+    if owner.is_null() || (*owner).battle_object_id != other {
+        state.trial = None;
+        return;
+    }
+    let frame = MotionModule::frame(boma);
+    let same_move = StatusModule::status_kind(boma) == *FIGHTER_STATUS_KIND_SPECIAL_HI
+        && MotionModule::motion_kind(boma) == Hash40::new("special_air_hi").hash;
+    let damage = DamageModule::damage(owner, 0);
+    if damage.is_finite() && trial.max_damage.is_finite() { trial.max_damage = trial.max_damage.max(damage); }
+    if same_move && (14.0..=18.0).contains(&frame) {
+        let active = (0..5).any(|n| AttackModule::is_attack(boma, n, false));
+        if active { trial.active = true; }
+        if active && trial.last_pose_frame != frame {
+            trial.last_pose_frame = frame;
+            let delta = target_delta(boma, owner);
+            let origin = point(boma, Hash40::new("top").hash, [0.0; 3]);
+            let centers: Vec<_> = VINE.iter().map(|(bone, offset, _)| point(boma, Hash40::new(bone).hash, [*offset, 0.0, 0.0])).collect();
+            report(|| format!("TETHER_IVY actual_pose id={id} owner={other} frame={frame:.2} delta={delta:?} origin={origin:?} centers={centers:?} owner_damage={damage:.2}"));
+        }
+    }
+    if trial.active && same_move {
+        trial.hit |= AttackModule::is_infliction_status(boma, *COLLISION_KIND_MASK_HIT);
+    }
+    if !same_move || !frame.is_finite() || frame < trial.start_frame || frame > 20.0 {
+        let change = trial.max_damage - trial.damage_before;
+        report(|| format!("TETHER_IVY probe_end id={id} owner={other} active={} hit_flag={} damage_delta={change:.2} end_frame={frame:.2}", trial.active, trial.hit));
+        state.trial = None;
+    } else {
+        state.trial = Some(trial);
+    }
+}
+
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     let Ok(mut state) = STATE.try_lock() else { return; };
+    trial_tick(&mut state, boma);
     if !active_move(boma) {
         state.before = None;
         return;
@@ -234,16 +326,17 @@ pub(super) unsafe fn should_attack(
         let own = speed(boma);
         let target = speed(owner);
         let relative = [own[0] - target[0], own[1] - target[1], 0.0];
-        let result = prediction::predict(&attacks, &hurtboxes, ticks, relative);
+        let result = prediction::score(&attacks, &hurtboxes, ticks, relative);
         Ok((result, hurtboxes.len(), ticks, relative))
     })();
     match decision {
         Ok((overlap, count, ticks, relative)) => {
-            report(|| format!("TETHER_IVY id={id} owner={other} frame={frame:.2} ticks={ticks:.2} speed={relative:?} hurtboxes={count} overlap={overlap:?} decision={}", if overlap.is_some() { "attack" } else { "wait" }));
-            overlap.is_some()
+            let would_attack = overlap.map_or(false, |score| score > 0.0);
+            report(|| format!("TETHER_IVY prediction id={id} owner={other} frame={frame:.2} ticks={ticks:.2} speed={relative:?} hurtboxes={count} score={overlap:?} would_attack={would_attack}"));
+            would_attack
         }
         Err(reason) => {
-            report(|| format!("TETHER_IVY id={id} owner={other} frame={frame:.2} decision=wait reason={reason}"));
+            report(|| format!("TETHER_IVY prediction id={id} owner={other} frame={frame:.2} would_attack=false reason={reason}"));
             false
         }
     }
