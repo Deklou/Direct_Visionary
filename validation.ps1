@@ -22,7 +22,14 @@ $folder = Join-Path ([System.IO.Path]::GetTempPath()) ("Visionary-validation-$Ca
 New-Item -ItemType Directory -Path $folder | Out-Null
 $project = Join-Path $folder 'modproject.json'
 Copy-Item -LiteralPath $source -Destination $project
-if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $project -Algorithm SHA256).Hash) {
-    throw 'La copie du projet ne correspond pas au fichier de reference.'
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $sourceHash = [System.BitConverter]::ToString($sha256.ComputeHash([System.IO.File]::ReadAllBytes($source)))
+    $projectHash = [System.BitConverter]::ToString($sha256.ComputeHash([System.IO.File]::ReadAllBytes($project)))
+    if ($sourceHash -ne $projectHash) {
+        throw 'La copie du projet ne correspond pas au fichier de reference.'
+    }
+} finally {
+    $sha256.Dispose()
 }
 Write-Output $project
