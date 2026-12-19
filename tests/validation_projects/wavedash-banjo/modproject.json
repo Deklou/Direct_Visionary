@@ -1,0 +1,14 @@
+{
+  "version": 24,
+  "name": "Validation - Wavedash Banjo",
+  "fighters": {},
+  "roster": {
+    "mechanics": {
+      "fighters": {
+        "buddy": {
+          "ignore_staling": true
+        }
+      }
+    }
+  }
+}

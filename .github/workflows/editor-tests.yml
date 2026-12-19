@@ -26,6 +26,8 @@ jobs:
         run: python -m unittest discover -s tests -p test_sync.py -v
       - name: Local workflow tests (Windows PowerShell)
         run: python -m unittest discover -s tests -p test_local.py -v
+      - name: Validation project copy tests (Windows PowerShell)
+        run: python -m unittest discover -s tests -p test_validation.py -v
       - name: Plugin build tests
         run: python -m unittest discover -s tests -p test_build_plugin.py
       - name: Rust stable
