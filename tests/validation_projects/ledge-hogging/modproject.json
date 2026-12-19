@@ -1,0 +1,10 @@
+{
+  "version": 24,
+  "name": "Validation - Ledge Hogging",
+  "fighters": {},
+  "roster": {
+    "mechanics": {
+      "ledge_hogging": true
+    }
+  }
+}

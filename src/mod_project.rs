@@ -450,6 +450,10 @@ impl MechanicsConfig {
 }
 
 #[cfg(test)]
+#[path = "mod_project_validation_tests.rs"]
+mod validation_tests;
+
+#[cfg(test)]
 mod mechanics_tests {
     use super::*;
 
