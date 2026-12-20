@@ -4857,6 +4857,18 @@ pub fn take_movement_native(max: usize) -> Vec<MovementNativeTrace> {
     movement_native::take_pending(max)
 }
 
+#[cfg(feature = "shared-runtime")]
+pub(crate) fn verified_runtime_hooks(rules: &[HitboxRule]) -> bool {
+    rules.iter().all(|r| match r.category {
+        CAT_SOUND => sound_hooks::installed(),
+        CAT_MOTION_RATE | CAT_MOTION_MODULE_SET_RATE | CAT_MOTION_MODULE_SET_HELPER_CALCULATION
+        | CAT_MOTION_MODULE_SET_RATE_PARTIAL | CAT_MOTION_MODULE_SET_FRAME_PARTIAL => rate_hooks::installed(),
+        CAT_ATTACKER_HITLAG => attacker_hitlag::signatures_verified(),
+        CAT_ADDITIONAL_HITSTUN => additional_hitstun::verified_text().is_some(),
+        _ => true,
+    })
+}
+
 pub fn install() {
     capture_archive::init();
     skyline::install_hooks!(

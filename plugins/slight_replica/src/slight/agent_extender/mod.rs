@@ -79,6 +79,8 @@ pub fn install() {
 /// Per-fighter `StatusLine::Main` callback (every frame for the fighter's current status).
 /// Lazy-inits the agent and drives the once-per-frame SLight engine via `handle_frame`.
 unsafe extern "C" fn fighter_line_main(agent: &mut L2CFighterBase) {
+    #[cfg(feature = "shared-runtime")]
+    crate::standalone_probe::shared::publish();
     let lua_state = agent.agent.lua_state_agent;
     handle_init(lua_state);
     if let Some(boma) = boma_from_lua(lua_state) {

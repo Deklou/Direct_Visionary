@@ -22,8 +22,10 @@ pub const PLUGIN_VERSION: &str = "0.1.0-slight-replica";
 pub fn smashline_install() {
     skyline::println!("[SLight] Start preinstall");
     slight::smash_utils::ensure_slight_dirs();
+    #[cfg(feature = "shared-runtime")]
+    if !standalone_probe::shared::owner() { return; }
     slight::diag::start_session();
-    #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+    #[cfg(all(not(feature = "shared-runtime"), any(feature = "standalone-probe", feature = "standalone-runtime")))]
     let snapshot = match standalone_probe::prepare() {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -57,9 +59,11 @@ pub fn smashline_install() {
         }
     }
 
-    #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
+    #[cfg(feature = "shared-runtime")]
+    standalone_probe::shared::start();
+    #[cfg(all(not(feature = "shared-runtime"), any(feature = "standalone-probe", feature = "standalone-runtime")))]
     if !standalone_probe::apply(snapshot) { return; }
-    #[cfg(feature = "standalone-source-effects")]
+    #[cfg(all(feature = "standalone-source-effects", not(feature = "shared-runtime")))]
     standalone_effects::install();
 
     skyline::println!(

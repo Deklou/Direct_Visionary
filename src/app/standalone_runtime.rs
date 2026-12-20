@@ -2027,8 +2027,13 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+mod shared_export;
+
 fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, dest: &std::path::Path,
-    effect_source: Option<&std::path::Path>) -> Result<()> {
+    effect_source: Option<&std::path::Path>, shared: bool) -> Result<()> {
+    let mut features = if shared { "shared-runtime".to_owned() }
+        else { "standalone-runtime,effect-transform-test".to_owned() };
+    if effect_source.is_some() { features.push_str(",standalone-source-effects"); }
     let expected = std::fs::read(rules)
         .with_context(|| format!("reading staged runtime rules {}", rules.display()))?;
     #[cfg(windows)]
@@ -2038,9 +2043,6 @@ fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, des
         let extra = effect_source.map(|path| -> Result<_> {
             Ok(format!("VISIONARY_STANDALONE_SOURCE={} ", shell_quote(&wsl_path(path)?)))
         }).transpose()?.unwrap_or_default();
-        let features = if effect_source.is_some() {
-            "standalone-runtime,effect-transform-test,standalone-source-effects"
-        } else { "standalone-runtime,effect-transform-test" };
         let script = format!("cd {root} && {extra}CARGO_TERM_COLOR=never VISIONARY_RUNTIME_RULES={rules} CARGO_TARGET_DIR=target-runtime-sound RUSTFLAGS='-C link-arg=-Wl,--gc-sections' cargo skyline build --release --features {features}");
         let mut cmd = std::process::Command::new("wsl.exe");
         cmd.args(["--", "bash", "-lc", &script]);
@@ -2049,16 +2051,13 @@ fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, des
     #[cfg(not(windows))]
     let mut command = {
         let mut cmd = std::process::Command::new("cargo");
-        let features = if let Some(path) = effect_source {
-            cmd.env("VISIONARY_STANDALONE_SOURCE", path);
-            "standalone-runtime,effect-transform-test,standalone-source-effects"
-        } else { "standalone-runtime,effect-transform-test" };
+        if let Some(path) = effect_source { cmd.env("VISIONARY_STANDALONE_SOURCE", path); }
         cmd.current_dir(plugin_root)
             .env("VISIONARY_RUNTIME_RULES", rules)
             .env("CARGO_TERM_COLOR", "never")
             .env("CARGO_TARGET_DIR", "target-runtime-sound")
             .env("RUSTFLAGS", "-C link-arg=-Wl,--gc-sections")
-            .args(["skyline", "build", "--release", "--features", features]);
+            .args(["skyline", "build", "--release", "--features", &features]);
         cmd
     };
     let output = command.stdin(std::process::Stdio::null()).output().context("starting Skyline build")?;
@@ -2090,6 +2089,7 @@ fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, des
     {
         bail!("compiled NRO does not contain the exported rules");
     }
+    if shared { shared_export::verify_endpoint(&bytes)?; }
     if dest.exists() {
         bail!("resource export already contains plugin.nro");
     }
@@ -2646,6 +2646,11 @@ impl VisionaryApp {
             bail!("no active gameplay rules or resource files to export");
         }
         let rules = mod_dir.join("runtime_rules.json");
+        let shared = needs_plugin && std::env::var("VISIONARY_NRO2").as_deref() == Ok("1");
+        let (snapshot, effect_source) = if shared {
+            let path = self.project_path.as_deref().context("save the project before shared export")?;
+            shared_export::package(path, &mod_dir, snapshot, effect_source)?
+        } else { (snapshot, effect_source) };
         if needs_plugin {
             std::fs::write(&rules, serde_json::to_string_pretty(&snapshot)?)?;
         }
@@ -2653,7 +2658,9 @@ impl VisionaryApp {
         if !mod_dir.join("info.toml").exists() {
             std::fs::write(mod_dir.join("info.toml"), format!("display_name = {name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Exported by Visionary\"\ncategory = \"Misc\"\n"))?;
         }
-        let description = if needs_plugin {
+        let description = if shared {
+            "Shared runtime v1. Use only with other shared v1 exports, without Live or legacy plugins. Check sd:/slight/diag.txt. Resources remain under ARCropolis control."
+        } else if needs_plugin {
             "Contains an embedded-rule Skyline NRO and project resources. Test ARCropolis plugin loading without another Visionary/SLight NRO loaded; never install both. Runtime rules are included for inspection only."
         } else {
             "Contains project resources only. No Visionary runtime plugin is required."
@@ -2695,7 +2702,7 @@ impl VisionaryApp {
         self.state.status = "Building standalone plugin…".into();
         let report_path = crate::scratch_dirs::app_storage_root().join("standalone_export_report.txt");
         std::thread::spawn(move || {
-            let result = build_package_nro(&plugin_root, &rules, &mod_dir.join("plugin.nro"), effect_path.as_deref()).and_then(|_| {
+            let result = build_package_nro(&plugin_root, &rules, &mod_dir.join("plugin.nro"), effect_path.as_deref(), shared).and_then(|_| {
                 if dest.exists() {
                     bail!("export destination appeared during compilation");
                 }
