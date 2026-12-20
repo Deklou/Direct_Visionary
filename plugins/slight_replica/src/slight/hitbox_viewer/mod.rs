@@ -1554,6 +1554,15 @@ pub(crate) unsafe fn rule_target(boma: *mut smash::app::BattleObjectModuleAccess
     })
 }
 
+pub(super) unsafe fn tether_conflict(
+    boma: *mut smash::app::BattleObjectModuleAccessor, motions: &[u64],
+) -> bool {
+    if !any_rules() { return false; }
+    let Some(target) = rule_target(boma) else { return true; };
+    let Some(rules) = RULES.try_lock() else { return true; };
+    rule_match::tether_conflict(&rules, target, motions)
+}
+
 /// Pure matcher shared by sv_animcmd hooks and direct Module hooks.
 fn action_for_target(
     target: RuntimeTarget,

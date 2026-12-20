@@ -6,6 +6,9 @@ use smash::app::{sv_battle_object, BattleObjectModuleAccessor};
 use smash::lib::lua_const::*;
 use smash::phx::Vector2f;
 
+#[path = "ledge_tether.rs"]
+mod tether;
+
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -14,7 +17,11 @@ pub fn supported() -> bool {
 }
 
 pub fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled && supported(), Ordering::Release);
+    let enabled = enabled && supported();
+    if ENABLED.swap(enabled, Ordering::AcqRel) != enabled {
+        if !enabled { tether::clear_commitments(); }
+        crate::slight::diag::note(format!("LEDGE_HOG enabled={enabled} tether=scoped-v3"));
+    }
 }
 
 unsafe fn in_scope(boma: *mut BattleObjectModuleAccessor) -> bool {
@@ -27,6 +34,13 @@ unsafe fn in_scope(boma: *mut BattleObjectModuleAccessor) -> bool {
         return false;
     }
     true
+}
+
+pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
+    if ENABLED.load(Ordering::Acquire) && !boma.is_null()
+        && tether::supported(boma) && in_scope(boma) {
+        tether::tick(boma);
+    }
 }
 
 unsafe fn tether_status(status: i32) -> bool {
@@ -51,9 +65,9 @@ unsafe fn ledge_status(status: i32) -> bool {
     status >= *FIGHTER_STATUS_KIND_CLIFF_CATCH_MOVE && status <= *FIGHTER_STATUS_KIND_CLIFF_JUMP3
 }
 
-unsafe fn owner_for(boma: *mut BattleObjectModuleAccessor, cliff_id: u32) -> bool {
-    if cliff_id == u32::MAX { return false; }
-    let Some(ids) = crate::slight::agents::try_fighter_ids() else { return false; };
+unsafe fn occupant_for(boma: *mut BattleObjectModuleAccessor, cliff_id: u32) -> Option<*mut BattleObjectModuleAccessor> {
+    if cliff_id == u32::MAX { return None; }
+    let ids = crate::slight::agents::try_fighter_ids()?;
     let id = (*boma).battle_object_id;
     let entry = sv_battle_object::entry_id(id);
     for other in ids {
@@ -72,10 +86,14 @@ unsafe fn owner_for(boma: *mut BattleObjectModuleAccessor, cliff_id: u32) -> boo
         let hanging = status <= *FIGHTER_STATUS_KIND_CLIFF_WAIT;
         if !(attach || (hanging && cliff)) { continue; }
         if GroundModule::get_cliff_id_uint32(ptr) == cliff_id {
-            return true;
+            return Some(ptr);
         }
     }
-    false
+    None
+}
+
+unsafe fn owner_for(boma: *mut BattleObjectModuleAccessor, cliff_id: u32) -> bool {
+    occupant_for(boma, cliff_id).is_some()
 }
 
 #[skyline::hook(replace = GroundModule::can_entry_cliff)]
@@ -89,8 +107,16 @@ unsafe fn visionary_ledgehog_can_entry(boma: *mut BattleObjectModuleAccessor) ->
     let allow_occupied_search = special_tether_status(boma, status)
         && smash::app::utility::get_kind(&mut *boma) != *FIGHTER_KIND_MASTER
         && WorkModule::is_flag(boma, *FIGHTER_STATUS_AIR_LASSO_FLAG_CHECK);
-    if !tether_status(status) && !allow_occupied_search
-        && owner_for(boma, GroundModule::get_cliff_id_uint32(boma)) {
+    if tether_status(status) { return native; }
+    if allow_occupied_search {
+        if tether::supported(boma) {
+            if let Some(owner) = occupant_for(boma, GroundModule::get_cliff_id_uint32(boma)) {
+                if tether::should_attack(boma, owner) { return 0; }
+            }
+        }
+        return native;
+    }
+    if owner_for(boma, GroundModule::get_cliff_id_uint32(boma)) {
         #[cfg(feature = "standalone-runtime")]
         {
             static REPORTED: AtomicBool = AtomicBool::new(false);
@@ -172,3 +198,4 @@ pub fn install() {
     skyline::install_hooks!(visionary_ledgehog_can_entry, visionary_ledgehog_can_entry_same, visionary_ledgehog_native_request);
     INSTALLED.store(true, Ordering::Release);
 }
+

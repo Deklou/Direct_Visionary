@@ -95,6 +95,7 @@ unsafe extern "C" fn fighter_line_main(agent: &mut L2CFighterBase) {
     crate::slight::hitbox_viewer::inject_tick(lua_state);
     if let Some(boma) = boma_from_lua(lua_state) {
         crate::slight::hurtbox_geometry::tick(boma);
+        crate::slight::ledge_hogging::tick(boma);
         crate::slight::collision_view::tick(boma);
         crate::slight::hitbox_viewer::self_damage_tick(boma);
         crate::slight::hitbox_viewer::movement_trial_tick(boma);
