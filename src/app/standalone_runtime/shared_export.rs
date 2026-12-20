@@ -22,7 +22,35 @@ fn identity(project: &Path) -> Result<String> {
     Ok(id)
 }
 
-pub(super) fn package(project: &Path, rules: Value, mut source: Option<String>) -> Result<(Value, Option<String>)> {
+// Report only collisions between known exports. ARCropolis owns the actual files.
+fn inventory(root: &Path, dir: &Path, files: &mut Value) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            inventory(root, &path, files)?;
+        } else if kind.is_file() {
+            let key = path.strip_prefix(root)?.to_str().context("non-UTF8 resource")?
+                .replace('\\', "/").to_ascii_lowercase();
+            if matches!(key.as_str(), "info.toml" | "readme.md") { continue; }
+            let mut input = std::fs::File::open(&path)?;
+            let mut digest = Sha256::new();
+            let mut buf = [0u8; 16384];
+            loop {
+                use std::io::Read;
+                let n = input.read(&mut buf)?;
+                if n == 0 { break; }
+                digest.update(&buf[..n]);
+            }
+            if !files[&key].is_null() { bail!("ambiguous resource path {key}"); }
+            files[&key] = json!(format!("{:x}", digest.finalize()));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn package(project: &Path, root: &Path, rules: Value, mut source: Option<String>) -> Result<(Value, Option<String>)> {
     let id = identity(project)?;
     let mut scripts = String::new();
     if let Some(text) = &mut source {
@@ -34,9 +62,11 @@ pub(super) fn package(project: &Path, rules: Value, mut source: Option<String>) 
         syn::parse_file(text)?;
         scripts = format!("{:x}", Sha256::digest(text.as_bytes()));
     }
-    let revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&(&rules, &scripts))?));
+    let mut files = json!({});
+    inventory(root, root, &mut files)?;
+    let revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&(&rules, &scripts, &files))?));
     let envelope = json!({"abi":1,"id":id,"engine":env!("CARGO_PKG_VERSION"),"revision":revision,
-        "requires":["runtime-v1"],"scripts":scripts,"rules":rules});
+        "requires":["runtime-v1"],"scripts":scripts,"rules":rules,"files":files});
     if serde_json::to_vec_pretty(&envelope)?.len() > 2 * 1024 * 1024 {
         bail!("shared snapshot exceeds 2 MiB");
     }
@@ -76,5 +106,47 @@ mod tests {
         assert_ne!(identity(&b).unwrap(), id);
         std::fs::write(a.with_extension("visionary-id"), "damaged").unwrap();
         assert!(identity(&a).is_err());
+    }
+}
+
+#[cfg(test)]
+mod binary_tests {
+    use super::*;
+
+    #[test]
+    fn verify_exported_symbol_and_not_just_embedded_text() {
+        let mut image = vec![0u8; 200];
+        image[0x70] = 128;
+        image[0x74] = 24;
+        image[0x78] = 152;
+        image[0x7c] = 24;
+        let name = b"visionary_register_v1\0";
+        image[128..128 + name.len()].copy_from_slice(name);
+        assert!(verify_endpoint(&image).is_err());
+        image[156] = 0x12;
+        image[158] = 1;
+        verify_endpoint(&image).unwrap();
+        image[0x7c] = 48;
+        image.copy_within(152..176, 176);
+        assert!(verify_endpoint(&image).is_err());
+        assert!(verify_endpoint(&image[..160]).is_err());
+    }
+
+    #[test]
+    fn resource_digest_changes_without_touching_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("export");
+        std::fs::create_dir_all(root.join("fighter")).unwrap();
+        let file = root.join("fighter/Param.prc");
+        let project = dir.path().join("modproject.json");
+        std::fs::write(&project, "{}").unwrap();
+        std::fs::write(&file, "abc").unwrap();
+        let (a, _) = package(&project, &root, json!({}), None).unwrap();
+        std::fs::write(&file, "def").unwrap();
+        let (b, _) = package(&project, &root, json!({}), None).unwrap();
+        assert_eq!(a["id"], b["id"]);
+        assert_ne!(a["files"]["fighter/param.prc"], b["files"]["fighter/param.prc"]);
+        assert_ne!(a["revision"], b["revision"]);
+        assert_eq!(std::fs::read_to_string(&project).unwrap(), "{}");
     }
 }

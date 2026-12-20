@@ -389,7 +389,7 @@ fn friction_point_frame(rule: &HitboxRule, raw: &serde_json::Value) -> Option<f3
         && frame.fract() == 0.0 && end > frame && end <= frame + 0.5 && payload_valid).then_some(frame)
 }
 
-fn decode(raw: &str) -> Result<Snapshot, String> {
+fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
     let snapshot: Snapshot = serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
     if snapshot.format_version != 1 || snapshot.game_version != "13.0.5" {
@@ -401,7 +401,7 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     if snapshot.hitbox_rules_scoped.is_empty() && snapshot.cancel_rules_scoped.is_empty()
         && snapshot.recovery_rules_scoped.is_empty() && snapshot.spawn_rules_scoped.is_empty()
         && snapshot.mechanics.is_none()
-        && !cfg!(feature = "standalone-source-effects") {
+        && !scripts {
         return Err("empty snapshot".into());
     }
 
@@ -747,10 +747,10 @@ pub(crate) mod shared;
 
 #[cfg(not(feature = "shared-runtime"))]
 pub(crate) fn prepare() -> Result<Snapshot, String> {
-    validate(RULES_JSON)
+    validate(RULES_JSON, cfg!(feature = "standalone-source-effects"))
 }
 
-fn validate(raw: &str) -> Result<Snapshot, String> {
+fn validate(raw: &str, scripts: bool) -> Result<Snapshot, String> {
     if !ver::is_13_0_5() {
         return Err("Smash 13.0.5 required".into());
     }
@@ -759,7 +759,7 @@ fn validate(raw: &str) -> Result<Snapshot, String> {
             return Err(format!("required subsystem disabled: {name}"));
         }
     }
-    let snapshot = decode(raw)?;
+    let snapshot = decode(raw, scripts)?;
     if let Some(mechanics) = &snapshot.mechanics {
         if mechanics.active() && smash_utils::subsystem_disabled("wavedash_edge") {
             return Err("required wavedash subsystem disabled".into());

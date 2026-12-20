@@ -2649,7 +2649,7 @@ impl VisionaryApp {
         let shared = needs_plugin && std::env::var("VISIONARY_NRO2").as_deref() == Ok("1");
         let (snapshot, effect_source) = if shared {
             let path = self.project_path.as_deref().context("save the project before shared export")?;
-            shared_export::package(path, snapshot, effect_source)?
+            shared_export::package(path, &mod_dir, snapshot, effect_source)?
         } else { (snapshot, effect_source) };
         if needs_plugin {
             std::fs::write(&rules, serde_json::to_string_pretty(&snapshot)?)?;

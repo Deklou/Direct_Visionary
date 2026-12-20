@@ -13,6 +13,7 @@ const SPAWNS: &str = "spawn_rules_scoped";
 pub struct Registry {
     sources: BTreeMap<String, Option<Value>>,
     hybrids: BTreeMap<String, String>,
+    files: BTreeMap<String, Value>,
     bytes: usize,
     overflow: bool,
 }
@@ -30,7 +31,8 @@ impl Registry {
         let rules = &package["rules"];
         let script = package["scripts"].as_str().unwrap_or("");
         if let Some(old) = self.sources.get_mut(id) {
-            if old.as_ref() == Some(rules) && self.hybrids.get(id).map_or("", String::as_str) == script {
+            if old.as_ref() == Some(rules) && self.files.get(id) == Some(&package["files"])
+                && self.hybrids.get(id).map_or("", String::as_str) == script {
                 return Ok(format!("duplicate {id}"));
             }
             *old = None;
@@ -41,20 +43,34 @@ impl Registry {
             return Err("registry capacity exceeded".into());
         }
         if !script.is_empty() { self.hybrids.insert(id.to_owned(), script.to_owned()); }
+        self.files.insert(id.to_owned(), package["files"].clone());
         self.bytes += bytes;
         self.sources.insert(id.to_owned(), Some(rules.clone()));
         Ok(format!("registered {id}"))
     }
 
+    pub fn overflowed(&self) -> bool { self.overflow }
+
     pub fn script_owner(&self) -> Option<&str> {
-        let mut ids = self.hybrids.keys().filter(|id| self.sources[*id].is_some());
+        // Even a disputed hybrid may already own Smashline registrations.
+        // Never enable a second provider in this session.
+        let mut ids = self.hybrids.keys();
         let id = ids.next()?;
-        ids.next().is_none().then_some(id)
+        (ids.next().is_none() && self.sources[id].is_some()).then_some(id)
     }
 
     pub fn plan(&self) -> Result<(Value, Vec<String>), String> {
         if self.overflow { return Err("registry capacity exceeded".into()); }
         let mut notes = Vec::new();
+        let mut paths = BTreeMap::new();
+        for (id, files) in &self.files {
+            for (path, hash) in files.as_object().into_iter().flatten() {
+                let (first, original) = paths.entry(path).or_insert((id, hash));
+                if *original != hash {
+                    notes.push(format!("ARCropolis conflict {path} mods={first}/{id}, files unchanged"));
+                }
+            }
+        }
         let script_owner = self.script_owner();
         let active: Vec<_> = self.sources.iter().filter_map(|(id, v)| {
             if self.hybrids.contains_key(id) && Some(id.as_str()) != script_owner {
@@ -77,7 +93,7 @@ impl Registry {
             }
             let mut rows = Vec::new();
             for (key, sources) in groups {
-                let first = &sources.values().next().unwrap();
+                let first = sources.values().next().unwrap();
                 if sources.len() == 1 {
                     rows.extend(first.iter().copied().cloned());
                     continue;
@@ -203,6 +219,24 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
             }
             continue;
         }
+        let windows: Vec<_> = by_source.values().flatten().copied().collect();
+        let disjoint = windows.iter().enumerate().all(|(i, a)| windows[..i].iter().all(|b| {
+            let before = |x: &Value, y: &Value| {
+                x["frame_end"].as_f64().zip(y["frame_start"].as_f64())
+                    .is_some_and(|(end, start)| (end as f32) < start as f32)
+            };
+            let sa = &a["overrides"]["source_attack"];
+            let sb = &b["overrides"]["source_attack"];
+            (sa.is_null() || sb.is_null() || sa != sb) && (before(a, b) || before(b, a))
+        }));
+        if disjoint {
+            for r in windows {
+                let mut copy = r.clone();
+                copy["costume_slots"] = json!([slot]);
+                output.push(copy);
+            }
+            continue;
+        }
         let mut result = rows[0].clone();
         result["costume_slots"] = json!([slot]);
         let selector = |r: &Value| json!([r["func"], r["frame_start"], r["frame_end"], r["overrides"]["source_attack"]]);
@@ -214,13 +248,17 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
         for row in by_source.values().flatten() {
             for (field, value) in row["overrides"].as_object().unwrap() {
                 let entry = fields.entry(field.clone()).or_insert_with(|| Some(value.clone()));
-                if entry.as_ref() != Some(value) { *entry = None; }
+                if entry.as_ref() != Some(value) {
+                    if let Some(old) = entry.take() {
+                        notes.push(format!("native {context} id={id} slot={slot} field={field} values={old}/{value}"));
+                    }
+                }
             }
         }
         let mut overrides = json!({});
         for (field, value) in fields {
             if let Some(v) = value { overrides[&field] = v; }
-            else { notes.push(format!("native {context} id={id} slot={slot} field={field}")); }
+
         }
         if overrides.as_object().unwrap().keys().any(|k| k != "source_attack") {
             result["overrides"] = overrides;

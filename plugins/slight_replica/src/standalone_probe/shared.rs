@@ -28,9 +28,9 @@ impl Boot {
         let package: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
         let hybrid = package["scripts"].as_str().is_some_and(|s| !s.is_empty());
         if hybrid != callback.is_some() { return Err("invalid script capability".into()); }
-        let snapshot = validate(&package["rules"].to_string())?;
-        if !hitbox_viewer::verified_damage_hooks(&snapshot.hitbox_rules_scoped) {
-            return Err("hitlag or hitstun signature unavailable".into());
+        let snapshot = validate(&package["rules"].to_string(), hybrid)?;
+        if !hitbox_viewer::verified_runtime_hooks(&snapshot.hitbox_rules_scoped) {
+            return Err("required sound, rate, hitlag or hitstun hook unavailable".into());
         }
         let id = package["id"].as_str().ok_or("missing ID")?.to_owned();
         let message = self.registry.insert(package, raw.len())?;
@@ -42,7 +42,7 @@ impl Boot {
         self.notes.clear();
         let (rules, notes) = self.registry.plan()?;
         self.notes = notes;
-        self.pending = Some(validate(&rules.to_string())?);
+        self.pending = Some(validate(&rules.to_string(), self.registry.script_owner().is_some())?);
         Ok(install)
     }
 }
@@ -53,7 +53,7 @@ impl Boot {
 pub unsafe extern "C" fn visionary_register_v1(data: *const u8, len: usize, cb: Option<Enable>) -> usize {
     if data.is_null() && len == 0 { return token(); }
     if data.is_null() || len == 0 || len > MAX_BYTES { return 0; }
-    let mut state = BOOT.lock();
+    let Some(mut state) = BOOT.try_lock() else { return 0 };
     if CLOSED.load(Ordering::Acquire) {
         diag::note("NRO2 late package refused, restart required");
         return 0;
@@ -63,7 +63,7 @@ pub unsafe extern "C" fn visionary_register_v1(data: *const u8, len: usize, cb: 
         Ok(true) => 2,
         Ok(false) => 1,
         Err(error) => {
-            if boot.registry.plan().is_err() { boot.pending = None; }
+            if boot.registry.overflowed() { boot.pending = None; }
             diag::note(format!("NRO2 refused: {error}"));
             0
         }
@@ -79,7 +79,11 @@ fn submit(register: Register) {
 }
 
 pub(crate) fn owner() -> bool {
-    if !super::ver::is_13_0_5() { return false; }
+    if !super::ver::is_13_0_5() || ["hitbox", "agent", "systems", "movementtrial"]
+        .iter().any(|name| super::smash_utils::subsystem_disabled(name)) {
+        skyline::println!("[Visionary] shared runtime requires Smash 13.0.5 and enabled core hooks");
+        return false;
+    }
     let mut address = 0usize;
     let rc = unsafe {
         skyline::nn::ro::LookupSymbol(&mut address, b"visionary_register_v1\0".as_ptr().cast())
@@ -103,7 +107,7 @@ pub(crate) fn start() {
 // Seal exactly once on the existing game-thread driver. No timers or disk scans.
 pub(crate) fn publish() {
     if CLOSED.load(Ordering::Acquire) { return; }
-    let mut state = BOOT.lock();
+    let Some(mut state) = BOOT.try_lock() else { return };
     if CLOSED.swap(true, Ordering::AcqRel) { return; }
     let Some(boot) = state.take() else { return };
     drop(state);
