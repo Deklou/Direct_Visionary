@@ -775,7 +775,7 @@ impl RosterWindow {
         let count = files.len();
         self.save_requested = true;
         self.status = format!(
-            "Staged {count} file(s) to visionary_dev.{warn_note} Reboot the emulator to see them."
+            "Staged {count} file(s) to visionary_dev.{warn_note} Start the game with Visionary open."
         );
     }
 
@@ -913,7 +913,7 @@ impl RosterWindow {
                             .on_hover_text(
                                 "Roster edits need a reboot to take effect: saves the project, \
                                  stages the edits to the visionary_dev mod on the emulator SD. \
-                                 Reboot the emulator yourself to see them.",
+                                 On Windows, close Ryujinx before Deploy and keep Visionary open during the test.",
                             )
                             .clicked()
                         {
