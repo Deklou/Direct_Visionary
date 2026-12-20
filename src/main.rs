@@ -60,7 +60,13 @@ mod wayland_icon;
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("--install-carrier-support")) {
+    let action = args.next();
+    #[cfg(windows)]
+    if action.as_deref() == Some(std::ffi::OsStr::new("--park-visionary-dev")) {
+        let sd = args.next().ok_or_else(|| anyhow::anyhow!("Missing SD root"))?;
+        return emulator::session::cleanup(std::path::Path::new(&sd));
+    }
+    if action.as_deref() == Some(std::ffi::OsStr::new("--install-carrier-support")) {
         let sd = args
             .next()
             .map(std::path::PathBuf::from)
@@ -134,7 +140,19 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         "Visionary",
         options,
-        Box::new(|cc| Ok(Box::new(app::VisionaryApp::new(cc)))),
+        Box::new(|cc| {
+            let app = app::VisionaryApp::new(cc);
+            #[cfg(windows)]
+            if let Some(sd) = scratch_dirs::emulator_sd_root() {
+                if let Err(error) = emulator::session::recover(&sd) {
+                    rfd::MessageDialog::new()
+                        .set_title("Visionary")
+                        .set_description(format!("Could not disable visionary_dev: {error:#}"))
+                        .show();
+                }
+            }
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
