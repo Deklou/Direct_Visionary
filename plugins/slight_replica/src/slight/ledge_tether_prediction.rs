@@ -217,6 +217,29 @@ fn air_displacement(mut speed: [f32; 3], ticks: f32, physics: AirPhysics) -> [f3
     displacement
 }
 
+// Two possible positions of the same attack on one frame. A single
+// convex hurtbox covering both also covers every position between them.
+// Different hurtboxes can cover the interval if their spare depths add
+// up to more than the separation: translating by d costs at most d depth.
+fn contact_depth(attack: Capsule, alternate: Option<Capsule>, hurtboxes: &[Capsule]) -> f32 {
+    let mut same = f32::NEG_INFINITY;
+    let mut left = f32::NEG_INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    for &hurt in hurtboxes.iter().filter(|h| h.valid()) {
+        let reach = attack.radius + hurt.radius;
+        let a = reach - segment_distance(attack, hurt);
+        let b = alternate.map_or(a, |other| reach - segment_distance(other, hurt));
+        if !a.is_finite() || !b.is_finite() { continue; }
+        same = same.max(a.min(b));
+        left = left.max(a);
+        right = right.max(b);
+    }
+    let Some(other) = alternate else { return same; };
+    let delta = sub(other.a, attack.a);
+    let shared = (left + right - dot(delta, delta).sqrt()) * 0.5;
+    same.max(shared.min(left).min(right))
+}
+
 fn hook_score(
     origin: [f32; 3], lr: f32, frame: f32, rate: f32,
     relative: [f32; 3], hurtboxes: &[Capsule], physics: AirPhysics,
@@ -232,18 +255,11 @@ fn hook_score(
         let displacement = air_displacement(relative, ticks, physics);
         let future = attack.translated(displacement);
         let other = alternate.map(|a| a.translated(displacement));
-        // Loosen the tested early frames slightly. Keep the full safety
-        // margin for the later extension, where fewer poses were recorded.
-        let margin = (if when <= 20 { 0.35 } else { 0.60 }) + 0.08 * ticks;
-        for &hurt in hurtboxes.iter().filter(|h| h.valid()) {
-            let mut distance = segment_distance(future, hurt);
-            if let Some(pose) = other {
-                distance = distance.max(segment_distance(pose, hurt));
-            }
-            let value = future.radius + hurt.radius - distance - margin;
-            if value.is_finite() && best.map_or(true, |(_, v)| value > v) {
-                best = Some((when, value));
-            }
+        // Fewer samples and more variation near full extension.
+        let margin = if when <= 20 { 0.20 + 0.05 * ticks } else { 0.45 + 0.07 * ticks };
+        let value = contact_depth(future, other, hurtboxes) - margin;
+        if value.is_finite() && best.map_or(true, |(_, v)| value > v) {
+            best = Some((when, value));
         }
     };
     // Only the initial frame has a shaft. Later samples are discrete spheres.
@@ -254,7 +270,7 @@ fn hook_score(
     };
     check(19, tip(10.715, 38.317, 0.141), None);
     check(20, tip(16.834, 51.738, -0.128), None);
-    // Both observed F21 extremes must reach the same vulnerable volume.
+    // Cover both observed F21 positions without connecting different frames.
     check(21, tip(24.890, 68.960, -0.166), Some(tip(26.713, 72.846, -0.167)));
     check(22, tip(26.737, 72.969, -0.147), None);
     best
@@ -284,13 +300,10 @@ pub(super) fn fixed_score(
         // Require contact with braking and with continued horizontal drift.
         // Both predict the vertical arc from the fighter's current velocity.
         let drift = fist.translated([relative[0] * ticks - delta[0], 0.0, 0.0]);
-        let margin = 1.10 + 0.08 * ticks;
-        for &hurt in hurtboxes.iter().filter(|h| h.valid()) {
-            let distance = segment_distance(fist, hurt).max(segment_distance(drift, hurt));
-            let value = radius + hurt.radius - distance - margin;
-            if value.is_finite() && best.map_or(true, |(_, v)| value > v) {
-                best = Some((when, value));
-            }
+        let margin = 0.50 + 0.045 * ticks;
+        let value = contact_depth(fist, Some(drift), hurtboxes) - margin;
+        if value.is_finite() && best.map_or(true, |(_, v)| value > v) {
+            best = Some((when, value));
         }
     }
     best
@@ -393,6 +406,45 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_hurtboxes_can_cover_both_positions() {
+        let a = sphere([0.0; 3], 1.0);
+        let b = sphere([4.0, 0.0, 0.0], 1.0);
+        let first = sphere(a.a, 1.5);
+        let second = sphere(b.a, 1.5);
+        assert!(contact_depth(a, Some(b), &[first]) < 0.0);
+        assert!(contact_depth(a, Some(b), &[second]) < 0.0);
+        assert_eq!(contact_depth(a, Some(b), &[first, second]), 0.5);
+        assert_eq!(contact_depth(b, Some(a), &[second, first]), 0.5);
+        let shaft = Capsule { a: a.a, b: b.a, radius: 1.5 };
+        assert_eq!(contact_depth(a, Some(b), &[shaft]), 2.5);
+    }
+
+    #[test]
+    fn a_gap_or_only_one_contact_keeps_the_lasso() {
+        let a = sphere([0.0; 3], 1.0);
+        let b = sphere([4.0, 0.0, 0.0], 1.0);
+        let first = sphere(a.a, 0.75);
+        let second = sphere(b.a, 0.75);
+        assert!(contact_depth(a, Some(b), &[first, second]) < 0.0);
+        assert_eq!(contact_depth(a, Some(b), &[a, b]), 0.0);
+        assert!(contact_depth(a, Some(b), &[sphere(a.a, 2.9)]) < 0.0);
+        assert!(contact_depth(a, Some(b), &[]) < 0.0);
+    }
+
+    #[test]
+    fn arm_rejects_an_uncovered_drift_even_with_a_second_hurtbox() {
+        // F12 at startup frame 6: the two predictions are 0.315 apart.
+        let run = |targets: &[Capsule]| fixed_score(Move::Arm, [0.0; 3], 1.0, 6.0, 1.0,
+            [0.8, 0.74, 0.0], targets, false, VANILLA_HOOK).unwrap().1;
+        let left = sphere([3.285, 21.28, 0.0], 1.0);
+        let right = sphere([12.60, 21.28, 0.0], 1.0);
+        assert!(run(&[left]) < 0.0);
+        assert!(run(&[right]) < 0.0);
+        assert!(run(&[left, right]) > 0.0);
+        assert!(run(&[sphere([3.105, 21.28, 0.0], 1.0), right]) < 0.0);
+    }
+
+    #[test]
     fn arm_tracks_motion_in_both_directions() {
         for lr in [-1.0, 1.0] {
             let target = sphere([15.555 * lr, 45.09, 0.0], 1.0);
@@ -411,6 +463,7 @@ mod tests {
         let run = |x| fixed_score(Move::Arm, [0.0; 3], 1.0, 6.0, 1.0,
             [0.8, 0.74, 0.0], &[sphere([x, 55.62, 0.0], 1.0)], false, VANILLA_HOOK).unwrap().1;
         assert!(run(23.68) > 0.0);
+        assert!(run(26.0) > 0.0);
         assert!(run(26.5) < 0.0);
     }
 
@@ -419,7 +472,8 @@ mod tests {
         let run = |gap: f32| fixed_score(Move::Hook, [0.0; 3], 1.0, 11.0, 1.0,
             [0.0; 3], &[sphere([3.2, 17.428 - gap, 0.0], 2.0)], false, VANILLA_HOOK).unwrap().1;
         assert!(run(3.6) > 0.0);
-        assert!(run(3.8) < 0.0);
+        assert!(run(3.8) > 0.0);
+        assert!(run(4.2) < 0.0);
     }
 
     #[test]

@@ -20,7 +20,7 @@ pub fn set_enabled(enabled: bool) {
     let enabled = enabled && supported();
     if ENABLED.swap(enabled, Ordering::AcqRel) != enabled {
         if !enabled { tether::clear_commitments(); }
-        crate::slight::diag::note(format!("LEDGE_HOG enabled={enabled} tether=scoped-v2"));
+        crate::slight::diag::note(format!("LEDGE_HOG enabled={enabled} tether=scoped-v3"));
     }
 }
 
