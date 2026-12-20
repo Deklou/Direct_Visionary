@@ -52,7 +52,13 @@ fn publish<T>(
     write: impl FnOnce(&Path) -> anyhow::Result<T>,
     before_publish: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<(PathBuf, T)> {
-    anyhow::ensure!(sd.join("ultimate").is_dir(), "Invalid emulator SD root");
+    if !sd.join("ultimate").is_dir() {
+        anyhow::bail!(
+            "{} does not look like an emulator SD root (no ultimate/). Pick the folder \
+             containing your emulator's `ultimate` directory.",
+            sd.display()
+        );
+    }
     let root = storage(sd);
     std::fs::create_dir_all(&root)?;
     let staging = tempfile::tempdir_in(root)?;
