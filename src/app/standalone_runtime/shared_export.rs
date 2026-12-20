@@ -94,6 +94,32 @@ pub(super) fn verify_endpoint(image: &[u8]) -> Result<()> {
         }
     }
     if count != 1 { bail!("missing or ambiguous shared NRO endpoint"); }
+
+    // A public hook name is safe for the owner only if its own references
+    // cannot resolve to another NRO. Inspect both ELF64 RELA tables in MOD0.
+    let module = word(4)?;
+    if image.get(module..module + 4) != Some(b"MOD0") { bail!("missing MOD0"); }
+    let mut pos = module + word(module + 4)?;
+    let mut tags = std::collections::BTreeMap::new();
+    loop {
+        let tag = word(pos)?;
+        if tag == 0 { break; }
+        tags.insert(tag, word(pos + 8)?);
+        pos += 16;
+    }
+    for (address, size) in [(7, 8), (23, 2)] {
+        let start = *tags.get(&address).context("missing NRO relocation address")?;
+        let len = *tags.get(&size).context("missing NRO relocation size")?;
+        if len % 24 != 0 { bail!("invalid NRO relocation size"); }
+        let relocs = image.get(start..start + len).context("invalid NRO relocation table")?;
+        for reloc in relocs.chunks_exact(24) {
+            let index = u32::from_le_bytes(reloc[12..16].try_into()?) as usize;
+            let entry = table.get(index * 24..index * 24 + 24).context("invalid NRO relocation symbol")?;
+            if entry[4] == 0x12 && entry[6..8] != [0, 0] {
+                bail!("shared NRO still resolves a local function by name");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -119,7 +145,13 @@ mod binary_tests {
 
     #[test]
     fn verify_exported_symbol_and_not_just_embedded_text() {
-        let mut image = vec![0u8; 200];
+        let mut image = vec![0u8; 336];
+        image[4] = 200;
+        image[200..204].copy_from_slice(b"MOD0");
+        image[204] = 8;
+        for (i, tag) in [7, 8, 23, 2].into_iter().enumerate() {
+            image[208 + i * 16] = tag;
+        }
         image[0x70] = 128;
         image[0x74] = 24;
         image[0x78] = 152;
@@ -130,6 +162,10 @@ mod binary_tests {
         image[156] = 0x12;
         image[158] = 1;
         verify_endpoint(&image).unwrap();
+        image[216..220].copy_from_slice(&288u32.to_le_bytes());
+        image[232] = 24;
+        assert!(verify_endpoint(&image).is_err());
+        image[232] = 0;
         image[0x7c] = 48;
         image.copy_within(152..176, 176);
         assert!(verify_endpoint(&image).is_err());
