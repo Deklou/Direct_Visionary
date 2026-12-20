@@ -820,3 +820,6 @@ pub(crate) fn apply(snapshot: Snapshot) -> bool {
     skyline::println!("[Visionary standalone] Loaded {hitboxes} hitbox/movement rules, {cancels} cancel rules, {recovery} recovery rules, {spawns} spawn rules; TCP disabled");
     true
 }
+
+#[cfg(feature = "nro2-trace")]
+pub(crate) mod nro2;

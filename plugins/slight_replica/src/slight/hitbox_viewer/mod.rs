@@ -3162,6 +3162,9 @@ mod shield_pushback_tests {
     }
 }
 
+#[cfg(feature = "nro2-trace")]
+use crate::nro2;
+
 macro_rules! attack_hook {
     ($hook_name:ident, $target:path, $func:literal) => {
         #[skyline::hook(replace = $target)]
@@ -3169,6 +3172,8 @@ macro_rules! attack_hook {
             // Read (non-destructively) BEFORE original consumes the stack. Fixed arity:
             // sphere hitboxes push Void capsule slots mid-args.
             let args = read_args_exact(lua_state, ATTACK_ARGC);
+            #[cfg(feature = "nro2-trace")]
+            let mut traced = false;
             let mut shieldstun = None;
             let mut additional_hitstun = None;
             if args.len() >= 12 {
@@ -3185,6 +3190,12 @@ macro_rules! attack_hook {
                             Some(LuaArg::Int(i)) => *i as u64,
                             _ => u64::MAX,
                         };
+                        #[cfg(feature = "nro2-trace")]
+                        if $func == "ATTACK" && nro2::trace(motion) {
+                            traced = true;
+                            let damage = args.get(3).and_then(|arg| numeric_arg_f32(arg));
+                            nro2::log(format!("enter motion={motion} id={id} frame={frame} damage={damage:?}"));
+                        }
                         if let Some((suppress, overrides)) =
                             attack_action(boma, motion, id, frame, &args, $func)
                         {
@@ -3193,6 +3204,12 @@ macro_rules! attack_hook {
                             }
                             if let Some(ov) = overrides {
                                 rewrite_attack_args(lua_state, &ov, &args);
+                                #[cfg(feature = "nro2-trace")]
+                                if traced {
+                                    let stack = read_args_exact(lua_state, ATTACK_ARGC);
+                                    let after = stack.get(3).and_then(|arg| numeric_arg_f32(arg));
+                                    nro2::log(format!("match requested={:?} stack={after:?}", ov.damage));
+                                }
                             }
                         }
                         if let Some(id) = args.first().and_then(shieldstun_id) {
@@ -3204,7 +3221,11 @@ macro_rules! attack_hook {
                     }
                 }
             }
+            #[cfg(feature = "nro2-trace")]
+            if traced { nro2::log(format!("call original={:#x}", original!() as usize)); }
             original!()(lua_state);
+            #[cfg(feature = "nro2-trace")]
+            if traced { nro2::log("returned".into()); }
             if let Some((id, multiplier)) = shieldstun {
                 apply_shieldstun(lua_state, id, multiplier);
             }
@@ -4859,6 +4880,10 @@ pub fn take_movement_native(max: usize) -> Vec<MovementNativeTrace> {
 
 pub fn install() {
     capture_archive::init();
+    #[cfg(feature = "nro2-trace")]
+    nro2::log(format!("target={:#x} callback={:#x} local_code={:#x}",
+        smash::app::sv_animcmd::ATTACK as *const () as usize,
+        hook_attack as *const () as usize, nro2::trace as *const () as usize));
     skyline::install_hooks!(
         hook_attack,
         hook_attack_ignore_throw,

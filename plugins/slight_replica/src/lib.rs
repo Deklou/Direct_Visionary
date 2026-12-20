@@ -10,6 +10,10 @@ mod rust_extender;
 mod slight;
 #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
 mod standalone_probe;
+#[cfg(feature = "nro2-trace")]
+use standalone_probe::nro2;
+#[cfg(all(feature = "nro2-trace", feature = "standalone-source-effects"))]
+compile_error!("NRO2 fixtures cannot register structural ACMD");
 #[cfg(feature = "standalone-source-effects")]
 mod standalone_effects {
     include!(env!("VISIONARY_STANDALONE_SOURCE"));
@@ -22,6 +26,7 @@ pub const PLUGIN_VERSION: &str = "0.1.0-slight-replica";
 pub fn smashline_install() {
     skyline::println!("[SLight] Start preinstall");
     slight::smash_utils::ensure_slight_dirs();
+    #[cfg(not(feature = "nro2-trace"))]
     slight::diag::start_session();
     #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
     let snapshot = match standalone_probe::prepare() {
@@ -31,6 +36,8 @@ pub fn smashline_install() {
             return;
         }
     };
+    #[cfg(feature = "nro2-trace")]
+    if !nro2::install_here() { return; }
     // The disabled set belongs in the boot log, not diag.txt: diag only flushes from the
     // per-frame driver, so a boot that never reaches a match leaves no other record of which
     // subsystems this run actually installed.
@@ -59,6 +66,8 @@ pub fn smashline_install() {
 
     #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
     if !standalone_probe::apply(snapshot) { return; }
+    #[cfg(feature = "nro2-trace")]
+    nro2::ready();
     #[cfg(feature = "standalone-source-effects")]
     standalone_effects::install();
 
