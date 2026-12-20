@@ -17,6 +17,7 @@ standalone-probe = []
 standalone-runtime = []
 nro2-trace = ["standalone-runtime", "effect-transform-test"]
 nro2-share = ["nro2-trace"]
+nro2-live = ["effect-transform-test"]
 effect-transform-test = []
 standalone-source-effects = ["standalone-runtime", "dep:smash_script"]
 

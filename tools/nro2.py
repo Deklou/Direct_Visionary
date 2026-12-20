@@ -1,4 +1,5 @@
 """Run with python3 under WSL from the repository root. No deployment."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ def payload(kind, motion, count, damage):
 
 
 def inspect(image, raw, shared):
-    if image[16:20] != b"NRO0" or image.count(raw) != 1:
+    if image[16:20] != b"NRO0" or (raw is not None and image.count(raw) != 1):
         raise ValueError("Invalid NRO or unexpected embedded payload")
     strings, size, table, length = struct.unpack_from("<4I", image, 0x70)
     names = image[strings:strings + size]
@@ -35,10 +36,32 @@ def inspect(image, raw, shared):
             exports[names[index:].split(b"\0", 1)[0]] = addr
     if (b"visionary_nro2_register_v1" in exports) != shared:
         raise ValueError("Wrong registration ABI for this mode")
+    if raw is None:
+        return dict(register=hex(exports[b"visionary_nro2_register_v1"]),
+                    hook_attack=hex(exports[b"hook_attack"]))
     return dict(payload=hex(image.index(raw)), hook_attack=hex(exports[b"hook_attack"]))
 
 
+def build_live():
+    env = dict(os.environ, CARGO_TARGET_DIR=str(TARGET),
+               RUSTFLAGS="-C link-arg=-Wl,--gc-sections")
+    subprocess.run(["cargo", "skyline", "build", "--release", "--features",
+                    "nro2-live"], cwd=PLUGIN, env=env, check=True)
+    name = "lib_effect_viewer.nro"
+    image = (TARGET / "aarch64-skyline-switch/release" / name).read_bytes()
+    offsets = inspect(image, None, True)
+    out = Path(tempfile.mkdtemp(prefix="nro2-live-", dir=ROOT.parent))
+    (out / name).write_bytes(image)
+    (out / "offsets.json").write_text(json.dumps(offsets, indent=2))
+    print("Verified Live probe:", out)
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--live", action="store_true", help="Build just the Live host")
+    if parser.parse_args().live:
+        build_live()
+        return
     out = Path(tempfile.mkdtemp(prefix="nro2-", dir=ROOT.parent))
     print("Output:", out, flush=True)
     offsets = {}

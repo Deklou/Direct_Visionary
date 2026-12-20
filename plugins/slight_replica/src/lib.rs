@@ -6,6 +6,11 @@
 #[cfg(all(feature = "standalone-probe", feature = "standalone-runtime"))]
 compile_error!("choose one standalone mode");
 
+#[cfg(any(feature = "nro2-live", feature = "nro2-trace"))]
+mod nro2_fixture;
+#[cfg(all(feature = "nro2-live", any(feature = "standalone-runtime", feature = "standalone-probe")))]
+compile_error!("Build the Live host separately from the autonomous probes");
+
 mod rust_extender;
 mod slight;
 #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
@@ -50,6 +55,8 @@ pub fn smashline_install() {
         ),
     );
 
+    #[cfg(feature = "nro2-live")]
+    if !slight::hitbox_viewer::nro2_live::is_host() { return; }
     slight::effect_viewer::install_hooks();
     if !slight::smash_utils::subsystem_disabled("agent") {
         slight::agent_extender::install();
@@ -68,6 +75,8 @@ pub fn smashline_install() {
     if !standalone_probe::apply(snapshot) { return; }
     #[cfg(feature = "nro2-trace")]
     nro2::ready();
+    #[cfg(feature = "nro2-live")]
+    slight::hitbox_viewer::nro2_live::ready();
     #[cfg(feature = "standalone-source-effects")]
     standalone_effects::install();
 

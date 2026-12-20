@@ -43,6 +43,8 @@ mod attacker_hitlag;
 mod additional_hitstun;
 mod throw_hitstun;
 mod rule_match;
+#[cfg(feature = "nro2-live")]
+pub(crate) mod nro2_live;
 pub use rule_match::{CAT_ATTACK, HbOverrides, HitboxRule, InjectRule, LuaArg};
 use rule_match::{numeric_arg_f32, select_attack_rule};
 
@@ -1442,6 +1444,8 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
         attacker_hitlag::note_rules(&rules);
         additional_hitstun::note_rules(&rules);
         throw_hitstun::note_rules(&rules);
+        #[cfg(feature = "nro2-live")]
+        nro2_live::published();
         *guard = rules;
     }
     HAVE_ONESHOT_INJECTIONS.store(have_oneshot_injections, std::sync::atomic::Ordering::Release);
@@ -1612,8 +1616,14 @@ unsafe fn attack_action(
     let target = rule_target(boma)?;
     let injected = is_injecting();
     let rules = RULES.lock();
-    select_attack_rule(&rules, target, motion, id, frame, args, func, injected)
-        .map(|r| (r.suppress, r.overrides.clone()))
+    let live = select_attack_rule(&rules, target, motion, id, frame, args, func, injected);
+    #[cfg(feature = "nro2-live")]
+    if func == "ATTACK" && !injected {
+        if let Some(result) = nro2_live::compose(target, motion, id, frame, args, live) {
+            return Some(result);
+        }
+    }
+    live.map(|r| (r.suppress, r.overrides.clone()))
 }
 
 /// As action_for, with the exact direct-call name as a second discriminator.
@@ -3180,7 +3190,10 @@ macro_rules! attack_hook {
                 // Capture the PRISTINE script line (even when suppressed/modified).
                 record(lua_state, $func, &args);
 
-                if any_rules() {
+                let enabled = any_rules();
+                #[cfg(feature = "nro2-live")]
+                let enabled = enabled || ($func == "ATTACK" && nro2_live::registered());
+                if enabled {
                     let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
                         as *mut smash::app::BattleObjectModuleAccessor;
                     if !boma.is_null() {
