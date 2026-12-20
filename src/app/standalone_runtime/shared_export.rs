@@ -3,6 +3,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 // Created only on explicit shared export. Opening or saving a V24 project stays unchanged.
 fn identity(project: &Path) -> Result<String> {
     let path = project.with_extension("visionary-id");
@@ -44,7 +48,7 @@ fn inventory(root: &Path, dir: &Path, files: &mut Value) -> Result<()> {
                 digest.update(&buf[..n]);
             }
             if !files[&key].is_null() { bail!("ambiguous resource path {key}"); }
-            files[&key] = json!(format!("{:x}", digest.finalize()));
+            files[&key] = json!(hex(&digest.finalize()));
         }
     }
     Ok(())
@@ -60,11 +64,11 @@ pub(super) fn package(project: &Path, root: &Path, rules: Value, mut source: Opt
         if count == 0 || count != text.matches(guard).count() { bail!("unverified shared ACMD guards"); }
         *text = text.replace(guard, &format!("if crate::standalone_probe::shared::enabled() && {}", &guard[3..]));
         syn::parse_file(text)?;
-        scripts = format!("{:x}", Sha256::digest(text.as_bytes()));
+        scripts = hex(&Sha256::digest(text.as_bytes()));
     }
     let mut files = json!({});
     inventory(root, root, &mut files)?;
-    let revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&(&rules, &scripts, &files))?));
+    let revision = hex(&Sha256::digest(serde_json::to_vec(&(&rules, &scripts, &files))?));
     let envelope = json!({"abi":1,"id":id,"engine":env!("CARGO_PKG_VERSION"),"revision":revision,
         "requires":["runtime-v1"],"scripts":scripts,"rules":rules,"files":files});
     if serde_json::to_vec_pretty(&envelope)?.len() > 2 * 1024 * 1024 {
