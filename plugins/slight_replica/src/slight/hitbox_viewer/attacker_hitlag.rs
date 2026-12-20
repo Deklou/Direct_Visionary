@@ -93,6 +93,9 @@ unsafe fn calc_out(ctx: &skyline::hooks::InlineCtx) {
     drop(PENDING.lock().remove(&fp));
 }
 
+#[cfg(feature = "shared-runtime")]
+pub(super) fn signatures_verified() -> bool { TEXT.load(Relaxed) != 0 }
+
 pub(super) fn install() {
     if crate::slight::smash_utils::subsystem_disabled("attacker_hitlag") { return; }
     unsafe {

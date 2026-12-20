@@ -1,0 +1,122 @@
+//! Only loaded modules register. Never search the SD for other mods.
+use super::{apply, compose::{Registry, MAX_BYTES}, validate, Snapshot, RULES_JSON};
+use crate::slight::{diag, hitbox_viewer};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+type Enable = extern "C" fn();
+type Register = unsafe extern "C" fn(*const u8, usize, Option<Enable>) -> usize;
+static CLOSED: AtomicBool = AtomicBool::new(false);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static BOOT: Mutex<Option<Boot>> = Mutex::new(None);
+
+#[derive(Default)]
+struct Boot {
+    registry: Registry,
+    pending: Option<Snapshot>,
+    scripts: Option<(String, Enable)>,
+    notes: Vec<String>,
+}
+
+fn token() -> usize { std::ptr::addr_of!(CLOSED) as usize }
+
+pub(crate) fn enabled() -> bool { ENABLED.load(Ordering::Acquire) }
+extern "C" fn enable() { ENABLED.store(true, Ordering::Release); }
+
+impl Boot {
+    fn add(&mut self, raw: &[u8], callback: Option<Enable>) -> Result<bool, String> {
+        let package: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+        let hybrid = package["scripts"].as_str().is_some_and(|s| !s.is_empty());
+        if hybrid != callback.is_some() { return Err("invalid script capability".into()); }
+        let snapshot = validate(&package["rules"].to_string())?;
+        if !hitbox_viewer::verified_damage_hooks(&snapshot.hitbox_rules_scoped) {
+            return Err("hitlag or hitstun signature unavailable".into());
+        }
+        let id = package["id"].as_str().ok_or("missing ID")?.to_owned();
+        let message = self.registry.insert(package, raw.len())?;
+        diag::note(format!("NRO2 {message}"));
+        let install = callback.is_some() && self.scripts.is_none()
+            && self.registry.script_owner() == Some(&id);
+        if let Some(cb) = callback.filter(|_| install) { self.scripts = Some((id, cb)); }
+        self.pending = None;
+        self.notes.clear();
+        let (rules, notes) = self.registry.plan()?;
+        self.notes = notes;
+        self.pending = Some(validate(&rules.to_string())?);
+        Ok(install)
+    }
+}
+
+// Contract: static bytes valid for the duration of this call. Hybrid modules
+// stay loaded until exit. Their only retained callback sets a local atomic flag.
+#[no_mangle]
+pub unsafe extern "C" fn visionary_register_v1(data: *const u8, len: usize, cb: Option<Enable>) -> usize {
+    if data.is_null() && len == 0 { return token(); }
+    if data.is_null() || len == 0 || len > MAX_BYTES { return 0; }
+    let mut state = BOOT.lock();
+    if CLOSED.load(Ordering::Acquire) {
+        diag::note("NRO2 late package refused, restart required");
+        return 0;
+    }
+    let boot = state.get_or_insert_with(Boot::default);
+    match boot.add(std::slice::from_raw_parts(data, len), cb) {
+        Ok(true) => 2,
+        Ok(false) => 1,
+        Err(error) => {
+            if boot.registry.plan().is_err() { boot.pending = None; }
+            diag::note(format!("NRO2 refused: {error}"));
+            0
+        }
+    }
+}
+
+fn submit(register: Register) {
+    let cb = cfg!(feature = "standalone-source-effects").then_some(enable as Enable);
+    let status = unsafe { register(RULES_JSON.as_ptr(), RULES_JSON.len(), cb) };
+    if status == 0 { skyline::println!("[Visionary] shared registration refused"); }
+    #[cfg(feature = "standalone-source-effects")]
+    if status == 2 { crate::standalone_effects::install(); }
+}
+
+pub(crate) fn owner() -> bool {
+    if !super::ver::is_13_0_5() { return false; }
+    let mut address = 0usize;
+    let rc = unsafe {
+        skyline::nn::ro::LookupSymbol(&mut address, b"visionary_register_v1\0".as_ptr().cast())
+    };
+    if rc != 0 || address == 0 {
+        skyline::println!("[Visionary] shared endpoint unavailable");
+        return false;
+    }
+    let register: Register = unsafe { std::mem::transmute(address) };
+    let owner = unsafe { register(std::ptr::null(), 0, None) };
+    if owner == token() { return true; }
+    if owner != 0 { submit(register); }
+    false
+}
+
+pub(crate) fn start() {
+    diag::note(format!("NRO2 owner={:#x}", token()));
+    submit(visionary_register_v1);
+}
+
+// Seal exactly once on the existing game-thread driver. No timers or disk scans.
+pub(crate) fn publish() {
+    if CLOSED.load(Ordering::Acquire) { return; }
+    let mut state = BOOT.lock();
+    if CLOSED.swap(true, Ordering::AcqRel) { return; }
+    let Some(boot) = state.take() else { return };
+    drop(state);
+    for note in boot.notes { diag::note(format!("NRO2 {note}")); }
+    let Some(snapshot) = boot.pending else {
+        diag::note("NRO2 no valid generation");
+        return;
+    };
+    let counts = (snapshot.hitbox_rules_scoped.len(), snapshot.cancel_rules_scoped.len(),
+        snapshot.recovery_rules_scoped.len(), snapshot.spawn_rules_scoped.len());
+    if !apply(snapshot) { return; }
+    if let Some((id, cb)) = boot.scripts {
+        if boot.registry.script_owner() == Some(&id) { cb(); }
+    }
+    diag::note(format!("NRO2 published hits/cancels/recovery/spawns={counts:?}"));
+}

@@ -193,6 +193,8 @@ unsafe fn handle_frame(lua_state: u64) {
 /// One game frame of SLight processing — the once-per-frame body the original ran inside
 /// the first fighter's frame callback (FUN_71000bf6ac fight-start gate + facade chain).
 fn run_one_frame() {
+    #[cfg(feature = "shared-runtime")]
+    crate::standalone_probe::shared::publish();
     let frame_start = unsafe { skyline::nn::os::GetSystemTick() };
     agents::refresh_all();
 

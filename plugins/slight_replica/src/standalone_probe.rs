@@ -740,7 +740,17 @@ fn decode(raw: &str) -> Result<Snapshot, String> {
     Ok(snapshot)
 }
 
+#[cfg(feature = "shared-runtime")]
+mod compose;
+#[cfg(feature = "shared-runtime")]
+pub(crate) mod shared;
+
+#[cfg(not(feature = "shared-runtime"))]
 pub(crate) fn prepare() -> Result<Snapshot, String> {
+    validate(RULES_JSON)
+}
+
+fn validate(raw: &str) -> Result<Snapshot, String> {
     if !ver::is_13_0_5() {
         return Err("Smash 13.0.5 required".into());
     }
@@ -749,7 +759,7 @@ pub(crate) fn prepare() -> Result<Snapshot, String> {
             return Err(format!("required subsystem disabled: {name}"));
         }
     }
-    let snapshot = decode(RULES_JSON)?;
+    let snapshot = decode(raw)?;
     if let Some(mechanics) = &snapshot.mechanics {
         if mechanics.active() && smash_utils::subsystem_disabled("wavedash_edge") {
             return Err("required wavedash subsystem disabled".into());

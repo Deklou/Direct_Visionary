@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 [features]
 standalone-probe = []
 standalone-runtime = []
+shared-runtime = ["standalone-runtime", "effect-transform-test"]
 effect-transform-test = []
 standalone-source-effects = ["standalone-runtime", "dep:smash_script"]
 
