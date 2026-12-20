@@ -155,7 +155,7 @@ pub(super) unsafe fn should_attack(
         Move::Arm => "tantan",
     };
     let Some(air) = crate::slight::fighter_traits::applied_air_motion(fighter) else { return false; };
-    // Only Joker has a model for non-uniform acceleration.
+    // Only Joker supports custom air parameters in this prediction.
     if kind != Move::Hook && air != Default::default() { return false; }
     let frame = MotionModule::frame(boma);
     let id = (*boma).battle_object_id;
@@ -207,7 +207,7 @@ pub(super) unsafe fn should_attack(
                 if GroundModule::ray_check(boma, &from, &ray, false) & 1 != 0 { return None; }
             }
             let base = prediction::VANILLA_HOOK;
-            let physics = prediction::HookPhysics {
+            let physics = prediction::AirPhysics {
                 gravity: air.gravity.unwrap_or(base.gravity),
                 fall_speed: air.fall_speed.unwrap_or(base.fall_speed),
                 brake: air.brake.unwrap_or(base.brake),

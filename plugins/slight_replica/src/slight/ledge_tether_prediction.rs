@@ -182,13 +182,13 @@ const ARM: [(f32, f32); 9] = [
 ];
 
 #[derive(Clone, Copy)]
-pub(super) struct HookPhysics {
+pub(super) struct AirPhysics {
     pub gravity: f32,
     pub fall_speed: f32,
     pub brake: f32,
 }
 
-pub(super) const VANILLA_HOOK: HookPhysics = HookPhysics {
+pub(super) const VANILLA_HOOK: AirPhysics = AirPhysics {
     gravity: 0.127, fall_speed: 1.63, brake: 0.01,
 };
 
@@ -196,10 +196,13 @@ pub(super) fn protected_ally(team_battle: bool, team_attack: bool, attacker: i32
     team_battle && !team_attack && (attacker < 0 || owner < 0 || attacker == owner)
 }
 
-// Joker's vanilla air-stop motion: gravity 0.127, fall speed 1.63,
-// horizontal brake 0.01. The frame-11 to frame-20 speed change in diag(8)
-// matches these values. The opponent is stationary in CLIFF_WAIT.
-fn hook_displacement(mut speed: [f32; 3], ticks: f32, physics: HookPhysics) -> [f32; 3] {
+// Air-stop parameters for the standard aerial startup. The later control
+// phase can change horizontal drift, so check both drift estimates below.
+const VANILLA_ARM: AirPhysics = AirPhysics {
+    gravity: 0.11, fall_speed: 1.52, brake: 0.015,
+};
+
+fn air_displacement(mut speed: [f32; 3], ticks: f32, physics: AirPhysics) -> [f32; 3] {
     let mut displacement = [0.0; 3];
     let mut remaining = ticks;
     while remaining > 0.0 {
@@ -216,40 +219,50 @@ fn hook_displacement(mut speed: [f32; 3], ticks: f32, physics: HookPhysics) -> [
 
 fn hook_score(
     origin: [f32; 3], lr: f32, frame: f32, rate: f32,
-    relative: [f32; 3], hurtboxes: &[Capsule], physics: HookPhysics,
+    relative: [f32; 3], hurtboxes: &[Capsule], physics: AirPhysics,
 ) -> Option<(u8, f32)> {
     if !(10.0..=15.0).contains(&frame)
         || ![physics.gravity, physics.fall_speed, physics.brake].iter().all(|v| v.is_finite() && *v >= 0.0)
     { return None; }
     let pos = |x: f32, y: f32, z: f32| add(origin, [x * lr, y, z * lr]);
     let mut best: Option<(u8, f32)> = None;
-    let mut check = |when: u8, attack: Capsule| {
+    let mut check = |when: u8, attack: Capsule, alternate: Option<Capsule>| {
         let ticks = (f32::from(when) - frame) / rate;
-        if !(0.0..=11.0).contains(&ticks) { return; }
-        // Score the actual future pose. Requiring overlap before Joker has
-        // moved discarded attacks that reach their target while moving.
-        let future = attack.translated(hook_displacement(relative, ticks, physics));
-        let margin = 0.60 + 0.08 * ticks;
+        if !(0.0..=13.0).contains(&ticks) { return; }
+        let displacement = air_displacement(relative, ticks, physics);
+        let future = attack.translated(displacement);
+        let other = alternate.map(|a| a.translated(displacement));
+        // Loosen the tested early frames slightly. Keep the full safety
+        // margin for the later extension, where fewer poses were recorded.
+        let margin = (if when <= 20 { 0.35 } else { 0.60 }) + 0.08 * ticks;
         for &hurt in hurtboxes.iter().filter(|h| h.valid()) {
-            let value = future.radius + hurt.radius - segment_distance(future, hurt) - margin;
+            let mut distance = segment_distance(future, hurt);
+            if let Some(pose) = other {
+                distance = distance.max(segment_distance(pose, hurt));
+            }
+            let value = future.radius + hurt.radius - distance - margin;
             if value.is_finite() && best.map_or(true, |(_, v)| value > v) {
                 best = Some((when, value));
             }
         }
     };
-    // ACMD 20 corresponds to runtime frame 19 in diag(8).
-    check(19, Capsule { a: pos(3.2, 22.0, 0.0), b: pos(10.6, 38.0, 0.0), radius: 2.7 });
-    // Keep the two tested Throw poses. Later extensions vary across attempts.
-    for (when, x, y, z) in [(19, 10.715, 38.317, 0.141), (20, 16.834, 51.738, -0.128)] {
+    // Only the initial frame has a shaft. Later samples are discrete spheres.
+    check(19, Capsule { a: pos(3.2, 22.0, 0.0), b: pos(10.6, 38.0, 0.0), radius: 2.7 }, None);
+    let tip = |x, y, z| {
         let p = pos(x, y, z);
-        check(when, Capsule { a: p, b: p, radius: 2.7 });
-    }
+        Capsule { a: p, b: p, radius: 2.7 }
+    };
+    check(19, tip(10.715, 38.317, 0.141), None);
+    check(20, tip(16.834, 51.738, -0.128), None);
+    // Both observed F21 extremes must reach the same vulnerable volume.
+    check(21, tip(24.890, 68.960, -0.166), Some(tip(26.713, 72.846, -0.167)));
+    check(22, tip(26.737, 72.969, -0.147), None);
     best
 }
 
 pub(super) fn fixed_score(
     kind: Move, origin: [f32; 3], lr: f32, frame: f32, rate: f32,
-    relative: [f32; 3], hurtboxes: &[Capsule], dragon: bool, physics: HookPhysics,
+    relative: [f32; 3], hurtboxes: &[Capsule], dragon: bool, physics: AirPhysics,
 ) -> Option<(u8, f32)> {
     if !origin.iter().all(|v| v.is_finite()) || lr.abs() != 1.0
         || !(0.95..=1.05).contains(&rate)
@@ -258,30 +271,27 @@ pub(super) fn fixed_score(
     if kind == Move::Hook {
         return hook_score(origin, lr, frame, rate, relative, hurtboxes, physics);
     }
-    let pos = |x: f32, y: f32| add(origin, [x * lr, y, 0.0]);
+    if kind != Move::Arm || !(3.0..=10.0).contains(&frame) { return None; }
+    let radius = if dragon { 5.5 } else { 4.5 };
     let mut best: Option<(u8, f32)> = None;
-    let mut check = |when: u8, attack: Capsule, uncertainty: f32| {
+    for (i, &(x, y)) in ARM.iter().enumerate() {
+        let when = 12 + i as u8;
         let ticks = (f32::from(when) - frame) / rate;
-        if !(0.0..=17.0).contains(&ticks) { return; }
-        // Require both the static and projected poses to reach the same target.
-        let future = attack.translated(mul(relative, ticks));
+        if !(0.0..=17.0).contains(&ticks) { continue; }
+        let delta = air_displacement(relative, ticks, VANILLA_ARM);
+        let p = add(add(origin, [x * lr, y, 0.0]), delta);
+        let fist = Capsule { a: p, b: p, radius };
+        // Require contact with braking and with continued horizontal drift.
+        // Both predict the vertical arc from the fighter's current velocity.
+        let drift = fist.translated([relative[0] * ticks - delta[0], 0.0, 0.0]);
+        let margin = 1.10 + 0.08 * ticks;
         for &hurt in hurtboxes.iter().filter(|h| h.valid()) {
-            let distance = segment_distance(attack, hurt).max(segment_distance(future, hurt));
-            let value = attack.radius + hurt.radius - distance - uncertainty - 0.12 * ticks;
+            let distance = segment_distance(fist, hurt).max(segment_distance(drift, hurt));
+            let value = radius + hurt.radius - distance - margin;
             if value.is_finite() && best.map_or(true, |(_, v)| value > v) {
                 best = Some((when, value));
             }
         }
-    };
-    match kind {
-        Move::Arm if (3.0..=10.0).contains(&frame) => {
-            let radius = if dragon { 5.5 } else { 4.5 };
-            for (i, &(x, y)) in ARM.iter().enumerate() {
-                let p = pos(x, y);
-                check(12 + i as u8, Capsule { a: p, b: p, radius }, 1.65);
-            }
-        }
-        _ => return None,
     }
     best
 }
@@ -383,6 +393,52 @@ mod tests {
     }
 
     #[test]
+    fn arm_tracks_motion_in_both_directions() {
+        for lr in [-1.0, 1.0] {
+            let target = sphere([15.555 * lr, 45.09, 0.0], 1.0);
+            let run = |vx, vy| fixed_score(Move::Arm, [0.0; 3], lr, 6.0, 1.0,
+                [vx, vy, 0.0], &[target], false, VANILLA_HOOK).unwrap();
+            let hit = run(0.7 * lr, 0.74);
+            assert_eq!(hit.0, 16);
+            assert!(hit.1 > 0.0);
+            assert!(run(-0.7 * lr, 0.74).1 < 0.0);
+            assert!(run(0.7 * lr, -1.52).1 < 0.0);
+        }
+    }
+
+    #[test]
+    fn arm_requires_contact_even_with_braking() {
+        let run = |x| fixed_score(Move::Arm, [0.0; 3], 1.0, 6.0, 1.0,
+            [0.8, 0.74, 0.0], &[sphere([x, 55.62, 0.0], 1.0)], false, VANILLA_HOOK).unwrap().1;
+        assert!(run(23.68) > 0.0);
+        assert!(run(26.5) < 0.0);
+    }
+
+    #[test]
+    fn joker_early_contact_still_rejects_grazes() {
+        let run = |gap: f32| fixed_score(Move::Hook, [0.0; 3], 1.0, 11.0, 1.0,
+            [0.0; 3], &[sphere([3.2, 17.428 - gap, 0.0], 2.0)], false, VANILLA_HOOK).unwrap().1;
+        assert!(run(3.6) > 0.0);
+        assert!(run(3.8) < 0.0);
+    }
+
+    #[test]
+    fn joker_late_extension_checks_discrete_tips_on_both_sides() {
+        for lr in [-1.0, 1.0] {
+            let run = |x, y, radius| fixed_score(Move::Hook, [0.0; 3], lr, 11.0, 1.0,
+                [0.0, 1.4, 0.0], &[sphere([lr * x, y, -0.16 * lr], radius)], false, VANILLA_HOOK).unwrap();
+            let both = run(25.8, 77.918, 2.0);
+            assert_eq!(both.0, 21);
+            assert!(both.1 > 0.0);
+            let extended = run(26.737, 79.987, 1.0);
+            assert_eq!(extended.0, 22);
+            assert!(extended.1 > 0.0);
+            assert!(run(24.89, 75.975, 1.0).1 < 0.0);
+            assert!(run(21.0, 67.0, 1.0).1 < 0.0);
+        }
+    }
+
+    #[test]
     fn dragon_changes_radius_only() {
         let arm = |dragon| fixed_score(Move::Arm, [0.0; 3], 1.0, 6.0, 1.0,
             [0.0; 3], &[sphere([9.38, 43.74, 0.0], 3.0)], dragon, VANILLA_HOOK).unwrap();
@@ -393,13 +449,13 @@ mod tests {
     #[test]
     fn joker_motion_matches_measured_air_stop() {
         let initial = [-0.7808336, 0.903, 0.0];
-        let d8 = hook_displacement(initial, 8.0, VANILLA_HOOK);
-        let d9 = hook_displacement(initial, 9.0, VANILLA_HOOK);
+        let d8 = air_displacement(initial, 8.0, VANILLA_HOOK);
+        let d9 = air_displacement(initial, 9.0, VANILLA_HOOK);
         // Observed root change between runtime frames 19 and 20.
         assert!(((d9[0] - d8[0]) + 0.69091).abs() < 0.001);
         assert!(((d9[1] - d8[1]) + 0.24003).abs() < 0.001);
         assert!((d8[1] - 2.652).abs() < 0.001);
-        let falling = hook_displacement([0.0, -1.63, 0.0], 8.0, VANILLA_HOOK);
+        let falling = air_displacement([0.0, -1.63, 0.0], 8.0, VANILLA_HOOK);
         assert!((falling[1] + 13.04).abs() < 0.001);
     }
 
@@ -407,7 +463,7 @@ mod tests {
     fn joker_can_hit_only_after_moving() {
         for lr in [-1.0, 1.0] {
             let speed = [0.9 * lr, 0.903, 0.0];
-            let d = hook_displacement(speed, 9.0, VANILLA_HOOK);
+            let d = air_displacement(speed, 9.0, VANILLA_HOOK);
             let p = [16.834 * lr + d[0], 51.738 + d[1], -0.128 * lr];
             let hurt = sphere(p, 2.0);
             let score = fixed_score(Move::Hook, [0.0; 3], lr, 11.0, 1.0, speed, &[hurt], false, VANILLA_HOOK).unwrap();
@@ -419,9 +475,9 @@ mod tests {
 
     #[test]
     fn modified_air_traits_change_only_the_projected_motion() {
-        let custom = HookPhysics { gravity: 0.25, fall_speed: 0.5, brake: 0.125 };
-        assert_eq!(hook_displacement([0.25, 0.0, 0.0], 3.0, custom), [0.125, -1.25, 0.0]);
-        let invalid = HookPhysics { gravity: f32::NAN, ..custom };
+        let custom = AirPhysics { gravity: 0.25, fall_speed: 0.5, brake: 0.125 };
+        assert_eq!(air_displacement([0.25, 0.0, 0.0], 3.0, custom), [0.125, -1.25, 0.0]);
+        let invalid = AirPhysics { gravity: f32::NAN, ..custom };
         assert!(fixed_score(Move::Hook, [0.0; 3], 1.0, 11.0, 1.0, [0.0; 3],
             &[sphere([6.9, 30.0, 0.0], 3.0)], false, invalid).is_none());
     }

@@ -37,7 +37,9 @@ Ouvrir la copie de validation `ledge-hogging` sans autres règles, sur Ryujinx B
 - Refaire en s'écartant horizontalement, toujours à portée du grappin mais hors de la trajectoire offensive. Le grappin doit accrocher le rebord et attendre.
 - Contrôler le rebord libre, l'option OFF (`vanilla`), ainsi que Byleth, Samus sans armure, Marie et les Zairs : comportement inchangé.
 
-La prédiction est conservatrice et ne garantit pas chaque contact. Elle utilise uniquement les trajectoires validées : Herbizarre vers l'avant ou neutre, Joker sans Arsène (première extension offensive), Min Min (animation aérienne standard, rayon selon le bras). Les poses inconnues, tailles et timings non standard et changements de géométrie offensive conservent le comportement précédent. Aucun changement de hitbox ni de timer.
+Pour Joker sans Arsène et Min Min, refaire ces essais en dérivant vers le terrain puis en s'en éloignant. Avec Joker, essayer aussi depuis plus bas pour viser avec la pointe en fin d'extension. Signaler toute attaque dans le vide qui fait perdre une prise possible alors que l'adversaire reste accroché et vulnérable. Vérifier la présence de `LEDGE_HOG enabled=true tether=scoped-v2` à l'activation dans le journal.
+
+La prédiction ne garantit pas chaque contact. Elle couvre Herbizarre vers l'avant ou neutre, Joker sans Arsène (frames 19 à 22) et Min Min (départ aérien standard, déplacement estimé et rayon selon le bras). Les poses inconnues, tailles et timings non standard et changements de géométrie offensive conservent le comportement précédent. Aucun changement de hitbox ni de timer.
 
 ### Projet personnalisé
 
