@@ -1871,13 +1871,18 @@ fn materialize_scoped_effect_lists(
 
 // Structural ACMD that cannot be represented by the deliberately limited
 // runtime planners uses the existing verified Smashline source exporter.
+struct HybridSource {
+    text: String,
+    groups: Vec<crate::mod_export::shared_scripts::ScriptGroup>,
+}
+
 // Each category has exactly one route. Combat modifiers, cancels and movement
 // remain in the immutable runtime snapshot.
 fn hybrid_acmd_source(
     runtime: &mut ModProjectFile,
     roster: &crate::mod_project::RosterMod,
     verify: &impl Fn(&CancelBinding) -> bool,
-) -> Result<Option<String>> {
+) -> Result<Option<HybridSource>> {
     let mut source_project = ModProjectFile {
         version: runtime.version, name: runtime.name.clone(),
         roster: crate::mod_project::RosterMod { authored: roster.authored.clone(), ..Default::default() },
@@ -2009,7 +2014,7 @@ fn hybrid_acmd_source(
             bank.effect_frame_residue.remove(&motion);
         }
     }
-    Ok(Some(text))
+    Ok(Some(HybridSource { text, groups: generated.script_groups }))
 }
 
 #[cfg(windows)]
@@ -2650,7 +2655,7 @@ impl VisionaryApp {
         let (snapshot, effect_source) = if shared {
             let path = self.project_path.as_deref().context("save the project before shared export")?;
             shared_export::package(path, &mod_dir, snapshot, effect_source)?
-        } else { (snapshot, effect_source) };
+        } else { (snapshot, effect_source.map(|source| source.text)) };
         if needs_plugin {
             std::fs::write(&rules, serde_json::to_string_pretty(&snapshot)?)?;
         }
@@ -3230,7 +3235,7 @@ if macros::is_excute(agent) {
         project.fighters.entry("mario".into()).or_default().scoped_acmd.push(
             crate::mod_project::ScopedAcmdEdits { binding: binding(), edits });
         let roster = project.roster.clone();
-        let generated = hybrid_acmd_source(&mut project, &roster, &|_| true).unwrap().unwrap();
+        let generated = hybrid_acmd_source(&mut project, &roster, &|_| true).unwrap().unwrap().text;
         assert!(generated.contains("unsafe fn EFFECT_FOLLOW_RND("));
         assert!(generated.contains("drz.to_f32(), follow"));
         assert!(generated.contains("super::super::visionary_original_acmd("));
@@ -3331,8 +3336,16 @@ if macros::is_excute(agent) {
         assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
         let roster = project.roster.clone();
         let source = hybrid_acmd_source(&mut project, &roster, &|_| true).unwrap().unwrap();
-        assert!(source.contains("set_costume(vec![0])"));
-        assert!(source.contains("effect_attacks3"));
+        assert!(source.text.contains("set_costume(vec![0])"));
+        assert!(source.text.contains("effect_attacks3"));
+        let dir = tempfile::tempdir().unwrap();
+        let (package, guarded) = shared_export::package(&dir.path().join("modproject.json"),
+            dir.path(), json!({}), Some(source)).unwrap();
+        assert_eq!(package["script_groups"], json!([{
+            "agent": hash40::hash40("mario").0, "slots": [0],
+            "scripts": [hash40::hash40("effect_attacks3").0]
+        }]));
+        assert!(guarded.unwrap().contains("shared::enabled()"));
         assert!(project.fighters["mario"].scoped_acmd[0].edits.effect_calls_full.is_empty());
     }
 

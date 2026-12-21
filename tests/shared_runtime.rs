@@ -95,13 +95,16 @@ fn protocol_and_caps() {
 
 // Optional local replay. Never copy private exports into the repository.
 #[test]
+#[ignore = "requires the original private exports"]
 fn replay_real_exports() {
-    let Some(dir) = std::env::var_os("VISIONARY_REPLAY") else { return };
+    let dir = std::env::var_os("VISIONARY_REPLAY").unwrap();
     let mods = ["Marth","Dr_Mario","bowser_test"].map(|name| {
         let bytes = std::fs::read(std::path::Path::new(&dir).join(name).join("runtime_rules.json")).unwrap();
         let id = match name { "Marth" => 1,"Dr_Mario" => 2,_ => 3 };
         package(id,serde_json::from_slice(&bytes).unwrap())
     });
+    let mut live = live_rules();
+    live[H] = mods[2]["rules"][H].clone();
     let (out, notes) = permutations(mods);
     let rows = out[H].as_array().unwrap();
     assert_eq!(rows.len(),223);
@@ -109,6 +112,9 @@ fn replay_real_exports() {
     assert_eq!(out["recovery_rules_scoped"].as_array().unwrap().len(),2);
     assert_eq!(rows.iter().filter(|r| r["motion"] == 56559821323u64 && r["category"] == 45).count(),1);
     assert!(notes.iter().all(|n| n.contains("56559821323")));
+    let horizontal = rows.iter().find(|r| r["motion"] == 56559821323u64 && r["category"] == 45).unwrap();
+    let changed = preview(&out, &live).unwrap();
+    assert!(changed[H].as_array().unwrap().contains(horizontal));
     assert_eq!(out["mechanics"]["global"]["early_cancel"],true);
     assert!(!out["mechanics"]["fighters"].as_object().unwrap().is_empty());
 }
@@ -168,6 +174,26 @@ fn conflicting_stalls_keep_the_independent_horizontal_impulse() {
     a["rules"][H] = json!([movement(8,0.,5,14,50)]);
     b["rules"][H] = json!([movement(10,0.,10,20,100),x]);
     let first = plan(&[a.clone(),b.clone()]).unwrap();
+    let mut live = live_rules();
+    live[H] = a["rules"][H].clone();
+    for base in [&first.0, &b["rules"]] {
+        let changed = preview(base, &live).unwrap();
+        assert_eq!(changed[H], json!([x, live[H][0]]));
+    }
+    let mut partial = live.clone();
+    partial[H][0]["costume_slots"] = json!([0]);
+    let changed = preview(&b["rules"], &partial).unwrap();
+    let hits = changed[H].as_array().unwrap();
+    assert_eq!(hits.len(), 4);
+    for slot in [0,1] {
+        let mut impulse = x.clone();
+        impulse["costume_slots"] = json!([slot]);
+        let mut stall = if slot == 0 { partial[H][0].clone() } else { b["rules"][H][0].clone() };
+        stall["costume_slots"] = json!([slot]);
+        assert!(hits.contains(&impulse) && hits.contains(&stall));
+    }
+    live[H][0]["inject"]["args"][0]["v"] = json!(2); // Clear also affects X.
+    assert_eq!(preview(&first.0, &live).unwrap()[H], live[H]);
     assert_eq!(first,plan(&[b,a]).unwrap());
     assert_eq!(first.0[H],json!([x]));
     assert_eq!(first.1.len(),2);
@@ -295,6 +321,26 @@ fn live_replay_58() {
     assert!(!without[H].as_array().unwrap().iter().any(|r| r["fighter_kind"] == 21));
     assert_eq!(preview(&base,&live_rules()).unwrap(),base);
     assert_eq!(registry.plan().unwrap().0,base);
+
+    let cape = base[H].as_array().unwrap().iter().find(|r| r["fighter_kind"] == 18
+        && r["motion"] == 56559821323u64 && r["category"].is_null() && r["hitbox_id"] == 0).unwrap();
+    let mut edit = cape.clone();
+    edit["costume_slots"] = json!([0]);
+    edit["overrides"] = json!({"damage":9.});
+    live[H] = json!([edit]);
+    let changed = preview(&base, &live).unwrap();
+    let hits = changed[H].as_array().unwrap();
+    assert_eq!(hits.len(), 158);
+    for row in base[H].as_array().unwrap() {
+        if row != cape { assert!(hits.contains(row), "lost {row}"); }
+    }
+    let mut rest = cape.clone();
+    rest["costume_slots"] = json!([1,2,3,4,5,6,7]);
+    assert!(hits.contains(&rest));
+    edit["overrides"] = cape["overrides"].clone();
+    edit["overrides"]["damage"] = json!(9.);
+    assert!(hits.contains(&edit));
+    assert_eq!(preview(&base, &live_rules()).unwrap(), base);
 }
 
 #[test]
@@ -307,4 +353,219 @@ fn explicit_native_masks_only_one_field_until_cleared() {
     assert_eq!(preview(&base,&live).unwrap()[H][0]["overrides"],json!({"hitlag":1.7}));
     live[H] = json!([]);
     assert_eq!(preview(&base,&live).unwrap()[H],base[H]);
+}
+
+fn doctor_side_b() -> Value {
+    // Same relationships as the aerial cape: two native IDs and a timed addition.
+    let mut doctor = fixture(1, 18, 56559821323, 2, 7.);
+    let common = json!({"fighter_kind":18,"motion":56559821323u64,"costume_slots":[0,1]});
+    let hits = doctor["rules"][H].as_array_mut().unwrap();
+    for mut row in [
+        json!({"inject":{"frame":13,"command":"ATTACK","args":[{"t":"i","v":2}]}}),
+        json!({"category":37,"hitbox_id":2,"frame_start":12.5,"frame_end":16.5}),
+        json!({"category":37,"hitbox_id":2,"inject":{"frame":17,"command":"ATTACK_CLEAR_ID"}}),
+        json!({"category":43,"hitbox_id":2,"func":"ATTACK_INJECTED","overrides":{"atk_mod_value":1.0}}),
+        json!({"category":44,"hitbox_id":2,"func":"ATTACK_INJECTED","overrides":{"atk_mod_value":5.0}}),
+    ] {
+        row.as_object_mut().unwrap().extend(common.as_object().unwrap().clone());
+        hits.push(row);
+    }
+    doctor
+}
+
+#[test]
+fn cape_native_edit_preserves_the_added_hit_and_its_modifiers() {
+    let doctor = doctor_side_b();
+    let mut other = fixture(2, 18, 56559821323, 1, 40.);
+    other["rules"][H][0]["costume_slots"] = json!([0]);
+    let mut live = live_rules();
+    live[H] = other["rules"][H].clone();
+    let changed = preview(&doctor["rules"], &live).unwrap();
+    let (merged, _) = permutations([doctor.clone(), other, fixture(3, 21, 123, 1, 10.)]);
+    for result in [changed, merged] {
+        let hits = result[H].as_array().unwrap();
+        for row in &doctor["rules"][H].as_array().unwrap()[1..] {
+            assert!(hits.contains(row), "lost {row}");
+        }
+    }
+}
+
+#[test]
+fn disputed_injection_is_suspended_as_a_unit_only_on_shared_costumes() {
+    let doctor = doctor_side_b();
+    let mut other = fixture(2, 18, 56559821323, 1, 40.);
+    other["rules"][H][0]["costume_slots"] = json!([0]);
+    other["rules"][H][0]["hitbox_id"] = json!(2);
+    let unrelated = fixture(3, 21, 123, 1, 10.);
+    let (out, notes) = permutations([doctor.clone(), other, unrelated.clone()]);
+    assert!(!notes.is_empty());
+    let hits = out[H].as_array().unwrap();
+    assert!(hits.contains(&unrelated["rules"][H][0]));
+    assert_eq!(hits.len(), 8);
+    for row in &doctor["rules"][H].as_array().unwrap()[2..] {
+        let mut kept = row.clone();
+        kept["costume_slots"] = json!([1]);
+        assert!(hits.contains(&kept), "expected {kept}");
+    }
+}
+
+#[test]
+fn independent_mechanics_survive_conflicting_traction() {
+    let mut a = fixture(1, 21, 123, 1, 20.);
+    let mut b = fixture(2, 18, 123, 1, 20.);
+    let mut c = fixture(3, 24, 123, 1, 20.);
+    a["rules"]["mechanics"] = json!({"global":{"edge_cancel":true,"traction_percent":50},
+        "fighters":{"18":{"edge_cancel":false}}});
+    b["rules"]["mechanics"] = json!({"global":{"early_cancel":true,"edge_cancel":false,
+        "traction_percent":75},"ledge_hogging":true});
+    c["rules"]["mechanics"] = json!({"global":{"traction_percent":50}});
+    let (out, notes) = permutations([a,b,c]);
+    let m = &out["mechanics"];
+    assert_eq!(m["global"]["traction_percent"],100);
+    assert_eq!(m["global"]["edge_cancel"],true);
+    assert_eq!(m["global"]["early_cancel"],true);
+    assert_eq!(m["ledge_hogging"],true);
+    assert_eq!(m["fighters"]["18"]["edge_cancel"],false);
+    assert_eq!(notes.len(),1);
+}
+
+#[test]
+fn explicit_global_reset_keeps_other_settings_and_fighter_overrides() {
+    let base = json!({"ledge_hogging":true,"global":{"edge_cancel":true,"traction_percent":50},
+        "fighters":{"18":{"traction_percent":65}}});
+    let defaults = json!({"global":{"edge_cancel":false,"traction_percent":100}});
+    let mut m = base.clone();
+    compose::reset_globals(&mut m, &defaults, &json!(["ledge_hogging","traction_percent"])).unwrap();
+    assert!(m.get("ledge_hogging").is_none());
+    assert_eq!(m["global"]["traction_percent"],100);
+    assert_eq!(m["global"]["edge_cancel"],true);
+    assert_eq!(m["fighters"],base["fighters"]);
+    assert!(compose::reset_globals(&mut m, &defaults, &json!(["unknown"])).is_err());
+}
+
+#[test]
+fn hybrids_reject_partial_smashline_groups() {
+    let mut a = fixture(1,21,123,1,1.);
+    let mut b = fixture(2,18,123,1,2.);
+    let mut c = fixture(3,24,123,1,3.);
+    for (m, agent, slots) in [(&mut a,21,json!([0,1])),
+        (&mut b,21,json!([2])), (&mut c,18,json!([0]))] {
+        m["scripts"] = json!("compiled");
+        m["script_groups"] = json!([{"agent":agent,"slots":slots,"scripts":[100]}]);
+    }
+    let (out, notes) = permutations([a.clone(), b.clone(), c.clone()]);
+    assert!(notes.is_empty());
+    assert_eq!(out[H].as_array().unwrap().len(),3);
+    b["script_groups"][0]["slots"] = json!([1,2]);
+    let (out, notes) = permutations([a.clone(), b.clone(), c.clone()]);
+    assert_eq!(out,c["rules"]);
+    assert_eq!(notes.len(),2);
+    b["script_groups"][0]["slots"] = json!([1,1]);
+    assert!(plan(&[a,b]).is_err());
+}
+
+#[test]
+fn live_alone_can_apply_and_remove_a_full_sequence() {
+    let empty = compose::empty();
+    let mut live = live_rules();
+    live[H] = doctor_side_b()["rules"][H].clone();
+    assert_eq!(preview(&empty, &live).unwrap()[H], live[H]);
+    assert_eq!(preview(&empty, &live_rules()).unwrap()[H], json!([]));
+}
+
+#[test]
+fn native_modifiers_are_scoped_by_id_and_suppressed_hits_refuse_field_edits() {
+    let mut a = fixture(1,18,123,1,7.);
+    let mut b = fixture(2,18,123,1,8.);
+    let mut live = live_rules();
+    live[H] = b["rules"][H].clone();
+    a["rules"][H][0]["suppress"] = json!(true);
+    assert!(preview(&a["rules"], &live).is_err());
+    for (m,id) in [(&mut a,0),(&mut b,1)] {
+        m["rules"][H] = json!([{"fighter_kind":18,"motion":123,"costume_slots":[0],
+            "category":43,"hitbox_id":id,"overrides":{"atk_mod_value":1.2}}]);
+    }
+    live[H] = b["rules"][H].clone();
+    let changed = preview(&a["rules"], &live).unwrap();
+    let (merged,notes) = plan(&[a,b]).unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(merged[H].as_array().unwrap().len(),2);
+    assert_eq!(changed[H],merged[H]);
+}
+
+#[test]
+fn disputed_script_revisions_reserve_all_their_costumes_in_any_order() {
+    let mut first = fixture(1,21,123,1,7.);
+    first["scripts"] = json!("first");
+    first["script_groups"] = json!([{"agent":21,"slots":[0],"scripts":[100]}]);
+    let mut second = first.clone();
+    second["scripts"] = json!("second");
+    second["script_groups"][0]["slots"] = json!([1]);
+    let mut competitor = fixture(2,21,124,1,8.);
+    competitor["scripts"] = json!("other");
+    competitor["script_groups"] = second["script_groups"].clone();
+    let independent = fixture(3,18,125,1,9.);
+    for pair in [[first.clone(),second.clone()],[second,first]] {
+        let (out,_) = plan(&[pair[0].clone(),competitor.clone(),pair[1].clone(),independent.clone()]).unwrap();
+        assert_eq!(out,independent["rules"]);
+    }
+}
+
+#[test]
+fn separate_effect_windows_and_recovery_motions_survive_on_the_same_costume() {
+    let effects = "spawn_rules_scoped";
+    let recovery = "recovery_rules_scoped";
+    let mut a = package(1, compose::empty());
+    let mut b = package(2, compose::empty());
+    for (m, motion, frame) in [(&mut a,123,3.), (&mut b,456,9.)] {
+        m["rules"][effects] = json!([{"fighter_kind":18,"motion":123,"eff_hash":125,"costume_slots":[0],
+            "frame_start":frame-0.5,"frame_end":frame+0.5,"rate":1.5}]);
+        m["rules"][recovery] = json!([{"fighter_kind":18,"motions":[motion],"costume_slots":[0],
+            "status":-1,"expected":"normal","freefall":"add","trigger":{"manual_frame":12},"reuse":null}]);
+    }
+    let mut live = live_rules();
+    let c = fixture(3,21,789,1,1.);
+    for key in [effects,recovery] { live[key] = b["rules"][key].clone(); }
+    let changed = preview(&a["rules"], &live).unwrap();
+    let (merged,notes) = permutations([a.clone(), b.clone(), c.clone()]);
+    assert!(notes.is_empty());
+    for key in [effects,recovery] {
+        assert_eq!(merged[key].as_array().unwrap().len(),2);
+        assert_eq!(changed[key],merged[key]);
+    }
+
+    // A manual rule owns the motion across statuses. Touching windows share a frame.
+    b["rules"][recovery][0]["motions"] = json!([123]);
+    b["rules"][recovery][0]["status"] = json!(54);
+    b["rules"][recovery][0]["trigger"] = json!("natural_end");
+    b["rules"][effects][0]["frame_start"] = json!(3.5);
+    b["rules"][effects][0]["frame_end"] = json!(4.5);
+    for key in [effects,recovery] { live[key] = b["rules"][key].clone(); }
+    let changed = preview(&a["rules"], &live).unwrap();
+    let (merged,notes) = permutations([a,b,c]);
+    assert_eq!(notes.len(),4);
+    for key in [effects,recovery] {
+        assert_eq!(merged[key],json!([]));
+        assert_eq!(changed[key],live[key]);
+    }
+}
+
+#[test]
+fn same_costume_group_can_install_different_scripts_but_not_the_same_one() {
+    // Dr. Mario's down air and aerial cape both use c00-c07.
+    let mut a = fixture(1,18,123,1,7.);
+    let mut b = fixture(2,18,456,1,8.);
+    let c = fixture(3,21,789,1,9.);
+    for (m,script) in [(&mut a,100),(&mut b,200)] {
+        m["scripts"] = json!("compiled");
+        m["script_groups"] = json!([{"agent":18,"slots":[0,1,2,3,4,5,6,7],"scripts":[script]}]);
+    }
+    let (out,notes) = permutations([a.clone(), b.clone(), c.clone()]);
+    assert!(notes.is_empty());
+    assert_eq!(out[H].as_array().unwrap().len(),3);
+    b["script_groups"][0]["scripts"] = json!([100,200]);
+    assert_eq!(permutations([a.clone(),b.clone(),c.clone()]).0,c["rules"]);
+    b["script_groups"][0]["scripts"] = json!([200]);
+    b["script_groups"][0]["slots"] = json!([0,1]);
+    assert_eq!(permutations([a,b,c.clone()]).0,c["rules"]);
 }

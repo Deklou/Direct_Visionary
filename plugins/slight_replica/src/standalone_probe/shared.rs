@@ -16,7 +16,7 @@ struct Boot {
     pending: Option<Snapshot>,
     #[cfg(feature = "shared-live")]
     rules: Option<serde_json::Value>,
-    scripts: Option<(String, Enable)>,
+    scripts: Vec<(String, Enable)>,
     notes: Vec<String>,
 }
 
@@ -37,17 +37,27 @@ impl Boot {
         let id = package["id"].as_str().ok_or("missing ID")?.to_owned();
         let message = self.registry.insert(package, raw.len())?;
         diag::note(format!("NRO2 {message}"));
-        let install = callback.is_some() && self.scripts.is_none()
-            && self.registry.script_owner() == Some(&id);
-        if let Some(cb) = callback.filter(|_| install) { self.scripts = Some((id, cb)); }
+        let install = callback.is_some() && self.registry.scripts_enabled(&id)
+            && !self.scripts.iter().any(|(registered, _)| registered == &id);
+        // Register guarded scripts now, but enable them only after a successful
+        // publication. Later arrivals can resolve an intermediate conflict.
+        if let Some(cb) = callback.filter(|_| install) { self.scripts.push((id, cb)); }
+        if let Err(error) = self.rebuild() {
+            diag::note(format!("NRO2 generation refused: {error}"));
+        }
+        Ok(install)
+    }
+
+    fn rebuild(&mut self) -> Result<(), String> {
         self.pending = None;
         self.notes.clear();
         let (rules, notes) = self.registry.plan()?;
         self.notes = notes;
-        self.pending = Some(validate(&rules.to_string(), self.registry.script_owner().is_some())?);
+        let scripts = self.scripts.iter().any(|(id, _)| self.registry.scripts_enabled(id));
+        self.pending = Some(validate(&rules.to_string(), scripts)?);
         #[cfg(feature = "shared-live")]
         { self.rules = Some(rules); }
-        Ok(install)
+        Ok(())
     }
 }
 
@@ -120,18 +130,27 @@ pub(crate) fn publish() {
     if CLOSED.swap(true, Ordering::AcqRel) { return; }
     let boot = state.take().unwrap_or_default();
     drop(state);
-    let callback = boot.scripts.and_then(|(id, cb)| (boot.registry.script_owner() == Some(&id)).then_some(cb));
-    #[cfg(feature = "shared-live")]
-    super::live::seal(boot.registry, boot.rules, boot.pending.clone());
+    let callbacks: Vec<_> = boot.scripts.into_iter()
+        .filter_map(|(id, cb)| boot.registry.scripts_enabled(&id).then_some(cb)).collect();
     for note in boot.notes { diag::note(format!("NRO2 {note}")); }
     let Some(snapshot) = boot.pending else {
+        #[cfg(feature = "shared-live")]
+        super::live::seal(Registry::default(), None, None);
         if cfg!(feature = "shared-live") { diag::note("NRO2 Live without autonomous rules"); }
         else { diag::note("NRO2 no valid generation"); }
         return;
     };
     let counts = (snapshot.hitbox_rules_scoped.len(), snapshot.cancel_rules_scoped.len(),
         snapshot.recovery_rules_scoped.len(), snapshot.spawn_rules_scoped.len());
-    if !apply(snapshot) { return; }
-    if let Some(enable) = callback { enable(); }
+    #[cfg(feature = "shared-live")]
+    let base = snapshot.clone();
+    if !apply(snapshot) {
+        #[cfg(feature = "shared-live")]
+        super::live::seal(Registry::default(), None, None);
+        return;
+    }
+    #[cfg(feature = "shared-live")]
+    super::live::seal(boot.registry, boot.rules, Some(base));
+    for enable in callbacks { enable(); }
     diag::note(format!("NRO2 published hits/cancels/recovery/spawns={counts:?}"));
 }

@@ -1,6 +1,15 @@
 //! Host-testable startup planner. Only the owner holds parsed data.
+#[path = "../../../../src/shared_scripts.rs"]
+mod shared_scripts;
+use shared_scripts::ScriptGroup;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(not(test))]
+use crate::slight::wavedash_edge::config;
+#[cfg(test)]
+#[path = "../slight/wavedash_config.rs"]
+mod config;
 
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOTAL: usize = 8 * 1024 * 1024;
@@ -12,7 +21,7 @@ const SPAWNS: &str = "spawn_rules_scoped";
 #[derive(Clone, Default)]
 pub struct Registry {
     sources: BTreeMap<String, Option<Value>>,
-    hybrids: BTreeMap<String, String>,
+    hybrids: BTreeMap<String, (String, Vec<ScriptGroup>)>,
     files: BTreeMap<String, Value>,
     bytes: usize,
     overflow: bool,
@@ -30,10 +39,42 @@ impl Registry {
         }
         let rules = &package["rules"];
         let script = package["scripts"].as_str().unwrap_or("");
+        let hybrid = if script.is_empty() { None } else {
+            // Previous v1 packages did not describe their agents. Treat them as
+            // overlapping every other provider, including a disputed revision.
+            let groups = match &package["script_groups"] {
+                Value::Null => Vec::new(),
+                Value::Array(values) if !values.is_empty() && values.len() <= 4096 => {
+                    let mut groups = Vec::new();
+                    for value in values {
+                        let group: ScriptGroup = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                        if !group.valid() || groups.iter().any(|other| !group.compatible(other)) {
+                            return Err("invalid or overlapping script groups".into());
+                        }
+                        groups.push(group);
+                    }
+                    groups
+                }
+                _ => return Err("invalid script scope".into()),
+            };
+            Some((script.to_owned(), groups))
+        };
         if let Some(old) = self.sources.get_mut(id) {
             if old.as_ref() == Some(rules) && self.files.get(id) == Some(&package["files"])
-                && self.hybrids.get(id).map_or("", String::as_str) == script {
+                && self.hybrids.get(id) == hybrid.as_ref() {
                 return Ok(format!("duplicate {id}"));
+            }
+            // A disputed revision may already have registered its Smashline
+            // callbacks. Reserve every affected costume regardless of load order.
+            if let Some((hash, groups)) = hybrid {
+                self.hybrids.entry(id.to_owned()).and_modify(|(_, known)| {
+                    if known.is_empty() || groups.is_empty() {
+                        known.clear();
+                    } else {
+                        known.extend(groups.iter().cloned());
+                        if known.len() > 4096 { known.clear(); }
+                    }
+                }).or_insert((hash, groups));
             }
             *old = None;
             return Ok(format!("conflicting revisions suspended {id}"));
@@ -42,7 +83,7 @@ impl Registry {
             self.overflow = true;
             return Err("registry capacity exceeded".into());
         }
-        if !script.is_empty() { self.hybrids.insert(id.to_owned(), script.to_owned()); }
+        if let Some(spec) = hybrid { self.hybrids.insert(id.to_owned(), spec); }
         self.files.insert(id.to_owned(), package["files"].clone());
         self.bytes += bytes;
         self.sources.insert(id.to_owned(), Some(rules.clone()));
@@ -51,12 +92,12 @@ impl Registry {
 
     pub fn overflowed(&self) -> bool { self.overflow }
 
-    pub fn script_owner(&self) -> Option<&str> {
-        // Even a disputed hybrid may already own Smashline registrations.
-        // Never enable a second provider in this session.
-        let mut ids = self.hybrids.keys();
-        let id = ids.next()?;
-        (ids.next().is_none() && self.sources[id].is_some()).then_some(id)
+    pub fn scripts_enabled(&self, id: &str) -> bool {
+        let Some((_, groups)) = self.hybrids.get(id) else { return false };
+        self.sources[id].is_some() && self.hybrids.iter().all(|(other, (_, occupied))| {
+            other == id || (!groups.is_empty() && !occupied.is_empty()
+                && groups.iter().all(|a| occupied.iter().all(|b| a.compatible(b))))
+        })
     }
 
     pub fn plan(&self) -> Result<(Value, Vec<String>), String> {
@@ -71,9 +112,8 @@ impl Registry {
                 }
             }
         }
-        let script_owner = self.script_owner();
         let active: Vec<_> = self.sources.iter().filter_map(|(id, v)| {
-            if self.hybrids.contains_key(id) && Some(id.as_str()) != script_owner {
+            if self.hybrids.contains_key(id) && !self.scripts_enabled(id) {
                 notes.push(format!("competing script package suspended {id}"));
                 return None;
             }
@@ -109,17 +149,20 @@ impl Registry {
                     for row in group {
                         let slots = row["costume_slots"].as_array().ok_or("missing slots")?;
                         let mut copy = (*row).clone();
-                        let keep: Vec<_> = slots.iter().filter(|slot| {
-                            let overlap = sources.iter().any(|(other, other_rows)| {
-                                other != id && other_rows.iter().any(|r|
-                                    r["costume_slots"].as_array().is_some_and(|s| s.contains(slot)))
-                            });
-                            if !overlap { return true; }
-                            suspended = true;
-                            // Only a standalone horizontal impulse can survive a vertical stall conflict.
-                            family == HITS && horizontal(row) && sources.iter().all(|(other, rs)|
-                                other == id || rs.iter().all(|r| vertical_stall(r)))
-                        }).cloned().collect();
+                        let mut occupied = [false; 256];
+                        for (other, rules) in &sources {
+                            if other == id { continue; }
+                            for r in rules {
+                                if independent(family, row, r) { continue; }
+                                for slot in r["costume_slots"].as_array().ok_or("missing slots")? {
+                                    occupied[slot.as_u64().filter(|n| *n <= 255).ok_or("slot")? as usize] = true;
+                                }
+                            }
+                        }
+                        let keep: Vec<_> = slots.iter().filter(|slot|
+                            !slot.as_u64().is_some_and(|n| n <= 255 && occupied[n as usize])
+                        ).cloned().collect();
+                        suspended |= keep.len() != slots.len();
                         if !keep.is_empty() {
                             copy["costume_slots"] = Value::Array(keep);
                             rows.push(copy);
@@ -128,45 +171,79 @@ impl Registry {
                     if suspended { notes.push(format!("overlapping sequence suspended {context} source={id}")); }
                 }
             }
-            if (family == CANCELS && rows.len() > 512) || (family == SPAWNS && rows.len() > 4096) {
+            if (matches!(family, CANCELS | RECOVERY) && rows.len() > 512) || (family == SPAWNS && rows.len() > 4096) {
                 return Err(format!("combined limit exceeded: {family}"));
             }
+            if family == HITS { align_movement_slots(&mut rows)?; }
             out[family] = Value::Array(rows);
         }
-        let mechanics: Vec<_> = active.iter().map(|(_, r)| &r["mechanics"]).filter(|m| !m.is_null()).collect();
-        if let Some(base) = mechanics.first() {
-            if mechanics.iter().all(|m| m["global"] == base["global"] && m["ledge_hogging"] == base["ledge_hogging"]) {
-                let mut merged = (*base).clone();
-                let mut blocked = BTreeSet::new();
-                for m in mechanics {
-                    for (kind, settings) in m["fighters"].as_object().into_iter().flatten() {
-                        if blocked.contains(kind) { continue; }
-                        if !merged["fighters"][kind].is_null() && merged["fighters"][kind] != *settings {
-                            merged["fighters"].as_object_mut().unwrap().remove(kind);
-                            blocked.insert(kind);
-                            notes.push(format!("mechanics override suspended fighter={kind}"));
-                        } else { merged["fighters"][kind] = settings.clone(); }
-                    }
+        let mut merged = json!(config::Snapshot::default());
+        let defaults = merged["global"].clone();
+        let mut blocked = BTreeSet::new();
+        let mut disputed = BTreeSet::new();
+        for (_, rules) in active {
+            let m = &rules["mechanics"];
+            if m["ledge_hogging"] == true { merged["ledge_hogging"] = json!(true); }
+            // V24 stores all global defaults, even for an unrelated fighter override.
+            for (field, value) in m["global"].as_object().into_iter().flatten() {
+                if disputed.contains(field) || value == &defaults[field] { continue; }
+                let current = &mut merged["global"][field];
+                if *current == defaults[field] || current == value {
+                    *current = value.clone();
+                } else {
+                    notes.push(format!("global {field} suspended: {current} vs {value}"));
+                    *current = defaults[field].clone();
+                    disputed.insert(field.clone());
                 }
-                out["mechanics"] = merged;
-            } else { notes.push("incompatible global mechanics suspended".into()); }
+            }
+            // A fighter override is a complete profile, including explicit defaults.
+            for (kind, settings) in m["fighters"].as_object().into_iter().flatten() {
+                if blocked.contains(kind) { continue; }
+                if !merged["fighters"][kind].is_null() && merged["fighters"][kind] != *settings {
+                    merged["fighters"].as_object_mut().unwrap().remove(kind);
+                    blocked.insert(kind.clone());
+                    notes.push(format!("mechanics override suspended fighter={kind}"));
+                } else { merged["fighters"][kind] = settings.clone(); }
+            }
         }
+        let settings: config::Snapshot = serde_json::from_value(merged.clone()).map_err(|e| e.to_string())?;
+        if settings.active() || settings.ledge_hogging { out["mechanics"] = merged; }
         Ok((out, notes))
     }
 }
 
 fn category(row: &Value) -> u64 { row["category"].as_u64().unwrap_or(0) }
 
+// The injected ATTACK carries its ID in the first Lua argument. Its clear,
+// lifetime and combat modifiers must follow it on exactly the same costumes.
+fn attack_id(r: &Value) -> Option<u64> {
+    match category(r) {
+        0 if !r["inject"].is_null() => r["inject"]["args"][0]["v"].as_u64(),
+        0 | 37 => r["hitbox_id"].as_u64(),
+        43 | 44 if r["func"] == "ATTACK_INJECTED" => r["hitbox_id"].as_u64(),
+        _ => None,
+    }
+}
+
 fn scope(family: &str, r: &Value) -> String {
     let kind = &r["fighter_kind"];
     let motion = &r["motion"];
     match family {
         CANCELS => format!("{}:{motion}", r["fighter"]),
-        RECOVERY => format!("{kind}:{}", r["status"]),
+        RECOVERY if r["trigger"] == "reuse_on_air" => format!("{kind}:reuse:{}", r["reuse"]),
+        RECOVERY => kind.to_string(),
         SPAWNS => format!("{kind}:{motion}:{}", r["eff_hash"]),
         _ => {
+            if let Some(id) = attack_id(r) {
+                return format!("{kind}:{motion}:attack:{id}");
+            }
+            // Native specialized collisions and combat modifiers have their
+            // own ID space. Do not mask sibling IDs on the same move.
+            if matches!(category(r), 1 | 4 | 5 | 7 | 12 | 43 | 44) && r["hitbox_id"].is_u64() {
+                return format!("{kind}:{motion}:{}:{}", category(r), r["hitbox_id"]);
+            }
             let group = match category(r) {
-                37 => 0, // lifetime and clear must stay with their ATTACK
+                6 => 41, // native setoff and Shieldstun write the same property
                 13..=16 | 19..=28 | 46 => 45,
                 9 | 30 | 31 => 29,
                 38..=40 => 38,
@@ -186,7 +263,10 @@ fn horizontal(r: &Value) -> bool {
 
 fn vertical_stall(r: &Value) -> bool {
     let args = &r["inject"]["args"];
-    category(r) == 45 && args[4]["v"].as_u64().is_some_and(|n| n > 0)
+    // Add, SetGravityY, None and AddGravityY can leave horizontal speed alone.
+    // Clear and MultiplyEnergies also write X, even with an X argument of zero.
+    category(r) == 45 && matches!(args[0]["v"].as_u64(), Some(0 | 4 | 8 | 10))
+        && args[4]["v"].as_u64().is_some_and(|n| n > 0)
         && args[1]["v"].as_f64() == Some(0.0) && args[10]["v"].as_f64().unwrap_or(-1.0) == -1.0
 }
 
@@ -220,15 +300,8 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
             continue;
         }
         let windows: Vec<_> = by_source.values().flatten().copied().collect();
-        let disjoint = windows.iter().enumerate().all(|(i, a)| windows[..i].iter().all(|b| {
-            let before = |x: &Value, y: &Value| {
-                x["frame_end"].as_f64().zip(y["frame_start"].as_f64())
-                    .is_some_and(|(end, start)| (end as f32) < start as f32)
-            };
-            let sa = &a["overrides"]["source_attack"];
-            let sb = &b["overrides"]["source_attack"];
-            (sa.is_null() || sb.is_null() || sa != sb) && (before(a, b) || before(b, a))
-        }));
+        let disjoint = windows.iter().enumerate().all(|(i, a)|
+            windows[..i].iter().all(|b| distinct_windows(a, b)));
         if disjoint {
             for r in windows {
                 let mut copy = r.clone();
@@ -291,11 +364,65 @@ impl Registry {
     }
 }
 
+// The movement scheduler requires every event affecting a costume to name
+// the same set of costumes. Split only where the actual schedules differ.
+fn align_movement_slots(rows: &mut Vec<Value>) -> Result<(), String> {
+    let events = rows.iter().enumerate().filter(|(_, r)| category(r) == 45);
+    let mut check = events.clone();
+    let Some((_, first)) = check.next() else { return Ok(()) };
+    if check.all(|(_, r)| r["costume_slots"] == first["costume_slots"]) { return Ok(()); }
+
+    let mut schedules = BTreeMap::<(i64, u64, u64), Vec<usize>>::new();
+    for (index, row) in events {
+        let kind = row["fighter_kind"].as_i64().ok_or("missing movement fighter")?;
+        let motion = row["motion"].as_u64().ok_or("missing movement motion")?;
+        for slot in slots(row)? {
+            schedules.entry((kind, motion, slot.as_u64().unwrap())).or_default().push(index);
+        }
+    }
+    let mut groups = BTreeMap::<Vec<usize>, Vec<Value>>::new();
+    for ((_, _, slot), events) in schedules {
+        groups.entry(events).or_default().push(json!(slot));
+    }
+    let mut assigned = BTreeSet::new();
+    for (events, costumes) in groups {
+        for index in events {
+            if assigned.insert(index) {
+                rows[index]["costume_slots"] = Value::Array(costumes.clone());
+            } else {
+                if rows.len() >= 16384 { return Err("combined movement limit exceeded".into()); }
+                let mut copy = rows[index].clone();
+                copy["costume_slots"] = Value::Array(costumes.clone());
+                rows.push(copy);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn distinct_windows(a: &Value, b: &Value) -> bool {
     let before = |x: &Value, y: &Value| x["frame_end"].as_f64().zip(y["frame_start"].as_f64())
         .is_some_and(|(end, start)| (end as f32) < start as f32);
     let source = &a["overrides"]["source_attack"];
     (source.is_null() || source != &b["overrides"]["source_attack"]) && (before(a,b) || before(b,a))
+}
+
+fn independent(family: &str, a: &Value, b: &Value) -> bool {
+    match family {
+        // Movement events share an ID space. Keep independent axes together
+        // only when the runtime can validate both events without renumbering.
+        HITS if category(a) == 45 && category(b) == 45 => a["hitbox_id"] != b["hitbox_id"]
+            && ((horizontal(a) && vertical_stall(b)) || (horizontal(b) && vertical_stall(a))),
+        // Mirror recovery_policy::valid_snapshot. A manual source (-1)
+        // claims its motion regardless of the current status.
+        RECOVERY => (a["status"] != b["status"] && a["status"] != -1 && b["status"] != -1)
+            || a["motions"].as_array().zip(b["motions"].as_array())
+                .is_some_and(|(x,y)| !x.iter().any(|m| y.contains(m))),
+        SPAWNS => a["inject"].is_null() && b["inject"].is_null()
+            && a["color_inject"].is_null() && b["color_inject"].is_null()
+            && distinct_windows(a, b),
+        _ => false,
+    }
 }
 
 fn slots(row: &Value) -> Result<&Vec<Value>, String> {
@@ -329,6 +456,18 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
                 comparisons += 1;
                 if comparisons > 1_000_000 { return Err("Live overlap limit exceeded".into()); }
                 if !change["costume_slots"].as_array().unwrap().contains(slot) { continue; }
+                if independent(family, row, change) { continue; }
+                if family == HITS && simple(change) && category(row) == 0 && row["suppress"] == true {
+                    if distinct_windows(row, change) { continue; }
+                    return Err(format!("native edit overlaps a suppressed ATTACK {key} slot={slot}"));
+                }
+                if family == HITS && simple(change) && category(row) == 37 {
+                    // A field edit does not reschedule an existing native hit.
+                    continue;
+                }
+                if family == HITS && simple(change) && category(row) == 0 && !row["inject"].is_null() {
+                    return Err(format!("native edit overlaps an injected ATTACK {key} slot={slot}"));
+                }
                 if family == HITS && simple(row) && simple(change) {
                     if row["hitbox_id"] != change["hitbox_id"] || distinct_windows(row, change) { continue; }
                     if ["func","frame_start","frame_end"].iter().any(|k| row[*k] != change[*k])
@@ -380,14 +519,31 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
         }
         result.extend(variants);
     }
+    if family == HITS { align_movement_slots(&mut result)?; }
     Ok(result)
+}
+
+// A V24 default normally means "inherit". Only an explicit preview choice
+// can reset an installed global value, never a per-fighter override.
+pub fn reset_globals(settings: &mut Value, defaults: &Value, fields: &Value) -> Result<(), String> {
+    if fields.is_null() { return Ok(()); }
+    for field in fields.as_array().ok_or("invalid mechanics selection")? {
+        let key = field.as_str().ok_or("invalid mechanics field")?;
+        if key == "ledge_hogging" {
+            settings.as_object_mut().ok_or("invalid mechanics")?.remove(key);
+        } else {
+            let value = defaults["global"].get(key).ok_or("unknown global mechanic")?;
+            settings["global"][key] = value.clone();
+        }
+    }
+    Ok(())
 }
 
 pub fn preview(base: &Value, live: &Value, defaults: &Value) -> Result<Value, String> {
     let mut out = empty();
     for family in FAMILIES {
         let rows = live[family].as_array().ok_or_else(|| format!("missing {family}"))?;
-        let limit = match family { CANCELS => 512, SPAWNS => 4096, _ => 16384 };
+        let limit = match family { CANCELS | RECOVERY => 512, SPAWNS => 4096, _ => 16384 };
         if rows.len() > limit { return Err(format!("Live limit exceeded: {family}")); }
         let combined = overlay_rows(family,base[family].as_array().map_or(&[],Vec::as_slice),rows)?;
         if combined.len() > limit { return Err(format!("combined limit exceeded: {family}")); }

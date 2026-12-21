@@ -103,9 +103,10 @@ fn report(client: u64, generation: u64, error: Option<String>) {
         .get()
         .map(|base| base.registry.replaceable())
         .unwrap_or_default();
+    let mechanics = BASE.get().map(|base| &base.rules["mechanics"]);
     tcp::queue(
         json!({"header":"Nro2Live","body":{"client":client,"generation":generation,
-        "error":error,"installed":ids}})
+        "error":error,"installed":ids,"mechanics":mechanics}})
         .to_string(),
     );
 }
@@ -131,7 +132,8 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
         _ => return Err("invalid replacement ID".into()),
     };
     let defaults = json!(wavedash_edge::config::Snapshot::default());
-    let combined = compose::preview(original, rules, &defaults)?;
+    let mut combined = compose::preview(original, rules, &defaults)?;
+    compose::reset_globals(&mut combined["mechanics"], &defaults, &msg["native_mechanics"])?;
     let families = families(&combined, rules);
     let snapshot: Snapshot = serde_json::from_value(combined).map_err(|e| e.to_string())?;
     let extras: Extras = serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?;
@@ -140,8 +142,6 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
         .iter()
         .any(|r| r.category > 46 || !super::valid_motion(r.motion))
         || !hitbox_viewer::verified_runtime_hooks(hits)
-        || snapshot.cancel_rules_scoped.iter().any(|r| !r.valid())
-        || !recovery_trace::policy::valid_snapshot(&snapshot.recovery_rules_scoped)
         || !hurtbox_geometry::valid_snapshot(&extras.hurtbox_geometry_rules_scoped)
         || extras.trait_rules.len() > fighter_traits::ROW_COUNT
         || extras.trait_rules.iter().enumerate().any(|(i, r)| {
@@ -157,7 +157,11 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
     {
         return Err("invalid rules or unavailable hooks".into());
     }
-    hitbox_viewer::validate_standalone_movement(hits)?;
+    super::validate_dependencies(&snapshot)?;
+    super::validate_subsystems(&snapshot)?;
+    if !extras.trait_rules.is_empty() && super::smash_utils::subsystem_disabled("traits") {
+        return Err("required traits subsystem disabled".into());
+    }
     Ok(Update {
         client,
         generation,
