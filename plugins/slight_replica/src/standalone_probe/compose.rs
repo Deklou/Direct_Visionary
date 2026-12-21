@@ -147,12 +147,18 @@ impl Registry {
                     for row in group {
                         let slots = row["costume_slots"].as_array().ok_or("missing slots")?;
                         let mut copy = (*row).clone();
+                        let mut occupied = [false; 256];
+                        for (other, rules) in &sources {
+                            if other == id { continue; }
+                            for r in rules {
+                                if independent(family, row, r) { continue; }
+                                for slot in r["costume_slots"].as_array().ok_or("missing slots")? {
+                                    occupied[slot.as_u64().filter(|n| *n <= 255).ok_or("slot")? as usize] = true;
+                                }
+                            }
+                        }
                         let keep: Vec<_> = slots.iter().filter(|slot| {
-                            let overlap = sources.iter().any(|(other, other_rows)| {
-                                other != id && other_rows.iter().any(|r|
-                                    r["costume_slots"].as_array().is_some_and(|s| s.contains(slot)))
-                            });
-                            if !overlap { return true; }
+                            if !slot.as_u64().is_some_and(|n| n <= 255 && occupied[n as usize]) { return true; }
                             suspended = true;
                             // Only a standalone horizontal impulse can survive a vertical stall conflict.
                             family == HITS && horizontal(row) && sources.iter().all(|(other, rs)|
@@ -166,7 +172,7 @@ impl Registry {
                     if suspended { notes.push(format!("overlapping sequence suspended {context} source={id}")); }
                 }
             }
-            if (family == CANCELS && rows.len() > 512) || (family == SPAWNS && rows.len() > 4096) {
+            if (matches!(family, CANCELS | RECOVERY) && rows.len() > 512) || (family == SPAWNS && rows.len() > 4096) {
                 return Err(format!("combined limit exceeded: {family}"));
             }
             out[family] = Value::Array(rows);
@@ -224,7 +230,8 @@ fn scope(family: &str, r: &Value) -> String {
     let motion = &r["motion"];
     match family {
         CANCELS => format!("{}:{motion}", r["fighter"]),
-        RECOVERY => format!("{kind}:{}", r["status"]),
+        RECOVERY if r["trigger"] == "reuse_on_air" => format!("{kind}:reuse:{}", r["reuse"]),
+        RECOVERY => kind.to_string(),
         SPAWNS => format!("{kind}:{motion}:{}", r["eff_hash"]),
         _ => {
             if let Some(id) = attack_id(r) {
@@ -290,15 +297,8 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
             continue;
         }
         let windows: Vec<_> = by_source.values().flatten().copied().collect();
-        let disjoint = windows.iter().enumerate().all(|(i, a)| windows[..i].iter().all(|b| {
-            let before = |x: &Value, y: &Value| {
-                x["frame_end"].as_f64().zip(y["frame_start"].as_f64())
-                    .is_some_and(|(end, start)| (end as f32) < start as f32)
-            };
-            let sa = &a["overrides"]["source_attack"];
-            let sb = &b["overrides"]["source_attack"];
-            (sa.is_null() || sb.is_null() || sa != sb) && (before(a, b) || before(b, a))
-        }));
+        let disjoint = windows.iter().enumerate().all(|(i, a)|
+            windows[..i].iter().all(|b| distinct_windows(a, b)));
         if disjoint {
             for r in windows {
                 let mut copy = r.clone();
@@ -368,6 +368,20 @@ fn distinct_windows(a: &Value, b: &Value) -> bool {
     (source.is_null() || source != &b["overrides"]["source_attack"]) && (before(a,b) || before(b,a))
 }
 
+fn independent(family: &str, a: &Value, b: &Value) -> bool {
+    match family {
+        // Mirror recovery_policy::valid_snapshot. A manual source (-1)
+        // claims its motion regardless of the current status.
+        RECOVERY => (a["status"] != b["status"] && a["status"] != -1 && b["status"] != -1)
+            || a["motions"].as_array().zip(b["motions"].as_array())
+                .is_some_and(|(x,y)| !x.iter().any(|m| y.contains(m))),
+        SPAWNS => a["inject"].is_null() && b["inject"].is_null()
+            && a["color_inject"].is_null() && b["color_inject"].is_null()
+            && distinct_windows(a, b),
+        _ => false,
+    }
+}
+
 fn slots(row: &Value) -> Result<&Vec<Value>, String> {
     row["costume_slots"].as_array().filter(|s| !s.is_empty() && s.len() <= 256
         && s.iter().all(|v| v.as_u64().is_some_and(|n| n <= 255))
@@ -399,6 +413,7 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
                 comparisons += 1;
                 if comparisons > 1_000_000 { return Err("Live overlap limit exceeded".into()); }
                 if !change["costume_slots"].as_array().unwrap().contains(slot) { continue; }
+                if independent(family, row, change) { continue; }
                 if family == HITS && simple(change) && category(row) == 0 && row["suppress"] == true {
                     if distinct_windows(row, change) { continue; }
                     return Err(format!("native edit overlaps a suppressed ATTACK {key} slot={slot}"));
@@ -484,7 +499,7 @@ pub fn preview(base: &Value, live: &Value, defaults: &Value) -> Result<Value, St
     let mut out = empty();
     for family in FAMILIES {
         let rows = live[family].as_array().ok_or_else(|| format!("missing {family}"))?;
-        let limit = match family { CANCELS => 512, SPAWNS => 4096, _ => 16384 };
+        let limit = match family { CANCELS | RECOVERY => 512, SPAWNS => 4096, _ => 16384 };
         if rows.len() > limit { return Err(format!("Live limit exceeded: {family}")); }
         let combined = overlay_rows(family,base[family].as_array().map_or(&[],Vec::as_slice),rows)?;
         if combined.len() > limit { return Err(format!("combined limit exceeded: {family}")); }

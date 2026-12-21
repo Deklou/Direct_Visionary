@@ -95,8 +95,9 @@ fn protocol_and_caps() {
 
 // Optional local replay. Never copy private exports into the repository.
 #[test]
+#[ignore = "requires the original private exports"]
 fn replay_real_exports() {
-    let Some(dir) = std::env::var_os("VISIONARY_REPLAY") else { return };
+    let dir = std::env::var_os("VISIONARY_REPLAY").unwrap();
     let mods = ["Marth","Dr_Mario","bowser_test"].map(|name| {
         let bytes = std::fs::read(std::path::Path::new(&dir).join(name).join("runtime_rules.json")).unwrap();
         let id = match name { "Marth" => 1,"Dr_Mario" => 2,_ => 3 };
@@ -482,5 +483,44 @@ fn disputed_script_revisions_reserve_all_their_costumes_in_any_order() {
     for pair in [[first.clone(),second.clone()],[second,first]] {
         let (out,_) = plan(&[pair[0].clone(),competitor.clone(),pair[1].clone(),independent.clone()]).unwrap();
         assert_eq!(out,independent["rules"]);
+    }
+}
+
+#[test]
+fn separate_effect_windows_and_recovery_motions_survive_on_the_same_costume() {
+    let effects = "spawn_rules_scoped";
+    let recovery = "recovery_rules_scoped";
+    let mut a = package(1, compose::empty());
+    let mut b = package(2, compose::empty());
+    for (m, motion, frame) in [(&mut a,123,3.), (&mut b,456,9.)] {
+        m["rules"][effects] = json!([{"fighter_kind":18,"motion":123,"eff_hash":125,"costume_slots":[0],
+            "frame_start":frame-0.5,"frame_end":frame+0.5,"rate":1.5}]);
+        m["rules"][recovery] = json!([{"fighter_kind":18,"motions":[motion],"costume_slots":[0],
+            "status":-1,"expected":"normal","freefall":"add","trigger":{"manual_frame":12},"reuse":null}]);
+    }
+    let mut live = live_rules();
+    let c = fixture(3,21,789,1,1.);
+    for key in [effects,recovery] { live[key] = b["rules"][key].clone(); }
+    let changed = preview(&a["rules"], &live).unwrap();
+    let (merged,notes) = permutations([a.clone(), b.clone(), c.clone()]);
+    assert!(notes.is_empty());
+    for key in [effects,recovery] {
+        assert_eq!(merged[key].as_array().unwrap().len(),2);
+        assert_eq!(changed[key],merged[key]);
+    }
+
+    // A manual rule owns the motion across statuses. Touching windows share a frame.
+    b["rules"][recovery][0]["motions"] = json!([123]);
+    b["rules"][recovery][0]["status"] = json!(54);
+    b["rules"][recovery][0]["trigger"] = json!("natural_end");
+    b["rules"][effects][0]["frame_start"] = json!(3.5);
+    b["rules"][effects][0]["frame_end"] = json!(4.5);
+    for key in [effects,recovery] { live[key] = b["rules"][key].clone(); }
+    let changed = preview(&a["rules"], &live).unwrap();
+    let (merged,notes) = permutations([a,b,c]);
+    assert_eq!(notes.len(),4);
+    for key in [effects,recovery] {
+        assert_eq!(merged[key],json!([]));
+        assert_eq!(changed[key],live[key]);
     }
 }
