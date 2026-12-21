@@ -157,6 +157,17 @@ impl Registry {
 
 fn category(row: &Value) -> u64 { row["category"].as_u64().unwrap_or(0) }
 
+// The injected ATTACK carries its ID in the first Lua argument. Its clear,
+// lifetime and combat modifiers must follow it on exactly the same costumes.
+fn attack_id(r: &Value) -> Option<u64> {
+    match category(r) {
+        0 if !r["inject"].is_null() => r["inject"]["args"][0]["v"].as_u64(),
+        0 | 37 => r["hitbox_id"].as_u64(),
+        43 | 44 if r["func"] == "ATTACK_INJECTED" => r["hitbox_id"].as_u64(),
+        _ => None,
+    }
+}
+
 fn scope(family: &str, r: &Value) -> String {
     let kind = &r["fighter_kind"];
     let motion = &r["motion"];
@@ -165,8 +176,11 @@ fn scope(family: &str, r: &Value) -> String {
         RECOVERY => format!("{kind}:{}", r["status"]),
         SPAWNS => format!("{kind}:{motion}:{}", r["eff_hash"]),
         _ => {
+            if let Some(id) = attack_id(r) {
+                return format!("{kind}:{motion}:attack:{id}");
+            }
             let group = match category(r) {
-                37 => 0, // lifetime and clear must stay with their ATTACK
+                6 => 41, // native setoff and Shieldstun write the same property
                 13..=16 | 19..=28 | 46 => 45,
                 9 | 30 | 31 => 29,
                 38..=40 => 38,
@@ -329,6 +343,13 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
                 comparisons += 1;
                 if comparisons > 1_000_000 { return Err("Live overlap limit exceeded".into()); }
                 if !change["costume_slots"].as_array().unwrap().contains(slot) { continue; }
+                if family == HITS && simple(change) && category(row) == 37 {
+                    // A field edit does not reschedule an existing native hit.
+                    continue;
+                }
+                if family == HITS && simple(change) && category(row) == 0 && !row["inject"].is_null() {
+                    return Err(format!("native edit overlaps an injected ATTACK {key} slot={slot}"));
+                }
                 if family == HITS && simple(row) && simple(change) {
                     if row["hitbox_id"] != change["hitbox_id"] || distinct_windows(row, change) { continue; }
                     if ["func","frame_start","frame_end"].iter().any(|k| row[*k] != change[*k])

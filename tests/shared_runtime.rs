@@ -308,3 +308,57 @@ fn explicit_native_masks_only_one_field_until_cleared() {
     live[H] = json!([]);
     assert_eq!(preview(&base,&live).unwrap()[H],base[H]);
 }
+
+fn doctor_side_b() -> Value {
+    // Same relationships as the aerial cape: two native IDs and a timed addition.
+    let mut doctor = fixture(1, 18, 56559821323, 2, 7.);
+    let common = json!({"fighter_kind":18,"motion":56559821323u64,"costume_slots":[0,1]});
+    let hits = doctor["rules"][H].as_array_mut().unwrap();
+    for mut row in [
+        json!({"inject":{"frame":13,"command":"ATTACK","args":[{"t":"i","v":2}]}}),
+        json!({"category":37,"hitbox_id":2,"frame_start":12.5,"frame_end":16.5}),
+        json!({"category":37,"hitbox_id":2,"inject":{"frame":17,"command":"ATTACK_CLEAR_ID"}}),
+        json!({"category":43,"hitbox_id":2,"func":"ATTACK_INJECTED","overrides":{"atk_mod_value":1.0}}),
+        json!({"category":44,"hitbox_id":2,"func":"ATTACK_INJECTED","overrides":{"atk_mod_value":5.0}}),
+    ] {
+        row.as_object_mut().unwrap().extend(common.as_object().unwrap().clone());
+        hits.push(row);
+    }
+    doctor
+}
+
+#[test]
+fn cape_native_edit_preserves_the_added_hit_and_its_modifiers() {
+    let doctor = doctor_side_b();
+    let mut other = fixture(2, 18, 56559821323, 1, 40.);
+    other["rules"][H][0]["costume_slots"] = json!([0]);
+    let mut live = live_rules();
+    live[H] = other["rules"][H].clone();
+    let changed = preview(&doctor["rules"], &live).unwrap();
+    let (merged, _) = permutations([doctor.clone(), other, fixture(3, 21, 123, 1, 10.)]);
+    for result in [changed, merged] {
+        let hits = result[H].as_array().unwrap();
+        for row in &doctor["rules"][H].as_array().unwrap()[1..] {
+            assert!(hits.contains(row), "lost {row}");
+        }
+    }
+}
+
+#[test]
+fn disputed_injection_is_suspended_as_a_unit_only_on_shared_costumes() {
+    let doctor = doctor_side_b();
+    let mut other = fixture(2, 18, 56559821323, 1, 40.);
+    other["rules"][H][0]["costume_slots"] = json!([0]);
+    other["rules"][H][0]["hitbox_id"] = json!(2);
+    let unrelated = fixture(3, 21, 123, 1, 10.);
+    let (out, notes) = permutations([doctor.clone(), other, unrelated.clone()]);
+    assert!(!notes.is_empty());
+    let hits = out[H].as_array().unwrap();
+    assert!(hits.contains(&unrelated["rules"][H][0]));
+    assert_eq!(hits.len(), 8);
+    for row in &doctor["rules"][H].as_array().unwrap()[2..] {
+        let mut kept = row.clone();
+        kept["costume_slots"] = json!([1]);
+        assert!(hits.contains(&kept), "expected {kept}");
+    }
+}
