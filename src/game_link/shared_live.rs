@@ -255,6 +255,25 @@ mod tests {
     use crate::game_link::{handle_frame, LinkStatus};
 
     #[test]
+    fn native_mechanics_are_temporary_and_yield_to_project_edits() {
+        let mut live = Live { enabled: true, dirty: true, ..Default::default() };
+        for key in KEYS { live.rules[key] = json!([]); }
+        live.rules["wavedash_mechanics"] = json!(crate::mod_project::wavedash_config::Snapshot::default());
+        live.native_mechanics.insert("traction_percent".into());
+        live.native_mechanics.insert("ledge_hogging".into());
+        live.flush(7, None);
+        let frame = live.pending.take().unwrap();
+        assert!(frame.contains(r#""native_mechanics":["ledge_hogging","traction_percent"]"#));
+
+        live.rules["wavedash_mechanics"]["global"]["traction_percent"] = json!(75);
+        live.dirty = true;
+        live.flush(7, None);
+        assert!(live.pending.take().unwrap().contains(r#""native_mechanics":["ledge_hogging"]"#));
+        live.begin_project();
+        assert!(live.native_mechanics.is_empty());
+    }
+
+    #[test]
     fn complete_project_only_and_new_handshake_resets_preview() {
         let link = GameLink::default();
         link.shared.lock().unwrap().status = LinkStatus::Connected;
