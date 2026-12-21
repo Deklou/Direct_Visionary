@@ -4,6 +4,10 @@ use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+#[path = "shared_scripts.rs"]
+pub(crate) mod shared_scripts;
+use shared_scripts::ScriptGroup;
+
 use crate::acmd::ModProject;
 use crate::mod_project::{EffMod, LiveTweak, ModProjectFile, PROJECT_VERSION};
 
@@ -58,6 +62,7 @@ pub fn base_eff_has_content(eff: &EffMod) -> bool {
 /// `source_project` read one bit of it — whether anything was fatal. An export that quietly
 /// deletes a line the editor could not model was reported to nobody.
 pub struct GeneratedSource {
+    pub(crate) script_groups: Vec<ScriptGroup>,
     pub project: ModProject,
     /// Ready-to-show lines, already capped. Empty when the export carried everything.
     pub warnings: Vec<String>,
@@ -328,6 +333,7 @@ fn source_project_legacy(project: &ModProjectFile) -> Result<Option<GeneratedSou
     warnings.sort();
     warnings.dedup();
     Ok(Some(GeneratedSource {
+        script_groups: Vec::new(),
         project: built,
         warnings,
     }))
@@ -447,6 +453,7 @@ fn source_project_scoped(project: &ModProjectFile) -> Result<Option<GeneratedSou
             &[], &[], &[], &[], &[], &plugin_name(project)), Vec::new()),
     };
     let mut modules = Vec::new();
+    let mut script_groups = Vec::new();
     for (fighter, slots, generated) in owners {
         let mut index = modules.len();
         let module = loop {
@@ -458,7 +465,12 @@ fn source_project_scoped(project: &ModProjectFile) -> Result<Option<GeneratedSou
         };
         let source = generated.project.files.iter().find(|file| file.rel_path.ends_with("/acmd.rs"))
             .context("missing scoped ACMD module")?;
-        let scoped = guard_scoped_functions(&source.contents, &slots)?;
+        let (scoped, scripts) = guard_scoped_functions(&source.contents, &slots)?;
+        let group = ScriptGroup { agent: hash40::hash40(&fighter).0, slots: slots.clone(), scripts };
+        if !group.valid() || script_groups.iter().any(|other| !group.compatible(other)) {
+            bail!("{fighter}: invalid or overlapping ACMD registrations");
+        }
+        script_groups.push(group);
         let slot_list = slots.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
         let install = format!(
             "mod acmd;\n\npub fn install() {{\n    let agent = &mut smashline::Agent::new(\"{fighter}\");\n    agent.set_costume(vec![{slot_list}]);\n    acmd::install(agent);\n    agent.install();\n}}\n"
@@ -504,19 +516,19 @@ unsafe fn visionary_original_acmd(
     }
     warnings.sort();
     warnings.dedup();
-    Ok(Some(GeneratedSource { project: built, warnings }))
+    Ok(Some(GeneratedSource { project: built, warnings, script_groups }))
 }
 
 /// The pinned Smashline revision defaults an unknown entry costume to zero. Do not
 /// let that select a c00 edit: verify the fighter's actual color before executing it.
 /// An unexpected registration runs the native original, not another owner's snapshot.
-fn guard_scoped_functions(source: &str, slots: &[u8]) -> Result<String> {
+fn guard_scoped_functions(source: &str, slots: &[u8]) -> Result<(String, Vec<u64>)> {
     let install = "pub fn install(agent: &mut smashline::Agent) {\n";
     let (body, registrations) = source.split_once(install).context("missing ACMD install function")?;
     let mut body = body.to_string();
     let mut wrappers = String::new();
     let condition = slots.iter().map(u8::to_string).collect::<Vec<_>>().join(" | ");
-    let mut count = 0;
+    let mut scripts = Vec::new();
     for line in registrations.lines().filter(|line| !line.trim().is_empty() && line.trim() != "}") {
         let args = line.trim().strip_prefix("agent.acmd(\"").context("unexpected ACMD registration")?;
         let (script, rest) = args.split_once("\", ").context("missing ACMD script name")?;
@@ -531,12 +543,13 @@ fn guard_scoped_functions(source: &str, slots: &[u8]) -> Result<String> {
         wrappers.push_str(&format!(
             "unsafe extern \"C\" fn {function}(agent: &mut L2CAgentBase) {{\n    if !agent.module_accessor.is_null() && matches!(WorkModule::get_int(agent.module_accessor, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR), {condition}) {{\n        {arm}(agent);\n    }} else {{\n        crate::visionary_original_acmd(agent, Hash40::new(\"{script}\"));\n    }}\n}}\n\n"
         ));
-        count += 1;
+        scripts.push(hash40::hash40(script).0);
     }
-    if count == 0 {
+    if scripts.is_empty() {
         bail!("scoped ACMD module has no registrations");
     }
-    Ok(format!("{body}{wrappers}{install}{registrations}"))
+    scripts.sort_unstable();
+    Ok((format!("{body}{wrappers}{install}{registrations}"), scripts))
 }
 
 /// Reject conflicting authored characters even when the selection screen can display both.

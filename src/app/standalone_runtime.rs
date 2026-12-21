@@ -1873,8 +1873,7 @@ fn materialize_scoped_effect_lists(
 // runtime planners uses the existing verified Smashline source exporter.
 struct HybridSource {
     text: String,
-    // Smashline selects a costume group before looking up the script.
-    slots: std::collections::BTreeSet<String>,
+    groups: Vec<crate::mod_export::shared_scripts::ScriptGroup>,
 }
 
 // Each category has exactly one route. Combat modifiers, cancels and movement
@@ -1889,7 +1888,6 @@ fn hybrid_acmd_source(
         roster: crate::mod_project::RosterMod { authored: roster.authored.clone(), ..Default::default() },
         ..Default::default()
     };
-    let mut script_slots = std::collections::BTreeSet::new();
     let mut selected = Vec::new();
     let mut verified_warnings = HashSet::new();
     for (fighter, data) in &runtime.fighters {
@@ -1959,7 +1957,6 @@ fn hybrid_acmd_source(
                 selected.push((fighter.clone(), index, name.clone(), use_game, use_effect));
             }
             if edits.has_edits() {
-                script_slots.extend(slots.iter().map(|slot| format!("{fighter}:{slot}")));
                 source_project.fighters.entry(fighter.clone()).or_default().scoped_acmd
                     .push(crate::mod_project::ScopedAcmdEdits { binding: bank.binding.clone(), edits });
             }
@@ -2017,7 +2014,7 @@ fn hybrid_acmd_source(
             bank.effect_frame_residue.remove(&motion);
         }
     }
-    Ok(Some(HybridSource { text, slots: script_slots }))
+    Ok(Some(HybridSource { text, groups: generated.script_groups }))
 }
 
 #[cfg(windows)]
@@ -3344,7 +3341,10 @@ if macros::is_excute(agent) {
         let dir = tempfile::tempdir().unwrap();
         let (package, guarded) = shared_export::package(&dir.path().join("modproject.json"),
             dir.path(), json!({}), Some(source)).unwrap();
-        assert_eq!(package["script_slots"], json!(["mario:0"]));
+        assert_eq!(package["script_groups"], json!([{
+            "agent": hash40::hash40("mario").0, "slots": [0],
+            "scripts": [hash40::hash40("effect_attacks3").0]
+        }]));
         assert!(guarded.unwrap().contains("shared::enabled()"));
         assert!(project.fighters["mario"].scoped_acmd[0].edits.effect_calls_full.is_empty());
     }

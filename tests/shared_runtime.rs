@@ -444,23 +444,23 @@ fn explicit_global_reset_keeps_other_settings_and_fighter_overrides() {
 }
 
 #[test]
-fn hybrids_need_disjoint_smashline_costumes() {
+fn hybrids_reject_partial_smashline_groups() {
     let mut a = fixture(1,21,123,1,1.);
     let mut b = fixture(2,18,123,1,2.);
     let mut c = fixture(3,24,123,1,3.);
-    for (m, slots) in [(&mut a,json!(["marth:0","marth:1"])),
-        (&mut b,json!(["marth:2"])), (&mut c,json!(["mario:0"]))] {
+    for (m, agent, slots) in [(&mut a,21,json!([0,1])),
+        (&mut b,21,json!([2])), (&mut c,18,json!([0]))] {
         m["scripts"] = json!("compiled");
-        m["script_slots"] = slots;
+        m["script_groups"] = json!([{"agent":agent,"slots":slots,"scripts":[100]}]);
     }
     let (out, notes) = permutations([a.clone(), b.clone(), c.clone()]);
     assert!(notes.is_empty());
     assert_eq!(out[H].as_array().unwrap().len(),3);
-    b["script_slots"] = json!(["marth:1","marth:2"]);
+    b["script_groups"][0]["slots"] = json!([1,2]);
     let (out, notes) = permutations([a.clone(), b.clone(), c.clone()]);
     assert_eq!(out,c["rules"]);
     assert_eq!(notes.len(),2);
-    b["script_slots"] = json!(["marth:01"]);
+    b["script_groups"][0]["slots"] = json!([1,1]);
     assert!(plan(&[a,b]).is_err());
 }
 
@@ -497,13 +497,13 @@ fn native_modifiers_are_scoped_by_id_and_suppressed_hits_refuse_field_edits() {
 fn disputed_script_revisions_reserve_all_their_costumes_in_any_order() {
     let mut first = fixture(1,21,123,1,7.);
     first["scripts"] = json!("first");
-    first["script_slots"] = json!(["marth:0"]);
+    first["script_groups"] = json!([{"agent":21,"slots":[0],"scripts":[100]}]);
     let mut second = first.clone();
     second["scripts"] = json!("second");
-    second["script_slots"] = json!(["marth:1"]);
+    second["script_groups"][0]["slots"] = json!([1]);
     let mut competitor = fixture(2,21,124,1,8.);
     competitor["scripts"] = json!("other");
-    competitor["script_slots"] = json!(["marth:1"]);
+    competitor["script_groups"] = second["script_groups"].clone();
     let independent = fixture(3,18,125,1,9.);
     for pair in [[first.clone(),second.clone()],[second,first]] {
         let (out,_) = plan(&[pair[0].clone(),competitor.clone(),pair[1].clone(),independent.clone()]).unwrap();
@@ -548,4 +548,24 @@ fn separate_effect_windows_and_recovery_motions_survive_on_the_same_costume() {
         assert_eq!(merged[key],json!([]));
         assert_eq!(changed[key],live[key]);
     }
+}
+
+#[test]
+fn same_costume_group_can_install_different_scripts_but_not_the_same_one() {
+    // Dr. Mario's down air and aerial cape both use c00-c07.
+    let mut a = fixture(1,18,123,1,7.);
+    let mut b = fixture(2,18,456,1,8.);
+    let c = fixture(3,21,789,1,9.);
+    for (m,script) in [(&mut a,100),(&mut b,200)] {
+        m["scripts"] = json!("compiled");
+        m["script_groups"] = json!([{"agent":18,"slots":[0,1,2,3,4,5,6,7],"scripts":[script]}]);
+    }
+    let (out,notes) = permutations([a.clone(), b.clone(), c.clone()]);
+    assert!(notes.is_empty());
+    assert_eq!(out[H].as_array().unwrap().len(),3);
+    b["script_groups"][0]["scripts"] = json!([100,200]);
+    assert_eq!(permutations([a.clone(),b.clone(),c.clone()]).0,c["rules"]);
+    b["script_groups"][0]["scripts"] = json!([200]);
+    b["script_groups"][0]["slots"] = json!([0,1]);
+    assert_eq!(permutations([a,b,c.clone()]).0,c["rules"]);
 }

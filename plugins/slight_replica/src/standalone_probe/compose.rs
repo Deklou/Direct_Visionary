@@ -1,4 +1,7 @@
 //! Host-testable startup planner. Only the owner holds parsed data.
+#[path = "../../../../src/shared_scripts.rs"]
+mod shared_scripts;
+use shared_scripts::ScriptGroup;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,7 +21,7 @@ const SPAWNS: &str = "spawn_rules_scoped";
 #[derive(Clone, Default)]
 pub struct Registry {
     sources: BTreeMap<String, Option<Value>>,
-    hybrids: BTreeMap<String, (String, BTreeSet<String>)>,
+    hybrids: BTreeMap<String, (String, Vec<ScriptGroup>)>,
     files: BTreeMap<String, Value>,
     bytes: usize,
     overflow: bool,
@@ -39,24 +42,22 @@ impl Registry {
         let hybrid = if script.is_empty() { None } else {
             // Previous v1 packages did not describe their agents. Treat them as
             // overlapping every other provider, including a disputed revision.
-            let slots = match &package["script_slots"] {
-                Value::Null => BTreeSet::new(),
-                Value::Array(keys) if !keys.is_empty() && keys.len() <= 4096 => {
-                    let mut slots = BTreeSet::new();
-                    for key in keys {
-                        let key = key.as_str().ok_or("invalid script slot")?;
-                        let (agent, slot) = key.split_once(':').ok_or("missing script slot")?;
-                        if agent.is_empty() || !agent.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                            || slot.parse::<u8>().is_err() || (slot.starts_with('0') && slot.len() > 1)
-                            || !slot.bytes().all(|b| b.is_ascii_digit()) || !slots.insert(key.to_owned()) {
-                            return Err("invalid script slot".into());
+            let groups = match &package["script_groups"] {
+                Value::Null => Vec::new(),
+                Value::Array(values) if !values.is_empty() && values.len() <= 4096 => {
+                    let mut groups = Vec::new();
+                    for value in values {
+                        let group: ScriptGroup = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                        if !group.valid() || groups.iter().any(|other| !group.compatible(other)) {
+                            return Err("invalid or overlapping script groups".into());
                         }
+                        groups.push(group);
                     }
-                    slots
+                    groups
                 }
                 _ => return Err("invalid script scope".into()),
             };
-            Some((script.to_owned(), slots))
+            Some((script.to_owned(), groups))
         };
         if let Some(old) = self.sources.get_mut(id) {
             if old.as_ref() == Some(rules) && self.files.get(id) == Some(&package["files"])
@@ -65,15 +66,15 @@ impl Registry {
             }
             // A disputed revision may already have registered its Smashline
             // callbacks. Reserve every affected costume regardless of load order.
-            if let Some((hash, slots)) = hybrid {
+            if let Some((hash, groups)) = hybrid {
                 self.hybrids.entry(id.to_owned()).and_modify(|(_, known)| {
-                    if known.is_empty() || slots.is_empty() {
+                    if known.is_empty() || groups.is_empty() {
                         known.clear();
                     } else {
-                        known.extend(slots.iter().cloned());
+                        known.extend(groups.iter().cloned());
                         if known.len() > 4096 { known.clear(); }
                     }
-                }).or_insert((hash, slots));
+                }).or_insert((hash, groups));
             }
             *old = None;
             return Ok(format!("conflicting revisions suspended {id}"));
@@ -92,9 +93,10 @@ impl Registry {
     pub fn overflowed(&self) -> bool { self.overflow }
 
     pub fn scripts_enabled(&self, id: &str) -> bool {
-        let Some((_, slots)) = self.hybrids.get(id) else { return false };
+        let Some((_, groups)) = self.hybrids.get(id) else { return false };
         self.sources[id].is_some() && self.hybrids.iter().all(|(other, (_, occupied))| {
-            other == id || (!slots.is_empty() && !occupied.is_empty() && slots.is_disjoint(occupied))
+            other == id || (!groups.is_empty() && !occupied.is_empty()
+                && groups.iter().all(|a| occupied.iter().all(|b| a.compatible(b))))
         })
     }
 

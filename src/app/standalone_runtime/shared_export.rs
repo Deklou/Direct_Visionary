@@ -57,8 +57,8 @@ fn inventory(root: &Path, dir: &Path, files: &mut Value) -> Result<()> {
 pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<super::HybridSource>) -> Result<(Value, Option<String>)> {
     let id = identity(project)?;
     let mut scripts = String::new();
-    let (mut source, script_slots) = match source {
-        Some(source) => (Some(source.text), source.slots),
+    let (mut source, script_groups) = match source {
+        Some(source) => (Some(source.text), source.groups),
         None => (None, Default::default()),
     };
     if let Some(text) = &mut source {
@@ -68,14 +68,16 @@ pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<
         if count == 0 || count != text.matches(guard).count() { bail!("unverified shared ACMD guards"); }
         *text = text.replace(guard, &format!("if crate::standalone_probe::shared::enabled() && {}", &guard[3..]));
         syn::parse_file(text)?;
-        if script_slots.is_empty() { bail!("missing shared ACMD agent"); }
+        if script_groups.iter().map(|group| group.scripts.len()).sum::<usize>() != count {
+            bail!("incomplete shared ACMD registrations");
+        }
         scripts = hex(&Sha256::digest(text.as_bytes()));
     }
     let mut files = json!({});
     inventory(root, root, &mut files)?;
     let revision = hex(&Sha256::digest(serde_json::to_vec(&(&rules, &scripts, &files))?));
     let envelope = json!({"abi":1,"id":id,"engine":env!("CARGO_PKG_VERSION"),"revision":revision,
-        "requires":["runtime-v1"],"scripts":scripts,"script_slots":script_slots,"rules":rules,"files":files});
+        "requires":["runtime-v1"],"scripts":scripts,"script_groups":script_groups,"rules":rules,"files":files});
     if serde_json::to_vec_pretty(&envelope)?.len() > 2 * 1024 * 1024 {
         bail!("shared snapshot exceeds 2 MiB");
     }
