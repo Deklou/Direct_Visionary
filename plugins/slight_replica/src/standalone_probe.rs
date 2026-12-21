@@ -9,10 +9,10 @@ use std::collections::{HashMap, HashSet};
 
 #[cfg(feature = "standalone-probe")]
 const RULES_JSON: &str = include_str!("standalone_probe.json");
-#[cfg(all(feature = "standalone-runtime", not(feature = "standalone-probe")))]
+#[cfg(all(feature = "standalone-runtime", not(any(feature = "standalone-probe", feature = "shared-live"))))]
 const RULES_JSON: &str = include_str!(env!("VISIONARY_RUNTIME_RULES"));
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Snapshot {
     format_version: u32,
@@ -744,6 +744,8 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
 mod compose;
 #[cfg(feature = "shared-runtime")]
 pub(crate) mod shared;
+#[cfg(feature = "shared-live")]
+pub(crate) mod live;
 
 #[cfg(not(feature = "shared-runtime"))]
 pub(crate) fn prepare() -> Result<Snapshot, String> {

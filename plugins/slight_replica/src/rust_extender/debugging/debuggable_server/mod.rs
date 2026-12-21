@@ -300,6 +300,15 @@ fn parse_tcp_payload(raw: &str) -> Option<ParsedEdit> {
         return None;
     }
 
+    // Older editors must never replace a shared family outside a full generation.
+    #[cfg(feature = "shared-live")]
+    if ["hitbox_rules","spawn_rules","cancel_rules","recovery_rules","wavedash_mechanics",
+        "trait_rules","effect_control_rules","hurtbox_geometry_rules"].iter()
+        .any(|key| v.get(*key).is_some() || v.get(format!("{key}_scoped")).is_some()) {
+        crate::slight::diag::note("NRO2 requires a compatible Live editor");
+        return None;
+    }
+
     // Editor commands (no effect-edit payload).
     if let Some(cmd) = v.get("command").and_then(|c| c.as_str()) {
         match cmd {

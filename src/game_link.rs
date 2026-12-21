@@ -1348,7 +1348,10 @@ pub struct LiveKind {
     pub last_update: Instant,
 }
 
+mod shared_live;
+
 struct Shared {
+    live: shared_live::Live,
     status: LinkStatus,
     client_id: Option<u64>,
     /// Only a matching plugin can consume the scoped-cancel wire format.
@@ -1541,6 +1544,7 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             status: LinkStatus::Disconnected,
+            live: Default::default(),
             client_id: None,
             scoped_cancels_supported: false,
             collision_opacity_supported: false,
@@ -1660,6 +1664,9 @@ impl GameLink {
     /// effect reloads, and kind modifiers: clearing the old project must not briefly publish
     /// an empty or partially restored state before the new project's stores are complete.
     pub fn begin_project_batch(&self) {
+        if let Ok(mut s) = self.shared.lock() {
+            if s.live.enabled { s.live.begin_project(); }
+        }
         self.project_send_suppressed.store(true, Ordering::SeqCst);
     }
 
@@ -1830,7 +1837,7 @@ impl GameLink {
         let Ok(payload) = serde_json::to_string(&serde_json::json!({
             "mechanics_client": client, "wavedash_mechanics": snapshot
         })) else { return false; };
-        queue_latest_full_replace(&mut shared.outbox, format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"));
+        shared.queue_rules(format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"));
         shared.edits_tx += 1;
         true
     }
@@ -1845,7 +1852,7 @@ impl GameLink {
         };
         let frame = format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>");
         if let Ok(mut s) = self.shared.lock() {
-            queue_latest_full_replace(&mut s.outbox, frame);
+            s.queue_rules(frame);
             s.edits_tx += 1;
         }
     }
@@ -1857,7 +1864,7 @@ impl GameLink {
         }
         let frame = r#"<TCP_MESSAGE>{"cancel_rules":[]}</TCP_MESSAGE>"#.to_owned();
         if let Ok(mut s) = self.shared.lock() {
-            queue_latest_full_replace(&mut s.outbox, frame);
+            s.queue_rules(frame);
             s.edits_tx += 1;
         }
     }
@@ -1896,7 +1903,7 @@ impl GameLink {
         {
             return false;
         }
-        queue_latest_full_replace(&mut shared.outbox, frame);
+        shared.queue_rules(frame);
         shared.edits_tx += 1;
         true
     }
@@ -1955,7 +1962,7 @@ impl GameLink {
         let Ok(payload) = serde_json::to_string(&serde_json::json!({
             "recovery_client": client, "recovery_rules_scoped": rules
         })) else { return false; };
-        queue_latest_full_replace(&mut shared.outbox, format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"));
+        shared.queue_rules(format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"));
         shared.edits_tx += 1;
         valid
     }
@@ -2003,7 +2010,7 @@ impl GameLink {
             (true, Some(payload)) => (format!("<TCP_MESSAGE>{payload}</TCP_MESSAGE>"), !withheld),
             _ => (clear, false),
         };
-        queue_latest_full_replace(&mut shared.outbox, frame);
+        shared.queue_rules(frame);
         shared.edits_tx += 1;
         sent
     }
@@ -2615,6 +2622,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
             let mut s = shared.lock().unwrap();
             s.status = LinkStatus::Connecting;
             s.client_id = None;
+            s.live = Default::default();
             s.collision_opacity_supported = false;
             s.scoped_cancels_supported = false;
             s.general_cancels_supported = false;
@@ -2647,6 +2655,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.status = LinkStatus::Disconnected;
                 s.last_error = reason;
                 s.client_id = None;
+                s.live = Default::default();
                 s.collision_opacity_supported = false;
                 s.scoped_cancels_supported = false;
                 s.general_cancels_supported = false;
@@ -2669,6 +2678,7 @@ fn link_thread(shared: Arc<Mutex<Shared>>) {
                 s.status = LinkStatus::Disconnected;
                 s.last_error = Some(format!("connect to {addr}: {e}{hint}"));
                 s.client_id = None;
+                s.live = Default::default();
                 s.collision_opacity_supported = false;
                 s.scoped_cancels_supported = false;
                 s.general_cancels_supported = false;
@@ -2708,6 +2718,7 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
         }
         if let Ok(mut s) = shared.lock() {
             let mut combined = unsent;
+            combined.retain(|frame| !frame.starts_with(r#"<TCP_MESSAGE>{"nro2_live":"#));
             combined.extend(std::mem::take(&mut s.outbox));
             retain_latest_full_replace(&mut combined);
             retain_latest_idempotent_commands(&mut combined);
@@ -2748,6 +2759,9 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
         let mut pending = pending;
         retain_latest_full_replace(&mut pending);
         prioritize_collision_messages(&mut pending);
+        if let Some(full) = shared.lock().unwrap().live.pending.take() {
+            pending.push(full);
+        }
         let mut failed_at: Option<(usize, String)> = None;
         for (index, msg) in pending.iter().enumerate() {
             if let Err(e) = stream.write_all(msg.as_bytes()) {
@@ -3225,7 +3239,13 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 }
             }
         }
+        "Nro2Live" => {
+            let client = s.client_id;
+            s.live.acknowledge(client,&body);
+        }
         "GiveClientId" => {
+            s.live = Default::default();
+            s.live.enabled = body["GiveClientId"]["nro2_live_v1"] == true;
             s.collision_requests.clear();
             s.movement_native.clear();
             s.movement_native_settings.clear();

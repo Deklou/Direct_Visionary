@@ -25,6 +25,8 @@ impl Facade for DebuggableServerFacade {
         true
     }
     fn on_frame(&mut self) {
+        #[cfg(feature = "shared-live")]
+        crate::standalone_probe::live::tick();
         // Game-thread half of the RPM connect handshake (server thread only sets a flag —
         // it must never take the shared locks; see debuggable_server::on_rpm_client_connected).
         crate::rust_extender::debuggable_server::resync_if_requested();

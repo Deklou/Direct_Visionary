@@ -50,7 +50,7 @@ impl GeometryRule {
 }
 
 /// No two logical owners may alter the same native capsule on one costume.
-fn valid_snapshot(rules: &[GeometryRule]) -> bool {
+pub(crate) fn valid_snapshot(rules: &[GeometryRule]) -> bool {
     if rules.len() > 128 {
         return false;
     }
