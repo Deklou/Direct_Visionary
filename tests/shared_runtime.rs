@@ -466,3 +466,21 @@ fn native_modifiers_are_scoped_by_id_and_suppressed_hits_refuse_field_edits() {
     assert_eq!(merged[H].as_array().unwrap().len(),2);
     assert_eq!(changed[H],merged[H]);
 }
+
+#[test]
+fn disputed_script_revisions_reserve_all_their_costumes_in_any_order() {
+    let mut first = fixture(1,21,123,1,7.);
+    first["scripts"] = json!("first");
+    first["script_slots"] = json!(["marth:0"]);
+    let mut second = first.clone();
+    second["scripts"] = json!("second");
+    second["script_slots"] = json!(["marth:1"]);
+    let mut competitor = fixture(2,21,124,1,8.);
+    competitor["scripts"] = json!("other");
+    competitor["script_slots"] = json!(["marth:1"]);
+    let independent = fixture(3,18,125,1,9.);
+    for pair in [[first.clone(),second.clone()],[second,first]] {
+        let (out,_) = plan(&[pair[0].clone(),competitor.clone(),pair[1].clone(),independent.clone()]).unwrap();
+        assert_eq!(out,independent["rules"]);
+    }
+}

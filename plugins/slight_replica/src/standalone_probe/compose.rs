@@ -63,6 +63,18 @@ impl Registry {
                 && self.hybrids.get(id) == hybrid.as_ref() {
                 return Ok(format!("duplicate {id}"));
             }
+            // A disputed revision may already have registered its Smashline
+            // callbacks. Reserve every affected costume regardless of load order.
+            if let Some((hash, slots)) = hybrid {
+                self.hybrids.entry(id.to_owned()).and_modify(|(_, known)| {
+                    if known.is_empty() || slots.is_empty() {
+                        known.clear();
+                    } else {
+                        known.extend(slots.iter().cloned());
+                        if known.len() > 4096 { known.clear(); }
+                    }
+                }).or_insert((hash, slots));
+            }
             *old = None;
             return Ok(format!("conflicting revisions suspended {id}"));
         }
