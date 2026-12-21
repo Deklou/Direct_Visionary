@@ -1,5 +1,5 @@
 //! Only loaded modules register. Never search the SD for other mods.
-use super::{apply, compose::{Registry, MAX_BYTES}, validate, Snapshot, RULES_JSON};
+use super::{apply, compose::{Registry, MAX_BYTES}, validate, Snapshot};
 use crate::slight::{diag, hitbox_viewer};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,9 +70,10 @@ pub unsafe extern "C" fn visionary_register_v1(data: *const u8, len: usize, cb: 
     }
 }
 
+#[cfg(not(feature = "shared-live"))]
 fn submit(register: Register) {
     let cb = cfg!(feature = "standalone-source-effects").then_some(enable as Enable);
-    let status = unsafe { register(RULES_JSON.as_ptr(), RULES_JSON.len(), cb) };
+    let status = unsafe { register(super::RULES_JSON.as_ptr(), super::RULES_JSON.len(), cb) };
     if status == 0 { skyline::println!("[Visionary] shared registration refused"); }
     #[cfg(feature = "standalone-source-effects")]
     if status == 2 { crate::standalone_effects::install(); }
@@ -95,12 +96,16 @@ pub(crate) fn owner() -> bool {
     let register: Register = unsafe { std::mem::transmute(address) };
     let owner = unsafe { register(std::ptr::null(), 0, None) };
     if owner == token() { return true; }
+    #[cfg(feature = "shared-live")]
+    skyline::println!("[Visionary] Live unavailable: another runtime already owns the hooks");
+    #[cfg(not(feature = "shared-live"))]
     if owner != 0 { submit(register); }
     false
 }
 
 pub(crate) fn start() {
     diag::note(format!("NRO2 owner={:#x}", token()));
+    #[cfg(not(feature = "shared-live"))]
     submit(visionary_register_v1);
 }
 
@@ -109,8 +114,10 @@ pub(crate) fn publish() {
     if CLOSED.load(Ordering::Acquire) { return; }
     let Some(mut state) = BOOT.try_lock() else { return };
     if CLOSED.swap(true, Ordering::AcqRel) { return; }
-    let Some(boot) = state.take() else { return };
+    let boot = state.take().unwrap_or_default();
     drop(state);
+    #[cfg(feature = "shared-live")]
+    super::live::seal(boot.registry.clone(), boot.pending.clone());
     for note in boot.notes { diag::note(format!("NRO2 {note}")); }
     let Some(snapshot) = boot.pending else {
         diag::note("NRO2 no valid generation");

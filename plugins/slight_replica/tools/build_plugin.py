@@ -49,6 +49,10 @@ def main() -> None:
             effect_args = ["--features", "effect-transform-test"]
             print("Building with effect-transform-test (acmd disabled on target SD)", flush=True)
 
+    if environment.get("VISIONARY_NRO2") == "1":
+        effect_args = ["--features", "shared-live"]
+        print("Building shared Live (NRO2)", flush=True)
+
     command = ["cargo", "skyline", "build", "--release", *effect_args, *args.cargo_args]
     subprocess.run(command, cwd=plugin_root, env=environment, check=True)
 

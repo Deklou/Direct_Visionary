@@ -31,7 +31,7 @@ pub struct TraitRule {
 }
 
 const FIGHTER_TABLE_SINGLETON_13_0_5: usize = 0x52bc3b0;
-const ROW_COUNT: usize = 94;
+pub(crate) const ROW_COUNT: usize = 94;
 const ROW_SIZE: usize = 0x628;
 const HASH40_MASK: u64 = 0xffffffffff;
 
@@ -101,7 +101,7 @@ struct Table {
 }
 
 impl TraitRule {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         !self.fighter.is_empty()
             && self.fighter.len() <= 40
             && self.fighter.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')

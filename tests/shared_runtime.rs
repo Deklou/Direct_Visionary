@@ -187,3 +187,112 @@ fn different_prc_files_are_reported_without_suppressing_gameplay() {
     assert_eq!(notes.len(),1);
     assert!(notes[0].contains(path));
 }
+
+fn live_rules() -> Value {
+    let mut rules = compose::empty();
+    rules["wavedash_mechanics"] = json!({"global":{"early_cancel":false},"fighters":{}});
+    rules
+}
+
+fn preview(base: &Value, live: &Value) -> Result<Value,String> {
+    compose::preview(base, live, &live_rules()["wavedash_mechanics"])
+}
+
+#[test]
+fn live_priority_is_sparse_and_reversible() {
+    let mut marth = fixture(1,21,41277334910,4,20.);
+    marth["rules"][H][0]["overrides"]["size"] = json!(5);
+    let doctor = fixture(2,18,46371980006,3,30.);
+    let mut base = plan(&[marth.clone(),doctor]).unwrap().0;
+    base["mechanics"] = json!({"global":{"early_cancel":true},"fighters":{}});
+    let mut live = live_rules();
+    assert_eq!(preview(&base,&live).unwrap(),base);
+    let mut row = marth["rules"][H][0].clone();
+    row["costume_slots"] = json!([2]);
+    row["overrides"] = json!({"damage":40});
+    live[H] = json!([row]);
+    let result = preview(&base,&live).unwrap();
+    let rows = result[H].as_array().unwrap();
+    let changed = rows.last().unwrap();
+    assert_eq!(changed["overrides"],json!({"damage":40,"size":5}));
+    assert_eq!(changed["costume_slots"],json!([2]));
+    assert!(rows.iter().any(|r| r["fighter_kind"] == 18 && r["overrides"]["damage"] == 30.));
+    assert!(rows.iter().any(|r| r["fighter_kind"] == 21 && r["hitbox_id"] == 0
+        && r["costume_slots"] == json!([0,1,3,4,5,6,7]) && r["overrides"]["damage"] == 20.));
+    live[H] = json!([]);
+    assert_eq!(preview(&base,&live).unwrap(),base);
+}
+
+#[test]
+fn replacement_is_explicit_and_never_mutates_registry() {
+    let mut registry = Registry::default();
+    let a = fixture(1,21,41277334910,4,20.);
+    let b = fixture(2,18,46371980006,3,30.);
+    for m in [&a,&b] { registry.insert(m.clone(),m.to_string().len()).unwrap(); }
+    let base = registry.plan().unwrap().0;
+    assert_eq!(registry.without(a["id"].as_str().unwrap()).unwrap(),b["rules"]);
+    assert!(registry.without("other").is_err());
+    assert_eq!(registry.plan().unwrap().0,base);
+}
+
+#[test]
+fn late_or_replayed_live_generations_are_ignored() {
+    let mut session = compose::Session::default();
+    let frame = |client,generation| json!({"client":client,"generation":generation});
+    assert_eq!(session.accept(1,&frame(1,2)),Ok(2));
+    assert!(session.accept(1,&frame(1,2)).is_err());
+    assert!(session.accept(1,&frame(1,1)).is_err());
+    assert!(session.accept(0,&frame(1,3)).is_err());
+    assert!(session.accept(2,&frame(1,4)).is_err());
+    assert_eq!(session.accept(2,&frame(2,1)),Ok(1));
+}
+
+#[test]
+fn live_refuses_partial_or_over_capacity_snapshots() {
+    let mut live = live_rules();
+    for family in compose::FAMILIES {
+        let mut partial = live.clone();
+        partial.as_object_mut().unwrap().remove(family);
+        assert!(preview(&compose::empty(),&partial).is_err());
+    }
+    let base = fixture(1,21,41277334910,1,20.)["rules"].clone();
+    live[H] = base[H].clone();
+    live[H][0]["frame_end"] = json!(8);
+    assert!(preview(&base,&live).is_err());
+    live[H] = json!([]);
+    live[C] = json!(vec![json!({"costume_slots":[0]});512]);
+    assert!(preview(&base,&live).is_ok());
+    live[C].as_array_mut().unwrap().push(json!({}));
+    assert!(preview(&base,&live).is_err());
+}
+
+#[test]
+#[ignore = "requires the private #58 test pack"]
+fn live_replay_58() {
+    let dir = std::path::PathBuf::from(std::env::var_os("VISIONARY_LOT_58").unwrap());
+    let packages = ["A_Marth","B_Dr_Mario","C_Ganon_test"].map(|folder| {
+        serde_json::from_slice::<Value>(&std::fs::read(dir.join(folder).join("runtime_rules.json")).unwrap()).unwrap()
+    });
+    let mut registry = Registry::default();
+    for package in &packages { registry.insert(package.clone(),package.to_string().len()).unwrap(); }
+    let base = permutations(packages.clone()).0;
+    assert_eq!(base[H].as_array().unwrap().len(),157);
+    assert_eq!(base[C].as_array().unwrap().len(),5);
+    let mut live = live_rules();
+    let mut hit = packages[0]["rules"][H][0].clone();
+    hit["overrides"] = json!({"damage":40.});
+    live[H] = json!([hit]);
+    let changed = preview(&base,&live).unwrap();
+    let hits = changed[H].as_array().unwrap();
+    assert_eq!(hits.len(),157);
+    assert_eq!(hits.last().unwrap()["overrides"]["damage"],40.);
+    assert_eq!(hits.last().unwrap()["overrides"]["hitlag"],packages[0]["rules"][H][0]["overrides"]["hitlag"]);
+    for kind in [18,24] {
+        let rows = |v:&Value| v[H].as_array().unwrap().iter().filter(|r| r["fighter_kind"] == kind).cloned().collect::<Vec<_>>();
+        assert_eq!(rows(&changed),rows(&base));
+    }
+    let without = registry.without(packages[0]["id"].as_str().unwrap()).unwrap();
+    assert!(!without[H].as_array().unwrap().iter().any(|r| r["fighter_kind"] == 21));
+    assert_eq!(preview(&base,&live_rules()).unwrap(),base);
+    assert_eq!(registry.plan().unwrap().0,base);
+}

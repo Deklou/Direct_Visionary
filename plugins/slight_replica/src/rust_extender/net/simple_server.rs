@@ -16,7 +16,7 @@ static CLIENT_FD: AtomicI32 = AtomicI32::new(-1);
 static CLIENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static OUTBOX: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static INBOUND: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static INBOUND: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
 static mut SOCKET_POOL: [u8; 0x40000] = [0; 0x40000];
 
 const AF_INET: i32 = 2;
@@ -418,13 +418,14 @@ unsafe fn configure_client(client: i32) -> i32 {
 
 unsafe fn handshake(client: i32, flags: i32) -> Option<u64> {
     let cid = CLIENT_ID.fetch_add(1, Ordering::SeqCst) + 1;
+    let shared_live = cfg!(feature = "shared-live");
     let native_ranges = crate::slight::ver::is_13_0_5();
     let wavedash_mechanics = crate::slight::wavedash_edge::supported();
     let ledge_hogging = crate::slight::ledge_hogging::supported();
     let frames = vec![
         r#"{"header":"RemoveAll","body":"{}"}"#.to_owned(),
         format!(
-            r#"{{"header":"GiveClientId","body":"{{\"GiveClientId\":{{\"client_id\":{cid},\"collision_opacity_v1\":true,\"scoped_cancels\":true,\"general_cancels\":{native_ranges},\"general_cancels_v2\":{native_ranges},\"general_cancels_v3\":{native_ranges},\"scoped_recovery_v1\":{native_ranges},\"wavedash_mechanics_v1\":{wavedash_mechanics},\"ledge_hogging_v1\":{ledge_hogging},\"observed_recovery_v1\":{native_ranges},\"observed_early_recovery_v1\":{native_ranges},\"forced_descent_v1\":{native_ranges},\"manual_recovery_v1\":{native_ranges},\"special_reuse_v1\":{native_ranges},\"scoped_acmd\":true,\"scoped_aliases\":true,\"scoped_hurtbox_ranges\":{native_ranges},\"scoped_hurtbox_ranges_v2\":{native_ranges}}}}}"}}"#
+            r#"{{"header":"GiveClientId","body":"{{\"GiveClientId\":{{\"client_id\":{cid},\"nro2_live_v1\":{shared_live},\"collision_opacity_v1\":true,\"scoped_cancels\":true,\"general_cancels\":{native_ranges},\"general_cancels_v2\":{native_ranges},\"general_cancels_v3\":{native_ranges},\"scoped_recovery_v1\":{native_ranges},\"wavedash_mechanics_v1\":{wavedash_mechanics},\"ledge_hogging_v1\":{ledge_hogging},\"observed_recovery_v1\":{native_ranges},\"observed_early_recovery_v1\":{native_ranges},\"forced_descent_v1\":{native_ranges},\"manual_recovery_v1\":{native_ranges},\"special_reuse_v1\":{native_ranges},\"scoped_acmd\":true,\"scoped_aliases\":true,\"scoped_hurtbox_ranges\":{native_ranges},\"scoped_hurtbox_ranges_v2\":{native_ranges}}}}}"}}"#
         ),
     ];
     let mut batch = TxBatch::new(frames);
@@ -529,12 +530,34 @@ unsafe fn serve_client(client: i32, flags: i32) {
     let mut utf8_tail = Vec::new();
     // Reuse a heap buffer: do not grow the Skyline worker stack.
     let mut chunk = vec![0u8; RECV_CHUNK_BYTES];
+    #[cfg(feature = "shared-live")]
+    let mut live = crate::standalone_probe::live::Receiver::default();
+    let mut last_input = tick_now();
     loop {
         // Alternate one receive and one send. No lock is held during SDK calls.
         let received = match recv_once(client, &mut buf, &mut utf8_tail, &mut chunk, flags) {
             Ok(received) => received,
             Err(()) => break,
         };
+        if received {
+            last_input = tick_now();
+            for payload in extract_payloads(&mut buf) {
+                #[cfg(feature = "shared-live")]
+                if payload.starts_with(r#"{"nro2_live":"#) {
+                    live.receive(&payload);
+                    continue;
+                }
+                inbound_push(payload);
+            }
+        }
+        #[cfg(feature = "shared-live")]
+        {
+            if elapsed_ms(tick_now().saturating_sub(last_input)) > 20_000.0 || buf.len() > 64*1024*1024 {
+                crate::slight::diag::note("NRO2 Live timeout or oversized frame");
+                break;
+            }
+            live.service();
+        }
         if batch.is_none() {
             batch = take_batch();
         }
@@ -573,7 +596,6 @@ unsafe fn recv_once(client: i32, buf: &mut String, tail: &mut Vec<u8>, chunk: &m
         return Err(());
     }
     append_tcp_utf8(buf, tail, &chunk[..n as usize]);
-    extract_inbound(buf);
     Ok(true)
 }
 
@@ -603,12 +625,6 @@ fn append_tcp_utf8(buf: &mut String, tail: &mut Vec<u8>, chunk: &[u8]) {
     }
     let consumed = tail.len() - rest.len();
     tail.drain(..consumed);
-}
-
-fn extract_inbound(buf: &mut String) {
-    for payload in extract_payloads(buf) {
-        inbound_push(payload);
-    }
 }
 
 /// Extract framed or legacy newline-delimited payloads without touching plugin state.  Keeping
@@ -676,12 +692,12 @@ fn inbound_push(payload: String) {
     // Timing rules are pure shared state. Install them on receipt so the next ACMD coroutine
     // boundary can see a frame-0 edit; the general parser below remains responsible for all
     // commands and game-thread-only updates.
-    if crate::rust_extender::debuggable_server::apply_timing_rules_from_network(&payload) {
+    if !cfg!(feature = "shared-live") && crate::rust_extender::debuggable_server::apply_timing_rules_from_network(&payload) {
         return;
     }
     loop {
         if let Some(mut q) = INBOUND.try_lock() {
-            q.push(payload);
+            q.push((client_id(), payload));
             return;
         }
         sleep_ms(1);
@@ -811,7 +827,9 @@ pub fn client_id() -> u64 {
 /// instead of parking (parked waiters never wake here).
 pub fn take_inbound() -> Vec<String> {
     match INBOUND.try_lock() {
-        Some(mut q) => std::mem::take(&mut *q),
+        Some(mut q) => std::mem::take(&mut *q).into_iter()
+            .filter(|(id,_)| !cfg!(feature = "shared-live") || (has_client() && *id == client_id()))
+            .map(|(_,raw)| raw).collect(),
         None => Vec::new(),
     }
 }

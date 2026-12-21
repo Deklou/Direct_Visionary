@@ -4800,7 +4800,8 @@ impl VisionaryApp {
             ui.menu_button("Game", |ui| self.game_menu(ui));
             ui.menu_button("View", |ui| self.view_menu(ui));
             ui.menu_button("Options", |ui| self.options_menu(ui));
-            ui.menu_button("Status", |ui| self.status_menu(ui))
+            let status = if self.game_link.live_rejected() { "Status · Live rejected" } else { "Status" };
+            ui.menu_button(status, |ui| self.status_menu(ui))
                 .response.on_hover_text("Latest operation, ACMD source and project save status");
             ui.separator();
             // the two things done most, one click away
@@ -4852,6 +4853,7 @@ impl VisionaryApp {
 
     fn status_menu(&self, ui: &mut Ui) {
         ui.set_width(420.0);
+        self.game_link.shared_live_menu(ui, self.project_path.as_deref());
         egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
             ui.add(egui::Label::new(&self.state.status).wrap().selectable(true));
             if !self.state.acmd_source.is_empty() {
@@ -20907,6 +20909,7 @@ If you step every basis for a                          type and NONE of them mat
         self.history_before_frame = None;
         self.last_edited_move = None;
         self.game_link.end_project_batch();
+        self.game_link.send_trait_rules(&self.live_trait_rules());
         self.game_link.send_reset_pins();
         self.publish_live_rule_union();
         self.project_name = crate::mod_export::slugify(name);
@@ -22502,6 +22505,7 @@ If you step every basis for a                          type and NONE of them mat
         // publish the replacement state in full-list protocol messages: reset old pins first,
         // then ACMD rules, modifiers, the carrier/aliases, and the final served-EFF reload.
         self.game_link.end_project_batch();
+        self.game_link.send_trait_rules(&self.live_trait_rules());
         self.game_link.send_reset_pins();
         self.publish_live_rule_union();
         self.live_overrides.flush_all(&self.game_link);
@@ -36688,6 +36692,7 @@ impl eframe::App for VisionaryApp {
         // ACMD capture, the reconnect modal, and the Transplant pool all need it, not just
         // the Eff Editor window (which used to be the only thing that started it).
         self.game_link.ensure_started();
+        self.game_link.flush_shared_live(self.project_path.as_deref());
         self.send_live_collision_view();
         // VISIONARY_PREVIEW_TEST_MOVE=<motion name>,<script frame> (tests): with the effects previewed here, that move and
         // frame once the fighter's moves are listed; stderr says which effects are live on it

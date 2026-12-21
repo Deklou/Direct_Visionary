@@ -1,0 +1,155 @@
+use super::{GameLink, Shared, queue_latest_full_replace};
+use serde_json::{Value,json};
+use std::path::{Path,PathBuf};
+
+const KEYS: [&str;8] = ["hitbox_rules_scoped","spawn_rules_scoped","cancel_rules_scoped",
+    "recovery_rules_scoped","wavedash_mechanics","effect_control_rules_scoped",
+    "hurtbox_geometry_rules_scoped","trait_rules"];
+
+#[derive(Default)]
+pub(super) struct Live {
+    pub enabled: bool,
+    rules: Value,
+    dirty: bool,
+    generation: u64,
+    pub pending: Option<String>,
+    installed: Vec<String>,
+    project: Option<PathBuf>,
+    id: Option<String>,
+    replace: bool,
+    error: Option<String>,
+}
+
+impl Live {
+    pub(super) fn begin_project(&mut self) {
+        self.rules = Value::Null;
+        self.pending = None;
+        self.replace = false;
+        self.id = None;
+        self.dirty = false;
+    }
+
+    fn stage(&mut self, frame: &str) -> bool {
+        if !self.enabled { return false; }
+        let Some(payload) = frame.strip_prefix("<TCP_MESSAGE>").and_then(|f| f.strip_suffix("</TCP_MESSAGE>")) else { return false };
+        let Ok(mut value) = serde_json::from_str::<Value>(payload) else { return false };
+        for key in KEYS {
+            if let Some(rows) = value.get_mut(key) {
+                self.rules[key] = rows.take();
+            } else if key.ends_with("_scoped") && value.get(key.trim_end_matches("_scoped")).is_some() {
+                self.rules[key] = json!([]);
+            } else { continue; }
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    fn flush(&mut self, client: u64, project: Option<&Path>) {
+        if !self.enabled || !self.dirty { return; }
+        if self.project.as_deref() != project {
+            self.project = project.map(Path::to_owned);
+            self.replace = false;
+        }
+        if KEYS.iter().any(|key| self.rules.get(*key).is_none()) { return; }
+        self.dirty = false;
+        self.generation += 1;
+        let replace = self.id.as_ref().filter(|id| self.replace && self.installed.contains(id));
+        let message = json!({"nro2_live":{"client":client,"generation":self.generation,
+            "replace":replace,"rules":self.rules}});
+        self.pending = Some(format!("<TCP_MESSAGE>{message}</TCP_MESSAGE>"));
+    }
+
+    pub fn acknowledge(&mut self, client: Option<u64>, body: &Value) {
+        if !self.enabled || client.is_none() || body["client"].as_u64() != client
+            || body["generation"].as_u64() != Some(self.generation) { return; }
+        self.error = body["error"].as_str().map(str::to_owned);
+        self.installed = serde_json::from_value(body["installed"].clone()).unwrap_or_default();
+    }
+}
+
+impl Shared {
+    pub(super) fn queue_rules(&mut self, frame: String) {
+        if !self.live.stage(&frame) { queue_latest_full_replace(&mut self.outbox,frame); }
+    }
+}
+
+impl GameLink {
+    pub fn flush_shared_live(&self, project: Option<&Path>) {
+        if self.sends_suppressed() { return; }
+        if let Ok(mut s) = self.shared.lock() {
+            if let Some(client) = s.client_id { s.live.flush(client,project); }
+        }
+    }
+
+    pub fn shared_live_menu(&self, ui: &mut egui::Ui, project: Option<&Path>) {
+        let Ok(mut s) = self.shared.lock() else { return };
+        let live = &mut s.live;
+        if !live.enabled { return; }
+        if let Some(reason) = &live.error {
+            ui.colored_label(ui.visuals().error_fg_color,format!("Live rejected · {reason}"));
+        }
+        let Some(path) = project.filter(|p| Some(*p) == live.project.as_deref()) else { return };
+        let sidecar = path.with_extension("visionary-id");
+        drop(s);
+        let id = std::fs::read_to_string(sidecar).ok().map(|s| s.trim().to_owned());
+        let Ok(mut s) = self.shared.lock() else { return };
+        let live = &mut s.live;
+        if id.as_ref().is_some_and(|id| live.installed.contains(id)) {
+            if ui.checkbox(&mut live.replace,"Preview instead of installed mod").changed() {
+                live.id = id;
+                live.dirty = true;
+            }
+        }
+    }
+
+    pub fn live_rejected(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.live.error.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game_link::{handle_frame,LinkStatus};
+
+    #[test]
+    fn complete_project_only_and_new_handshake_resets_preview() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        let handshake = |client| handle_frame(&link.shared,&json!({"header":"GiveClientId","body":{
+            "GiveClientId":{"client_id":client,"nro2_live_v1":true,"scoped_acmd":true,"scoped_cancels":true,
+                "scoped_recovery_v1":true,"wavedash_mechanics_v1":true}}}).to_string());
+        handshake(7);
+        link.send_trait_rules(&[]);
+        link.send_scoped_hitbox_rules(&[]);
+        link.send_scoped_spawn_rules(&[]);
+        link.send_recovery_rules(&[]);
+        link.send_scoped_effect_control_rules(&[]);
+        link.send_hurtbox_geometry_rules(&[]);
+        link.send_wavedash_mechanics(&Default::default());
+        link.flush_shared_live(None);
+        assert!(link.shared.lock().unwrap().live.pending.is_none());
+        link.clear_cancel_rules();
+        link.flush_shared_live(None);
+        {
+            let mut s = link.shared.lock().unwrap();
+            assert!(s.outbox.is_empty());
+            let frame = s.live.pending.take().unwrap();
+            assert!(frame.starts_with(r#"<TCP_MESSAGE>{"nro2_live":"#));
+            assert!(KEYS.iter().all(|key| frame.contains(key)));
+            s.live.acknowledge(Some(7),&json!({"client":7,"generation":1,"error":"refused"}));
+            s.live.acknowledge(Some(7),&json!({"client":7,"generation":0}));
+            assert_eq!(s.live.error.as_deref(),Some("refused"));
+        }
+        link.begin_project_batch();
+        link.end_project_batch();
+        link.clear_cancel_rules();
+        link.flush_shared_live(None);
+        assert!(link.shared.lock().unwrap().live.pending.is_none());
+        handshake(8);
+        let mut s = link.shared.lock().unwrap();
+        s.live.acknowledge(Some(8),&json!({"client":7,"generation":1,"error":"late"}));
+        assert!(s.live.error.is_none() && s.live.rules.is_null() && s.live.pending.is_none());
+    }
+}

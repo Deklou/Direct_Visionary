@@ -9,7 +9,7 @@ const CANCELS: &str = "cancel_rules_scoped";
 const RECOVERY: &str = "recovery_rules_scoped";
 const SPAWNS: &str = "spawn_rules_scoped";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Registry {
     sources: BTreeMap<String, Option<Value>>,
     hybrids: BTreeMap<String, String>,
@@ -266,4 +266,148 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
         }
     }
     Ok(())
+}
+
+// Live is always composed against the sealed registry, never the previous preview.
+pub const FAMILIES: [&str; 4] = [HITS, CANCELS, RECOVERY, SPAWNS];
+
+pub fn empty() -> Value {
+    json!({"format_version":1,"game_version":"13.0.5","hitbox_rules_scoped":[],
+        "cancel_rules_scoped":[],"recovery_rules_scoped":[],"spawn_rules_scoped":[]})
+}
+
+impl Registry {
+    pub fn replaceable(&self) -> Vec<&str> {
+        self.sources.iter().filter(|(id, rules)| rules.is_some() && !self.hybrids.contains_key(*id))
+            .map(|(id, _)| id.as_str()).collect()
+    }
+
+    pub fn without(&self, id: &str) -> Result<Value, String> {
+        if !self.replaceable().contains(&id) { return Err("unknown, suspended or scripted project".into()); }
+        let mut copy = self.clone();
+        copy.sources.remove(id);
+        if copy.sources.values().all(Option::is_none) { return Ok(empty()); }
+        Ok(copy.plan()?.0)
+    }
+}
+
+fn distinct_windows(a: &Value, b: &Value) -> bool {
+    let before = |x: &Value, y: &Value| x["frame_end"].as_f64().zip(y["frame_start"].as_f64())
+        .is_some_and(|(end, start)| (end as f32) < start as f32);
+    let source = &a["overrides"]["source_attack"];
+    (source.is_null() || source != &b["overrides"]["source_attack"]) && (before(a,b) || before(b,a))
+}
+
+fn slots(row: &Value) -> Result<&Vec<Value>, String> {
+    row["costume_slots"].as_array().filter(|s| !s.is_empty() && s.len() <= 256
+        && s.iter().all(|v| v.as_u64().is_some_and(|n| n <= 255))
+        && s.windows(2).all(|p| p[0].as_u64() < p[1].as_u64()))
+        .ok_or_else(|| "invalid Live costumes".into())
+}
+
+fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Value>, String> {
+    if live.is_empty() { return Ok(base.to_vec()); }
+    let mut groups = BTreeMap::<String, Vec<&Value>>::new();
+    for row in live {
+        slots(row)?;
+        groups.entry(scope(family,row)).or_default().push(row);
+    }
+    let mut result = Vec::new();
+    let mut inherit = BTreeMap::<(String,u64),Vec<&Value>>::new();
+    for row in base {
+        let key = scope(family,row);
+        let Some(changes) = groups.get(&key) else { result.push(row.clone()); continue };
+        let mut keep = Vec::new();
+        for slot in slots(row)? {
+            let mut covered = false;
+            for change in changes {
+                if !slots(change)?.contains(slot) { continue; }
+                if family == HITS && simple(row) && simple(change) {
+                    if row["hitbox_id"] != change["hitbox_id"] || distinct_windows(row, change) { continue; }
+                    if ["func","frame_start","frame_end"].iter().any(|k| row[*k] != change[*k])
+                        || row["overrides"]["source_attack"] != change["overrides"]["source_attack"] {
+                        return Err(format!("ambiguous Live ATTACK {key} slot={slot}"));
+                    }
+                    inherit.entry((key.clone(),slot.as_u64().unwrap())).or_default().push(row);
+                }
+                // Linked sequences are replaced together, including their clears.
+                covered = true;
+            }
+            if !covered { keep.push(slot.clone()); }
+        }
+        if !keep.is_empty() {
+            let mut copy = row.clone();
+            copy["costume_slots"] = Value::Array(keep);
+            result.push(copy);
+        }
+    }
+    for row in live {
+        if family != HITS || !simple(row) { result.push(row.clone()); continue; }
+        let key = scope(family,row);
+        let mut variants: Vec<Value> = Vec::new();
+        for slot in slots(row)? {
+            let mut fields = row["overrides"].clone();
+            if let Some(matches) = inherit.get(&(key.clone(),slot.as_u64().unwrap())) {
+                for original in matches {
+                    if original["hitbox_id"] != row["hitbox_id"] || distinct_windows(original,row) { continue; }
+                    for (field, value) in original["overrides"].as_object().unwrap() {
+                        if fields.get(field).is_none() { fields[field] = value.clone(); }
+                    }
+                }
+            }
+            if let Some(same) = variants.iter_mut().find(|r| r["overrides"] == fields) {
+                same["costume_slots"].as_array_mut().unwrap().push(slot.clone());
+            } else {
+                let mut copy = row.clone();
+                copy["costume_slots"] = json!([slot]);
+                copy["overrides"] = fields;
+                variants.push(copy);
+            }
+        }
+        result.extend(variants);
+    }
+    Ok(result)
+}
+
+pub fn preview(base: &Value, live: &Value, defaults: &Value) -> Result<Value, String> {
+    let mut out = empty();
+    for family in FAMILIES {
+        let rows = live[family].as_array().ok_or_else(|| format!("missing {family}"))?;
+        let limit = match family { CANCELS => 512, SPAWNS => 4096, _ => 16384 };
+        if rows.len() > limit { return Err(format!("Live limit exceeded: {family}")); }
+        let combined = overlay_rows(family,base[family].as_array().map_or(&[],Vec::as_slice),rows)?;
+        if combined.len() > limit { return Err(format!("combined limit exceeded: {family}")); }
+        out[family] = Value::Array(combined);
+    }
+    let m = &live["wavedash_mechanics"];
+    if !m.is_object() { return Err("missing Live mechanics".into()); }
+    let mut settings = if base["mechanics"].is_null() { defaults.clone() } else { base["mechanics"].clone() };
+    for (field, value) in m["global"].as_object().ok_or("missing global settings")? {
+        if value != &defaults["global"][field] { settings["global"][field] = value.clone(); }
+    }
+    if m["ledge_hogging"] == true { settings["ledge_hogging"] = json!(true); }
+    for (kind, value) in m["fighters"].as_object().ok_or("missing fighter settings")? {
+        settings["fighters"][kind] = value.clone();
+    }
+    out["mechanics"] = settings;
+    Ok(out)
+}
+
+#[derive(Default)]
+pub struct Session {
+    client: u64,
+    generation: u64,
+}
+
+impl Session {
+    pub fn accept(&mut self, current: u64, message: &Value) -> Result<u64, String> {
+        let generation = message["generation"].as_u64().ok_or("missing generation")?;
+        if current == 0 || message["client"].as_u64() != Some(current)
+            || generation == 0 || (current == self.client && generation <= self.generation) {
+            return Err("stale Live session or generation".into());
+        }
+        self.client = current;
+        self.generation = generation;
+        Ok(generation)
+    }
 }
