@@ -21,6 +21,8 @@ pub(super) struct Live {
     generation: u64,
     pub pending: Option<String>,
     installed: Vec<String>,
+    mechanics: Value,
+    native_mechanics: std::collections::BTreeSet<String>,
     project: Option<PathBuf>,
     id: Option<String>,
     replace: bool,
@@ -35,6 +37,7 @@ impl Live {
         self.replace = false;
         self.id = None;
         self.native.clear();
+        self.native_mechanics.clear();
         self.dirty = false;
     }
 
@@ -74,6 +77,7 @@ impl Live {
         if self.project.as_deref() != project {
             self.project = project.map(Path::to_owned);
             self.native.clear();
+            self.native_mechanics.clear();
             self.replace = false;
         }
         if KEYS.iter().any(|key| self.rules.get(*key).is_none()) {
@@ -104,8 +108,15 @@ impl Live {
             }
             self.native = retained;
         }
+        let mechanics = &rules["wavedash_mechanics"];
+        let defaults = json!(crate::mod_project::wavedash_config::Snapshot::default());
+        self.native_mechanics.retain(|key| if key == "ledge_hogging" {
+            mechanics[key] != true
+        } else {
+            mechanics["global"][key] == defaults["global"][key]
+        });
         let message = json!({"nro2_live":{"client":client,"generation":self.generation,
-            "replace":replace,"rules":rules}});
+            "replace":replace,"rules":rules,"native_mechanics":self.native_mechanics}});
         if message.to_string().len() > 2 * 1024 * 1024 {
             self.error = Some("Live snapshot exceeds 2 MiB".into());
             self.pending = None;
@@ -123,6 +134,7 @@ impl Live {
             return;
         }
         self.error = body["error"].as_str().map(str::to_owned);
+        self.mechanics = body["mechanics"].clone();
         self.installed = serde_json::from_value(body["installed"].clone()).unwrap_or_default();
     }
 }
@@ -161,6 +173,34 @@ impl GameLink {
                 format!("Live rejected · {reason}"),
             );
         }
+        if !live.mechanics.is_null() && !live.replace {
+            let defaults = json!(crate::mod_project::wavedash_config::Snapshot::default());
+            let project = &live.rules["wavedash_mechanics"];
+            ui.collapsing("Use native global mechanics for this preview", |ui| {
+                ui.weak("Only inherited settings are listed. Fighter overrides still apply.");
+                for (field, label) in [
+                    ("ledge_hogging", "Ledge Hogging"), ("edge_cancel", "Edge cancel"),
+                    ("early_cancel", "Early ground actions"), ("cancel_frames", "Cancel delay"),
+                    ("allow_walk", "Allow walk"), ("allow_turn", "Allow turn"),
+                    ("preserve_momentum", "Preserve attack momentum"),
+                    ("traction_percent", "Traction"), ("ignore_staling", "Ignore staling"),
+                ] {
+                    let inherited = if field == "ledge_hogging" {
+                        live.mechanics[field] == true && project[field] != true
+                    } else {
+                        live.mechanics["global"][field] != defaults["global"][field]
+                            && project["global"][field] == defaults["global"][field]
+                    };
+                    if !inherited { continue; }
+                    let mut reset = live.native_mechanics.contains(field);
+                    if ui.checkbox(&mut reset, label).changed() {
+                        if reset { live.native_mechanics.insert(field.into()); }
+                        else { live.native_mechanics.remove(field); }
+                        live.dirty = true;
+                    }
+                }
+            });
+        }
         if !live.installed.is_empty() {
             ui.collapsing("Use native ATTACK values for this preview", |ui| {
                 ui.weak("Applies to the current edit only. Removing an edit restores the installed mod.");
@@ -197,6 +237,7 @@ impl GameLink {
                 .checkbox(&mut live.replace, "Preview instead of installed mod")
                 .changed()
             {
+                live.native_mechanics.clear();
                 live.id = id;
                 live.dirty = true;
             }

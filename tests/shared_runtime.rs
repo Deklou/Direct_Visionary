@@ -362,3 +362,37 @@ fn disputed_injection_is_suspended_as_a_unit_only_on_shared_costumes() {
         assert!(hits.contains(&kept), "expected {kept}");
     }
 }
+
+#[test]
+fn independent_mechanics_survive_conflicting_traction() {
+    let mut a = fixture(1, 21, 123, 1, 20.);
+    let mut b = fixture(2, 18, 123, 1, 20.);
+    let mut c = fixture(3, 24, 123, 1, 20.);
+    a["rules"]["mechanics"] = json!({"global":{"edge_cancel":true,"traction_percent":50},
+        "fighters":{"18":{"edge_cancel":false}}});
+    b["rules"]["mechanics"] = json!({"global":{"early_cancel":true,"edge_cancel":false,
+        "traction_percent":75},"ledge_hogging":true});
+    c["rules"]["mechanics"] = json!({"global":{"traction_percent":50}});
+    let (out, notes) = permutations([a,b,c]);
+    let m = &out["mechanics"];
+    assert_eq!(m["global"]["traction_percent"],100);
+    assert_eq!(m["global"]["edge_cancel"],true);
+    assert_eq!(m["global"]["early_cancel"],true);
+    assert_eq!(m["ledge_hogging"],true);
+    assert_eq!(m["fighters"]["18"]["edge_cancel"],false);
+    assert_eq!(notes.len(),1);
+}
+
+#[test]
+fn explicit_global_reset_keeps_other_settings_and_fighter_overrides() {
+    let base = json!({"ledge_hogging":true,"global":{"edge_cancel":true,"traction_percent":50},
+        "fighters":{"18":{"traction_percent":65}}});
+    let defaults = json!({"global":{"edge_cancel":false,"traction_percent":100}});
+    let mut m = base.clone();
+    compose::reset_globals(&mut m, &defaults, &json!(["ledge_hogging","traction_percent"])).unwrap();
+    assert!(m.get("ledge_hogging").is_none());
+    assert_eq!(m["global"]["traction_percent"],100);
+    assert_eq!(m["global"]["edge_cancel"],true);
+    assert_eq!(m["fighters"],base["fighters"]);
+    assert!(compose::reset_globals(&mut m, &defaults, &json!(["unknown"])).is_err());
+}

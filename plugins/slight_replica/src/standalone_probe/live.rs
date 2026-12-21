@@ -103,9 +103,10 @@ fn report(client: u64, generation: u64, error: Option<String>) {
         .get()
         .map(|base| base.registry.replaceable())
         .unwrap_or_default();
+    let mechanics = BASE.get().map(|base| &base.rules["mechanics"]);
     tcp::queue(
         json!({"header":"Nro2Live","body":{"client":client,"generation":generation,
-        "error":error,"installed":ids}})
+        "error":error,"installed":ids,"mechanics":mechanics}})
         .to_string(),
     );
 }
@@ -131,7 +132,8 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
         _ => return Err("invalid replacement ID".into()),
     };
     let defaults = json!(wavedash_edge::config::Snapshot::default());
-    let combined = compose::preview(original, rules, &defaults)?;
+    let mut combined = compose::preview(original, rules, &defaults)?;
+    compose::reset_globals(&mut combined["mechanics"], &defaults, &msg["native_mechanics"])?;
     let families = families(&combined, rules);
     let snapshot: Snapshot = serde_json::from_value(combined).map_err(|e| e.to_string())?;
     let extras: Extras = serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?;

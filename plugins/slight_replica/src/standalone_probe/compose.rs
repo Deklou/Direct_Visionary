@@ -2,6 +2,12 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(not(test))]
+use crate::slight::wavedash_edge::config;
+#[cfg(test)]
+#[path = "../slight/wavedash_config.rs"]
+mod config;
+
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOTAL: usize = 8 * 1024 * 1024;
 const HITS: &str = "hitbox_rules_scoped";
@@ -133,24 +139,37 @@ impl Registry {
             }
             out[family] = Value::Array(rows);
         }
-        let mechanics: Vec<_> = active.iter().map(|(_, r)| &r["mechanics"]).filter(|m| !m.is_null()).collect();
-        if let Some(base) = mechanics.first() {
-            if mechanics.iter().all(|m| m["global"] == base["global"] && m["ledge_hogging"] == base["ledge_hogging"]) {
-                let mut merged = (*base).clone();
-                let mut blocked = BTreeSet::new();
-                for m in mechanics {
-                    for (kind, settings) in m["fighters"].as_object().into_iter().flatten() {
-                        if blocked.contains(kind) { continue; }
-                        if !merged["fighters"][kind].is_null() && merged["fighters"][kind] != *settings {
-                            merged["fighters"].as_object_mut().unwrap().remove(kind);
-                            blocked.insert(kind);
-                            notes.push(format!("mechanics override suspended fighter={kind}"));
-                        } else { merged["fighters"][kind] = settings.clone(); }
-                    }
+        let mut merged = json!(config::Snapshot::default());
+        let defaults = merged["global"].clone();
+        let mut blocked = BTreeSet::new();
+        let mut disputed = BTreeSet::new();
+        for (_, rules) in active {
+            let m = &rules["mechanics"];
+            if m["ledge_hogging"] == true { merged["ledge_hogging"] = json!(true); }
+            // V24 stores all global defaults, even for an unrelated fighter override.
+            for (field, value) in m["global"].as_object().into_iter().flatten() {
+                if disputed.contains(field) || value == &defaults[field] { continue; }
+                let current = &mut merged["global"][field];
+                if *current == defaults[field] || current == value {
+                    *current = value.clone();
+                } else {
+                    notes.push(format!("global {field} suspended: {current} vs {value}"));
+                    *current = defaults[field].clone();
+                    disputed.insert(field.clone());
                 }
-                out["mechanics"] = merged;
-            } else { notes.push("incompatible global mechanics suspended".into()); }
+            }
+            // A fighter override is a complete profile, including explicit defaults.
+            for (kind, settings) in m["fighters"].as_object().into_iter().flatten() {
+                if blocked.contains(kind) { continue; }
+                if !merged["fighters"][kind].is_null() && merged["fighters"][kind] != *settings {
+                    merged["fighters"].as_object_mut().unwrap().remove(kind);
+                    blocked.insert(kind.clone());
+                    notes.push(format!("mechanics override suspended fighter={kind}"));
+                } else { merged["fighters"][kind] = settings.clone(); }
+            }
         }
+        let settings: config::Snapshot = serde_json::from_value(merged.clone()).map_err(|e| e.to_string())?;
+        if settings.active() || settings.ledge_hogging { out["mechanics"] = merged; }
         Ok((out, notes))
     }
 }
@@ -402,6 +421,22 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
         result.extend(variants);
     }
     Ok(result)
+}
+
+// A V24 default normally means "inherit". Only an explicit preview choice
+// can reset an installed global value, never a per-fighter override.
+pub fn reset_globals(settings: &mut Value, defaults: &Value, fields: &Value) -> Result<(), String> {
+    if fields.is_null() { return Ok(()); }
+    for field in fields.as_array().ok_or("invalid mechanics selection")? {
+        let key = field.as_str().ok_or("invalid mechanics field")?;
+        if key == "ledge_hogging" {
+            settings.as_object_mut().ok_or("invalid mechanics")?.remove(key);
+        } else {
+            let value = defaults["global"].get(key).ok_or("unknown global mechanic")?;
+            settings["global"][key] = value.clone();
+        }
+    }
+    Ok(())
 }
 
 pub fn preview(base: &Value, live: &Value, defaults: &Value) -> Result<Value, String> {
