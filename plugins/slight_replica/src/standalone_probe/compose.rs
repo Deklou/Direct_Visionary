@@ -18,7 +18,7 @@ const SPAWNS: &str = "spawn_rules_scoped";
 #[derive(Clone, Default)]
 pub struct Registry {
     sources: BTreeMap<String, Option<Value>>,
-    hybrids: BTreeMap<String, String>,
+    hybrids: BTreeMap<String, (String, BTreeSet<String>)>,
     files: BTreeMap<String, Value>,
     bytes: usize,
     overflow: bool,
@@ -36,9 +36,31 @@ impl Registry {
         }
         let rules = &package["rules"];
         let script = package["scripts"].as_str().unwrap_or("");
+        let hybrid = if script.is_empty() { None } else {
+            // Previous v1 packages did not describe their agents. Treat them as
+            // overlapping every other provider, including a disputed revision.
+            let slots = match &package["script_slots"] {
+                Value::Null => BTreeSet::new(),
+                Value::Array(keys) if !keys.is_empty() && keys.len() <= 4096 => {
+                    let mut slots = BTreeSet::new();
+                    for key in keys {
+                        let key = key.as_str().ok_or("invalid script slot")?;
+                        let (agent, slot) = key.split_once(':').ok_or("missing script slot")?;
+                        if agent.is_empty() || !agent.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                            || slot.parse::<u8>().is_err() || (slot.starts_with('0') && slot.len() > 1)
+                            || !slot.bytes().all(|b| b.is_ascii_digit()) || !slots.insert(key.to_owned()) {
+                            return Err("invalid script slot".into());
+                        }
+                    }
+                    slots
+                }
+                _ => return Err("invalid script scope".into()),
+            };
+            Some((script.to_owned(), slots))
+        };
         if let Some(old) = self.sources.get_mut(id) {
             if old.as_ref() == Some(rules) && self.files.get(id) == Some(&package["files"])
-                && self.hybrids.get(id).map_or("", String::as_str) == script {
+                && self.hybrids.get(id) == hybrid.as_ref() {
                 return Ok(format!("duplicate {id}"));
             }
             *old = None;
@@ -48,7 +70,7 @@ impl Registry {
             self.overflow = true;
             return Err("registry capacity exceeded".into());
         }
-        if !script.is_empty() { self.hybrids.insert(id.to_owned(), script.to_owned()); }
+        if let Some(spec) = hybrid { self.hybrids.insert(id.to_owned(), spec); }
         self.files.insert(id.to_owned(), package["files"].clone());
         self.bytes += bytes;
         self.sources.insert(id.to_owned(), Some(rules.clone()));
@@ -57,12 +79,11 @@ impl Registry {
 
     pub fn overflowed(&self) -> bool { self.overflow }
 
-    pub fn script_owner(&self) -> Option<&str> {
-        // Even a disputed hybrid may already own Smashline registrations.
-        // Never enable a second provider in this session.
-        let mut ids = self.hybrids.keys();
-        let id = ids.next()?;
-        (ids.next().is_none() && self.sources[id].is_some()).then_some(id)
+    pub fn scripts_enabled(&self, id: &str) -> bool {
+        let Some((_, slots)) = self.hybrids.get(id) else { return false };
+        self.sources[id].is_some() && self.hybrids.iter().all(|(other, (_, occupied))| {
+            other == id || (!slots.is_empty() && !occupied.is_empty() && slots.is_disjoint(occupied))
+        })
     }
 
     pub fn plan(&self) -> Result<(Value, Vec<String>), String> {
@@ -77,9 +98,8 @@ impl Registry {
                 }
             }
         }
-        let script_owner = self.script_owner();
         let active: Vec<_> = self.sources.iter().filter_map(|(id, v)| {
-            if self.hybrids.contains_key(id) && Some(id.as_str()) != script_owner {
+            if self.hybrids.contains_key(id) && !self.scripts_enabled(id) {
                 notes.push(format!("competing script package suspended {id}"));
                 return None;
             }

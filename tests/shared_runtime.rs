@@ -396,3 +396,24 @@ fn explicit_global_reset_keeps_other_settings_and_fighter_overrides() {
     assert_eq!(m["fighters"],base["fighters"]);
     assert!(compose::reset_globals(&mut m, &defaults, &json!(["unknown"])).is_err());
 }
+
+#[test]
+fn hybrids_need_disjoint_smashline_costumes() {
+    let mut a = fixture(1,21,123,1,1.);
+    let mut b = fixture(2,18,123,1,2.);
+    let mut c = fixture(3,24,123,1,3.);
+    for (m, slots) in [(&mut a,json!(["marth:0","marth:1"])),
+        (&mut b,json!(["marth:2"])), (&mut c,json!(["mario:0"]))] {
+        m["scripts"] = json!("compiled");
+        m["script_slots"] = slots;
+    }
+    let (out, notes) = permutations([a.clone(), b.clone(), c.clone()]);
+    assert!(notes.is_empty());
+    assert_eq!(out[H].as_array().unwrap().len(),3);
+    b["script_slots"] = json!(["marth:1","marth:2"]);
+    let (out, notes) = permutations([a.clone(), b.clone(), c.clone()]);
+    assert_eq!(out,c["rules"]);
+    assert_eq!(notes.len(),2);
+    b["script_slots"] = json!(["marth:01"]);
+    assert!(plan(&[a,b]).is_err());
+}
