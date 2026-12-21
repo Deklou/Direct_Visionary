@@ -295,6 +295,26 @@ fn live_replay_58() {
     assert!(!without[H].as_array().unwrap().iter().any(|r| r["fighter_kind"] == 21));
     assert_eq!(preview(&base,&live_rules()).unwrap(),base);
     assert_eq!(registry.plan().unwrap().0,base);
+
+    let cape = base[H].as_array().unwrap().iter().find(|r| r["fighter_kind"] == 18
+        && r["motion"] == 56559821323u64 && r["category"].is_null() && r["hitbox_id"] == 0).unwrap();
+    let mut edit = cape.clone();
+    edit["costume_slots"] = json!([0]);
+    edit["overrides"] = json!({"damage":9.});
+    live[H] = json!([edit]);
+    let changed = preview(&base, &live).unwrap();
+    let hits = changed[H].as_array().unwrap();
+    assert_eq!(hits.len(), 158);
+    for row in base[H].as_array().unwrap() {
+        if row != cape { assert!(hits.contains(row), "lost {row}"); }
+    }
+    let mut rest = cape.clone();
+    rest["costume_slots"] = json!([1,2,3,4,5,6,7]);
+    assert!(hits.contains(&rest));
+    edit["overrides"] = cape["overrides"].clone();
+    edit["overrides"]["damage"] = json!(9.);
+    assert!(hits.contains(&edit));
+    assert_eq!(preview(&base, &live_rules()).unwrap(), base);
 }
 
 #[test]
@@ -416,4 +436,33 @@ fn hybrids_need_disjoint_smashline_costumes() {
     assert_eq!(notes.len(),2);
     b["script_slots"] = json!(["marth:01"]);
     assert!(plan(&[a,b]).is_err());
+}
+
+#[test]
+fn live_alone_can_apply_and_remove_a_full_sequence() {
+    let empty = compose::empty();
+    let mut live = live_rules();
+    live[H] = doctor_side_b()["rules"][H].clone();
+    assert_eq!(preview(&empty, &live).unwrap()[H], live[H]);
+    assert_eq!(preview(&empty, &live_rules()).unwrap()[H], json!([]));
+}
+
+#[test]
+fn native_modifiers_are_scoped_by_id_and_suppressed_hits_refuse_field_edits() {
+    let mut a = fixture(1,18,123,1,7.);
+    let mut b = fixture(2,18,123,1,8.);
+    let mut live = live_rules();
+    live[H] = b["rules"][H].clone();
+    a["rules"][H][0]["suppress"] = json!(true);
+    assert!(preview(&a["rules"], &live).is_err());
+    for (m,id) in [(&mut a,0),(&mut b,1)] {
+        m["rules"][H] = json!([{"fighter_kind":18,"motion":123,"costume_slots":[0],
+            "category":43,"hitbox_id":id,"overrides":{"atk_mod_value":1.2}}]);
+    }
+    live[H] = b["rules"][H].clone();
+    let changed = preview(&a["rules"], &live).unwrap();
+    let (merged,notes) = plan(&[a,b]).unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(merged[H].as_array().unwrap().len(),2);
+    assert_eq!(changed[H],merged[H]);
 }

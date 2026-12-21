@@ -218,6 +218,11 @@ fn scope(family: &str, r: &Value) -> String {
             if let Some(id) = attack_id(r) {
                 return format!("{kind}:{motion}:attack:{id}");
             }
+            // Native specialized collisions and combat modifiers have their
+            // own ID space. Do not mask sibling IDs on the same move.
+            if matches!(category(r), 1 | 4 | 5 | 7 | 12 | 43 | 44) && r["hitbox_id"].is_u64() {
+                return format!("{kind}:{motion}:{}:{}", category(r), r["hitbox_id"]);
+            }
             let group = match category(r) {
                 6 => 41, // native setoff and Shieldstun write the same property
                 13..=16 | 19..=28 | 46 => 45,
@@ -382,6 +387,10 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
                 comparisons += 1;
                 if comparisons > 1_000_000 { return Err("Live overlap limit exceeded".into()); }
                 if !change["costume_slots"].as_array().unwrap().contains(slot) { continue; }
+                if family == HITS && simple(change) && category(row) == 0 && row["suppress"] == true {
+                    if distinct_windows(row, change) { continue; }
+                    return Err(format!("native edit overlaps a suppressed ATTACK {key} slot={slot}"));
+                }
                 if family == HITS && simple(change) && category(row) == 37 {
                     // A field edit does not reschedule an existing native hit.
                     continue;

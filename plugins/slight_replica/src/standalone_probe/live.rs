@@ -142,8 +142,6 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
         .iter()
         .any(|r| r.category > 46 || !super::valid_motion(r.motion))
         || !hitbox_viewer::verified_runtime_hooks(hits)
-        || snapshot.cancel_rules_scoped.iter().any(|r| !r.valid())
-        || !recovery_trace::policy::valid_snapshot(&snapshot.recovery_rules_scoped)
         || !hurtbox_geometry::valid_snapshot(&extras.hurtbox_geometry_rules_scoped)
         || extras.trait_rules.len() > fighter_traits::ROW_COUNT
         || extras.trait_rules.iter().enumerate().any(|(i, r)| {
@@ -159,7 +157,11 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
     {
         return Err("invalid rules or unavailable hooks".into());
     }
-    hitbox_viewer::validate_standalone_movement(hits)?;
+    super::validate_dependencies(&snapshot)?;
+    super::validate_subsystems(&snapshot)?;
+    if !extras.trait_rules.is_empty() && super::smash_utils::subsystem_disabled("traits") {
+        return Err("required traits subsystem disabled".into());
+    }
     Ok(Update {
         client,
         generation,

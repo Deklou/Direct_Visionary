@@ -697,6 +697,13 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
             return Err("unpaired WIND replacement".into());
         }
     }
+    validate_dependencies(&snapshot)?;
+    Ok(snapshot)
+}
+
+// Live also accepts editor-only operations. Check shared invariants without
+// imposing the standalone exporter's narrower list of supported commands.
+fn validate_dependencies(snapshot: &Snapshot) -> Result<(), String> {
     // Added-hitbox modifiers must refer to the same scoped runtime spawn and
     // its actual clear, never a native ATTACK or an ACMD source replacement.
     for rule in snapshot.hitbox_rules_scoped.iter().filter(|r| r.func.as_deref() == Some("ATTACK_INJECTED")) {
@@ -737,7 +744,7 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
     {
         return Err("invalid scoped recovery rules".into());
     }
-    Ok(snapshot)
+    Ok(())
 }
 
 #[cfg(feature = "shared-runtime")]
@@ -762,6 +769,11 @@ fn validate(raw: &str, scripts: bool) -> Result<Snapshot, String> {
         }
     }
     let snapshot = decode(raw, scripts)?;
+    validate_subsystems(&snapshot)?;
+    Ok(snapshot)
+}
+
+fn validate_subsystems(snapshot: &Snapshot) -> Result<(), String> {
     if let Some(mechanics) = &snapshot.mechanics {
         if mechanics.active() && smash_utils::subsystem_disabled("wavedash_edge") {
             return Err("required wavedash subsystem disabled".into());
@@ -808,7 +820,7 @@ fn validate(raw: &str, scripts: bool) -> Result<Snapshot, String> {
     {
         return Err("invalid standalone probe scope".into());
     }
-    Ok(snapshot)
+    Ok(())
 }
 
 pub(crate) fn apply(snapshot: Snapshot) -> bool {
@@ -829,6 +841,7 @@ pub(crate) fn apply(snapshot: Snapshot) -> bool {
     if spawns != 0 {
         crate::slight::effect_viewer::spawn_rules::set_rules(snapshot.spawn_rules_scoped);
     }
-    skyline::println!("[Visionary standalone] Loaded {hitboxes} hitbox/movement rules, {cancels} cancel rules, {recovery} recovery rules, {spawns} spawn rules; TCP disabled");
+    let mode = if cfg!(feature = "shared-live") { "Live base" } else { "TCP disabled" };
+    skyline::println!("[Visionary standalone] Loaded {hitboxes} hitbox/movement rules, {cancels} cancel rules, {recovery} recovery rules, {spawns} spawn rules; {mode}");
     true
 }
