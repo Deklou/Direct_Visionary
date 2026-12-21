@@ -1665,8 +1665,7 @@ impl GameLink {
     /// an empty or partially restored state before the new project's stores are complete.
     pub fn begin_project_batch(&self) {
         if let Ok(mut s) = self.shared.lock() {
-            let enabled = s.live.enabled;
-            if enabled { s.live.begin_project(); }
+            if s.live.enabled { s.live.begin_project(); }
         }
         self.project_send_suppressed.store(true, Ordering::SeqCst);
     }

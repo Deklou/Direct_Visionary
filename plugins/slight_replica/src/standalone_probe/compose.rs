@@ -310,10 +310,15 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
     let mut groups = BTreeMap::<String, Vec<&Value>>::new();
     for row in live {
         slots(row)?;
+        if family != CANCELS && !row["fighter_kind"].as_i64().is_some_and(|k| (0..=i32::MAX as i64).contains(&k)) {
+            return Err(format!("invalid Live fighter in {family}"));
+        }
+        if family == HITS && category(row) > 46 { return Err("unsupported Live category".into()); }
         groups.entry(scope(family,row)).or_default().push(row);
     }
     let mut result = Vec::new();
-    let mut inherit = BTreeMap::<(String,u64),Vec<&Value>>::new();
+    let mut inherit = BTreeMap::<(String,u64,u64),Vec<&Value>>::new();
+    let mut comparisons = 0usize;
     for row in base {
         let key = scope(family,row);
         let Some(changes) = groups.get(&key) else { result.push(row.clone()); continue };
@@ -321,14 +326,20 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
         for slot in slots(row)? {
             let mut covered = false;
             for change in changes {
-                if !slots(change)?.contains(slot) { continue; }
+                comparisons += 1;
+                if comparisons > 1_000_000 { return Err("Live overlap limit exceeded".into()); }
+                if !change["costume_slots"].as_array().unwrap().contains(slot) { continue; }
                 if family == HITS && simple(row) && simple(change) {
                     if row["hitbox_id"] != change["hitbox_id"] || distinct_windows(row, change) { continue; }
                     if ["func","frame_start","frame_end"].iter().any(|k| row[*k] != change[*k])
                         || row["overrides"]["source_attack"] != change["overrides"]["source_attack"] {
                         return Err(format!("ambiguous Live ATTACK {key} slot={slot}"));
                     }
-                    inherit.entry((key.clone(),slot.as_u64().unwrap())).or_default().push(row);
+                    let originals = inherit.entry((key.clone(),slot.as_u64().unwrap(),row["hitbox_id"].as_u64().unwrap())).or_default();
+                    if originals.iter().any(|other| !distinct_windows(other,row)) {
+                        return Err(format!("multiple Live matches {key} slot={slot}"));
+                    }
+                    originals.push(row);
                 }
                 // Linked sequences are replaced together, including their clears.
                 covered = true;
@@ -347,7 +358,7 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
         let mut variants: Vec<Value> = Vec::new();
         for slot in slots(row)? {
             let mut fields = row["overrides"].clone();
-            if let Some(matches) = inherit.get(&(key.clone(),slot.as_u64().unwrap())) {
+            if let Some(matches) = inherit.get(&(key.clone(),slot.as_u64().unwrap(),row["hitbox_id"].as_u64().unwrap())) {
                 for original in matches {
                     if original["hitbox_id"] != row["hitbox_id"] || distinct_windows(original,row) { continue; }
                     for (field, value) in original["overrides"].as_object().unwrap() {
@@ -355,6 +366,9 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
                     }
                 }
             }
+            // An explicit null requests the native argument. Absence inherits the mod.
+            fields.as_object_mut().unwrap().retain(|_, value| !value.is_null());
+            if !fields.as_object().unwrap().keys().any(|k| k != "source_attack") { continue; }
             if let Some(same) = variants.iter_mut().find(|r| r["overrides"] == fields) {
                 same["costume_slots"].as_array_mut().unwrap().push(slot.clone());
             } else {

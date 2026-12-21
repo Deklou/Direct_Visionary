@@ -296,3 +296,15 @@ fn live_replay_58() {
     assert_eq!(preview(&base,&live_rules()).unwrap(),base);
     assert_eq!(registry.plan().unwrap().0,base);
 }
+
+#[test]
+fn explicit_native_masks_only_one_field_until_cleared() {
+    let mut base = fixture(1,21,41277334910,1,20.)["rules"].clone();
+    base[H][0]["overrides"]["hitlag"] = json!(1.7);
+    let mut live = live_rules();
+    live[H] = base[H].clone();
+    live[H][0]["overrides"] = json!({"damage":null});
+    assert_eq!(preview(&base,&live).unwrap()[H][0]["overrides"],json!({"hitlag":1.7}));
+    live[H] = json!([]);
+    assert_eq!(preview(&base,&live).unwrap()[H],base[H]);
+}

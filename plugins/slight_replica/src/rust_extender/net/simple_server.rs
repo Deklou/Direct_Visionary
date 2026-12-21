@@ -532,6 +532,7 @@ unsafe fn serve_client(client: i32, flags: i32) {
     let mut chunk = vec![0u8; RECV_CHUNK_BYTES];
     #[cfg(feature = "shared-live")]
     let mut live = crate::standalone_probe::live::Receiver::default();
+    #[cfg(feature = "shared-live")]
     let mut last_input = tick_now();
     loop {
         // Alternate one receive and one send. No lock is held during SDK calls.
@@ -540,7 +541,8 @@ unsafe fn serve_client(client: i32, flags: i32) {
             Err(()) => break,
         };
         if received {
-            last_input = tick_now();
+            #[cfg(feature = "shared-live")]
+            { last_input = tick_now(); }
             for payload in extract_payloads(&mut buf) {
                 #[cfg(feature = "shared-live")]
                 if payload.starts_with(r#"{"nro2_live":"#) {

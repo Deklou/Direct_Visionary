@@ -14,6 +14,8 @@ static BOOT: Mutex<Option<Boot>> = Mutex::new(None);
 struct Boot {
     registry: Registry,
     pending: Option<Snapshot>,
+    #[cfg(feature = "shared-live")]
+    rules: Option<serde_json::Value>,
     scripts: Option<(String, Enable)>,
     notes: Vec<String>,
 }
@@ -43,6 +45,8 @@ impl Boot {
         let (rules, notes) = self.registry.plan()?;
         self.notes = notes;
         self.pending = Some(validate(&rules.to_string(), self.registry.script_owner().is_some())?);
+        #[cfg(feature = "shared-live")]
+        { self.rules = Some(rules); }
         Ok(install)
     }
 }
@@ -116,18 +120,18 @@ pub(crate) fn publish() {
     if CLOSED.swap(true, Ordering::AcqRel) { return; }
     let boot = state.take().unwrap_or_default();
     drop(state);
+    let callback = boot.scripts.and_then(|(id, cb)| (boot.registry.script_owner() == Some(&id)).then_some(cb));
     #[cfg(feature = "shared-live")]
-    super::live::seal(boot.registry.clone(), boot.pending.clone());
+    super::live::seal(boot.registry, boot.rules, boot.pending.clone());
     for note in boot.notes { diag::note(format!("NRO2 {note}")); }
     let Some(snapshot) = boot.pending else {
-        diag::note("NRO2 no valid generation");
+        if cfg!(feature = "shared-live") { diag::note("NRO2 Live without autonomous rules"); }
+        else { diag::note("NRO2 no valid generation"); }
         return;
     };
     let counts = (snapshot.hitbox_rules_scoped.len(), snapshot.cancel_rules_scoped.len(),
         snapshot.recovery_rules_scoped.len(), snapshot.spawn_rules_scoped.len());
     if !apply(snapshot) { return; }
-    if let Some((id, cb)) = boot.scripts {
-        if boot.registry.script_owner() == Some(&id) { cb(); }
-    }
+    if let Some(enable) = callback { enable(); }
     diag::note(format!("NRO2 published hits/cancels/recovery/spawns={counts:?}"));
 }
