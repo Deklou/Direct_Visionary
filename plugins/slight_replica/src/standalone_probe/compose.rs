@@ -157,13 +157,10 @@ impl Registry {
                                 }
                             }
                         }
-                        let keep: Vec<_> = slots.iter().filter(|slot| {
-                            if !slot.as_u64().is_some_and(|n| n <= 255 && occupied[n as usize]) { return true; }
-                            suspended = true;
-                            // Only a standalone horizontal impulse can survive a vertical stall conflict.
-                            family == HITS && horizontal(row) && sources.iter().all(|(other, rs)|
-                                other == id || rs.iter().all(|r| vertical_stall(r)))
-                        }).cloned().collect();
+                        let keep: Vec<_> = slots.iter().filter(|slot|
+                            !slot.as_u64().is_some_and(|n| n <= 255 && occupied[n as usize])
+                        ).cloned().collect();
+                        suspended |= keep.len() != slots.len();
                         if !keep.is_empty() {
                             copy["costume_slots"] = Value::Array(keep);
                             rows.push(copy);
@@ -175,6 +172,7 @@ impl Registry {
             if (matches!(family, CANCELS | RECOVERY) && rows.len() > 512) || (family == SPAWNS && rows.len() > 4096) {
                 return Err(format!("combined limit exceeded: {family}"));
             }
+            if family == HITS { align_movement_slots(&mut rows)?; }
             out[family] = Value::Array(rows);
         }
         let mut merged = json!(config::Snapshot::default());
@@ -263,7 +261,10 @@ fn horizontal(r: &Value) -> bool {
 
 fn vertical_stall(r: &Value) -> bool {
     let args = &r["inject"]["args"];
-    category(r) == 45 && args[4]["v"].as_u64().is_some_and(|n| n > 0)
+    // Add, SetGravityY, None and AddGravityY can leave horizontal speed alone.
+    // Clear and MultiplyEnergies also write X, even with an X argument of zero.
+    category(r) == 45 && matches!(args[0]["v"].as_u64(), Some(0 | 4 | 8 | 10))
+        && args[4]["v"].as_u64().is_some_and(|n| n > 0)
         && args[1]["v"].as_f64() == Some(0.0) && args[10]["v"].as_f64().unwrap_or(-1.0) == -1.0
 }
 
@@ -361,6 +362,42 @@ impl Registry {
     }
 }
 
+// The movement scheduler requires every event affecting a costume to name
+// the same set of costumes. Split only where the actual schedules differ.
+fn align_movement_slots(rows: &mut Vec<Value>) -> Result<(), String> {
+    let events = rows.iter().enumerate().filter(|(_, r)| category(r) == 45);
+    let mut check = events.clone();
+    let Some((_, first)) = check.next() else { return Ok(()) };
+    if check.all(|(_, r)| r["costume_slots"] == first["costume_slots"]) { return Ok(()); }
+
+    let mut schedules = BTreeMap::<(i64, u64, u64), Vec<usize>>::new();
+    for (index, row) in events {
+        let kind = row["fighter_kind"].as_i64().ok_or("missing movement fighter")?;
+        let motion = row["motion"].as_u64().ok_or("missing movement motion")?;
+        for slot in slots(row)? {
+            schedules.entry((kind, motion, slot.as_u64().unwrap())).or_default().push(index);
+        }
+    }
+    let mut groups = BTreeMap::<Vec<usize>, Vec<Value>>::new();
+    for ((_, _, slot), events) in schedules {
+        groups.entry(events).or_default().push(json!(slot));
+    }
+    let mut assigned = BTreeSet::new();
+    for (events, costumes) in groups {
+        for index in events {
+            if assigned.insert(index) {
+                rows[index]["costume_slots"] = Value::Array(costumes.clone());
+            } else {
+                if rows.len() >= 16384 { return Err("combined movement limit exceeded".into()); }
+                let mut copy = rows[index].clone();
+                copy["costume_slots"] = Value::Array(costumes.clone());
+                rows.push(copy);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn distinct_windows(a: &Value, b: &Value) -> bool {
     let before = |x: &Value, y: &Value| x["frame_end"].as_f64().zip(y["frame_start"].as_f64())
         .is_some_and(|(end, start)| (end as f32) < start as f32);
@@ -370,6 +407,10 @@ fn distinct_windows(a: &Value, b: &Value) -> bool {
 
 fn independent(family: &str, a: &Value, b: &Value) -> bool {
     match family {
+        // Movement events share an ID space. Keep independent axes together
+        // only when the runtime can validate both events without renumbering.
+        HITS if category(a) == 45 && category(b) == 45 => a["hitbox_id"] != b["hitbox_id"]
+            && ((horizontal(a) && vertical_stall(b)) || (horizontal(b) && vertical_stall(a))),
         // Mirror recovery_policy::valid_snapshot. A manual source (-1)
         // claims its motion regardless of the current status.
         RECOVERY => (a["status"] != b["status"] && a["status"] != -1 && b["status"] != -1)
@@ -476,6 +517,7 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
         }
         result.extend(variants);
     }
+    if family == HITS { align_movement_slots(&mut result)?; }
     Ok(result)
 }
 

@@ -103,6 +103,8 @@ fn replay_real_exports() {
         let id = match name { "Marth" => 1,"Dr_Mario" => 2,_ => 3 };
         package(id,serde_json::from_slice(&bytes).unwrap())
     });
+    let mut live = live_rules();
+    live[H] = mods[2]["rules"][H].clone();
     let (out, notes) = permutations(mods);
     let rows = out[H].as_array().unwrap();
     assert_eq!(rows.len(),223);
@@ -110,6 +112,9 @@ fn replay_real_exports() {
     assert_eq!(out["recovery_rules_scoped"].as_array().unwrap().len(),2);
     assert_eq!(rows.iter().filter(|r| r["motion"] == 56559821323u64 && r["category"] == 45).count(),1);
     assert!(notes.iter().all(|n| n.contains("56559821323")));
+    let horizontal = rows.iter().find(|r| r["motion"] == 56559821323u64 && r["category"] == 45).unwrap();
+    let changed = preview(&out, &live).unwrap();
+    assert!(changed[H].as_array().unwrap().contains(horizontal));
     assert_eq!(out["mechanics"]["global"]["early_cancel"],true);
     assert!(!out["mechanics"]["fighters"].as_object().unwrap().is_empty());
 }
@@ -169,6 +174,26 @@ fn conflicting_stalls_keep_the_independent_horizontal_impulse() {
     a["rules"][H] = json!([movement(8,0.,5,14,50)]);
     b["rules"][H] = json!([movement(10,0.,10,20,100),x]);
     let first = plan(&[a.clone(),b.clone()]).unwrap();
+    let mut live = live_rules();
+    live[H] = a["rules"][H].clone();
+    for base in [&first.0, &b["rules"]] {
+        let changed = preview(base, &live).unwrap();
+        assert_eq!(changed[H], json!([x, live[H][0]]));
+    }
+    let mut partial = live.clone();
+    partial[H][0]["costume_slots"] = json!([0]);
+    let changed = preview(&b["rules"], &partial).unwrap();
+    let hits = changed[H].as_array().unwrap();
+    assert_eq!(hits.len(), 4);
+    for slot in [0,1] {
+        let mut impulse = x.clone();
+        impulse["costume_slots"] = json!([slot]);
+        let mut stall = if slot == 0 { partial[H][0].clone() } else { b["rules"][H][0].clone() };
+        stall["costume_slots"] = json!([slot]);
+        assert!(hits.contains(&impulse) && hits.contains(&stall));
+    }
+    live[H][0]["inject"]["args"][0]["v"] = json!(2); // Clear also affects X.
+    assert_eq!(preview(&first.0, &live).unwrap()[H], live[H]);
     assert_eq!(first,plan(&[b,a]).unwrap());
     assert_eq!(first.0[H],json!([x]));
     assert_eq!(first.1.len(),2);
