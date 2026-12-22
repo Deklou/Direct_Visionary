@@ -6,6 +6,7 @@ on:
     paths:
       - plugins/slight_replica/**
       - src/shared_scripts.rs
+      - tests/shared_runtime.rs
       - src/app/standalone_runtime*
       - src/app/standalone_runtime/**
       - .github/workflows/skyline.yml
@@ -18,6 +19,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  planner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test release planner without the Windows editor
+        run: |
+          cd "$RUNNER_TEMP"
+          cp "$GITHUB_WORKSPACE/Cargo.lock" .
+          cat > Cargo.toml <<EOF
+          [package]
+          name = "planner"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies]
+          serde = { version = "1", features = ["derive"] }
+          serde_json = "1"
+          [[test]]
+          name = "shared_runtime"
+          path = "$GITHUB_WORKSPACE/tests/shared_runtime.rs"
+          EOF
+          cargo test --release --test shared_runtime -- --nocapture --test-threads=1
+          cp "$(find target/release/deps -name 'shared_runtime-*' -executable -type f)" shared_runtime
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared-runtime-tests-linux
+          path: ${{ runner.temp }}/shared_runtime
+          retention-days: 1
+
   plugin:
     runs-on: ubuntu-latest
     timeout-minutes: 45

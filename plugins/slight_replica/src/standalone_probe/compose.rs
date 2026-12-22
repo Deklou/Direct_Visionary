@@ -251,7 +251,7 @@ fn trait_fields(rules: &Value) -> Result<TraitFields, String> {
         let fighter = row["fighter"].as_str().ok_or("missing trait fighter")?;
         let fields = row["fields"].as_object().ok_or("missing trait fields")?;
         if fighter.is_empty() || fighter.len() > 40 || !fighters.insert(fighter)
-            || fighters.len() > 94 || fields.is_empty() || fields.len() > 368 {
+            || fighters.len() > 94 || fields.is_empty() || fields.len() > 369 {
             return Err(format!("invalid or duplicate trait row: {fighter}"));
         }
         for (field, value) in fields {

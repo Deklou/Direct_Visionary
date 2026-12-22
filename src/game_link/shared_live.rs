@@ -19,6 +19,8 @@ pub(super) struct Live {
     rules: Value,
     dirty: bool,
     generation: u64,
+    submitted: Option<std::time::Instant>,
+    latency_ms: std::collections::VecDeque<u64>,
     pub pending: Option<String>,
     installed: Vec<String>,
     packages: Vec<String>,
@@ -35,6 +37,8 @@ pub(super) struct Live {
 
 impl Live {
     pub(super) fn begin_project(&mut self) {
+        self.submitted = None;
+        self.latency_ms.clear();
         self.rules = Value::Null;
         self.pending = None;
         self.replace = false;
@@ -88,6 +92,7 @@ impl Live {
         }
         self.dirty = false;
         self.generation += 1;
+        self.submitted = None;
         let replace = self
             .id
             .as_ref()
@@ -126,6 +131,7 @@ impl Live {
             return;
         }
         self.pending = Some(format!("<TCP_MESSAGE>{message}</TCP_MESSAGE>"));
+        self.submitted = Some(std::time::Instant::now());
     }
 
     pub(super) fn receive_report(&mut self, client: Option<u64>, body: &Value) {
@@ -149,6 +155,10 @@ impl Live {
             return;
         }
         self.error = body["error"].as_str().map(str::to_owned);
+        if let Some(sent) = self.submitted.take().filter(|_| self.error.is_none()) {
+            if self.latency_ms.len() == 128 { self.latency_ms.pop_front(); }
+            self.latency_ms.push_back(sent.elapsed().as_millis() as u64);
+        }
         self.mechanics = body["mechanics"].clone();
         self.installed = serde_json::from_value(body["installed"].clone()).unwrap_or_default();
     }
@@ -210,6 +220,14 @@ impl GameLink {
             return;
         }
         let live = &mut s.live;
+        let n = live.latency_ms.len();
+        if n > 0 {
+            let mut times: Vec<_> = live.latency_ms.iter().copied().collect();
+            times.sort_unstable();
+            ui.weak(format!("Live applied · {n} updates · median {} ms · p95 {} ms",
+                times[(n - 1) / 2], times[(95 * n).div_ceil(100) - 1]))
+                .on_hover_text("From queuing a snapshot to its game-thread acknowledgement. Excludes rejected and superseded updates.");
+        }
         if live.reported {
             ui.label(format!("{} registered mods", live.packages.len()));
             egui::ScrollArea::vertical().id_salt("installed_mods").max_height(172.).show(ui, |ui| {
@@ -318,6 +336,25 @@ impl GameLink {
 mod tests {
     use super::*;
     use crate::game_link::{handle_frame, LinkStatus};
+
+    #[test]
+    fn only_latest_applied_updates_are_timed_once() {
+        let mut live = Live { enabled: true, ..Default::default() };
+        for generation in 1..=140 {
+            live.generation = generation;
+            live.submitted = Some(std::time::Instant::now());
+            live.acknowledge(Some(7), &json!({"client":7,"generation":generation-1}));
+            assert!(live.submitted.is_some());
+            let ack = json!({"client":7,"generation":generation});
+            live.acknowledge(Some(7), &ack);
+            live.acknowledge(Some(7), &ack);
+            assert_eq!(live.latency_ms.len(), (generation as usize).min(128));
+        }
+        live.begin_project();
+        live.submitted = Some(std::time::Instant::now());
+        live.acknowledge(Some(7), &json!({"client":7,"generation":140,"error":"refused"}));
+        assert!(live.latency_ms.is_empty());
+    }
 
     #[test]
     fn reports_belong_to_the_current_connection() {

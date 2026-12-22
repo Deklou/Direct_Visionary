@@ -261,8 +261,7 @@ pub fn tick() {
     if !state.dirty && state.applied.is_empty() && state.frames % 120 != 0 {
         return;
     }
-    let rules = RULES.read().clone();
-    if rules.is_empty() && state.applied.is_empty() {
+    if state.applied.is_empty() && RULES.read().is_empty() {
         state.dirty = false;
         return;
     }
@@ -312,6 +311,8 @@ pub fn tick() {
         }
     }
 
+    // Clone only on a change or a table reload, never during the steady-state scan.
+    let rules = RULES.read().clone();
     let mut matched = 0usize;
     let mut written = 0usize;
     let mut skipped = 0usize;
