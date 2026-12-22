@@ -13,6 +13,9 @@ use std::sync::{
     OnceLock,
 };
 
+mod state;
+use state::Families;
+
 struct Base {
     packages: Vec<String>,
     warnings: Vec<String>,
@@ -36,8 +39,6 @@ struct Update {
     families: Families,
 }
 
-// Compare exact serialized families so changing a hit never resets unrelated latches.
-type Families = [Vec<u8>; 8];
 const KEYS: [&str; 8] = [
     "mechanics",
     "hitbox_rules_scoped",
@@ -67,9 +68,6 @@ fn families(rules: &Value, extras: &Value) -> Families {
     })
 }
 
-thread_local! {
-    static LAST: std::cell::RefCell<Option<Families>> = const { std::cell::RefCell::new(None) };
-}
 static BASE: OnceLock<Base> = OnceLock::new();
 static PENDING: Mutex<Option<Update>> = Mutex::new(None);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
@@ -220,35 +218,31 @@ fn install(
     extras: Extras,
     next: Option<Families>,
 ) -> Result<(), &'static str> {
-    LAST.with(|last| {
-        let mut last = last.borrow_mut();
-        let old = last.as_ref().unwrap_or(&base.families);
-        let new = next.as_ref().unwrap_or(&base.families);
-        if old[0] != new[0] {
+    state::install(&base.families, next, |changed| {
+        if changed[0] {
             wavedash_edge::apply_standalone(snapshot.mechanics.unwrap_or_default())?;
         }
-        if old[1] != new[1] {
+        if changed[1] {
             hitbox_viewer::set_rules(snapshot.hitbox_rules_scoped);
         }
-        if old[2] != new[2] {
+        if changed[2] {
             jab_cancel::set_rules(snapshot.cancel_rules_scoped);
         }
-        if old[3] != new[3] {
+        if changed[3] {
             recovery_trace::set_standalone_rules(snapshot.recovery_rules_scoped);
         }
-        if old[4] != new[4] {
+        if changed[4] {
             spawn_rules::set_rules(snapshot.spawn_rules_scoped);
         }
-        if old[5] != new[5] {
+        if changed[5] {
             control_rules::set_rules(extras.effect_control_rules_scoped);
         }
-        if old[6] != new[6] {
+        if changed[6] {
             hurtbox_geometry::set_rules(extras.hurtbox_geometry_rules_scoped);
         }
-        if old[7] != new[7] {
+        if changed[7] {
             fighter_traits::set_rules(snapshot.trait_rules);
         }
-        *last = next;
         Ok(())
     })
 }

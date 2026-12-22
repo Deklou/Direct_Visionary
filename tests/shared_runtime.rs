@@ -1,5 +1,7 @@
 #[path = "../plugins/slight_replica/src/standalone_probe/compose.rs"]
 mod compose;
+#[path = "../plugins/slight_replica/src/standalone_probe/live/state.rs"]
+mod live_state;
 use compose::Registry;
 use serde_json::{json, Value};
 
@@ -649,4 +651,43 @@ fn same_costume_group_can_install_different_scripts_but_not_the_same_one() {
     b["script_groups"][0]["scripts"] = json!([200]);
     b["script_groups"][0]["slots"] = json!([0,1]);
     assert_eq!(permutations([a,b,c.clone()]).0,c["rules"]);
+}
+
+#[test]
+fn disconnect_restores_traits_and_hits_across_frame_threads() {
+    fn rules(damage: u8, speed: u8) -> live_state::Families {
+        let mut families = live_state::Families::default();
+        families[1] = vec![damage];
+        families[7] = vec![speed];
+        families
+    }
+
+    let base = rules(6, 10);
+    let install = |next| {
+        let mut writes = [false; 8];
+        live_state::install(&base, next, |changed| {
+            writes = changed;
+            Ok(())
+        }).unwrap();
+        writes
+    };
+
+    let mut hits = [false; 8];
+    hits[1] = true;
+    let mut traits = [false; 8];
+    traits[7] = true;
+
+    assert_eq!(install(Some(rules(20, 10))), hits);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert_eq!(install(Some(rules(20, 2))), traits);
+            assert_eq!(install(Some(rules(20, 10))), traits);
+            assert_eq!(install(Some(rules(20, 2))), traits);
+        }).join().unwrap();
+    });
+    let mut both = hits;
+    both[7] = true;
+    assert_eq!(install(None), both);
+    assert_eq!(install(Some(base.clone())), [false; 8]);
+    assert_eq!(install(None), [false; 8]);
 }
