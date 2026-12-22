@@ -12,6 +12,7 @@ mod cancels;
 mod acmd_banks;
 mod standalone_runtime;
 mod hitbox_lifetime;
+mod hitbox_transitions;
 #[cfg(test)]
 mod edit_consistency_tests;
 /// Main egui application for Visionary.
@@ -6783,7 +6784,7 @@ impl VisionaryApp {
 
         let note = if script.starts_with("game_") {
             let script = crate::acmd::parse_acmd_script(&text);
-            let mut hitboxes = script.to_hitboxes();
+            let mut hitboxes = script.editor_hitboxes();
             // Mid-edit source parses to nothing. Holding the last good state is much better
             // than emptying the timeline under the user between keystrokes.
             if hitboxes.is_empty() && !self.state.hitboxes.is_empty() {
@@ -8504,7 +8505,7 @@ impl VisionaryApp {
                 let sound_script = crate::acmd::parse_sound_script(&body);
                 let expression_script = crate::acmd::parse_expression_script(&body);
 
-                let mut hitboxes = script.to_hitboxes();
+                let mut hitboxes = script.editor_hitboxes();
                 // A move with effects but no hitboxes is a real script, not a failed load.
                 // Throwing its effects away used to make a linked source project that only
                 // carries `effect_*` functions — the common shape for a VFX-only mod — look
@@ -19072,7 +19073,7 @@ If you step every basis for a                          type and NONE of them mat
                 "{fighter}/{move_name} changed on disk since it was loaded or last synced — reload the move before syncing"
             ));
         }
-        let mut hitboxes = crate::acmd::parse_acmd_script(&body).to_hitboxes();
+        let mut hitboxes = crate::acmd::parse_acmd_script(&body).editor_hitboxes();
         self.normalize_hitbox_bones(&mut hitboxes);
         let effects = crate::acmd::parse_effect_script(&body)
             .to_effect_calls()
@@ -19450,7 +19451,7 @@ If you step every basis for a                          type and NONE of them mat
         }
         let key = Self::move_key(fighter, move_name);
         let game_pristine = crate::acmd::parse_acmd_script(&source.body);
-        let mut hitboxes_pristine = game_pristine.to_hitboxes();
+        let mut hitboxes_pristine = game_pristine.editor_hitboxes();
         self.normalize_hitbox_bones(&mut hitboxes_pristine);
         let effect_pristine = crate::acmd::parse_effect_script(&source.body)
             .to_effect_calls()
@@ -19977,7 +19978,7 @@ If you step every basis for a                          type and NONE of them mat
         // per-family snapshots are the authoritative fallback.
         if !self.state.loaded_body.is_empty() {
             let body = self.state.loaded_body.clone();
-            let mut hitboxes = crate::acmd::parse_acmd_script(&body).to_hitboxes();
+            let mut hitboxes = crate::acmd::parse_acmd_script(&body).editor_hitboxes();
             self.normalize_hitbox_bones(&mut hitboxes);
             let script = crate::acmd::parse_acmd_script(&body);
             self.state.hitboxes_pristine = hitboxes.clone();
@@ -23984,6 +23985,7 @@ If you step every basis for a                          type and NONE of them mat
             catch: None,
             abs: None,
             search: None,
+            transition: crate::data::HitTransition::Legacy,
             fp: None,
         })
     }
@@ -39373,8 +39375,8 @@ fn rebuild_script_from_hitboxes(
         frame
     }
 
-    // End events run before spawns at the same frame. This matters when an id is reused: clear the
-    // old collision first, then create its replacement.
+    // A continuous replacement must never leave the Part without an active slot.
+    let mut after = BTreeMap::<u32, Vec<ExcuteStmt>>::new();
     let mut ends: BTreeMap<u32, Vec<ExcuteStmt>> = BTreeMap::new();
     let mut spawns: BTreeMap<u32, Vec<ExcuteStmt>> = BTreeMap::new();
     for hitbox in hitboxes {
@@ -39387,9 +39389,13 @@ fn rebuild_script_from_hitboxes(
                     .or_default()
                     .push(ExcuteStmt::Attack(hitbox.to_attack_call()));
                 if end < 9999 {
-                    ends.entry(end.saturating_add(1))
-                        .or_default()
-                        .push(ExcuteStmt::Clear(hitbox.id));
+                    use hitbox_transitions::End;
+                    let dest = match hitbox_transitions::end_event(hitbox, hitboxes) {
+                        End::Replace => continue,
+                        End::AfterSpawn => &mut after,
+                        End::Clear => &mut ends,
+                    };
+                    dest.entry(end + 1).or_default().push(ExcuteStmt::Clear(hitbox.id));
                 }
             }
             crate::data::CAT_ATTACK_FP => {
@@ -39467,6 +39473,7 @@ fn rebuild_script_from_hitboxes(
     for frame in event_frames {
         let mut events = ends.remove(&frame).unwrap_or_default();
         events.extend(spawns.remove(&frame).unwrap_or_default());
+        events.extend(after.remove(&frame).unwrap_or_default());
         if !events.is_empty() {
             timed.push((frame as f32, AcmdStmt::Excute(events)));
         }
@@ -39699,6 +39706,9 @@ pub fn synthesize_script_from_hitboxes(
         return AcmdScript::default();
     }
 
+    if hitboxes.iter().any(|h| h.transition.explicit()) {
+        return rebuild_script_from_hitboxes(&AcmdScript::default(), hitboxes);
+    }
     // End events are inserted before spawns at the same frame so reusing a wind id does not
     // immediately erase its replacement.
     let mut ends: BTreeMap<u32, Vec<ExcuteStmt>> = BTreeMap::new();

@@ -973,7 +973,7 @@ fn collision_rules(
         bail!("missing original source or hitbox baseline");
     }
     let original = crate::acmd::parse_acmd_script(&source.body);
-    let parsed = original.to_hitboxes();
+    let parsed = original.editor_hitboxes();
     let pristine = &record.hitboxes_pristine;
     let current = &record.hitboxes;
     if parsed.len() != pristine.len() {
@@ -982,6 +982,9 @@ fn collision_rules(
     for (parsed, saved) in parsed.iter().zip(pristine) {
         let mut normalized = parsed.clone();
         normalized.bone_name = saved.bone_name.clone();
+        if saved.transition == crate::data::HitTransition::Legacy {
+            normalized.transition = saved.transition;
+        }
         if normalized != *saved {
             bail!("saved hitbox baseline differs from source");
         }
@@ -1031,6 +1034,7 @@ fn collision_rules(
             if parsed.len() != current.len() || parsed.iter().zip(current).any(|(p, h)| {
                 let mut p = p.clone();
                 p.bone_name = h.bone_name.clone();
+                p.transition = h.transition;
                 p != *h
             }) {
                 bail!("structural range changes collision timeline");

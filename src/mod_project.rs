@@ -39,7 +39,8 @@ pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 22: preserve initial vertical speed and targeted additive impulses.
 /// 23: scoped native Mario Cape stall timing.
 /// 24: scoped horizontal CONTROL tuning.
-pub const PROJECT_VERSION: u32 = 24;
+/// 25: explicit ATTACK transitions. Missing choices retain the previous planner.
+pub const PROJECT_VERSION: u32 = 25;
 
 /// Versions this build can open. Every field added since v1 carries `#[serde(default)]`, so
 /// an older project loads with the new sections empty. [`ModProjectFile::migrate`] brings
