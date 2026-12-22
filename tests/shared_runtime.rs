@@ -326,7 +326,9 @@ fn shared_traits_compose_by_field_and_restore_after_live() {
     assert!(notes.iter().any(|note| note.contains("mario.weight")));
     let mut live = live_rules();
     live["trait_rules"] = json!([{"fighter":"mario","fields":{"dash_speed":{"Float":2.0}}}]);
-    let changed = preview(&base, &live).unwrap();
+    let (changed,masks) = compose::preview_report(&base,&live,&live_rules()["wavedash_mechanics"]).unwrap();
+    assert_eq!(masks.len(),1);
+    assert!(masks[0].contains("mario.dash_speed"));
     assert_eq!(changed["trait_rules"][0]["fields"]["dash_speed"]["Float"], 2.0);
     assert_eq!(changed["trait_rules"][0]["fields"]["ground_brake"]["Float"], 0.1);
     assert_eq!(preview(&base, &live_rules()).unwrap()["trait_rules"], base["trait_rules"]);
@@ -461,7 +463,10 @@ fn explicit_native_masks_only_one_field_until_cleared() {
     let mut live = live_rules();
     live[H] = base[H].clone();
     live[H][0]["overrides"] = json!({"damage":null});
-    assert_eq!(preview(&base,&live).unwrap()[H][0]["overrides"],json!({"hitlag":1.7}));
+    let (combined, masks) = compose::preview_report(&base,&live,&live_rules()["wavedash_mechanics"]).unwrap();
+    assert_eq!(combined[H][0]["overrides"],json!({"hitlag":1.7}));
+    assert_eq!(masks.len(),1);
+    assert!(masks[0].contains("damage") && masks[0].contains("native") && !masks[0].contains("hitlag"));
     live[H] = json!([]);
     assert_eq!(preview(&base,&live).unwrap()[H],base[H]);
 }

@@ -173,7 +173,7 @@ impl Registry {
             };
             let mut rules = self.sources[id].as_ref().unwrap().clone();
             for family in FAMILIES.into_iter().chain(["trait_rules"]) {
-                if let Some(rows) = rules[family].as_array_mut() {
+                if let Some(rows) = rules.get_mut(family).and_then(Value::as_array_mut) {
                     rows.retain(|row| match family {
                         CANCELS | "trait_rules" => row["fighter"].as_str().is_some_and(|s|
                             owners.values().all(|(_,name)| !name.eq_ignore_ascii_case(s))),
@@ -637,7 +637,31 @@ fn slots(row: &Value) -> Result<&Vec<Value>, String> {
         .ok_or_else(|| "invalid Live costumes".into())
 }
 
-fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Value>, String> {
+#[derive(Default)]
+struct Masks {
+    entries: BTreeMap<String, BTreeSet<u64>>,
+    truncated: bool,
+}
+
+impl Masks {
+    fn record(&mut self, label: String, slot: Option<u64>) {
+        if self.entries.len() >= 64 && !self.entries.contains_key(&label) {
+            self.truncated = true;
+            return;
+        }
+        self.entries.entry(label).or_default().extend(slot);
+    }
+
+    fn finish(self) -> Vec<String> {
+        let mut lines: Vec<_> = self.entries.into_iter().map(|(label,slots)| {
+            if slots.is_empty() { label } else { format!("{label} · slots {slots:?}") }
+        }).collect();
+        if self.truncated { lines.push("More than 64 overrides. Only the first 64 are listed.".into()); }
+        lines
+    }
+}
+
+fn overlay_rows(family: &str, base: &[Value], live: &[Value], masks: &mut Masks) -> Result<Vec<Value>, String> {
     if live.is_empty() { return Ok(base.to_vec()); }
     // An unchanged permission must not mask other installed destinations.
     let mut additions = Vec::new();
@@ -709,6 +733,14 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
                         return Err(format!("multiple Live matches {key} slot={slot}"));
                     }
                     originals.push(row);
+                    for (field, value) in change["overrides"].as_object().unwrap() {
+                        if row["overrides"].get(field).is_some_and(|old| old != value) {
+                            let next = if value.is_null() { "native".to_owned() } else { value.to_string() };
+                            masks.record(format!("ATTACK {key} {field} · {} → {next}",row["overrides"][field]),slot.as_u64());
+                        }
+                    }
+                } else if row != *change {
+                    masks.record(format!("{} {key}", family.trim_end_matches("_rules_scoped")),slot.as_u64());
                 }
                 // Linked sequences are replaced together, including their clears.
                 covered = true;
@@ -770,15 +802,25 @@ pub fn reset_globals(settings: &mut Value, defaults: &Value, fields: &Value) -> 
 }
 
 pub fn preview(base: &Value, live: &Value, defaults: &Value) -> Result<Value, String> {
+    preview_report(base,live,defaults).map(|(value,_)| value)
+}
+
+pub fn preview_report(base: &Value, live: &Value, defaults: &Value) -> Result<(Value, Vec<String>), String> {
+    let mut masks = Masks::default();
     let mut out = empty();
     let mut traits = trait_fields(base)?;
-    traits.extend(trait_fields(live)?);
+    for (key,value) in trait_fields(live)? {
+        if let Some(old) = traits.get(&key).filter(|v| **v != value) {
+            masks.record(format!("Traits {}.{} · {old} → {value}",key.0,key.1),None);
+        }
+        traits.insert(key,value);
+    }
     write_traits(&mut out, traits);
     for family in FAMILIES {
         let rows = live[family].as_array().ok_or_else(|| format!("missing {family}"))?;
         let limit = limit(family);
         if rows.len() > limit { return Err(format!("Live limit exceeded: {family}")); }
-        let combined = overlay_rows(family,base[family].as_array().map_or(&[],Vec::as_slice),rows)?;
+        let combined = overlay_rows(family,base[family].as_array().map_or(&[],Vec::as_slice),rows,&mut masks)?;
         if combined.len() > limit { return Err(format!("combined limit exceeded: {family}")); }
         out[family] = Value::Array(combined);
     }
@@ -786,14 +828,23 @@ pub fn preview(base: &Value, live: &Value, defaults: &Value) -> Result<Value, St
     if !m.is_object() { return Err("missing Live mechanics".into()); }
     let mut settings = if base["mechanics"].is_null() { defaults.clone() } else { base["mechanics"].clone() };
     for (field, value) in m["global"].as_object().ok_or("missing global settings")? {
-        if value != &defaults["global"][field] { settings["global"][field] = value.clone(); }
+        if value != &defaults["global"][field] {
+            let old = &settings["global"][field];
+            if old != &defaults["global"][field] && old != value {
+                masks.record(format!("Global {field} · {old} → {value}"),None);
+            }
+            settings["global"][field] = value.clone();
+        }
     }
     if m["ledge_hogging"] == true { settings["ledge_hogging"] = json!(true); }
     for (kind, value) in m["fighters"].as_object().ok_or("missing fighter settings")? {
+        if settings["fighters"].get(kind).is_some_and(|old| old != value) {
+            masks.record(format!("Mechanics · fighter {kind}"),None);
+        }
         settings["fighters"][kind] = value.clone();
     }
     out["mechanics"] = settings;
-    Ok(out)
+    Ok((out,masks.finish()))
 }
 
 #[derive(Default)]
