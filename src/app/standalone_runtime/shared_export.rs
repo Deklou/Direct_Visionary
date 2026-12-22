@@ -104,7 +104,20 @@ pub(in crate::app) fn save_copy(
 }
 
 // Report only collisions between known exports. ARCropolis owns the actual files.
-fn inventory(root: &Path, dir: &Path, files: &mut Value) -> Result<()> {
+pub(super) fn file_digest(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut input = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 { break; }
+        digest.update(&buf[..n]);
+    }
+    Ok(hex(&digest.finalize()))
+}
+
+pub(super) fn inventory(root: &Path, dir: &Path, files: &mut Value) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -115,17 +128,8 @@ fn inventory(root: &Path, dir: &Path, files: &mut Value) -> Result<()> {
             let key = path.strip_prefix(root)?.to_str().context("non-UTF8 resource")?
                 .replace('\\', "/").to_ascii_lowercase();
             if matches!(key.as_str(), "info.toml" | "readme.md") { continue; }
-            let mut input = std::fs::File::open(&path)?;
-            let mut digest = Sha256::new();
-            let mut buf = [0u8; 16384];
-            loop {
-                use std::io::Read;
-                let n = input.read(&mut buf)?;
-                if n == 0 { break; }
-                digest.update(&buf[..n]);
-            }
             if !files[&key].is_null() { bail!("ambiguous resource path {key}"); }
-            files[&key] = json!(hex(&digest.finalize()));
+            files[&key] = json!(file_digest(&path)?);
         }
     }
     Ok(())

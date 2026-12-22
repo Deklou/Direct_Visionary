@@ -1,4 +1,4 @@
-//! Experimental immutable runtime snapshot from the current project.
+//! Standalone ARCropolis export and immutable runtime snapshot.
 use super::{fighter_kind_id, rebuild_script_from_hitboxes, VisionaryApp};
 use crate::cancel_rules::{self, CancelBinding};
 use crate::data::EditRecord;
@@ -2033,6 +2033,8 @@ fn shell_quote(s: &str) -> String {
 }
 
 mod shared_export;
+mod installation;
+pub(super) use installation::show_inventory;
 pub(super) use shared_export::save_copy;
 
 fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, dest: &std::path::Path,
@@ -2666,6 +2668,10 @@ impl VisionaryApp {
             let path = self.project_path.as_deref().context("save the project before shared export")?;
             shared_export::package(path, &mod_dir, snapshot, effect_source, &project)?
         } else { (snapshot, effect_source.map(|source| source.text)) };
+        if !installation::confirm_export(&mod_dir, &snapshot)? {
+            self.state.status = "Export cancelled. Installed mods unchanged.".into();
+            return Ok(());
+        }
         if needs_plugin {
             std::fs::write(&rules, serde_json::to_string_pretty(&snapshot)?)?;
         }

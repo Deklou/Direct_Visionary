@@ -4855,6 +4855,9 @@ impl VisionaryApp {
 
     fn status_menu(&self, ui: &mut Ui) {
         ui.set_width(420.0);
+        if ui.button("Check installed mods…").clicked() {
+            standalone_runtime::show_inventory();
+        }
         self.game_link.shared_live_menu(ui, self.project_path.as_deref());
         egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
             ui.add(egui::Label::new(&self.state.status).wrap().selectable(true));
