@@ -2,28 +2,54 @@
 use super::shared_export::{inventory, verify_endpoint};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
 
 const PLUGINS: &str = "atmosphere/contents/01006A800016E000/romfs/skyline/plugins";
 const LIMIT: u64 = 32 * 1024 * 1024;
 
-fn inspect_plugin(path: &Path, label: &str, notes: &mut Vec<String>) -> Result<bool> {
+fn inspect_plugin(path: &Path, label: &str, notes: &mut Vec<String>) -> Result<Option<Vec<u8>>> {
     let size = path.metadata()?.len();
     if size > LIMIT {
         notes.push(format!("{label}: plugin too large to inspect."));
-        return Ok(false);
+        return Ok(None);
     }
     let bytes = fs::read(path)?;
     let known = path.file_name().is_some_and(|name| name == "lib_effect_viewer.nro")
         || path.with_file_name("runtime_rules.json").is_file()
         || [b"Visionary standalone".as_slice(), b"lib_effect_viewer", b"visionary_register_v1"]
             .iter().any(|marker| bytes.windows(marker.len()).any(|part| part == *marker));
-    if !known { return Ok(false); }
+    if !known { return Ok(None); }
     if verify_endpoint(&bytes).is_err() {
         notes.push(format!("{label}: legacy or unverified Visionary plugin. Update Live or re-export the original project before combining mods."));
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    let marker = b"Visionary shared planner v2";
+    if !bytes.windows(marker.len()).any(|part| part == marker) {
+        notes.push(format!("{label}: older shared engine. Update Live and re-export before relying on priorities or partial script recovery."));
+    }
+    Ok(Some(bytes))
+}
+
+fn matches_plugin(image: &[u8], manifest: &[u8]) -> bool {
+    !manifest.is_empty() && image.windows(manifest.len()).any(|part| part == manifest)
+}
+
+// Only inspect entries discovered inside the folder. Never follow a path
+// supplied by a manifest. Hash loose files only when another mod claims them.
+fn resources(root: &Path, dir: &Path, found: &mut BTreeMap<String, PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            resources(root, &path, found)?;
+        } else if kind.is_file() {
+            let key = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            if matches!(key.as_str(), "info.toml" | "readme.md" | "plugin.nro" | "runtime_rules.json" | "config.json") { continue; }
+            anyhow::ensure!(found.insert(key.clone(), path).is_none(), "Ambiguous resource {key}");
+        }
+    }
+    Ok(())
 }
 
 fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
@@ -34,14 +60,14 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
         for entry in fs::read_dir(plugins)? {
             let entry = entry?;
             if entry.file_type()?.is_file()
-                && inspect_plugin(&entry.path(), &entry.file_name().to_string_lossy(), &mut notes)? {
+                && inspect_plugin(&entry.path(), &entry.file_name().to_string_lossy(), &mut notes)?.is_some() {
                 live += 1;
             }
         }
     }
     if live > 1 { notes.push("Several Visionary plugins in Skyline. Keep one Live plugin.".into()); }
     let mut ids = BTreeMap::new();
-    let mut paths = BTreeMap::new();
+    let mut paths: BTreeMap<String, Vec<(usize, Option<PathBuf>)>> = BTreeMap::new();
     let mut folders = Vec::new();
     if let Some(package) = candidate { folders.push(("New export".to_owned(), package.clone())); }
     let mods = sd.join("ultimate/mods");
@@ -54,10 +80,15 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
             let plugin = root.join("plugin.nro");
             let rules = root.join("runtime_rules.json");
             let mut package = json!({});
-            if plugin.try_exists()? {
-                if inspect_plugin(&plugin, &name, &mut notes)? {
-                    if rules.is_file() && rules.metadata()?.len() <= 2 * 1024 * 1024 {
-                        package = serde_json::from_slice(&fs::read(&rules)?).unwrap_or(Value::Null);
+            if plugin.try_exists()? && plugin.symlink_metadata()?.is_file() {
+                if let Some(image) = inspect_plugin(&plugin, &name, &mut notes)? {
+                    if rules.is_file() && rules.symlink_metadata()?.is_file() && rules.metadata()?.len() <= 2 * 1024 * 1024 {
+                        let data = fs::read(&rules)?;
+                        if matches_plugin(&image, &data) {
+                            package = serde_json::from_slice(&data).unwrap_or(Value::Null);
+                        } else {
+                            notes.push(format!("{name}: runtime_rules.json differs from plugin.nro. Only the embedded rules run. Reinstall both files together."));
+                        }
                     }
                     if package["abi"] != 1 || package["rules"]["game_version"] != "13.0.5"
                         || package["rules"]["format_version"] != 1 || !package["id"].is_string() {
@@ -69,21 +100,6 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
                 notes.push(format!("{name}: runtime_rules.json without plugin.nro cannot apply gameplay rules."));
             }
             folders.push((name, package));
-        }
-    }
-    // Compare known paths with actual files, including mods that have no NRO.
-    // Never open a path supplied by a third-party manifest outside its mod.
-    let mut keys = std::collections::BTreeSet::from([
-        crate::roster::traits::FIGHTER_PARAM_PATH.to_owned(),
-    ]);
-    for (_, package) in &folders {
-        if let Some(files) = package["files"].as_object() {
-            for key in files.keys() {
-                if !key.is_empty() && !key.contains([':', '\\']) &&
-                    key.split('/').all(|s| !matches!(s, "" | "." | "..")) {
-                    keys.insert(key.clone());
-                }
-            }
         }
     }
     for (index, (name, package)) in folders.iter().enumerate() {
@@ -99,32 +115,54 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
                 notes.push(format!("{other} / {name}: {action}"));
             }
         }
-        let root = mods.join(name);
-        for key in &keys {
-            let digest = if is_candidate {
-                package["files"][key].as_str().map(str::to_owned)
-            } else {
-                let file = root.join(key);
-                if !file.is_file() {
-                    if package["files"].get(key).is_some() {
-                        notes.push(format!("{name}: missing resource {key}. Reinstall the complete folder."));
-                    }
-                    continue;
+        if let Some(export) = candidate.filter(|_| !is_candidate) {
+            if export["name"].is_string() && export["name"] == package["name"] && export["id"] != package["id"] {
+                notes.push(format!("{name}: same name, different ID. These mods will coexist. For an update, check the original .visionary-id file."));
+            }
+        }
+        let mut found = BTreeMap::new();
+        if !is_candidate {
+            let root = mods.join(name);
+            resources(&root, &root, &mut found)?;
+        }
+        for key in package["files"].as_object().into_iter().flat_map(|m| m.keys()) {
+            if is_candidate {
+                paths.entry(key.clone()).or_default().push((index,None));
+            } else if !found.contains_key(key) && key != "config.json" {
+                notes.push(format!("{name}: missing resource {key}. Reinstall the complete folder."));
+            }
+        }
+        for (key, path) in found {
+            paths.entry(key).or_default().push((index,Some(path)));
+        }
+    }
+    for (key, claims) in paths {
+        if key == crate::roster::traits::FIGHTER_PARAM_PATH {
+            for (name, package) in &folders {
+                if package["rules"]["trait_rules"].is_array() {
+                    let files = claims.iter().map(|(i,_)| folders[*i].0.as_str()).collect::<Vec<_>>();
+                    notes.push(format!("{name}: runtime Traits can override {key} from {}. Check shared fields.", files.join(", ")));
                 }
-                if !file.canonicalize()?.starts_with(root.canonicalize()?) { continue; }
-                Some(super::shared_export::file_digest(&file)?)
+            }
+        }
+        let mut first = None;
+        for (index, file) in &claims {
+            let (name, package) = &folders[*index];
+            let expected = package["files"][&key].as_str();
+            if claims.len() == 1 && expected.is_none() { continue; }
+            let digest = match file {
+                Some(path) => super::shared_export::file_digest(path)?,
+                None => expected.unwrap_or_default().to_owned(),
             };
-            if let Some(digest) = digest {
-                if package["files"][key].as_str().is_some_and(|expected| expected != digest) {
-                    notes.push(format!("{name}: {key} has changed since export."));
+            if expected.is_some_and(|s| s != digest) {
+                notes.push(format!("{name}: {key} has changed since export."));
+            }
+            if let Some((other, old)) = &first {
+                if old != &digest {
+                    notes.push(format!("{other} / {name}: different copies of {key}. Only one file can be loaded. Resolve this before installing."));
                 }
-                if let Some((other, old)) = paths.get(key) {
-                    if old != &digest {
-                        notes.push(format!("{other} / {name}: different copies of {key}. Only one file can be loaded. Resolve this before installing."));
-                    }
-                } else {
-                    paths.insert(key, (name, digest));
-                }
+            } else {
+                first = Some((name, digest));
             }
         }
     }
@@ -134,15 +172,19 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
 }
 
 pub(super) fn confirm_export(root: &Path, package: &Value) -> Result<bool> {
-    let Some(sd) = crate::scratch_dirs::emulator_sd_root() else { return Ok(true) };
+    let sd = crate::scratch_dirs::emulator_sd_root();
     let mut candidate = package.clone();
     if !candidate["files"].is_object() {
         candidate["files"] = json!({});
         inventory(root, root, &mut candidate["files"])?;
     }
-    let warnings = check(&sd, Some(&candidate)).unwrap_or_else(|e| vec![format!("Incomplete SD check: {e}")]);
+    let warnings = match sd {
+        Some(sd) => check(&sd, Some(&candidate)).unwrap_or_else(|e| vec![format!("Incomplete SD check: {e}")]),
+        None => vec!["Emulator SD not found. Installed mods could not be checked.".to_owned()],
+    };
     if warnings.is_empty() { return Ok(true); }
-    let summary = warnings.into_iter().take(8).collect::<Vec<_>>().join("\n\n");
+    let mut summary = warnings.iter().take(8).cloned().collect::<Vec<_>>().join("\n\n");
+    if warnings.len() > 8 { summary.push_str(&format!("\n… {} more. Check installed mods for details.", warnings.len()-8)); }
     Ok(rfd::MessageDialog::new().set_title("Check installed mods")
         .set_description(format!("{summary}\n\nFolders may be inactive. Export to a new folder anyway? No installed files will be changed."))
         .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes)
@@ -154,7 +196,16 @@ pub(in crate::app) fn show_inventory() {
         Some(sd) => match check(&sd, None) {
             Err(error) => format!("Incomplete inspection: {error:#}"),
             Ok(notes) if notes.is_empty() => "No known conflicts detected.".to_owned(),
-            Ok(notes) => notes.into_iter().take(12).collect::<Vec<_>>().join("\n\n"),
+            Ok(notes) => {
+                for (page, group) in notes.chunks(8).enumerate() {
+                    let dialog = rfd::MessageDialog::new()
+                        .set_title(format!("Installed mods · {} / {}", page+1, notes.len().div_ceil(8)))
+                        .set_description(format!("{}\n\nFolders may be inactive. Check Live for actual registrations.", group.join("\n\n")));
+                    if (page+1)*8 >= notes.len() { dialog.show(); break; }
+                    if dialog.set_buttons(rfd::MessageButtons::OkCancel).show() != rfd::MessageDialogResult::Ok { break; }
+                }
+                return;
+            },
         },
     };
     rfd::MessageDialog::new().set_title("Installed mods")
@@ -164,6 +215,24 @@ pub(in crate::app) fn show_inventory() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loose_resources_are_compared_without_a_manifest() {
+        let sd = tempfile::tempdir().unwrap();
+        let mods = sd.path().join("ultimate/mods");
+        for name in ["A", "B"] {
+            fs::create_dir_all(mods.join(name).join("effect")).unwrap();
+            fs::write(mods.join(name).join("effect/test.eff"), b"same").unwrap();
+        }
+        assert!(check(sd.path(), None).unwrap().is_empty());
+        fs::write(mods.join("B/effect/test.eff"), b"different").unwrap();
+        let notes = check(sd.path(), None).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("effect/test.eff"));
+        assert!(matches_plugin(b"prefix{1}suffix", b"{1}"));
+        assert!(!matches_plugin(b"prefix{1}suffix", b"{2}"));
+        assert!(!matches_plugin(b"prefix{1}suffix", b""));
+    }
 
     #[test]
     fn old_plugins_and_resource_only_conflicts_are_reported_without_changes() {

@@ -3,14 +3,32 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-// Keep file-only mods and unverified parameters on the existing PRC path.
+fn compatible(field: &str, value: &crate::mod_project::ParamValue) -> bool {
+    use crate::mod_project::ParamValue;
+    matches!(field, "air_accel_x_mul" | "air_brake_x" | "air_speed_x_stable"
+        | "dash_speed" | "ground_brake" | "run_accel_add" | "walk_accel_mul"
+        | "walk_speed_max" | "weight")
+        && matches!(value, ParamValue::Float(n) if n.is_finite() && n.abs() <= 1_000_000.0)
+}
+
+pub(super) fn can_embed_traits(project: &crate::mod_project::ModProjectFile) -> bool {
+    let mut found = false;
+    for edits in project.fighters.values() {
+        for (field, value) in crate::roster::traits::edits_for(&edits.params) {
+            if !compatible(field, value) { return false; }
+            found = true;
+        }
+    }
+    found
+}
+
+// Keep mixed and unverified parameters on the existing PRC path.
 // The temporary PRC is also our reference for the value and type actually exported.
 pub(super) fn embed_traits(
     root: &Path,
     project: &crate::mod_project::ModProjectFile,
     snapshot: &mut Value,
 ) -> Result<()> {
-    use crate::mod_project::ParamValue;
     use crate::roster::traits::{edits_for, FighterTraits, FIGHTER_PARAM_PATH};
     let path = root.join(FIGHTER_PARAM_PATH);
     let mut rows = std::collections::BTreeMap::new();
@@ -20,10 +38,7 @@ pub(super) fn embed_traits(
         let labels = fields.keys().map(|key| (hash40::hash40(key).0, key.clone())).collect();
         let table = FighterTraits::open(&path, fighter, &labels)?;
         for (field, value) in fields {
-            if !matches!(field.as_str(), "air_accel_x_mul" | "air_brake_x" | "air_speed_x_stable"
-                | "dash_speed" | "ground_brake" | "run_accel_add" | "walk_accel_mul"
-                | "walk_speed_max" | "weight")
-                || !matches!(value, ParamValue::Float(n) if n.is_finite() && n.abs() <= 1_000_000.0) {
+            if !compatible(field, value) {
                 return Ok(());
             }
             if table.get(field) != Some(value) {
@@ -242,10 +257,13 @@ mod tests {
             params.files.insert(FIGHTER_PARAM_PATH.into(), [(key.to_owned(), value)].into());
         };
         let mut snapshot = json!({});
+        assert!(!can_embed_traits(&project));
         edit(&mut project, "jump_squat_frame", ParamValue::I32(3));
+        assert!(!can_embed_traits(&project));
         embed_traits(dir.path(), &project, &mut snapshot).unwrap();
         assert!(file.is_file() && snapshot.get("trait_rules").is_none());
         edit(&mut project, "weight", ParamValue::Float(99.));
+        assert!(can_embed_traits(&project));
         assert!(embed_traits(dir.path(), &project, &mut snapshot).is_err());
         assert!(file.is_file());
         edit(&mut project, "weight", ParamValue::Float(98.));
