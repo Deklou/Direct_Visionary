@@ -1,0 +1,43 @@
+name: Skyline builds
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - plugins/slight_replica/**
+      - src/shared_scripts.rs
+      - src/app/standalone_runtime*
+      - src/app/standalone_runtime/**
+      - .github/workflows/skyline.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skyline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: plugins/slight_replica
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Skyline
+        run: |
+          cargo install cargo-skyline --locked --version 3.5.0
+          cargo skyline update-std
+      - name: Live with reduced effects
+        run: |
+          echo acmd > "$RUNNER_TEMP/off.txt"
+          python3 tools/build_plugin.py --debug-off "$RUNNER_TEMP/off.txt"
+      - name: Standalone mod
+        run: |
+          export VISIONARY_RUNTIME_RULES="$RUNNER_TEMP/runtime_rules.json"
+          jq '{abi:1, id:"00000000000000000000000000000001", requires:["runtime-v1"], scripts:"", files:{}, rules:.}' src/standalone_probe.json > "$VISIONARY_RUNTIME_RULES"
+          cargo skyline build --release --features shared-runtime
+          grep -aFq visionary_register_v1 target/aarch64-skyline-switch/release/lib_effect_viewer.nro
+          git diff --exit-code -- Cargo.lock
