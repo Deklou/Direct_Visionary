@@ -50,7 +50,11 @@ function Start-Visionary {
     }
     $env:VISIONARY_SD_DIR = $gameSdDir
     Write-Host 'Lancement de Visionary...'
-    & $gui
+    if ($Action -eq 'Editor') {
+        & $gui --no-auto-deploy
+    } else {
+        & $gui
+    }
 }
 
 if ($Action -eq 'Launch') {

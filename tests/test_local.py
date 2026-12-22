@@ -171,12 +171,14 @@ class DevModes(unittest.TestCase):
                 r"C:\Emulateurs\Ryujinx_Modding\portable",
                 str(portable).replace("'", "''"),
             )
-            (root / "dev.ps1").write_text(script)
+            script = script.replace("Join-Path (Join-Path $HOME 'Desktop') 'Visionary_Test'", "$PSScriptRoot")
+            (root / "dev.ps1").write_text(script.replace("& $gui", "Invoke-MockEditor"))
             harness = root / "harness.ps1"
             harness.write_text(
                 "param([string]$Mode)\n"
                 "function Get-Process { param($Name, $ErrorAction) }\n"
-                "function cargo { Write-Host 'MOCK-CARGO'; $global:LASTEXITCODE = 0 }\n"
+                "function cargo { Write-Host 'MOCK-CARGO'; Set-Content -LiteralPath (Join-Path $PSScriptRoot 'target/release/visionary.exe') -Value 'mock'; $global:LASTEXITCODE = 0 }\n"
+                "function Invoke-MockEditor { Write-Host \"MOCK-GUI $args\" }\n"
                 "function wsl.exe { Write-Host 'MOCK-WSL'; $global:LASTEXITCODE = 17 }\n"
                 "& (Join-Path $PSScriptRoot 'dev.ps1') -Action $Mode\n"
             )
@@ -199,6 +201,7 @@ class DevModes(unittest.TestCase):
                     )
                     self.assertEqual("MOCK-CARGO" in result.stdout, cargo, result.stdout)
                     self.assertEqual("MOCK-WSL" in result.stdout, wsl, result.stdout)
+                    self.assertEqual("MOCK-GUI --no-auto-deploy" in result.stdout, mode == "Editor", result.stdout)
                     self.assertEqual(target.read_bytes(), b"untouched NRO")
 
 
