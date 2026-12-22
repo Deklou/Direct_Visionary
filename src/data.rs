@@ -143,9 +143,9 @@ pub struct Hitbox {
     pub setoff_kind: String,
     pub lr_check: String,
     pub is_clang: bool,
-    /// Extra attack flag (int, usually 0).
+    /// Shield damage. Historical field names are part of the project and wire formats.
     pub is_add_attack: i32,
-    /// Hitbox attribute float (usually 0.0).
+    /// Trip chance.
     pub hitbox_attr: f32,
     /// Rehit flag (int, usually 0). The serialized field name remains `ground_or_air` for wire
     /// compatibility with existing projects and plugin messages.
@@ -3007,6 +3007,12 @@ impl AcmdScript {
         self.flatten_hitboxes(true)
     }
 
+    pub(crate) fn individual_attack_clears(&self) -> Vec<(u32, u32)> {
+        let mut acc = WalkAccum { individual_clears: Some(Vec::new()), ..Default::default() };
+        eval_stmts(&self.stmts, 0.0, &mut Vec::new(), &mut acc);
+        acc.individual_clears.unwrap_or_default()
+    }
+
     fn flatten_hitboxes(&self, remember_replacements: bool) -> Vec<Hitbox> {
         let mut hitboxes: Vec<Hitbox> = Vec::new();
         let mut hurt = WalkAccum { remember_replacements, ..Default::default() };
@@ -5447,6 +5453,7 @@ impl AcmdScript {
 #[derive(Default)]
 struct WalkAccum {
     remember_replacements: bool,
+    individual_clears: Option<Vec<(u32, u32)>>,
     states: Vec<HurtboxState>,
     conditions: Vec<HurtboxConditionState>,
     pris: Vec<ColPriState>,
@@ -6472,6 +6479,9 @@ fn eval_excute_stmt(s: &ExcuteStmt, frame: f32, hitboxes: &mut Vec<Hitbox>, hurt
         // AttackModule clears attack hitboxes only — a grab box survives it and
         // is ended by GrabModule::clear_all instead.
         ExcuteStmt::Clear(id) => {
+            if let Some(clears) = &mut hurt.individual_clears {
+                clears.push((*id, script_frame(frame)));
+            }
             let end = script_frame(frame).saturating_sub(1);
             for hitbox in hitboxes.iter_mut().filter(|hitbox| {
                 is_attack_category(hitbox.category)

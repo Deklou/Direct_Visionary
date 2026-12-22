@@ -708,7 +708,7 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value], masks: &mut Masks)
             let mut covered = false;
             // A complete phase sequence replaces the slot, including any native
             // overrides. A sparse edit alone still cannot overwrite an injection.
-            let phased = family == HITS && changes.iter().any(|change|
+            let phased = family == HITS && attack_id(row).is_some() && changes.iter().any(|change|
                 matches!(change["inject"]["command"].as_str(), Some("ATTACK_PHASE" | "ATTACK_NEW"))
                     && change["costume_slots"].as_array().unwrap().contains(slot));
             for change in changes {

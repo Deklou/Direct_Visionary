@@ -989,6 +989,7 @@ fn collision_rules(
             bail!("saved hitbox baseline differs from source");
         }
     }
+    super::hitbox_transitions::check_source(current, &original).map_err(anyhow::Error::msg)?;
     let mut script = record.script.clone();
     let rate_rules = motion_rate_edits(&original, &mut script, motion)?;
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
@@ -1930,7 +1931,8 @@ fn hybrid_acmd_source(
                             // The structural planner may not express an authored multi-phase
                             // ATTACK timeline. A complete source replacement can preserve it.
                             if let Err(error) = collision_rules(record, source, motion, &captures) {
-                                use_game = format!("{error:#}").contains("ambiguous structural change or overlapping phases");
+                                use_game = !record.hitboxes.iter().any(|h| h.transition.explicit())
+                                    && format!("{error:#}").contains("ambiguous structural change or overlapping phases");
                             }
                             if use_game && data.animation_speed.iter().any(|edit| edit.motion == motion
                                 && edit.binding.scope.slots.iter().any(|slot| slots.contains(slot))) {
@@ -3487,6 +3489,28 @@ if macros::is_excute(agent) {
     #[test]
     fn incomplete_live_family_is_never_exported() {
         assert!(append_complete_family(&mut Vec::new(), "Shieldstun", 1, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn validation_project_keeps_two_added_phases_on_one_slot() {
+        let mut project: ModProjectFile = serde_json::from_str(include_str!(
+            "../../tests/validation_projects/hitbox-phases/modproject.json"
+        )).unwrap();
+        project.migrate().unwrap();
+        let snapshot = build_snapshot(&project, |_| true, Vec::new()).unwrap();
+        let rows = snapshot["hitbox_rules_scoped"].as_array().unwrap();
+        let events: Vec<_> = rows.iter().filter_map(|r| r.get("inject"))
+            .filter(|inj| !inj.is_null()).collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["command"], "ATTACK_NEW");
+        assert_eq!(events[0]["args"][3]["v"], 8.0);
+        assert_eq!(events[1]["command"], "ATTACK_PHASE");
+        assert_eq!(events[1]["args"][3]["v"], 3.0);
+        assert_eq!(events[2]["command"], "ATTACK_CLEAR_ID");
+        assert_eq!(events[2]["frame"], 18.0);
+        let record = &project.fighters["mario"].scoped_acmd[0].edits.acmd["appeal_hi_r"];
+        assert_eq!(record.script.editor_hitboxes()[1].transition, crate::data::HitTransition::Automatic);
+        assert_eq!(record.hitboxes[1].transition, crate::data::HitTransition::Continue);
     }
 
     #[test]

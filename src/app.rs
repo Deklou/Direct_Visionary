@@ -25764,7 +25764,15 @@ If you step every basis for a                          type and NONE of them mat
                 cur_used[ci] = true;
                 pri_used[pi] = true;
                 let h = &current[ci];
-                if h != p {
+                let changed = if h.transition == p.transition {
+                    h != p
+                } else {
+                    // A legacy project can be compared with a newly parsed native baseline.
+                    let mut original = p.clone();
+                    original.transition = h.transition;
+                    h != &original
+                };
+                if changed {
                     if p.category == 2 {
                         missing_donor |=
                             !Self::append_wind_replacement_rules(&mut rules, motion, p, h);
@@ -25936,9 +25944,16 @@ If you step every basis for a                          type and NONE of them mat
             return;
         };
         let captures = self.captures_for_selected_fighter(motion);
-        let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_for(
-            motion, &self.state.hitboxes_pristine, &self.state.hitboxes, &captures,
-        );
+        let body = self.move_source_cache.get(&mv_key)
+            .map_or(self.state.loaded_body.as_str(), |source| source.body.as_str());
+        let (rules, missing_donor, lifetime_error, refused_retime) =
+            if let Some(error) = Self::live_phase_error(&self.state.hitboxes, body) {
+                (Vec::new(), false, Some(error), false)
+            } else {
+                Self::collision_rules_for(
+                    motion, &self.state.hitboxes_pristine, &self.state.hitboxes, &captures,
+                )
+            };
 
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&mv_key);
@@ -29817,7 +29832,15 @@ If you step every basis for a                          type and NONE of them mat
         let mut incomplete = BTreeSet::new();
         for (fighter, move_name, record) in records {
             let key = Self::move_key(&fighter, &move_name);
-            if record.hitboxes_pristine.is_empty() {
+            let body = self.move_source_cache.get(&key).map_or("", |s| s.body.as_str());
+            if let Some(error) = Self::live_phase_error(&record.hitboxes, body) {
+                self.hitbox_rules_store.remove(&key);
+                incomplete.insert(format!("{key} ({error})"));
+                continue;
+            }
+            if record.hitboxes_pristine.is_empty() && !(record.hitboxes.iter().any(|h| h.transition.explicit())
+                && !body.is_empty() && crate::acmd::parse_acmd_script(body).to_hitboxes().is_empty())
+            {
                 incomplete.insert(key);
                 continue;
             }

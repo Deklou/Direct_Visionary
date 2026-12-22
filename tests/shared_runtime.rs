@@ -343,7 +343,7 @@ fn live_phase_sequence_replaces_and_restores_the_installed_slot() {
     let first = json!({"fighter_kind":24,"motion":123,"costume_slots":[0],"hitbox_id":0,
         "overrides":{"damage":12}});
     let late = json!({"fighter_kind":24,"motion":123,"costume_slots":[0],
-        "inject":{"command":"ATTACK_PHASE","frame":6,"args":[{"t":"Int","v":0}]}});
+        "inject":{"command":"ATTACK_PHASE","frame":6,"args":[{"t":"i","v":0}]}});
     let clear = json!({"fighter_kind":24,"motion":123,"costume_slots":[0],"category":37,
         "hitbox_id":0,"inject":{"command":"ATTACK_CLEAR_ID","frame":8}});
     base[H] = json!([first,late,clear]);

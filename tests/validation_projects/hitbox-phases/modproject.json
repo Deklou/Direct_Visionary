@@ -1,0 +1,243 @@
+{
+  "version": 25,
+  "name": "hitbox_phases",
+  "fighters": {
+    "mario": {
+      "scoped_acmd": [
+        {
+          "binding": {
+            "scope": {
+              "key": "mario",
+              "fighter": "mario",
+              "slots": [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7
+              ]
+            },
+            "authored_name_id": null
+          },
+          "edits": {
+            "acmd": {
+              "appeal_hi_r": {
+                "fighter": "mario",
+                "fighter_display": "Mario",
+                "move_name": "appeal_hi_r",
+                "slot_scope": 0,
+                "slot_scopes": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7
+                ],
+                "hitboxes_pristine": [],
+                "hitboxes": [
+                  {
+                    "func": "ATTACK",
+                    "id": 0,
+                    "part": 0,
+                    "bone_name": "top",
+                    "angle": 361,
+                    "kb_scaling": 10,
+                    "fkb": 0,
+                    "kb_base": 0,
+                    "size": 9.0,
+                    "offset_x": 0.0,
+                    "offset_y": 7.0,
+                    "offset_z": 6.0,
+                    "capsule_end": null,
+                    "hitlag_mult": 1.0,
+                    "sdi_mult": 1.0,
+                    "setoff_kind": "ATTACK_SETOFF_KIND_ON",
+                    "lr_check": "ATTACK_LR_CHECK_POS",
+                    "is_clang": false,
+                    "is_add_attack": 0,
+                    "hitbox_attr": 0.0,
+                    "ground_or_air": 0,
+                    "is_mtk": false,
+                    "is_shield_disable": false,
+                    "is_reflectable": false,
+                    "is_absorbable": false,
+                    "is_landing_attack": true,
+                    "situation_mask": "COLLISION_SITUATION_MASK_GA",
+                    "category_mask": "COLLISION_CATEGORY_MASK_ALL",
+                    "part_mask": "COLLISION_PART_MASK_ALL",
+                    "no_finish_camera": false,
+                    "collision_attr": "collision_attr_normal",
+                    "sound_level": "ATTACK_SOUND_LEVEL_M",
+                    "sound_attr": "COLLISION_SOUND_ATTR_PUNCH",
+                    "attack_region": "ATTACK_REGION_PUNCH",
+                    "damage": 8.0,
+                    "active_start": 8,
+                    "active_end": 11,
+                    "hitbox_type": 0
+                  },
+                  {
+                    "func": "ATTACK",
+                    "id": 0,
+                    "part": 0,
+                    "bone_name": "top",
+                    "angle": 361,
+                    "kb_scaling": 10,
+                    "fkb": 0,
+                    "kb_base": 0,
+                    "size": 9.0,
+                    "offset_x": 0.0,
+                    "offset_y": 7.0,
+                    "offset_z": 6.0,
+                    "capsule_end": null,
+                    "hitlag_mult": 1.0,
+                    "sdi_mult": 1.0,
+                    "setoff_kind": "ATTACK_SETOFF_KIND_ON",
+                    "lr_check": "ATTACK_LR_CHECK_POS",
+                    "is_clang": false,
+                    "is_add_attack": 0,
+                    "hitbox_attr": 0.0,
+                    "ground_or_air": 0,
+                    "is_mtk": false,
+                    "is_shield_disable": false,
+                    "is_reflectable": false,
+                    "is_absorbable": false,
+                    "is_landing_attack": true,
+                    "situation_mask": "COLLISION_SITUATION_MASK_GA",
+                    "category_mask": "COLLISION_CATEGORY_MASK_ALL",
+                    "part_mask": "COLLISION_PART_MASK_ALL",
+                    "no_finish_camera": false,
+                    "collision_attr": "collision_attr_normal",
+                    "sound_level": "ATTACK_SOUND_LEVEL_M",
+                    "sound_attr": "COLLISION_SOUND_ATTR_PUNCH",
+                    "attack_region": "ATTACK_REGION_PUNCH",
+                    "damage": 3.0,
+                    "active_start": 12,
+                    "active_end": 18,
+                    "hitbox_type": 0,
+                    "transition": "continue"
+                  }
+                ],
+                "script": {
+                  "stmts": [
+                    {
+                      "Frame": 8.0
+                    },
+                    {
+                      "Excute": [
+                        {
+                          "Attack": {
+                            "func": "ATTACK",
+                            "id": 0,
+                            "part": 0,
+                            "bone_name": "top",
+                            "angle": 361,
+                            "kb_scaling": 10,
+                            "fkb": 0,
+                            "kb_base": 0,
+                            "size": 9.0,
+                            "offset_x": 0.0,
+                            "offset_y": 7.0,
+                            "offset_z": 6.0,
+                            "capsule_end": null,
+                            "hitlag_mult": 1.0,
+                            "sdi_mult": 1.0,
+                            "setoff_kind": "ATTACK_SETOFF_KIND_ON",
+                            "lr_check": "ATTACK_LR_CHECK_POS",
+                            "is_clang": false,
+                            "is_add_attack": 0,
+                            "hitbox_attr": 0.0,
+                            "ground_or_air": 0,
+                            "is_mtk": false,
+                            "is_shield_disable": false,
+                            "is_reflectable": false,
+                            "is_absorbable": false,
+                            "is_landing_attack": true,
+                            "situation_mask": "COLLISION_SITUATION_MASK_GA",
+                            "category_mask": "COLLISION_CATEGORY_MASK_ALL",
+                            "part_mask": "COLLISION_PART_MASK_ALL",
+                            "no_finish_camera": false,
+                            "collision_attr": "collision_attr_normal",
+                            "sound_level": "ATTACK_SOUND_LEVEL_M",
+                            "sound_attr": "COLLISION_SOUND_ATTR_PUNCH",
+                            "attack_region": "ATTACK_REGION_PUNCH",
+                            "damage": 8.0
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "Frame": 12.0
+                    },
+                    {
+                      "Excute": [
+                        {
+                          "Attack": {
+                            "func": "ATTACK",
+                            "id": 0,
+                            "part": 0,
+                            "bone_name": "top",
+                            "angle": 361,
+                            "kb_scaling": 10,
+                            "fkb": 0,
+                            "kb_base": 0,
+                            "size": 9.0,
+                            "offset_x": 0.0,
+                            "offset_y": 7.0,
+                            "offset_z": 6.0,
+                            "capsule_end": null,
+                            "hitlag_mult": 1.0,
+                            "sdi_mult": 1.0,
+                            "setoff_kind": "ATTACK_SETOFF_KIND_ON",
+                            "lr_check": "ATTACK_LR_CHECK_POS",
+                            "is_clang": false,
+                            "is_add_attack": 0,
+                            "hitbox_attr": 0.0,
+                            "ground_or_air": 0,
+                            "is_mtk": false,
+                            "is_shield_disable": false,
+                            "is_reflectable": false,
+                            "is_absorbable": false,
+                            "is_landing_attack": true,
+                            "situation_mask": "COLLISION_SITUATION_MASK_GA",
+                            "category_mask": "COLLISION_CATEGORY_MASK_ALL",
+                            "part_mask": "COLLISION_PART_MASK_ALL",
+                            "no_finish_camera": false,
+                            "collision_attr": "collision_attr_normal",
+                            "sound_level": "ATTACK_SOUND_LEVEL_M",
+                            "sound_attr": "COLLISION_SOUND_ATTR_PUNCH",
+                            "attack_region": "ATTACK_REGION_PUNCH",
+                            "damage": 3.0
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "Frame": 19.0
+                    },
+                    {
+                      "Excute": [
+                        {
+                          "Clear": 0
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "move_sources": {
+              "appeal_hi_r": {
+                "body": "unsafe extern \"C\" fn game_appealhir(agent: &mut L2CAgentBase) {\n}\n"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

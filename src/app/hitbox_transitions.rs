@@ -72,13 +72,39 @@ pub(super) fn phase_ids(rows: &[Hitbox]) -> Result<BTreeSet<u32>, &'static str> 
             {
                 return Err("Phases need a free ATTACK slot (0–7), finite non-overlapping frames and a non-negative Rehit.");
             }
+            if end_event(h, rows) == End::AfterSpawn && rows.iter().any(|other|
+                attack(other) && other.id == id && other.active_start == h.active_end + 1)
+            {
+                return Err("A continuing Part cannot release and reuse the same slot for another Part.");
+            }
             end = h.active_end;
         }
     }
     Ok(ids)
 }
 
+/// The existing hook can preserve slots across clear_all only. Do not publish
+/// a continuation that a native, single-slot clear would silently interrupt.
+pub(super) fn check_source(rows: &[Hitbox], source: &crate::data::AcmdScript) -> Result<(), &'static str> {
+    let ids = phase_ids(rows)?;
+    if ids.is_empty() { return Ok(()); }
+    for (id, frame) in source.individual_attack_clears() {
+        if ids.contains(&id) && rows.iter().any(|h| attack(h) && h.id == id
+            && h.active_start <= frame && (h.active_end >= frame ||
+                (h.active_end + 1 == frame && end_event(h, rows) != End::Clear)))
+        {
+            return Err("A native clear(id) intersects this phase. Its collision history cannot be preserved.");
+        }
+    }
+    Ok(())
+}
+
 impl VisionaryApp {
+    pub(super) fn live_phase_error(rows: &[Hitbox], body: &str) -> Option<&'static str> {
+        if !rows.iter().any(|h| h.transition.explicit()) { return None; }
+        check_source(rows, &crate::acmd::parse_acmd_script(body)).err()
+    }
+
     /// Claim linked slots together before the ordinary retiming planner processes the rest.
     /// Keep native spawns where possible, including their original unmodeled arguments.
     pub(super) fn plan_attack_phases(
@@ -362,6 +388,36 @@ mod tests {
         rows[2].active_start += 1;
         let (rules, _, err, _) = VisionaryApp::collision_rules_for(123, &native, &rows, &[]);
         assert!(rules.is_empty() && err.is_some());
+    }
+
+    #[test]
+    fn unhooked_individual_clear_cannot_silently_break_a_continuation() {
+        use HitTransition::*;
+        let rows = [row(0, 3, 5, Legacy), row(0, 6, 8, Continue)];
+        let source = |event| AcmdScript { stmts: vec![
+            AcmdStmt::Frame(6.0), AcmdStmt::Excute(vec![event]),
+        ] };
+        assert!(check_source(&rows, &source(ExcuteStmt::Clear(0))).is_err());
+        assert!(check_source(&rows, &source(ExcuteStmt::Clear(1))).is_ok());
+        assert!(check_source(&rows, &source(ExcuteStmt::ClearAll)).is_ok());
+    }
+
+    #[test]
+    fn old_projects_ignore_inferred_metadata_until_the_user_chooses_a_transition() {
+        use HitTransition::*;
+        let native = [row(0, 3, 5, Legacy), row(0, 6, 8, Automatic)];
+        let mut saved = native.clone();
+        saved[1].transition = Legacy;
+        let (rules, missing, err, refused) = VisionaryApp::collision_rules_for(123, &native, &saved, &[]);
+        assert!(rules.is_empty() && !missing && !refused && err.is_none());
+        saved[1].transition = NewHit;
+        let (rules, _, err, _) = VisionaryApp::collision_rules_for(123, &native, &saved, &[]);
+        assert!(err.is_none());
+        assert!(rules.iter().any(|r| r.suppress && r.hitbox_id == Some(0)));
+        assert_eq!(crate::game_link::test_attack_rule(&rules, 123, 0, 5.0, &[], "ATTACK", true, 0, 0), None);
+        let commands: Vec<_> = rules.iter().filter_map(|r| r.inject.as_ref())
+            .map(|inj| inj.command.as_deref().unwrap()).collect();
+        assert_eq!(commands, ["ATTACK_CLEAR_ID", "ATTACK_NEW", "ATTACK_CLEAR_ID"]);
     }
 
     #[test]
