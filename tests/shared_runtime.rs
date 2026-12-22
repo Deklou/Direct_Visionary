@@ -691,3 +691,70 @@ fn disconnect_restores_traits_and_hits_across_frame_threads() {
     assert_eq!(install(Some(base.clone())), [false; 8]);
     assert_eq!(install(None), [false; 8]);
 }
+
+#[test]
+fn shared_cancel_does_not_remove_siblings_or_disjoint_windows() {
+    let a = package(1, compose::empty());
+    let cancel = |target: &str, start, end| json!({"fighter":"zelda","motion":123,
+        "costume_slots":[0,1],"enabled":true,"condition":"anytime","target":target,
+        "start_frame":start,"end_frame":end,"sync_combo":false});
+    let mut group = a;
+    group["rules"][C] = json!([cancel("grab",4,10),cancel("jump",4,10)]);
+    let mut b = package(2, compose::empty());
+    b["rules"][C] = json!([cancel("grab",4,10),cancel("input",11,15)]);
+    let (merged, warnings) = permutations([group.clone(), b.clone(), fixture(3,18,123,1,1.)]);
+    assert!(warnings.is_empty());
+    assert_eq!(merged[C].as_array().unwrap().len(),3);
+    let mut live = live_rules();
+    live[C] = b["rules"][C].clone();
+    assert_eq!(preview(&group["rules"], &live).unwrap()[C].as_array().unwrap().len(),3);
+    b["rules"][C] = json!([cancel("input",10,15)]);
+    assert_eq!(plan(&[group.clone(), b.clone()]).unwrap().0[C],json!([]));
+    b["rules"][C][0]["start_frame"] = json!(12);
+    b["rules"][C][0]["sync_combo"] = json!(true);
+    assert_eq!(plan(&[group, b]).unwrap().0[C],json!([]));
+}
+
+#[test]
+fn a_field_edit_preserves_other_attack_phases_and_a_native_lifetime() {
+    let mut a = fixture(1,24,123,0,0.);
+    let phase = |frame,damage| json!({"fighter_kind":24,"motion":123,"hitbox_id":0,
+        "costume_slots":[0],"frame_start":frame,"frame_end":frame,"func":"ATTACK",
+        "overrides":{"source_attack":[damage,70,85,0,50],"damage":damage}});
+    let mut b = fixture(2,24,123,0,0.);
+    let mut change = phase(9,12);
+    change["overrides"].as_object_mut().unwrap().remove("damage");
+    change["overrides"]["size"] = json!(6);
+    b["rules"][H] = json!([change]);
+    let other = phase(12,9);
+    a["rules"][H] = json!([phase(9,12),other]);
+    for lifetime in [false,true] {
+        if lifetime {
+            a["rules"][H].as_array_mut().unwrap().extend([
+                json!({"category":37,"fighter_kind":24,"motion":123,"hitbox_id":0,
+                    "costume_slots":[0],"frame_start":18.5,"frame_end":20.5}),
+                json!({"category":37,"fighter_kind":24,"motion":123,"hitbox_id":0,
+                    "costume_slots":[0],"inject":{"command":"ATTACK_CLEAR_ID","frame":21}})
+            ]);
+        }
+        let (out, warnings) = plan(&[a.clone(), b.clone()]).unwrap();
+        assert!(warnings.is_empty());
+        let rows = out[H].as_array().unwrap();
+        assert_eq!(rows.len(), if lifetime {4} else {2});
+        assert!(rows.contains(&other));
+        assert!(rows.iter().any(|r| r["overrides"]["size"]==6 && r["overrides"]["damage"]==12));
+    }
+}
+
+#[test]
+fn equivalent_recovery_and_native_hitlag_apply_once() {
+    let mut a = package(1,compose::empty());
+    a["rules"][H] = json!([{"fighter_kind":17,"motion":123,"category":43,"costume_slots":[0,1],
+        "hitbox_id":3,"frame_start":32.5,"frame_end":33.5,"overrides":{"atk_mod_value":0.0}}]);
+    a["rules"]["recovery_rules_scoped"] = json!([{"fighter_kind":6,"motions":[456],
+        "costume_slots":[0,1],"status":509,"trigger":"forced_descent","freefall":{"limit":20}}]);
+    let b = package(2,a["rules"].clone());
+    let (out, notes) = plan(&[a.clone(),b]).unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(out,a["rules"]);
+}
