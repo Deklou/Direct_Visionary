@@ -108,6 +108,12 @@ impl Registry {
         self.sources.keys().map(String::as_str)
     }
 
+    pub fn status(&self, id: &str) -> &'static str {
+        if !matches!(self.sources.get(id), Some(Some(_))) { "revision suspended" }
+        else if self.hybrids.contains_key(id) && !self.scripts_enabled(id) { "script conflict · suspended" }
+        else { "included in base" }
+    }
+
     pub fn scripts_enabled(&self, id: &str) -> bool {
         let Some((_, groups)) = self.hybrids.get(id) else { return false };
         self.sources[id].is_some() && self.hybrids.iter().all(|(other, (_, occupied))| {

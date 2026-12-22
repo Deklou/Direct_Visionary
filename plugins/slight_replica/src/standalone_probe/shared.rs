@@ -1,5 +1,5 @@
 //! Only loaded modules register. Never search the SD for other mods.
-use super::{apply, compose::{Registry, MAX_BYTES}, validate, Snapshot};
+use super::{apply, compose::{priorities, Registry, MAX_BYTES}, validate, Snapshot};
 use crate::slight::{diag, hitbox_viewer};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +18,8 @@ struct Boot {
     rules: Option<serde_json::Value>,
     scripts: Vec<(String, Enable)>,
     notes: Vec<String>,
-    packages: Vec<String>,
+    packages: Vec<(String, String)>,
+    choices: Vec<priorities::Choice>,
     targets: std::collections::BTreeMap<String, String>,
     warnings: Vec<String>,
     failure: Option<String>,
@@ -47,7 +48,7 @@ impl Boot {
         diag::note(format!("NRO2 {message}"));
         let package = format!("{label} [{} / {revision}]{}", &id[..8], if hybrid { " · ACMD" } else { "" });
         if message.starts_with("registered ") {
-            self.packages.push(package);
+            self.packages.push((id.clone(),package));
             for (key, target) in targets {
                 if self.targets.len() >= 4096 { break; }
                 if let Some(name) = target.as_str().filter(|s| s.len() <= 120 && !s.contains('<')) {
@@ -72,7 +73,9 @@ impl Boot {
     fn rebuild(&mut self) -> Result<(), String> {
         self.pending = None;
         self.notes.clear();
-        let (rules, notes) = self.registry.plan()?;
+        self.choices.clear();
+        let (rules, notes, choices) = self.registry.plan_report()?;
+        self.choices = choices;
         self.notes = notes;
         let scripts = self.scripts.iter().any(|(id, _)| self.registry.scripts_enabled(id));
         self.pending = Some(validate(&rules.to_string(), scripts)?);
@@ -93,7 +96,19 @@ pub unsafe extern "C" fn visionary_register_v1(data: *const u8, len: usize, cb: 
         diag::note("NRO2 late package refused, restart required");
         return 0;
     }
-    let boot = state.get_or_insert_with(Boot::default);
+    let boot = state.get_or_insert_with(|| {
+        let mut boot = Boot::default();
+        let path = format!("sd:/{}", priorities::FILE);
+        match priorities::read(std::path::Path::new(&path)) {
+            Ok(saved) => boot.registry.priorities = saved,
+            Err(e) => {
+                let warning = format!("Ignoring unreadable priorities: {e}");
+                diag::note(&warning);
+                boot.warnings.push(warning);
+            }
+        }
+        boot
+    });
     match boot.add(std::slice::from_raw_parts(data, len), cb) {
         Ok(true) => 2,
         Ok(false) => 1,
@@ -141,6 +156,7 @@ pub(crate) fn owner() -> bool {
 
 pub(crate) fn start() {
     diag::note(format!("NRO2 owner={:#x}", token()));
+    diag::note("Visionary shared planner v2");
     #[cfg(not(feature = "shared-live"))]
     submit(visionary_register_v1);
 }
@@ -152,14 +168,34 @@ pub(crate) fn publish() {
     if CLOSED.swap(true, Ordering::AcqRel) { return; }
     let mut boot = state.take().unwrap_or_default();
     drop(state);
-    for package in &boot.packages { diag::note(format!("Visionary mod: {package}")); }
+    let mut packages = Vec::new();
+    for (id, package) in &boot.packages {
+        let status = if boot.pending.is_none() { "not applied" } else { boot.registry.status(id) };
+        let line = format!("{status} · {package}");
+        diag::note(format!("Visionary mod: {line}"));
+        packages.push(line);
+    }
+    for choice in &mut boot.choices {
+        if let Some(word) = choice.target.split_whitespace().next() {
+            let key = word.split(':').take(2).collect::<Vec<_>>().join(":");
+            if let Some(label) = boot.targets.get(&key) {
+                choice.target = choice.target.replacen(word,label,1);
+            }
+        }
+        for (id, value) in &mut choice.options {
+            if let Some((_, name)) = boot.packages.iter().find(|(owner,_)| owner == id) {
+                *value = format!("{name} · {value}");
+            }
+        }
+        diag::note(format!("NRO2 choice {} {:?} selected={:?}", choice.target,choice.options,choice.applied));
+    }
     if let Some(error) = boot.failure.take() {
         boot.warnings.push(format!("No autonomous rules applied: {error}"));
     }
     if boot.pending.is_none() && !boot.packages.is_empty() {
         boot.warnings.push("Autonomous base unavailable. Check sd:/slight/diag.txt.".into());
     }
-    for note in boot.notes.iter().take(48) {
+    for note in boot.notes.iter().take(128) {
         let mut line = note.chars().take(512).collect::<String>();
         for id in boot.registry.ids() { line = line.replace(id, &id[..8]); }
         for word in note.split_whitespace() {
@@ -171,13 +207,15 @@ pub(crate) fn publish() {
         boot.warnings.push(line.replace("hitbox_rules_scoped", "attack / movement")
             .replace("cancel_rules_scoped", "cancel").replace("spawn_rules_scoped", "effect"));
     }
-    if boot.notes.len() > 48 { boot.warnings.push("More conflicts in sd:/slight/diag.txt".into()); }
+    if boot.notes.len() > 128 {
+        boot.warnings.push(format!("{} more conflicts in sd:/slight/diag.txt", boot.notes.len()-128));
+    }
     let callbacks: Vec<_> = boot.scripts.into_iter()
         .filter_map(|(id, cb)| boot.registry.scripts_enabled(&id).then_some(cb)).collect();
     for note in boot.notes { diag::note(format!("NRO2 {note}")); }
     let Some(snapshot) = boot.pending else {
         #[cfg(feature = "shared-live")]
-        super::live::seal(Registry::default(), None, None, boot.packages, boot.warnings);
+        super::live::seal(Registry::default(), None, None, packages, boot.warnings, boot.choices);
         if cfg!(feature = "shared-live") { diag::note("NRO2 Live without autonomous rules"); }
         else { diag::note("NRO2 no valid generation"); }
         return;
@@ -190,12 +228,13 @@ pub(crate) fn publish() {
         #[cfg(feature = "shared-live")]
         {
             boot.warnings.push("Autonomous rules could not be applied.".into());
-            super::live::seal(Registry::default(), None, None, boot.packages, boot.warnings);
+            packages = boot.packages.iter().map(|(_,name)| format!("not applied · {name}")).collect();
+            super::live::seal(Registry::default(), None, None, packages, boot.warnings, boot.choices);
         }
         return;
     }
     #[cfg(feature = "shared-live")]
-    super::live::seal(boot.registry, boot.rules, Some(base), boot.packages, boot.warnings);
+    super::live::seal(boot.registry, boot.rules, Some(base), packages, boot.warnings, boot.choices);
     for enable in callbacks { enable(); }
     diag::note(format!("NRO2 published hits/cancels/recovery/spawns={counts:?}"));
 }

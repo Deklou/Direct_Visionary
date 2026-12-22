@@ -1,3 +1,8 @@
+#[path = "../mod_priorities.rs"]
+mod priorities;
+#[path = "priority_menu.rs"]
+mod priority_menu;
+
 use super::{queue_latest_full_replace, GameLink, Shared};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -26,6 +31,7 @@ pub(super) struct Live {
     packages: Vec<String>,
     warnings: Vec<String>,
     reported: bool,
+    priorities: priority_menu::Menu,
     mechanics: Value,
     native_mechanics: std::collections::BTreeSet<String>,
     project: Option<PathBuf>,
@@ -142,6 +148,10 @@ impl Live {
         ) {
             self.packages = packages;
             self.warnings = warnings;
+            if body["planner"] != 2 {
+                self.warnings.push("Older shared engine. Update the Live plugin to enable conflict priorities.".into());
+            }
+            self.priorities.choices = serde_json::from_value(body["choices"].clone()).unwrap_or_default();
             self.reported = true;
         }
     }
@@ -230,6 +240,7 @@ impl GameLink {
         }
         if live.reported {
             ui.label(format!("{} registered mods", live.packages.len()));
+            live.priorities.show(ui);
             egui::ScrollArea::vertical().id_salt("installed_mods").max_height(172.).show(ui, |ui| {
                 for package in &live.packages { ui.label(package); }
                 for warning in &live.warnings {
@@ -359,7 +370,7 @@ mod tests {
     #[test]
     fn reports_belong_to_the_current_connection() {
         let mut live = Live { enabled: true, ..Default::default() };
-        let report = json!({"client":7,"packages":["A"],"warnings":["conflict"]});
+        let report = json!({"client":7,"packages":["A"],"warnings":["conflict"],"planner":2});
         live.receive_report(Some(8), &report);
         assert!(!live.reported);
         live.receive_report(Some(7), &report);

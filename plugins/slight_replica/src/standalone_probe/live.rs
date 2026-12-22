@@ -19,6 +19,7 @@ use state::Families;
 struct Base {
     packages: Vec<String>,
     warnings: Vec<String>,
+    choices: Vec<compose::priorities::Choice>,
     registry: compose::Registry,
     families: Families,
     rules: Value,
@@ -73,7 +74,7 @@ static PENDING: Mutex<Option<Update>> = Mutex::new(None);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: Option<Snapshot>,
-    packages: Vec<String>, warnings: Vec<String>) {
+    packages: Vec<String>, warnings: Vec<String>, choices: Vec<compose::priorities::Choice>) {
     let rules = rules
         .filter(|_| pending.is_some())
         .unwrap_or_else(compose::empty);
@@ -91,6 +92,7 @@ pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: O
     let _ = BASE.set(Base {
         packages,
         warnings,
+        choices,
         registry,
         rules,
         snapshot,
@@ -194,7 +196,7 @@ impl Receiver {
         let client = tcp::client_id();
         if msg["report"] == true {
             tcp::queue(json!({"header":"ModReport","body":{"client":client,
-                "packages":base.packages,"warnings":base.warnings}}).to_string());
+                "packages":base.packages,"warnings":base.warnings,"choices":base.choices,"planner":2}}).to_string());
         }
         match prepare(base, &msg, client, generation) {
             Ok(update) => {
