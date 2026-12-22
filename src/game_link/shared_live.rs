@@ -163,6 +163,16 @@ impl Shared {
 }
 
 impl GameLink {
+    pub fn cancel_shared_replacement(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            let live = &mut shared.live;
+            live.replace = false;
+            live.id = None;
+            live.pending = None;
+            live.dirty = live.enabled;
+        }
+    }
+
     pub fn flush_shared_live(&self, project: Option<&Path>) {
         if self.sends_suppressed() {
             return;

@@ -44,23 +44,63 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// Created only on explicit shared export. Opening or saving a V24 project stays unchanged.
-fn identity(project: &Path) -> Result<String> {
+fn new_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("project ID: {e}"))?;
+    Ok(hex(&bytes))
+}
+
+fn write_id(project: &Path, id: &str) -> Result<()> {
+    use std::io::Write;
     let path = project.with_extension("visionary-id");
-    if !path.try_exists()? {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("project ID: {e}"))?;
-        let id = u128::from_le_bytes(bytes);
-        let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("project directory")?)?;
-        use std::io::Write;
-        writeln!(temp, "{id:032x}")?;
-        temp.persist_noclobber(&path)?;
-    }
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("project directory")?)?;
+    writeln!(temp, "{id}")?;
+    temp.persist_noclobber(&path)?;
+    Ok(())
+}
+
+fn read_id(project: &Path) -> Result<Option<String>> {
+    let path = project.with_extension("visionary-id");
+    if !path.try_exists()? { return Ok(None); }
     let id = std::fs::read_to_string(path)?.trim().to_owned();
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         bail!("invalid .visionary-id next to project");
     }
+    Ok(Some(id))
+}
+
+fn identity(project: &Path) -> Result<String> {
+    if let Some(id) = read_id(project)? { return Ok(id); }
+    let id = new_id()?;
+    write_id(project, &id)?;
     Ok(id)
+}
+
+pub(in crate::app) fn save_copy(
+    project: &crate::mod_project::ModProjectFile, source: Option<&Path>,
+    dest: &Path, assets: &str, independent: bool,
+) -> Result<()> {
+    let dir = dest.parent().context("missing project folder")?;
+    if dest.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("json")) {
+        bail!("Choose a .json project file");
+    }
+    let id = if independent {
+        if dir.read_dir()?.next().is_some() {
+            bail!("Choose an empty folder for the independent mod and its assets");
+        }
+        Some(new_id()?)
+    } else {
+        source.map(read_id).transpose()?.flatten()
+    };
+    let existing = read_id(dest)?;
+    if existing.is_some() && existing != id {
+        bail!("Destination belongs to another mod. Choose a new project file.");
+    }
+    crate::mod_export::write_portable_project(project, dest, assets)?;
+    if let (None, Some(id)) = (existing, id) {
+        write_id(dest, &id).context("Project written but its identity could not be saved")?;
+    }
+    Ok(())
 }
 
 // Report only collisions between known exports. ARCropolis owns the actual files.
@@ -196,6 +236,25 @@ mod tests {
         embed_traits(dir.path(), &project, &mut snapshot).unwrap();
         assert!(!file.exists());
         assert_eq!(snapshot["trait_rules"][0]["fields"]["weight"]["Float"], 98.0);
+    }
+
+    #[test]
+    fn save_as_preserves_identity_and_independent_copy_cannot_replace_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.json");
+        let copy = dir.path().join("copy.json");
+        let fresh = dir.path().join("fresh");
+        std::fs::create_dir(&fresh).unwrap();
+        let fork = fresh.join("modproject.json");
+        let project = crate::mod_project::ModProjectFile::default();
+        let id = identity(&original).unwrap();
+        save_copy(&project, Some(&original), &copy, "assets", false).unwrap();
+        assert_eq!(identity(&copy).unwrap(), id);
+        save_copy(&project, Some(&copy), &fork, "assets", true).unwrap();
+        assert_ne!(identity(&fork).unwrap(), id);
+        assert!(save_copy(&project, Some(&fork), &copy, "assets", false).is_err());
+        assert!(save_copy(&project, Some(&copy), &copy, "assets", true).is_err());
+        assert_eq!(identity(&copy).unwrap(), id);
     }
 
     #[test]

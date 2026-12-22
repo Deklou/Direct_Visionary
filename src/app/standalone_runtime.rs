@@ -2033,6 +2033,7 @@ fn shell_quote(s: &str) -> String {
 }
 
 mod shared_export;
+pub(super) use shared_export::save_copy;
 
 fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, dest: &std::path::Path,
     effect_source: Option<&std::path::Path>, shared: bool) -> Result<()> {

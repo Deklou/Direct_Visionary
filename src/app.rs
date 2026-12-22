@@ -4897,8 +4897,15 @@ impl VisionaryApp {
             }
             ui.close();
         }
-        if ui.button("Save As…").on_hover_text("Relocate the current project to a new modproject.json (edits otherwise autosave)").clicked() {
+        if ui.button("Save As…").on_hover_text("Keep the mod ID. Future exports update the same mod.").clicked() {
             self.save_project_as();
+            ui.close();
+        }
+        if ui.button("Duplicate as Independent Mod…")
+            .on_hover_text("Save a separate project with a new mod ID in an empty folder. The original is unchanged.")
+            .clicked()
+        {
+            self.save_project_copy(true);
             ui.close();
         }
         ui.separator();
@@ -20569,7 +20576,7 @@ If you step every basis for a                          type and NONE of them mat
             .unwrap_or_else(|| "project".into());
         let asset_dir = format!("{stem}_assets");
         let previous_project = self.project_path.clone();
-        match crate::mod_export::write_portable_project(&project, &path, &asset_dir) {
+        match standalone_runtime::save_copy(&project, previous_project.as_deref(), &path, &asset_dir, false) {
             Ok(()) => {
                 let overlay_report = previous_project
                     .as_deref()
@@ -20689,6 +20696,10 @@ If you step every basis for a                          type and NONE of them mat
 
     /// Save As always asks, then relocates the current project there.
     fn save_project_as(&mut self) {
+        self.save_project_copy(false);
+    }
+
+    fn save_project_copy(&mut self, independent: bool) {
         if self.workspace_copy_rx.is_some() {
             self.state.status =
                 "Wait for the base game files to finish copying before Save As.".into();
@@ -20696,7 +20707,7 @@ If you step every basis for a                          type and NONE of them mat
         }
         let project = self.build_project();
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Save project as…")
+            .set_title(if independent { "Save independent mod in an empty folder" } else { "Save project as…" })
             .set_file_name(crate::mod_project::PROJECT_FILE_NAME)
             .add_filter("Mod project", &["json"]);
         if let Some(current) = self
@@ -20718,12 +20729,15 @@ If you step every basis for a                          type and NONE of them mat
             .unwrap_or_else(|| "project".into());
         let asset_dir = format!("{stem}_assets");
         let previous_project = self.project_path.clone();
-        match crate::mod_export::write_portable_project(&project, &path, &asset_dir) {
+        match standalone_runtime::save_copy(&project, previous_project.as_deref(), &path, &asset_dir, independent) {
             Ok(()) => {
                 let overlay_report = previous_project
                     .as_deref()
                     .map(|current| crate::project_hub::preserve_workspace_romfs(current, &path));
                 self.adopt_project_path(&path, &project);
+                if independent {
+                    self.game_link.cancel_shared_replacement();
+                }
                 self.state.status = format!("Saved {}", path.display());
                 match overlay_report {
                     Some(Ok((copied, skipped))) if copied > 0 || !skipped.is_empty() => {
