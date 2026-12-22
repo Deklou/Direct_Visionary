@@ -116,6 +116,21 @@ fn replay_real_exports() {
     assert_eq!(rows.iter().filter(|r| r["motion"] == 56559821323u64 && r["category"] == 45).count(),1);
     assert!(notes.iter().all(|n| n.contains("56559821323")));
     let horizontal = rows.iter().find(|r| r["motion"] == 56559821323u64 && r["category"] == 45).unwrap();
+    let mut registry = Registry::default();
+    for m in &mods { registry.insert(m.clone(), m.to_string().len()).unwrap(); }
+    let (_, _, choices) = registry.plan_report().unwrap();
+    let choice = choices.iter().find(|c| c.target.contains("gravity")).unwrap();
+    assert_eq!(choice.options.len(),2);
+    for id in choice.options.keys() {
+        registry.priorities.insert(choice.key.clone(),id.clone());
+        let (selected, _, _) = registry.plan_report().unwrap();
+        let hits = selected[H].as_array().unwrap();
+        assert_eq!(hits.len(),224);
+        assert!(hits.contains(horizontal));
+        let provider = mods.iter().find(|m| m["id"] == *id).unwrap();
+        assert!(provider["rules"][H].as_array().unwrap().iter().any(|r|
+            r["motion"] == 56559821323u64 && r["category"] == 45 && r != horizontal && hits.contains(r)));
+    }
     let changed = preview(&out, &live).unwrap();
     assert!(changed[H].as_array().unwrap().contains(horizontal));
     assert_eq!(out["mechanics"]["global"]["early_cancel"],true);
@@ -802,4 +817,30 @@ fn priority_is_scoped_to_the_property_and_invalidates_only_if_it_changes() {
     assert!(choices[0].applied.is_none());
     assert!(active[H].as_array().unwrap().iter().any(|r| r["costume_slots"] == json!([2])
         && r["overrides"] == json!({"size":8.})));
+}
+
+#[test]
+fn scripted_fighters_are_isolated_only_with_complete_ownership() {
+    let mut a = fixture(1,18,123,1,7.);
+    let mut b = fixture(2,18,123,1,8.);
+    for m in [&mut a,&mut b] {
+        m["scripts"] = json!("compiled");
+        m["script_groups"] = json!([{"agent":91,"slots":[0],"scripts":[100]}]);
+        m["script_fighters"] = json!({"91":[18,"mariod"]});
+    }
+    let other = fixture(4,21,321,1,6.);
+    a["rules"][H].as_array_mut().unwrap().push(other["rules"][H][0].clone());
+    a["rules"][C] = json!([{"fighter":"mariod","motion":123},{"fighter":"marth","motion":321}]);
+    let c = fixture(3,24,789,1,9.);
+    let (out,notes) = permutations([a.clone(),b.clone(),c]);
+    assert_eq!(notes.len(),2);
+    assert_eq!(out[H].as_array().unwrap().len(),2);
+    assert!(out[H].as_array().unwrap().contains(&other["rules"][H][0]));
+    assert_eq!(out[C], json!([{"fighter":"marth","motion":321}]));
+    let mut registry = Registry::default();
+    for m in [&a,&b] { registry.insert(m.clone(),500).unwrap(); }
+    assert!(registry.replaceable().is_empty());
+    assert!(registry.ids().all(|id| !registry.scripts_enabled(id)));
+    a["script_fighters"] = json!({"92":[18,"mariod"]});
+    assert!(plan(&[a,b]).is_err());
 }

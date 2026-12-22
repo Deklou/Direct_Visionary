@@ -176,8 +176,13 @@ pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<
     let mut requires = vec!["runtime-v1"];
     if rules.get("trait_rules").is_some() { requires.push("traits-v1"); }
     let mut targets = std::collections::BTreeMap::new();
+    let mut script_fighters = std::collections::BTreeMap::new();
     for (fighter, edits) in &model.fighters {
         let Some(kind) = super::fighter_kind_id(fighter) else { continue };
+        let agent = hash40::hash40(fighter).0;
+        if script_groups.iter().any(|g| g.agent == agent) {
+            script_fighters.insert(agent, (kind, fighter));
+        }
         let display = crate::data::fighter_display_name(fighter);
         for motion in edits.scoped_acmd.iter().flat_map(|b| b.edits.move_sources.keys())
             .chain(edits.cancel_rules.keys()).chain(edits.move_sources.keys()) {
@@ -185,8 +190,11 @@ pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<
             targets.insert(format!("{kind}:{hash}"), format!("{display} / {motion}"));
         }
     }
+    if !script_groups.iter().all(|g| script_fighters.contains_key(&g.agent)) {
+        script_fighters.clear();
+    }
     let envelope = json!({"abi":1,"id":id,"engine":env!("CARGO_PKG_VERSION"),"revision":revision,
-        "name":model.name,"targets":targets,
+        "name":model.name,"targets":targets,"script_fighters":script_fighters,
         "requires":requires,"scripts":scripts,"script_groups":script_groups,"rules":rules,"files":files});
     if serde_json::to_vec_pretty(&envelope)?.len() > 2 * 1024 * 1024 {
         bail!("shared snapshot exceeds 2 MiB");

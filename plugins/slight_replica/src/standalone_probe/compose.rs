@@ -27,6 +27,7 @@ const SPAWNS: &str = "spawn_rules_scoped";
 pub struct Registry {
     sources: BTreeMap<String, Option<Value>>,
     hybrids: BTreeMap<String, (String, Vec<ScriptGroup>)>,
+    owners: BTreeMap<String, BTreeMap<u64, (i32, String)>>,
     files: BTreeMap<String, Value>,
     bytes: usize,
     overflow: bool,
@@ -50,6 +51,11 @@ impl Registry {
         }
         let rules = &package["rules"];
         trait_fields(rules)?;
+        for family in FAMILIES {
+            if rules[family].as_array().is_some_and(|v| v.len() > limit(family)) {
+                return Err(format!("project limit exceeded: {family}"));
+            }
+        }
         let script = package["scripts"].as_str().unwrap_or("");
         let hybrid = if script.is_empty() { None } else {
             // Previous v1 packages did not describe their agents. Treat them as
@@ -71,9 +77,22 @@ impl Registry {
             };
             Some((script.to_owned(), groups))
         };
+        let owners = match (&hybrid, package.get("script_fighters")) {
+            (Some((_,groups)), Some(map)) if !groups.is_empty() => {
+                let owners: BTreeMap<u64,(i32,String)> = serde_json::from_value(map.clone())
+                    .map_err(|_| "invalid script fighter map")?;
+                if !owners.is_empty() && (!groups.iter().all(|g| owners.contains_key(&g.agent))
+                    || owners.iter().any(|(agent,(kind,name))| *kind < 0 || name.is_empty()
+                        || !groups.iter().any(|g| g.agent == *agent))) {
+                    return Err("incomplete script fighter map".into());
+                }
+                (!owners.is_empty()).then_some(owners)
+            }
+            _ => None,
+        };
         if let Some(old) = self.sources.get_mut(id) {
             if old.as_ref() == Some(rules) && self.files.get(id) == Some(&package["files"])
-                && self.hybrids.get(id) == hybrid.as_ref() {
+                && self.hybrids.get(id) == hybrid.as_ref() && self.owners.get(id) == owners.as_ref() {
                 return Ok(format!("duplicate {id}"));
             }
             // A disputed revision may already have registered its Smashline
@@ -95,6 +114,7 @@ impl Registry {
             self.overflow = true;
             return Err("registry capacity exceeded".into());
         }
+        if let Some(map) = owners { self.owners.insert(id.to_owned(),map); }
         if let Some(spec) = hybrid { self.hybrids.insert(id.to_owned(), spec); }
         self.files.insert(id.to_owned(), package["files"].clone());
         self.bytes += bytes;
@@ -110,7 +130,10 @@ impl Registry {
 
     pub fn status(&self, id: &str) -> &'static str {
         if !matches!(self.sources.get(id), Some(Some(_))) { "revision suspended" }
-        else if self.hybrids.contains_key(id) && !self.scripts_enabled(id) { "script conflict · suspended" }
+        else if self.hybrids.contains_key(id) && !self.scripts_enabled(id) {
+            if self.owners.contains_key(id) { "scripts suspended · other fighters only" }
+            else { "script conflict · suspended" }
+        }
         else { "included in base" }
     }
 
@@ -139,10 +162,35 @@ impl Registry {
                 }
             }
         }
+        // A module has a single enable callback. If it loses a script, keep
+        // only rules proven independent of every compiled agent in the module.
+        let mut partial = BTreeMap::new();
+        for (id, (_, groups)) in &self.hybrids {
+            if self.scripts_enabled(id) || self.sources[id].is_none() { continue; }
+            let Some(owners) = self.owners.get(id) else {
+                notes.push(format!("competing script package suspended {id} (unknown dependencies)"));
+                continue;
+            };
+            let mut rules = self.sources[id].as_ref().unwrap().clone();
+            for family in FAMILIES.into_iter().chain(["trait_rules"]) {
+                if let Some(rows) = rules[family].as_array_mut() {
+                    rows.retain(|row| match family {
+                        CANCELS | "trait_rules" => row["fighter"].as_str().is_some_and(|s|
+                            owners.values().all(|(_,name)| !name.eq_ignore_ascii_case(s))),
+                        _ => row["fighter_kind"].as_i64().is_some_and(|k|
+                            owners.values().all(|(kind,_)| i64::from(*kind) != k)),
+                    });
+                }
+            }
+            rules.as_object_mut().unwrap().remove("mechanics");
+            let scope = groups.iter().take(8).map(|g| format!("{} {:?}",owners[&g.agent].1,g.slots))
+                .collect::<Vec<_>>().join(", ");
+            notes.push(format!("ACMD conflict {id}: all scripts, mechanics and scripted fighters suspended ({scope}). Separate their script groups or costumes."));
+            partial.insert(id,rules);
+        }
         let active: Vec<_> = self.sources.iter().filter_map(|(id, v)| {
             if self.hybrids.contains_key(id) && !self.scripts_enabled(id) {
-                notes.push(format!("competing script package suspended {id}"));
-                return None;
+                return partial.get(id).map(|rules| (id,rules));
             }
             Some((id, v.as_ref()?))
         }).collect();
@@ -160,6 +208,7 @@ impl Registry {
             decisions.field(json!(["trait", key]), format!("Traits {}.{}", key.0, key.1),
                 values.iter().map(|(&id,v)| (id,v)).collect()).map(|v| (key,v))
         }));
+        let mut budget = 1_000_000usize;
         for family in [HITS, CANCELS, RECOVERY, SPAWNS] {
             let mut groups = BTreeMap::<String, BTreeMap<&str, Vec<&Value>>>::new();
             for &(id, rules) in &active {
@@ -175,6 +224,10 @@ impl Registry {
                     rows.extend(first.iter().copied().cloned());
                     continue;
                 }
+                let count = sources.values().map(Vec::len).sum::<usize>();
+                let slots = sources.values().flatten().map(|r| r["costume_slots"].as_array().map_or(0,Vec::len)).sum::<usize>();
+                budget = budget.checked_sub(count.saturating_mul(slots))
+                    .ok_or_else(|| format!("overlap limit exceeded: {family} {key}"))?;
                 let context = format!("{family} {key} {:?}", sources.keys().collect::<Vec<_>>());
                 // A native duration can accompany a property edit. Never split a
                 // spawn or a suppression from its clear and combat modifiers.
@@ -227,10 +280,8 @@ impl Registry {
                     }
                 }
             }
-            if (matches!(family, CANCELS | RECOVERY) && rows.len() > 512) || (family == SPAWNS && rows.len() > 4096) {
-                return Err(format!("combined limit exceeded: {family}"));
-            }
             if family == HITS { align_movement_slots(&mut rows)?; }
+            if rows.len() > limit(family) { return Err(format!("combined limit exceeded: {family}")); }
             out[family] = Value::Array(rows);
         }
         let mut merged = json!(config::Snapshot::default());
@@ -487,6 +538,10 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
 // Live is always composed against the sealed registry, never the previous preview.
 pub const FAMILIES: [&str; 4] = [HITS, CANCELS, RECOVERY, SPAWNS];
 
+fn limit(family: &str) -> usize {
+    match family { CANCELS | RECOVERY => 512, SPAWNS => 4096, _ => 16384 }
+}
+
 pub fn empty() -> Value {
     json!({"format_version":1,"game_version":"13.0.5","hitbox_rules_scoped":[],
         "cancel_rules_scoped":[],"recovery_rules_scoped":[],"spawn_rules_scoped":[]})
@@ -721,7 +776,7 @@ pub fn preview(base: &Value, live: &Value, defaults: &Value) -> Result<Value, St
     write_traits(&mut out, traits);
     for family in FAMILIES {
         let rows = live[family].as_array().ok_or_else(|| format!("missing {family}"))?;
-        let limit = match family { CANCELS | RECOVERY => 512, SPAWNS => 4096, _ => 16384 };
+        let limit = limit(family);
         if rows.len() > limit { return Err(format!("Live limit exceeded: {family}")); }
         let combined = overlay_rows(family,base[family].as_array().map_or(&[],Vec::as_slice),rows)?;
         if combined.len() > limit { return Err(format!("combined limit exceeded: {family}")); }
