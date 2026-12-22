@@ -31,13 +31,19 @@ impl Registry {
     // The caller validates each complete snapshot with the runtime decoder first.
     pub fn insert(&mut self, package: Value, bytes: usize) -> Result<String, String> {
         let id = package["id"].as_str().ok_or("missing project ID")?;
+        let required = if package["rules"].get("trait_rules").is_some() {
+            json!(["runtime-v1", "traits-v1"])
+        } else {
+            json!(["runtime-v1"])
+        };
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || package["abi"] != 1 || package["requires"] != json!(["runtime-v1"])
+            || package["abi"] != 1 || package["requires"] != required
             || package["rules"]["format_version"] != 1 || package["rules"]["game_version"] != "13.0.5"
             || bytes == 0 || bytes > MAX_BYTES {
             return Err("unsupported project, protocol, game, schema, capability or size".into());
         }
         let rules = &package["rules"];
+        trait_fields(rules)?;
         let script = package["scripts"].as_str().unwrap_or("");
         let hybrid = if script.is_empty() { None } else {
             // Previous v1 packages did not describe their agents. Treat them as
@@ -123,6 +129,23 @@ impl Registry {
         if active.len() == 1 { return Ok(((*first).clone(), notes)); }
 
         let mut out = json!({"format_version":1,"game_version":"13.0.5"});
+        let mut traits = BTreeMap::new();
+        let mut blocked = BTreeSet::new();
+        for &(id, rules) in &active {
+            for (key, value) in trait_fields(rules)? {
+                if blocked.contains(&key) { continue; }
+                if let Some((owner, previous)) = traits.get(&key) {
+                    if previous != &value {
+                        notes.push(format!("Traits {}.{} suspended: {owner} {previous} / {id} {value}", key.0, key.1));
+                        traits.remove(&key);
+                        blocked.insert(key);
+                    }
+                } else {
+                    traits.insert(key, (id, value));
+                }
+            }
+        }
+        write_traits(&mut out, traits.into_iter().map(|(key, (_, value))| (key, value)));
         for family in [HITS, CANCELS, RECOVERY, SPAWNS] {
             let mut groups = BTreeMap::<String, BTreeMap<&str, Vec<&Value>>>::new();
             for &(id, rules) in &active {
@@ -209,6 +232,37 @@ impl Registry {
         let settings: config::Snapshot = serde_json::from_value(merged.clone()).map_err(|e| e.to_string())?;
         if settings.active() || settings.ledge_hogging { out["mechanics"] = merged; }
         Ok((out, notes))
+    }
+}
+
+type TraitFields = BTreeMap<(String, String), Value>;
+
+fn trait_fields(rules: &Value) -> Result<TraitFields, String> {
+    let mut result = BTreeMap::new();
+    let Some(rows) = rules.get("trait_rules") else { return Ok(result) };
+    let mut fighters = BTreeSet::new();
+    for row in rows.as_array().ok_or("invalid trait list")? {
+        let fighter = row["fighter"].as_str().ok_or("missing trait fighter")?;
+        let fields = row["fields"].as_object().ok_or("missing trait fields")?;
+        if fighter.is_empty() || fighter.len() > 40 || !fighters.insert(fighter)
+            || fighters.len() > 94 || fields.is_empty() || fields.len() > 368 {
+            return Err(format!("invalid or duplicate trait row: {fighter}"));
+        }
+        for (field, value) in fields {
+            result.insert((fighter.to_owned(), field.clone()), value.clone());
+        }
+    }
+    Ok(result)
+}
+
+fn write_traits(out: &mut Value, fields: impl IntoIterator<Item = ((String, String), Value)>) {
+    let mut rows = BTreeMap::<String, BTreeMap<String, Value>>::new();
+    for ((fighter, field), value) in fields {
+        rows.entry(fighter).or_default().insert(field, value);
+    }
+    if !rows.is_empty() {
+        out["trait_rules"] = Value::Array(rows.into_iter().map(|(fighter, fields)|
+            json!({"fighter":fighter,"fields":fields})).collect());
     }
 }
 
@@ -541,6 +595,9 @@ pub fn reset_globals(settings: &mut Value, defaults: &Value, fields: &Value) -> 
 
 pub fn preview(base: &Value, live: &Value, defaults: &Value) -> Result<Value, String> {
     let mut out = empty();
+    let mut traits = trait_fields(base)?;
+    traits.extend(trait_fields(live)?);
+    write_traits(&mut out, traits);
     for family in FAMILIES {
         let rows = live[family].as_array().ok_or_else(|| format!("missing {family}"))?;
         let limit = match family { CANCELS | RECOVERY => 512, SPAWNS => 4096, _ => 16384 };

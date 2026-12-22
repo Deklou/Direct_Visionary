@@ -218,6 +218,9 @@ fn run_one_frame() {
     }
 
     crate::slight::main_smash::on_fighter_frame();
+    // With no TCP facade, the standalone owner drives table reloads itself.
+    #[cfg(all(feature = "shared-runtime", not(feature = "shared-live")))]
+    crate::slight::fighter_traits::tick();
     crate::slight::main_smash::on_weapon_frame();
     crate::slight::hitbox_viewer::throw_hitstun_tick();
 

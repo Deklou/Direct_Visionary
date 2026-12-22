@@ -225,6 +225,34 @@ fn preview(base: &Value, live: &Value) -> Result<Value,String> {
 }
 
 #[test]
+fn shared_traits_compose_by_field_and_restore_after_live() {
+    let make = |id, fields: Value| {
+        let mut p = fixture(id, id as i32, 123, 1, 5.);
+        p["requires"] = json!(["runtime-v1","traits-v1"]);
+        p["rules"]["trait_rules"] = json!([{"fighter":"mario","fields":fields}]);
+        p
+    };
+    let a = make(1, json!({"weight":{"Float":100.0},"dash_speed":{"Float":1.5}}));
+    let b = make(2, json!({"weight":{"Float":105.0},"ground_brake":{"Float":0.1}}));
+    let c = make(3, json!({"weight":{"Float":100.0}}));
+    let (base, notes) = permutations([a.clone(), b, c]);
+    let fields = &base["trait_rules"][0]["fields"];
+    assert!(fields.get("weight").is_none());
+    assert_eq!(fields["dash_speed"]["Float"], 1.5);
+    assert_eq!(fields["ground_brake"]["Float"], 0.1);
+    assert!(notes.iter().any(|note| note.contains("mario.weight")));
+    let mut live = live_rules();
+    live["trait_rules"] = json!([{"fighter":"mario","fields":{"dash_speed":{"Float":2.0}}}]);
+    let changed = preview(&base, &live).unwrap();
+    assert_eq!(changed["trait_rules"][0]["fields"]["dash_speed"]["Float"], 2.0);
+    assert_eq!(changed["trait_rules"][0]["fields"]["ground_brake"]["Float"], 0.1);
+    assert_eq!(preview(&base, &live_rules()).unwrap()["trait_rules"], base["trait_rules"]);
+    let mut old = a;
+    old["requires"] = json!(["runtime-v1"]);
+    assert!(plan(&[old]).is_err());
+}
+
+#[test]
 fn live_priority_is_sparse_and_reversible() {
     let mut marth = fixture(1,21,41277334910,4,20.);
     marth["rules"][H][0]["overrides"]["size"] = json!(5);

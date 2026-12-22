@@ -3,6 +3,43 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+// Keep file-only mods and unverified parameters on the existing PRC path.
+// The temporary PRC is also our reference for the value and type actually exported.
+pub(super) fn embed_traits(
+    root: &Path,
+    project: &crate::mod_project::ModProjectFile,
+    snapshot: &mut Value,
+) -> Result<()> {
+    use crate::mod_project::ParamValue;
+    use crate::roster::traits::{edits_for, FighterTraits, FIGHTER_PARAM_PATH};
+    let path = root.join(FIGHTER_PARAM_PATH);
+    let mut rows = std::collections::BTreeMap::new();
+    for (fighter, edits) in &project.fighters {
+        let fields = edits_for(&edits.params);
+        if fields.is_empty() { continue; }
+        let labels = fields.keys().map(|key| (hash40::hash40(key).0, key.clone())).collect();
+        let table = FighterTraits::open(&path, fighter, &labels)?;
+        for (field, value) in fields {
+            if !matches!(field.as_str(), "air_accel_x_mul" | "air_brake_x" | "air_speed_x_stable"
+                | "dash_speed" | "ground_brake" | "run_accel_add" | "walk_accel_mul"
+                | "walk_speed_max" | "weight")
+                || !matches!(value, ParamValue::Float(n) if n.is_finite() && n.abs() <= 1_000_000.0) {
+                return Ok(());
+            }
+            if table.get(field) != Some(value) {
+                bail!("fighter_param.prc: {fighter}.{field} differs from the saved edit");
+            }
+        }
+        rows.insert(fighter, fields);
+    }
+    if !rows.is_empty() {
+        snapshot["trait_rules"] = Value::Array(rows.into_iter().map(|(fighter, fields)|
+            json!({"fighter":fighter,"fields":fields})).collect());
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -76,8 +113,10 @@ pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<
     let mut files = json!({});
     inventory(root, root, &mut files)?;
     let revision = hex(&Sha256::digest(serde_json::to_vec(&(&rules, &scripts, &files))?));
+    let mut requires = vec!["runtime-v1"];
+    if rules.get("trait_rules").is_some() { requires.push("traits-v1"); }
     let envelope = json!({"abi":1,"id":id,"engine":env!("CARGO_PKG_VERSION"),"revision":revision,
-        "requires":["runtime-v1"],"scripts":scripts,"script_groups":script_groups,"rules":rules,"files":files});
+        "requires":requires,"scripts":scripts,"script_groups":script_groups,"rules":rules,"files":files});
     if serde_json::to_vec_pretty(&envelope)?.len() > 2 * 1024 * 1024 {
         bail!("shared snapshot exceeds 2 MiB");
     }
@@ -133,6 +172,32 @@ pub(super) fn verify_endpoint(image: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_verified_traits_replace_the_staged_common_file() {
+        use crate::mod_project::{ModProjectFile, ParamValue};
+        use crate::roster::traits::{test_file, FIGHTER_PARAM_PATH};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FIGHTER_PARAM_PATH);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        prc::save(&file, &test_file(&[("mario", 98., 3)])).unwrap();
+        let mut project = ModProjectFile::default();
+        let edit = |project: &mut ModProjectFile, key: &str, value| {
+            let params = &mut project.fighters.entry("mario".into()).or_default().params;
+            params.files.insert(FIGHTER_PARAM_PATH.into(), [(key.to_owned(), value)].into());
+        };
+        let mut snapshot = json!({});
+        edit(&mut project, "jump_squat_frame", ParamValue::I32(3));
+        embed_traits(dir.path(), &project, &mut snapshot).unwrap();
+        assert!(file.is_file() && snapshot.get("trait_rules").is_none());
+        edit(&mut project, "weight", ParamValue::Float(99.));
+        assert!(embed_traits(dir.path(), &project, &mut snapshot).is_err());
+        assert!(file.is_file());
+        edit(&mut project, "weight", ParamValue::Float(98.));
+        embed_traits(dir.path(), &project, &mut snapshot).unwrap();
+        assert!(!file.exists());
+        assert_eq!(snapshot["trait_rules"][0]["fields"]["weight"]["Float"], 98.0);
+    }
+
     #[test]
     fn identity_survives_reexport_and_does_not_depend_on_display_name() {
         let dir = tempfile::tempdir().unwrap();

@@ -2583,8 +2583,9 @@ impl VisionaryApp {
             };
             bail!("preflight failed:\n{}{inactive_note}", issues.join("\n"));
         }
-        let snapshot = snapshot.context("missing validated runtime snapshot")?;
+        let mut snapshot = snapshot.context("missing validated runtime snapshot")?;
         let needs_plugin = snapshot_has_runtime_rules(&snapshot) || effect_source.is_some();
+        let shared = needs_plugin && std::env::var("VISIONARY_NRO2").as_deref() == Ok("1");
         if !inactive.is_empty() && rfd::MessageDialog::new()
             .set_title("Inactive historical edits")
             .set_description(format!("These saved entries have no confirmed owner and are inactive in live mode. Export active edits only? The original project will be preserved.\n\n{}", inactive.join("\n")))
@@ -2624,6 +2625,9 @@ impl VisionaryApp {
         if !roster.warnings.is_empty() {
             bail!("resource export incomplete: {}", roster.warnings.join("; "));
         }
+        if shared {
+            shared_export::embed_traits(&mod_dir, &resources, &mut snapshot)?;
+        }
         for (relative, param, rules) in hurtbox_files {
             let path = mod_dir.join(&relative);
             if path.exists() { bail!("resource conflicts with {}", relative.display()); }
@@ -2654,7 +2658,9 @@ impl VisionaryApp {
             bail!("no active gameplay rules or resource files to export");
         }
         let rules = mod_dir.join("runtime_rules.json");
-        let shared = needs_plugin && std::env::var("VISIONARY_NRO2").as_deref() == Ok("1");
+        if snapshot.get("trait_rules").is_some() && mod_dir.join(crate::roster::traits::FIGHTER_PARAM_PATH).exists() {
+            bail!("The workspace contains a second fighter_param.prc. Separate it from the project traits.");
+        }
         let (snapshot, effect_source) = if shared {
             let path = self.project_path.as_deref().context("save the project before shared export")?;
             shared_export::package(path, &mod_dir, snapshot, effect_source)?

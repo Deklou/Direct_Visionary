@@ -101,6 +101,15 @@ struct Table {
 }
 
 impl TraitRule {
+    pub(crate) fn supported(&self) -> bool {
+        let mut offsets = BTreeSet::new();
+        self.valid() && self.fields.iter().all(|(key, value)| {
+            lookup(key).is_some_and(|field| {
+                offsets.insert(field.offset) && value.as_bits(field.kind).is_some()
+            })
+        })
+    }
+
     pub(crate) fn valid(&self) -> bool {
         !self.fighter.is_empty()
             && self.fighter.len() <= 40

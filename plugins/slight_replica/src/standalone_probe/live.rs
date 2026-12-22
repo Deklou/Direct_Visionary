@@ -22,7 +22,6 @@ struct Base {
 
 #[derive(Default, serde::Deserialize)]
 struct Extras {
-    trait_rules: Vec<fighter_traits::TraitRule>,
     hurtbox_geometry_rules_scoped: Vec<hurtbox_geometry::GeometryRule>,
     effect_control_rules_scoped: Vec<control_rules::ControlRule>,
 }
@@ -50,7 +49,7 @@ const KEYS: [&str; 8] = [
 
 fn families(rules: &Value, extras: &Value) -> Families {
     std::array::from_fn(|i| {
-        let v = if i < 5 {
+        let v = if i < 5 || i == 7 {
             &rules[KEYS[i]]
         } else {
             &extras[KEYS[i]]
@@ -86,6 +85,7 @@ pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: O
         recovery_rules_scoped: vec![],
         spawn_rules_scoped: vec![],
         mechanics: None,
+        trait_rules: vec![],
     });
     let _ = BASE.set(Base {
         registry,
@@ -113,7 +113,7 @@ fn report(client: u64, generation: u64, error: Option<String>) {
 
 fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Update, String> {
     let rules = &msg["rules"];
-    if rules.as_object().is_none_or(|r| r.len() != KEYS.len()) {
+    if rules.as_object().is_none_or(|r| r.len() != KEYS.len()) || !rules["trait_rules"].is_array() {
         return Err("unknown or missing Live family".into());
     }
     let settings: wavedash_edge::config::Snapshot =
@@ -143,13 +143,6 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
         .any(|r| r.category > 46 || !super::valid_motion(r.motion))
         || !hitbox_viewer::verified_runtime_hooks(hits)
         || !hurtbox_geometry::valid_snapshot(&extras.hurtbox_geometry_rules_scoped)
-        || extras.trait_rules.len() > fighter_traits::ROW_COUNT
-        || extras.trait_rules.iter().enumerate().any(|(i, r)| {
-            !r.valid()
-                || extras.trait_rules[..i]
-                    .iter()
-                    .any(|other| other.fighter == r.fighter)
-        })
         || extras.effect_control_rules_scoped.len() > 4096
         || extras.effect_control_rules_scoped.iter().any(|r| {
             r.fighter_kind.is_none_or(|k| k < 0) || !super::valid_scope(r.costume_slots.as_deref())
@@ -159,9 +152,6 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
     }
     super::validate_dependencies(&snapshot)?;
     super::validate_subsystems(&snapshot)?;
-    if !extras.trait_rules.is_empty() && super::smash_utils::subsystem_disabled("traits") {
-        return Err("required traits subsystem disabled".into());
-    }
     Ok(Update {
         client,
         generation,
@@ -247,7 +237,7 @@ fn install(
             hurtbox_geometry::set_rules(extras.hurtbox_geometry_rules_scoped);
         }
         if old[7] != new[7] {
-            fighter_traits::set_rules(extras.trait_rules);
+            fighter_traits::set_rules(snapshot.trait_rules);
         }
         *last = next;
         Ok(())
