@@ -2038,9 +2038,8 @@ pub(super) use installation::show_inventory;
 pub(super) use shared_export::save_copy;
 
 fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, dest: &std::path::Path,
-    effect_source: Option<&std::path::Path>, shared: bool) -> Result<()> {
-    let mut features = if shared { "shared-runtime".to_owned() }
-        else { "standalone-runtime,effect-transform-test".to_owned() };
+    effect_source: Option<&std::path::Path>) -> Result<()> {
+    let mut features = "shared-runtime,effect-transform-test".to_owned();
     if effect_source.is_some() { features.push_str(",standalone-source-effects"); }
     let expected = std::fs::read(rules)
         .with_context(|| format!("reading staged runtime rules {}", rules.display()))?;
@@ -2097,7 +2096,7 @@ fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, des
     {
         bail!("compiled NRO does not contain the exported rules");
     }
-    if shared { shared_export::verify_endpoint(&bytes)?; }
+    shared_export::verify_endpoint(&bytes)?;
     if dest.exists() {
         bail!("resource export already contains plugin.nro");
     }
@@ -2588,7 +2587,6 @@ impl VisionaryApp {
         }
         let mut snapshot = snapshot.context("missing validated runtime snapshot")?;
         let needs_plugin = snapshot_has_runtime_rules(&snapshot) || effect_source.is_some();
-        let shared = needs_plugin && std::env::var("VISIONARY_NRO2").as_deref() == Ok("1");
         if !inactive.is_empty() && rfd::MessageDialog::new()
             .set_title("Inactive historical edits")
             .set_description(format!("These saved entries have no confirmed owner and are inactive in live mode. Export active edits only? The original project will be preserved.\n\n{}", inactive.join("\n")))
@@ -2598,10 +2596,13 @@ impl VisionaryApp {
         }
         let plugin_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/slight_replica");
         if needs_plugin && !plugin_root.join("Cargo.toml").is_file() {
-            bail!("Standalone test requires the matching Visionary source checkout");
+            bail!("Building plugin.nro requires the matching Visionary source checkout");
+        }
+        if needs_plugin && self.project_path.is_none() && !self.save_project_silent() {
+            return Ok(());
         }
         let Some(parent) = rfd::FileDialog::new()
-            .set_title("Export standalone mod folder (test)")
+            .set_title("Export mod folder")
             .pick_folder() else { return Ok(()); };
         let slug = crate::mod_export::slugify(&project.name);
         let dest = super::unused_export_root(&parent, &slug);
@@ -2628,7 +2629,7 @@ impl VisionaryApp {
         if !roster.warnings.is_empty() {
             bail!("resource export incomplete: {}", roster.warnings.join("; "));
         }
-        if shared {
+        if needs_plugin {
             shared_export::embed_traits(&mod_dir, &resources, &mut snapshot)?;
         }
         for (relative, param, rules) in hurtbox_files {
@@ -2664,10 +2665,10 @@ impl VisionaryApp {
         if snapshot.get("trait_rules").is_some() && mod_dir.join(crate::roster::traits::FIGHTER_PARAM_PATH).exists() {
             bail!("The workspace contains a second fighter_param.prc. Separate it from the project traits.");
         }
-        let (snapshot, effect_source) = if shared {
+        let (snapshot, effect_source) = if needs_plugin {
             let path = self.project_path.as_deref().context("save the project before shared export")?;
             shared_export::package(path, &mod_dir, snapshot, effect_source, &project)?
-        } else { (snapshot, effect_source.map(|source| source.text)) };
+        } else { (snapshot, None) };
         if !installation::confirm_export(&mod_dir, &snapshot)? {
             self.state.status = "Export cancelled. Installed mods unchanged.".into();
             return Ok(());
@@ -2679,14 +2680,14 @@ impl VisionaryApp {
         if !mod_dir.join("info.toml").exists() {
             std::fs::write(mod_dir.join("info.toml"), format!("display_name = {name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Exported by Visionary\"\ncategory = \"Misc\"\n"))?;
         }
-        let description = if shared {
-            "Shared runtime v1. Use only with other shared v1 exports, without Live or legacy plugins. Check sd:/slight/diag.txt. Resources remain under ARCropolis control."
-        } else if needs_plugin {
-            "Contains an embedded-rule Skyline NRO and project resources. Test ARCropolis plugin loading without another Visionary/SLight NRO loaded; never install both. Runtime rules are included for inspection only."
+        let description = if needs_plugin {
+            format!("Works alone or with compatible Visionary mods and Live. Replace the previous folder when updating. Disable legacy Visionary plugins first. Check installed mods in Visionary or read sd:/slight/diag.txt.\n\nMod ID {}  \nRevision {}  \nRequires {}\n\nRules are embedded in plugin.nro. Editing runtime_rules.json will not update the mod.",
+                snapshot["id"].as_str().unwrap_or_default(), snapshot["revision"].as_str().unwrap_or_default(),
+                snapshot["requires"])
         } else {
-            "Contains project resources only. No Visionary runtime plugin is required."
+            "Contains project resources only. No Visionary runtime plugin is required.".to_owned()
         };
-        std::fs::write(mod_dir.join("README.md"), format!("# {}\n\nExperimental standalone export for Smash 13.0.5.\n\n{description}\n", project.name))?;
+        std::fs::write(mod_dir.join("README.md"), format!("# {}\n\nSmash 13.0.5\n\n{description}\n", project.name))?;
         let effect_path = if let Some(source) = effect_source {
             let path = stage.path().join("standalone_effects.rs");
             std::fs::write(&path, source)?;
@@ -2723,7 +2724,7 @@ impl VisionaryApp {
         self.state.status = "Building standalone plugin…".into();
         let report_path = crate::scratch_dirs::app_storage_root().join("standalone_export_report.txt");
         std::thread::spawn(move || {
-            let result = build_package_nro(&plugin_root, &rules, &mod_dir.join("plugin.nro"), effect_path.as_deref(), shared).and_then(|_| {
+            let result = build_package_nro(&plugin_root, &rules, &mod_dir.join("plugin.nro"), effect_path.as_deref()).and_then(|_| {
                 if dest.exists() {
                     bail!("export destination appeared during compilation");
                 }
@@ -2772,7 +2773,7 @@ impl VisionaryApp {
             }
         };
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Export runtime rules (test)")
+            .set_title("Export runtime rules for inspection")
             .set_file_name("runtime_rules.json")
             .add_filter("Runtime rules", &["json"])
             .save_file()

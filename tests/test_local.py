@@ -180,9 +180,13 @@ class DevModes(unittest.TestCase):
                 "function wsl.exe { Write-Host 'MOCK-WSL'; $global:LASTEXITCODE = 17 }\n"
                 "& (Join-Path $PSScriptRoot 'dev.ps1') -Action $Mode\n"
             )
-            for mode, cargo, wsl in (("Editor", True, False), ("Plugin", False, True),
-                                     ("All", True, True), ("Build", True, True)):
-                with self.subTest(mode=mode):
+            for branch, mode, cargo, wsl in (
+                ("test/modes", "Editor", True, False), ("test/modes", "Plugin", False, True),
+                ("test/modes", "All", True, True), ("test/modes", "Build", True, True),
+                ("main", "Build", True, True), ("other", "Build", False, False),
+            ):
+                with self.subTest(branch=branch, mode=mode):
+                    subprocess.run(["git", "symbolic-ref", "HEAD", f"refs/heads/{branch}"], cwd=root, check=True)
                     if mode == "Editor":
                         gui.unlink(missing_ok=True)
                     else:

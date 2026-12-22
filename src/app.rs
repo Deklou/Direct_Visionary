@@ -4822,8 +4822,7 @@ impl VisionaryApp {
             if ui
                 .add_enabled(self.export_build.is_none(), egui::Button::new("Export mod…"))
                 .on_hover_text(
-                    "Export one complete ARCropolis mod folder, including effects and a built ACMD \
-                     plugin at plugin.nro",
+                    "Export a complete ARCropolis folder with resources and a shared plugin when needed",
                 )
                 .clicked()
             {
@@ -4946,21 +4945,21 @@ impl VisionaryApp {
         ui.menu_button("Export", |ui| {
             if ui
                 .add_enabled(self.export_build.is_none(), egui::Button::new("Mod Folder…"))
-                .on_hover_text("Export one complete ARCropolis mod folder, including effects and a built ACMD plugin at plugin.nro")
+                .on_hover_text("Export a complete ARCropolis folder with resources and a shared plugin when needed")
                 .clicked()
             {
                 self.export_full_mod();
                 ui.close();
             }
-            if ui.add_enabled(self.export_build.is_none(), egui::Button::new("Standalone Mod (test)…"))
-                .on_hover_text("Build the embedded runtime NRO via Skyline and export resources in one mod folder")
+            if ui.add_enabled(self.export_build.is_none(), egui::Button::new("Classic ACMD export…"))
+                .on_hover_text("Legacy source-based export for ACMD edits. Use separately from shared mods and Live.")
                 .clicked()
             {
-                self.export_standalone_package();
+                self.export_mod(false);
                 ui.close();
             }
-            if ui.button("Runtime Rules (test)…")
-                .on_hover_text("Export scoped damage, movement, cancel and combat modifier rules for the experimental standalone NRO")
+            if ui.button("Runtime Rules JSON…")
+                .on_hover_text("Inspect scoped damage, movement, cancel and combat modifier rules without building a mod")
                 .clicked()
             {
                 self.export_runtime_rules();
@@ -21909,10 +21908,8 @@ If you step every basis for a                          type and NONE of them mat
         }
     }
 
-    /// Export one directly installable ARCropolis mod folder. The generated Skyline plugin
-    /// supplies ACMD/effect-spawn edits and rebuilt EFF files live beside it in the same mod.
     fn export_full_mod(&mut self) {
-        self.export_mod(false);
+        self.export_standalone_package();
     }
 
     /// Export editable artifacts with rebuilt effect data and Rust ACMD source in clearly

@@ -18,10 +18,10 @@ SPEC.loader.exec_module(build_plugin)
 
 class PluginBuildTests(unittest.TestCase):
     def test_build_profiles(self):
-        standard = ["cargo", "skyline", "build", "--release"]
-        limited = standard + ["--features", "effect-transform-test"]
+        build = ["cargo", "skyline", "build", "--release", "--features"]
+        standard = build + ["shared-live"]
+        limited = build + ["shared-live,effect-transform-test"]
         cases = [
-            ("shared Live", "acmd", True, standard + ["--features", "shared-live"]),
             ("no SD specified", None, False, standard),
             ("no off.txt", None, True, standard),
             ("empty off.txt", "", True, standard),
@@ -53,7 +53,7 @@ class PluginBuildTests(unittest.TestCase):
 
                 with (
                     patch.object(sys, "argv", argv),
-                    patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target), "RUSTFLAGS": "", "VISIONARY_NRO2": "1" if label == "shared Live" else "0"}),
+                    patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target), "RUSTFLAGS": ""}),
                     patch.object(subprocess, "run", side_effect=compile_plugin) as run,
                     contextlib.redirect_stdout(io.StringIO()),
                 ):

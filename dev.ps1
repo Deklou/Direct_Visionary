@@ -70,8 +70,8 @@ Push-Location $repo
 try {
     $branch = (& git branch --show-current).Trim()
     Test-LastExit 'git branch'
-    if ($branch -cnotmatch '^test/.+') {
-        throw "Branche '$branch' : compilation de test non autorisee."
+    if ($branch -cnotmatch '^(main|test/.+)$') {
+        throw "Branche '$branch' : utilise main ou test/*."
     }
     if (Get-Process -Name visionary -ErrorAction SilentlyContinue) {
         throw 'Ferme Visionary avant de compiler.'

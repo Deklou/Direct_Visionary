@@ -38,7 +38,7 @@ def main() -> None:
     if gc_flag not in rustflags:
         environment["RUSTFLAGS"] = f"{rustflags} {gc_flag}".strip()
 
-    effect_args = []
+    features = ["shared-live"]
     if args.debug_off is not None:
         try:
             disabled = args.debug_off.read_text(encoding="utf-8")
@@ -46,14 +46,10 @@ def main() -> None:
             disabled = ""
         names = {name.lower() for name in re.split(r"[^A-Za-z0-9]+", disabled)}
         if "acmd" in names:
-            effect_args = ["--features", "effect-transform-test"]
+            features.append("effect-transform-test")
             print("Building with effect-transform-test (acmd disabled on target SD)", flush=True)
 
-    if environment.get("VISIONARY_NRO2") == "1":
-        effect_args = ["--features", "shared-live"]
-        print("Building shared Live (NRO2)", flush=True)
-
-    command = ["cargo", "skyline", "build", "--release", *effect_args, *args.cargo_args]
+    command = ["cargo", "skyline", "build", "--release", "--features", ",".join(features), *args.cargo_args]
     subprocess.run(command, cwd=plugin_root, env=environment, check=True)
 
     nro = target_dir / "aarch64-skyline-switch" / "release" / "lib_effect_viewer.nro"
