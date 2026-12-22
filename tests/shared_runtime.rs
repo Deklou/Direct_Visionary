@@ -338,6 +338,25 @@ fn shared_traits_compose_by_field_and_restore_after_live() {
 }
 
 #[test]
+fn live_phase_sequence_replaces_and_restores_the_installed_slot() {
+    let mut base = compose::empty();
+    let first = json!({"fighter_kind":24,"motion":123,"costume_slots":[0],"hitbox_id":0,
+        "overrides":{"damage":12}});
+    let late = json!({"fighter_kind":24,"motion":123,"costume_slots":[0],
+        "inject":{"command":"ATTACK_PHASE","frame":6,"args":[{"t":"i","v":0}]}});
+    let clear = json!({"fighter_kind":24,"motion":123,"costume_slots":[0],"category":37,
+        "hitbox_id":0,"inject":{"command":"ATTACK_CLEAR_ID","frame":8}});
+    base[H] = json!([first,late,clear]);
+    let mut live = live_rules();
+    live[H] = json!([first]);
+    assert!(preview(&base,&live).is_err());
+    live[H] = base[H].clone();
+    live[H][0]["overrides"]["damage"] = json!(16);
+    assert_eq!(preview(&base,&live).unwrap()[H], live[H]);
+    assert_eq!(preview(&base,&live_rules()).unwrap()[H], base[H]);
+}
+
+#[test]
 fn live_priority_is_sparse_and_reversible() {
     let mut marth = fixture(1,21,41277334910,4,20.);
     marth["rules"][H][0]["overrides"]["size"] = json!(5);

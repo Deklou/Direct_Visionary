@@ -973,7 +973,7 @@ fn collision_rules(
         bail!("missing original source or hitbox baseline");
     }
     let original = crate::acmd::parse_acmd_script(&source.body);
-    let parsed = original.to_hitboxes();
+    let parsed = original.editor_hitboxes();
     let pristine = &record.hitboxes_pristine;
     let current = &record.hitboxes;
     if parsed.len() != pristine.len() {
@@ -982,10 +982,14 @@ fn collision_rules(
     for (parsed, saved) in parsed.iter().zip(pristine) {
         let mut normalized = parsed.clone();
         normalized.bone_name = saved.bone_name.clone();
+        if saved.transition == crate::data::HitTransition::Legacy {
+            normalized.transition = saved.transition;
+        }
         if normalized != *saved {
             bail!("saved hitbox baseline differs from source");
         }
     }
+    super::hitbox_transitions::check_source(current, &original).map_err(anyhow::Error::msg)?;
     let mut script = record.script.clone();
     let rate_rules = motion_rate_edits(&original, &mut script, motion)?;
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
@@ -1031,6 +1035,7 @@ fn collision_rules(
             if parsed.len() != current.len() || parsed.iter().zip(current).any(|(p, h)| {
                 let mut p = p.clone();
                 p.bone_name = h.bone_name.clone();
+                p.transition = h.transition;
                 p != *h
             }) {
                 bail!("structural range changes collision timeline");
@@ -1064,6 +1069,7 @@ fn collision_rules(
         }
     };
     let (specialized_count, wind_count) = validate_specialized_edits(pristine, current)?;
+    let phases = super::hitbox_transitions::phase_ids(current).map_err(anyhow::Error::msg)?;
     for id in 0..8 {
         let mut old: Vec<_> = pristine.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
         let mut new: Vec<_> = current.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
@@ -1082,6 +1088,15 @@ fn collision_rules(
             && matches!(h.category, 0 | crate::data::CAT_ATTACK_FP) && h.id == id)
         {
             bail!("ATTACK id {id} is shared with another collision family");
+        }
+        if phases.contains(&id) {
+            for hit in &new {
+                validate_attack_fields(hit)?;
+                if let Some(native) = old.iter().find(|p| p.active_start == hit.active_start) {
+                    validate_sparse_edit(native, hit)?;
+                }
+            }
+            continue; // the shared phase planner checks the entire slot below
         }
         let same_starts = old.len() == new.len()
             && old.iter().zip(&new).all(|(p,h)| p.active_start == h.active_start);
@@ -1916,7 +1931,8 @@ fn hybrid_acmd_source(
                             // The structural planner may not express an authored multi-phase
                             // ATTACK timeline. A complete source replacement can preserve it.
                             if let Err(error) = collision_rules(record, source, motion, &captures) {
-                                use_game = format!("{error:#}").contains("ambiguous structural change or overlapping phases");
+                                use_game = !record.hitboxes.iter().any(|h| h.transition.explicit())
+                                    && format!("{error:#}").contains("ambiguous structural change or overlapping phases");
                             }
                             if use_game && data.animation_speed.iter().any(|edit| edit.motion == motion
                                 && edit.binding.scope.slots.iter().any(|slot| slots.contains(slot))) {
@@ -2412,7 +2428,7 @@ fn validate_injected_combat_pairs(rules: &[Value]) -> Result<()> {
                 && other["costume_slots"].as_array().is_some_and(|scope| scope.contains(slot));
             let mut spawns = rules.iter().filter(same_scope).filter(|other|
                 other["category"].as_u64().unwrap_or(0) == 0
-                    && other["inject"]["command"] == "ATTACK"
+                    && matches!(other["inject"]["command"].as_str(), Some("ATTACK" | "ATTACK_PHASE" | "ATTACK_NEW"))
                     && other["inject"]["args"][0]["v"] == *id);
             let spawn = spawns.next().context("added hitbox combat modifier has no runtime ATTACK")?;
             if spawns.next().is_some() || spawn["inject"]["frame"] != *start
@@ -3476,6 +3492,28 @@ if macros::is_excute(agent) {
     }
 
     #[test]
+    fn validation_project_keeps_two_added_phases_on_one_slot() {
+        let mut project: ModProjectFile = serde_json::from_str(include_str!(
+            "../../tests/validation_projects/hitbox-phases/modproject.json"
+        )).unwrap();
+        project.migrate().unwrap();
+        let snapshot = build_snapshot(&project, |_| true, Vec::new()).unwrap();
+        let rows = snapshot["hitbox_rules_scoped"].as_array().unwrap();
+        let events: Vec<_> = rows.iter().filter_map(|r| r.get("inject"))
+            .filter(|inj| !inj.is_null()).collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["command"], "ATTACK_NEW");
+        assert_eq!(events[0]["args"][3]["v"], 8.0);
+        assert_eq!(events[1]["command"], "ATTACK_PHASE");
+        assert_eq!(events[1]["args"][3]["v"], 3.0);
+        assert_eq!(events[2]["command"], "ATTACK_CLEAR_ID");
+        assert_eq!(events[2]["frame"], 18.0);
+        let record = &project.fighters["mario"].scoped_acmd[0].edits.acmd["appeal_hi_r"];
+        assert_eq!(record.script.editor_hitboxes()[1].transition, crate::data::HitTransition::Automatic);
+        assert_eq!(record.hitboxes[1].transition, crate::data::HitTransition::Continue);
+    }
+
+    #[test]
     fn collision_export_matches_live_planner() {
         let source = MoveSourceSnapshot {
             body: r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
@@ -3503,6 +3541,31 @@ if macros::is_excute(agent) {
         let rules = collision_rules(&record, &source, 0x99c52257e, &[]).unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(serde_json::to_value(&rules[0]).unwrap()["overrides"], json!({"damage":20.0}));
+        // The native clear on frame 5 falls inside the new late phase.
+        for mode in [crate::data::HitTransition::Continue, crate::data::HitTransition::NewHit] {
+            let mut phases = record.clone();
+            let mut next = phases.hitboxes[0].clone();
+            next.active_start = 5;
+            next.active_end = 7;
+            next.damage = 6.0;
+            next.transition = mode;
+            phases.hitboxes.push(next);
+            phases.script = rebuild_script_from_hitboxes(&original, &phases.hitboxes);
+            let exported = collision_rules(&phases, &source, 123, &[]).unwrap();
+            let (live, missing, error, refused) = VisionaryApp::collision_rules_for(
+                123, &phases.hitboxes_pristine, &phases.hitboxes, &[]);
+            assert!(!missing && !refused && error.is_none());
+            assert_eq!(serde_json::to_value(&exported).unwrap(), serde_json::to_value(&live).unwrap());
+            let commands: Vec<_> = live.iter().filter_map(|r| r.inject.as_ref())
+                .map(|inj| (inj.frame, inj.command.as_deref().unwrap())).collect();
+            if mode == crate::data::HitTransition::Continue {
+                assert_eq!(commands, [(4.0, "ATTACK_PHASE"), (7.0, "ATTACK_CLEAR_ID")]);
+            } else {
+                assert_eq!(commands, [(4.0, "ATTACK_CLEAR_ID"), (4.0, "ATTACK_NEW"), (7.0, "ATTACK_CLEAR_ID")]);
+            }
+            assert!(live.iter().any(|r| r.category == crate::game_link::CAT_ATTACK_LIFETIME
+                && r.frame_start.is_some_and(|f| f <= 4.0) && r.frame_end.is_some_and(|f| f >= 5.0)));
+        }
         let mut replacement = record.clone();
         replacement.hitboxes = replacement.hitboxes_pristine.clone();
         let mut late = replacement.hitboxes[0].clone();

@@ -12,6 +12,7 @@ mod cancels;
 mod acmd_banks;
 mod standalone_runtime;
 mod hitbox_lifetime;
+mod hitbox_transitions;
 #[cfg(test)]
 mod edit_consistency_tests;
 /// Main egui application for Visionary.
@@ -6783,7 +6784,7 @@ impl VisionaryApp {
 
         let note = if script.starts_with("game_") {
             let script = crate::acmd::parse_acmd_script(&text);
-            let mut hitboxes = script.to_hitboxes();
+            let mut hitboxes = script.editor_hitboxes();
             // Mid-edit source parses to nothing. Holding the last good state is much better
             // than emptying the timeline under the user between keystrokes.
             if hitboxes.is_empty() && !self.state.hitboxes.is_empty() {
@@ -8504,7 +8505,7 @@ impl VisionaryApp {
                 let sound_script = crate::acmd::parse_sound_script(&body);
                 let expression_script = crate::acmd::parse_expression_script(&body);
 
-                let mut hitboxes = script.to_hitboxes();
+                let mut hitboxes = script.editor_hitboxes();
                 // A move with effects but no hitboxes is a real script, not a failed load.
                 // Throwing its effects away used to make a linked source project that only
                 // carries `effect_*` functions — the common shape for a VFX-only mod — look
@@ -11330,16 +11331,17 @@ impl VisionaryApp {
                     2 => "Add Wind Box",
                     _ => "Add Attack Hitbox",
                 };
-                if ui.button(add_label).clicked() {
-                    let next_id = self
-                        .state
-                        .hitboxes
-                        .iter()
-                        .filter(|hitbox| hitbox.category == self.add_hitbox_category)
-                        .map(|h| h.id)
-                        .max()
-                        .map(|m| m + 1)
-                        .unwrap_or(0);
+                let next_id = if self.add_hitbox_category == 0 {
+                    hitbox_transitions::free_attack_id(&self.state.hitboxes)
+                } else {
+                    Some(self.state.hitboxes.iter().filter(|h| h.category == self.add_hitbox_category)
+                        .map(|h| h.id).max().map_or(0, |id| id.saturating_add(1)))
+                };
+                if ui.add_enabled(next_id.is_some(), egui::Button::new(add_label))
+                    .on_disabled_hover_text("All eight attack slots are in use. Select an existing hitbox and use Add Phase.")
+                    .clicked()
+                {
+                    let Some(next_id) = next_id else { return };
                     let active_start = self.state.current_frame.max(FIRST_GAME_FRAME);
                     let active_end = active_start.saturating_add(5);
                     let mut hb = Hitbox {
@@ -11556,6 +11558,7 @@ impl VisionaryApp {
                     .max_height(detail_height)
                     .show(ui, |ui| {
                         self.draw_attack_mod_section(ui);
+                        self.draw_hit_transitions(ui);
                         // Property editor for selected hitbox — fields shown depend on the collision
                         // family. Its detail scroll stays independent from the master list above.
                         if let Some(idx) = self.selected_hitbox {
@@ -11728,7 +11731,7 @@ impl VisionaryApp {
                                         });
                                     }
                                     ui.horizontal(|ui| {
-                                        ui.label("ID:");
+                                        ui.label("ID:").on_hover_text("ATTACK slot (0–7). Different IDs can share the same strike.");
                                         draw_modified_number(ui, &mut hb.id, original.number(|h| Some(h.id)), |ui, value| {
                                             ui.add(egui::DragValue::new(value))
                                         });
@@ -11739,7 +11742,7 @@ impl VisionaryApp {
                                             || hb.category == crate::data::CAT_SEARCH
                                             || hb.category == crate::data::CAT_ATTACK_FP
                                         {
-                                            ui.label("Part:");
+                                            ui.label("Part:").on_hover_text("ATTACK zones in the same active Part share collision history per target.");
                                             draw_modified_number(ui, &mut hb.part, original.number(|h| Some(h.part)), |ui, value| {
                                             ui.add(egui::DragValue::new(value))
                                         });
@@ -11857,7 +11860,7 @@ impl VisionaryApp {
                                         );
                                         lr_check_combo(ui, &mut hb.lr_check, "fp_lr_check");
                                         draw_modified_number(ui, &mut hb.ground_or_air, original.number(|h| Some(h.ground_or_air)), |ui, value| {
-                                            ui.add(egui::DragValue::new(value).prefix("Rehit: "))
+                                            ui.add(egui::DragValue::new(value).prefix("Situation mask: "))
                                         });
                                         ui.checkbox(&mut hb.is_clang, "Clang");
                                         ui.checkbox(&mut hb.is_reflectable, "Reflectable");
@@ -12168,7 +12171,7 @@ impl VisionaryApp {
                                     editor_collapsing(
                                         ui,
                                         "Hit behavior",
-                                        "How the attack interacts after contact: hitlag, SDI, rehit timing, facing checks, clanging, reflection, absorption, shields, and finish-camera behavior.",
+                                        "Hitlag, SDI, rehit timing, facing, clanging, reflection, absorption and friendly fire.",
                                         |ui| {
                                         if let Some(controls) = hitlag.as_mut() {
                                             controls.draw(ui, hb, original.number(|h| Some(h.hitlag_mult)));
@@ -12187,23 +12190,24 @@ impl VisionaryApp {
                                             ui,
                                             &mut hb.hitbox_attr,
                                             -10.0..=10.0,
-                                            "Hitbox Attr",
+                                            "Trip",
                                             original.number(|h| Some(h.hitbox_attr)),
                                         );
                                         draw_modified_number(ui, &mut hb.ground_or_air, original.number(|h| Some(h.ground_or_air)), |ui, value| {
                                             ui.add(egui::DragValue::new(value).prefix("Rehit: "))
+                                                .on_hover_text("0 prevents periodic hits. A positive interval allows another hit while this Part stays active.")
                                         });
 
                                         setoff_combo(ui, &mut hb.setoff_kind, "setoff_kind");
                                         lr_check_combo(ui, &mut hb.lr_check, "lr_check");
 
-                                        ui.checkbox(&mut hb.is_clang, "Clang");
-                                        ui.checkbox(&mut hb.is_mtk, "MTK (intangible)");
-                                        ui.checkbox(&mut hb.is_shield_disable, "Shield Disable");
-                                        ui.checkbox(&mut hb.is_reflectable, "Reflectable");
-                                        ui.checkbox(&mut hb.is_absorbable, "Absorbable");
-                                        ui.checkbox(&mut hb.is_landing_attack, "Landing Attack");
-                                        ui.checkbox(&mut hb.no_finish_camera, "No Finish Camera");
+                                        ui.checkbox(&mut hb.is_clang, "Set Weight");
+                                        ui.checkbox(&mut hb.is_mtk, "Reflectable");
+                                        ui.checkbox(&mut hb.is_shield_disable, "Absorbable");
+                                        ui.checkbox(&mut hb.is_reflectable, "Flinchless");
+                                        ui.checkbox(&mut hb.is_absorbable, "Disable Hitlag");
+                                        ui.checkbox(&mut hb.is_landing_attack, "Direct");
+                                        ui.checkbox(&mut hb.no_finish_camera, "Friendly Fire");
                                         },
                                     );
                                     editor_collapsing(
@@ -19072,7 +19076,7 @@ If you step every basis for a                          type and NONE of them mat
                 "{fighter}/{move_name} changed on disk since it was loaded or last synced — reload the move before syncing"
             ));
         }
-        let mut hitboxes = crate::acmd::parse_acmd_script(&body).to_hitboxes();
+        let mut hitboxes = crate::acmd::parse_acmd_script(&body).editor_hitboxes();
         self.normalize_hitbox_bones(&mut hitboxes);
         let effects = crate::acmd::parse_effect_script(&body)
             .to_effect_calls()
@@ -19450,7 +19454,7 @@ If you step every basis for a                          type and NONE of them mat
         }
         let key = Self::move_key(fighter, move_name);
         let game_pristine = crate::acmd::parse_acmd_script(&source.body);
-        let mut hitboxes_pristine = game_pristine.to_hitboxes();
+        let mut hitboxes_pristine = game_pristine.editor_hitboxes();
         self.normalize_hitbox_bones(&mut hitboxes_pristine);
         let effect_pristine = crate::acmd::parse_effect_script(&source.body)
             .to_effect_calls()
@@ -19977,7 +19981,7 @@ If you step every basis for a                          type and NONE of them mat
         // per-family snapshots are the authoritative fallback.
         if !self.state.loaded_body.is_empty() {
             let body = self.state.loaded_body.clone();
-            let mut hitboxes = crate::acmd::parse_acmd_script(&body).to_hitboxes();
+            let mut hitboxes = crate::acmd::parse_acmd_script(&body).editor_hitboxes();
             self.normalize_hitbox_bones(&mut hitboxes);
             let script = crate::acmd::parse_acmd_script(&body);
             self.state.hitboxes_pristine = hitboxes.clone();
@@ -23984,6 +23988,7 @@ If you step every basis for a                          type and NONE of them mat
             catch: None,
             abs: None,
             search: None,
+            transition: crate::data::HitTransition::Legacy,
             fp: None,
         })
     }
@@ -25736,12 +25741,18 @@ If you step every basis for a                          type and NONE of them mat
 
         let mut cur_used = vec![false; current.len()];
         let mut pri_used = vec![false; pristine.len()];
-        let mut rules: Vec<crate::game_link::HitboxRuleWire> = Vec::new();
+        let mut rules = match Self::plan_attack_phases(
+            motion, pristine, current, &mut pri_used, &mut cur_used,
+        ) {
+            Ok(rules) => rules,
+            Err(error) => return (Vec::new(), false, Some(error), false),
+        };
         let mut missing_donor = false;
         let mut lifetime_error: Option<&'static str> = None;
 
         // Phase 1 — exact (id, start) pairs: unchanged → nothing, changed → scoped override.
         for (pi, p) in pristine.iter().enumerate() {
+            if pri_used[pi] { continue; }
             if let Some(ci) = current.iter().enumerate().position(|(ci, h)| {
                 !cur_used[ci]
                     && h.category == p.category
@@ -25753,7 +25764,15 @@ If you step every basis for a                          type and NONE of them mat
                 cur_used[ci] = true;
                 pri_used[pi] = true;
                 let h = &current[ci];
-                if h != p {
+                let changed = if h.transition == p.transition {
+                    h != p
+                } else {
+                    // A legacy project can be compared with a newly parsed native baseline.
+                    let mut original = p.clone();
+                    original.transition = h.transition;
+                    h != &original
+                };
+                if changed {
                     if p.category == 2 {
                         missing_donor |=
                             !Self::append_wind_replacement_rules(&mut rules, motion, p, h);
@@ -25909,6 +25928,11 @@ If you step every basis for a                          type and NONE of them mat
             }
         }
 
+        if (missing_donor || lifetime_error.is_some() || refused_retime)
+            && current.iter().any(|h| h.transition.explicit())
+        {
+            rules.clear();
+        }
         (rules, missing_donor, lifetime_error, refused_retime)
     }
 
@@ -25920,9 +25944,16 @@ If you step every basis for a                          type and NONE of them mat
             return;
         };
         let captures = self.captures_for_selected_fighter(motion);
-        let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_for(
-            motion, &self.state.hitboxes_pristine, &self.state.hitboxes, &captures,
-        );
+        let body = self.move_source_cache.get(&mv_key)
+            .map_or(self.state.loaded_body.as_str(), |source| source.body.as_str());
+        let (rules, missing_donor, lifetime_error, refused_retime) =
+            if let Some(error) = Self::live_phase_error(&self.state.hitboxes, body) {
+                (Vec::new(), false, Some(error), false)
+            } else {
+                Self::collision_rules_for(
+                    motion, &self.state.hitboxes_pristine, &self.state.hitboxes, &captures,
+                )
+            };
 
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&mv_key);
@@ -29801,7 +29832,15 @@ If you step every basis for a                          type and NONE of them mat
         let mut incomplete = BTreeSet::new();
         for (fighter, move_name, record) in records {
             let key = Self::move_key(&fighter, &move_name);
-            if record.hitboxes_pristine.is_empty() {
+            let body = self.move_source_cache.get(&key).map_or("", |s| s.body.as_str());
+            if let Some(error) = Self::live_phase_error(&record.hitboxes, body) {
+                self.hitbox_rules_store.remove(&key);
+                incomplete.insert(format!("{key} ({error})"));
+                continue;
+            }
+            if record.hitboxes_pristine.is_empty() && !(record.hitboxes.iter().any(|h| h.transition.explicit())
+                && !body.is_empty() && crate::acmd::parse_acmd_script(body).to_hitboxes().is_empty())
+            {
                 incomplete.insert(key);
                 continue;
             }
@@ -39373,8 +39412,8 @@ fn rebuild_script_from_hitboxes(
         frame
     }
 
-    // End events run before spawns at the same frame. This matters when an id is reused: clear the
-    // old collision first, then create its replacement.
+    // A continuous replacement must never leave the Part without an active slot.
+    let mut after = BTreeMap::<u32, Vec<ExcuteStmt>>::new();
     let mut ends: BTreeMap<u32, Vec<ExcuteStmt>> = BTreeMap::new();
     let mut spawns: BTreeMap<u32, Vec<ExcuteStmt>> = BTreeMap::new();
     for hitbox in hitboxes {
@@ -39387,9 +39426,13 @@ fn rebuild_script_from_hitboxes(
                     .or_default()
                     .push(ExcuteStmt::Attack(hitbox.to_attack_call()));
                 if end < 9999 {
-                    ends.entry(end.saturating_add(1))
-                        .or_default()
-                        .push(ExcuteStmt::Clear(hitbox.id));
+                    use hitbox_transitions::End;
+                    let dest = match hitbox_transitions::end_event(hitbox, hitboxes) {
+                        End::Replace => continue,
+                        End::AfterSpawn => &mut after,
+                        End::Clear => &mut ends,
+                    };
+                    dest.entry(end + 1).or_default().push(ExcuteStmt::Clear(hitbox.id));
                 }
             }
             crate::data::CAT_ATTACK_FP => {
@@ -39467,6 +39510,7 @@ fn rebuild_script_from_hitboxes(
     for frame in event_frames {
         let mut events = ends.remove(&frame).unwrap_or_default();
         events.extend(spawns.remove(&frame).unwrap_or_default());
+        events.extend(after.remove(&frame).unwrap_or_default());
         if !events.is_empty() {
             timed.push((frame as f32, AcmdStmt::Excute(events)));
         }
@@ -39699,6 +39743,9 @@ pub fn synthesize_script_from_hitboxes(
         return AcmdScript::default();
     }
 
+    if hitboxes.iter().any(|h| h.transition.explicit()) {
+        return rebuild_script_from_hitboxes(&AcmdScript::default(), hitboxes);
+    }
     // End events are inserted before spawns at the same frame so reusing a wind id does not
     // immediately erase its replacement.
     let mut ends: BTreeMap<u32, Vec<ExcuteStmt>> = BTreeMap::new();

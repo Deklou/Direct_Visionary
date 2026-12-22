@@ -194,7 +194,7 @@ fn valid_attack_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
     if let Some(inj) = &rule.inject {
         return !rule.suppress && rule.hitbox_id.is_none() && rule.overrides.is_none()
             && rule.frame_start.is_none() && rule.frame_end.is_none() && rule.func.is_none()
-            && inj.command.as_deref() == Some("ATTACK") && inj.args.len() == 36
+            && matches!(inj.command.as_deref(), Some("ATTACK" | "ATTACK_PHASE" | "ATTACK_NEW")) && inj.args.len() == 36
             && matches!(inj.args.first(), Some(LuaArg::Int(id)) if (0..=7).contains(id))
             && inj.frame.is_finite() && (0.0..=9998.0).contains(&inj.frame)
             && matches!(inj.args.get(1), Some(LuaArg::Int(_)))
@@ -452,6 +452,7 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
     let mut seen = HashSet::new();
     let mut attack_windows: HashMap<(i32, u8, u64, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut attack_injections = HashSet::new();
+    let mut attack_slots = std::collections::HashMap::new();
     let mut specialized_ids = HashSet::new();
     let mut attack_mod_windows: HashMap<(i32, u8, u64, u8, u64), Vec<(f32, f32)>> = HashMap::new();
     let mut shieldstun_scopes = HashSet::new();
@@ -481,7 +482,11 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
                 for &slot in rule.costume_slots.as_deref().unwrap() {
                     if let Some(inj) = &rule.inject {
                         let LuaArg::Int(id) = &inj.args[0] else { unreachable!() };
-                        if !attack_injections.insert((kind, slot, rule.motion, *id as u64)) {
+                        let key = (kind, slot, rule.motion, *id);
+                        let phased = inj.command.as_deref() != Some("ATTACK");
+                        if attack_slots.insert(key, phased).is_some_and(|past| !past || !phased)
+                            || !attack_injections.insert((key, inj.frame.max(0.0).to_bits()))
+                        {
                             return Err("multiple injected ATTACK phases for one ID".into());
                         }
                     } else {

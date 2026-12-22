@@ -59,7 +59,7 @@ impl RetimedAttackPlan {
 }
 
 impl VisionaryApp {
-    fn attack_clear_id_rule(motion: u64, id: u32, end: u32, siblings: &[Hitbox]) -> HitboxRuleWire {
+    pub(super) fn attack_clear_id_rule(motion: u64, id: u32, end: u32, siblings: &[Hitbox]) -> HitboxRuleWire {
         let clear_frame = Self::script_to_motion_frame(end.saturating_add(1));
         // A final phase can be cleared on the first tick after its end even if
         // animation speed skips the half-frame bucket. Keep the existing guard

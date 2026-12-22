@@ -326,7 +326,7 @@ pub(super) fn injected_attack_override(
         .filter_map(|rule| rule.inject.as_ref())
         .filter(|inj| inj.args.first().and_then(numeric_arg_f32) == Some(id as f32));
     let spawn = spawns.next()?;
-    if spawns.next().is_some() || spawn.command.as_deref() != Some("ATTACK")
+    if spawns.next().is_some() || !matches!(spawn.command.as_deref(), Some("ATTACK" | "ATTACK_PHASE" | "ATTACK_NEW"))
         || spawn.args.len() != 36 || spawn.args.get(1).and_then(numeric_arg_f32) != Some(0.0)
         || !spawn.frame.is_finite() || spawn.frame < 0.0 || frame < spawn.frame
     { return None; }
@@ -398,10 +398,17 @@ pub(super) fn select_attack_rule<'a>(
             && rule.inject.as_ref().is_some_and(|inj| inj.command.as_deref() == Some("MotionModule::set_rate"))
             && target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
     });
+    // A scheduled phase already carries its final arguments. Native rules on
+    // this slot must not rewrite or suppress it if a tick crosses two spawns.
+    if injected && rules.iter().any(|candidate| candidate.motion == motion && candidate.category == CAT_ATTACK
+        && target.matches(candidate.fighter_kind, candidate.costume_slots.as_deref())
+        && candidate.inject.as_ref().is_some_and(|inj| phase_spawn(inj)
+            && inj.args.first().and_then(numeric_arg_f32) == Some(id as f32)))
+    {
+        return None;
+    }
     rules.iter()
         .find(|r| {
-            // A native-only suppression must never swallow the replacement injection,
-            // even when a fast frame step places it inside the original frame window.
             if injected && r.suppress && r.overrides.as_ref().is_some_and(|o| o.source_attack.is_some()) {
                 return false;
             }
@@ -484,6 +491,55 @@ mod speed_range_priority_tests {
         assert!(custom_speed_range_active(&rules, target, 123, 16.0, false));
         assert!(!custom_speed_range_active(&rules, target, 123, 21.0, false));
     }
+}
+
+pub(super) fn phase_spawn(inj: &InjectRule) -> bool {
+    matches!(inj.command.as_deref(), Some("ATTACK_PHASE" | "ATTACK_NEW"))
+}
+
+/// Composition groups rules by slot. Restore chronological order across slots
+/// without changing the order or positions of unrelated commands.
+pub(super) fn order_attack_phases(events: &mut [(u64, u8, InjectRule)]) {
+    if !events.iter().any(|(_, cat, inj)| *cat == CAT_ATTACK && phase_spawn(inj)) {
+        return;
+    }
+    let priority = |inj: &InjectRule| match inj.command.as_deref() {
+        Some("ATTACK_PHASE") => 0,
+        Some("ATTACK_CLEAR_ID") => 1,
+        _ => 2,
+    };
+    let mut previous: Vec<usize> = Vec::new();
+    for i in 0..events.len() {
+        if !matches!(events[i].1, CAT_ATTACK | CAT_ATTACK_LIFETIME) { continue; }
+        let mut j = i;
+        for &k in previous.iter().rev() {
+            let a = &events[j].2;
+            let b = &events[k].2;
+            if a.frame.total_cmp(&b.frame).then_with(|| priority(a).cmp(&priority(b))).is_ge() {
+                break;
+            }
+            events.swap(j, k);
+            j = k;
+        }
+        previous.push(i);
+    }
+}
+
+#[test]
+fn phase_events_survive_slot_sorting_and_skipped_frames() {
+    let event = |id, category, frame, name: &str| (id, category, InjectRule {
+        frame, command: Some(name.into()), args: vec![],
+    });
+    let mut events = [
+        event(3, CAT_ATTACK, 7.0, "ATTACK_NEW"),
+        event(1, CAT_ATTACK_LIFETIME, 7.0, "ATTACK_CLEAR_ID"),
+        event(9, CAT_MOTION_MODULE_SET_RATE, 1.0, "MotionModule::set_rate"),
+        event(4, CAT_ATTACK_LIFETIME, 8.0, "ATTACK_CLEAR_ID"),
+        event(2, CAT_ATTACK, 7.0, "ATTACK_PHASE"),
+        event(0, CAT_ATTACK, 2.0, "ATTACK_NEW"),
+    ];
+    order_attack_phases(&mut events);
+    assert_eq!(events.map(|event| event.0), [0, 2, 9, 1, 3, 4]);
 }
 
 /// Select native ATTACK IDs to preserve across clear_all.

@@ -1431,7 +1431,9 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
     let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);
     let have_shield_pushback = rules.iter().any(|rule| rule.category == CAT_SHIELD_PUSHBACK);
-    let have_oneshot_injections = rules.iter().any(|rule| matches!(rule.category, CAT_SOUND | CAT_EXPRESSION) && rule.inject.is_some());
+    let have_oneshot_injections = rules.iter().any(|rule| rule.inject.as_ref().is_some_and(|inj|
+        matches!(rule.category, CAT_SOUND | CAT_EXPRESSION)
+            || (rule.category == CAT_ATTACK && rule_match::phase_spawn(inj))));
     let have_native_ranges = rules.iter().any(|rule| rule.category == CAT_HURT
         && rule.inject.as_ref().is_some_and(is_native_hurtbox_rule));
     {
@@ -2715,7 +2717,7 @@ fn injection_fingerprint(
 
 fn injections_for(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<(u64, u8, InjectRule)> {
     let rules = RULES.lock();
-    rules
+    let mut result: Vec<_> = rules
         .iter()
         .filter(|r| {
             target.matches(r.fighter_kind, r.costume_slots.as_deref())
@@ -2737,7 +2739,10 @@ fn injections_for(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<(u64, u
                 injection,
             )
         })
-        .collect()
+        .collect();
+    drop(rules);
+    rule_match::order_attack_phases(&mut result);
+    result
 }
 
 // ── ATTACK hooks ─────────────────────────────────────────────────────────────
@@ -4156,7 +4161,7 @@ unsafe fn reapply_native_hurtbox_endpoints(boma: *mut smash::app::BattleObjectMo
 static FIRED: LazyLock<Mutex<HashMap<(u32, u64), (u64, f32)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-// Sound and expression calls must rearm when a fighter re-enters a motion.
+// Sounds, expressions and phased attacks must rearm on a new motion visit.
 #[derive(Default)]
 struct OneShotPlayback {
     motion: Option<u64>,
@@ -4166,13 +4171,15 @@ struct OneShotPlayback {
 }
 
 impl OneShotPlayback {
-    fn observe(&mut self, identity: (RuntimeTarget, usize), motion: u64, frame: f32) {
-        if self.identity != Some(identity) || self.motion != Some(motion) || frame < self.frame {
+    fn observe(&mut self, identity: (RuntimeTarget, usize), motion: u64, frame: f32) -> bool {
+        let restarted = self.identity != Some(identity) || self.motion != Some(motion) || frame < self.frame;
+        if restarted {
             self.fired.clear();
         }
         self.identity = Some(identity);
         self.motion = Some(motion);
         self.frame = frame;
+        restarted
     }
 }
 
@@ -4375,7 +4382,17 @@ pub unsafe fn inject_tick(lua_state: u64) {
     if HAVE_ONESHOT_INJECTIONS.load(std::sync::atomic::Ordering::Acquire) {
         let mut states = ONESHOT_PLAYBACK.lock();
         let playback = states.entry(boid).or_default();
-        playback.observe((target, boma as usize), motion, frame);
+        let restarted = playback.observe((target, boma as usize), motion, frame);
+        if restarted && injections.iter().any(|(_, category, inj)|
+            *category == CAT_ATTACK && rule_match::phase_spawn(inj))
+        {
+            let mut fired = FIRED.lock();
+            for (id, category, _) in &injections {
+                if matches!(*category, CAT_ATTACK | CAT_ATTACK_LIFETIME) {
+                    fired.remove(&(boid, *id));
+                }
+            }
+        }
         playback.fired.retain(|fingerprint| injections.iter().any(|(id, category, _)|
             matches!(*category, CAT_SOUND | CAT_EXPRESSION) && id == fingerprint));
     }

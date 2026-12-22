@@ -92,11 +92,32 @@ impl AttackFpArg {
     }
 }
 
+/// How an ordinary ATTACK starts relative to the preceding strike in its Part.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitTransition {
+    /// No choice in the project. Preserve the pre-v25 behavior, including explicit clears.
+    #[default]
+    Legacy,
+    /// The source wrote ATTACK while this Part was still active.
+    Automatic,
+    Continue,
+    NewHit,
+}
+
+impl HitTransition {
+    fn is_legacy(&self) -> bool { *self == Self::Legacy }
+
+    pub fn explicit(self) -> bool { matches!(self, Self::Continue | Self::NewHit) }
+}
+
 /// A single hitbox — used for display, timeline, and viewport rendering.
 /// `active_start`/`active_end` are computed from the script structure.
 /// When `capsule_end` is `Some`, the hitbox is a capsule; otherwise a sphere.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Hitbox {
+    #[serde(default, skip_serializing_if = "HitTransition::is_legacy")]
+    pub transition: HitTransition,
     /// The `ATTACK`-family macro this row came from, and the one an export writes it back
     /// under. Only meaningful for category 0; grabs and wind areas leave it at the default.
     /// See [`AttackCall::func`].
@@ -122,9 +143,9 @@ pub struct Hitbox {
     pub setoff_kind: String,
     pub lr_check: String,
     pub is_clang: bool,
-    /// Extra attack flag (int, usually 0).
+    /// Shield damage. Historical field names are part of the project and wire formats.
     pub is_add_attack: i32,
-    /// Hitbox attribute float (usually 0.0).
+    /// Trip chance.
     pub hitbox_attr: f32,
     /// Rehit flag (int, usually 0). The serialized field name remains `ground_or_air` for wire
     /// compatibility with existing projects and plugin messages.
@@ -223,6 +244,7 @@ impl Default for Hitbox {
             catch: None,
             abs: None,
             search: None,
+            transition: HitTransition::Legacy,
             fp: None,
         }
     }
@@ -941,6 +963,7 @@ impl AttackCall {
             catch: None,
             abs: None,
             search: None,
+            transition: HitTransition::Legacy,
             fp: None,
         }
     }
@@ -2976,8 +2999,23 @@ impl AcmdScript {
 
     /// Flatten the script into display hitboxes with computed frame ranges.
     pub fn to_hitboxes(&self) -> Vec<Hitbox> {
+        self.flatten_hitboxes(false)
+    }
+
+    /// Keep source continuity for editing without changing the plain ACMD verifier.
+    pub fn editor_hitboxes(&self) -> Vec<Hitbox> {
+        self.flatten_hitboxes(true)
+    }
+
+    pub(crate) fn individual_attack_clears(&self) -> Vec<(u32, u32)> {
+        let mut acc = WalkAccum { individual_clears: Some(Vec::new()), ..Default::default() };
+        eval_stmts(&self.stmts, 0.0, &mut Vec::new(), &mut acc);
+        acc.individual_clears.unwrap_or_default()
+    }
+
+    fn flatten_hitboxes(&self, remember_replacements: bool) -> Vec<Hitbox> {
         let mut hitboxes: Vec<Hitbox> = Vec::new();
-        let mut hurt = WalkAccum::default();
+        let mut hurt = WalkAccum { remember_replacements, ..Default::default() };
         eval_stmts(&self.stmts, 0.0, &mut hitboxes, &mut hurt);
         for hb in hitboxes.iter_mut() {
             if hb.active_end == u32::MAX {
@@ -5414,6 +5452,8 @@ impl AcmdScript {
 /// and `for` unrolling decide where all of them land — two implementations of that would drift.
 #[derive(Default)]
 struct WalkAccum {
+    remember_replacements: bool,
+    individual_clears: Option<Vec<(u32, u32)>>,
     states: Vec<HurtboxState>,
     conditions: Vec<HurtboxConditionState>,
     pris: Vec<ColPriState>,
@@ -6380,13 +6420,20 @@ fn record_raw_partial_frame(line: &str, frame: f32, hurt: &mut WalkAccum) {
 fn eval_excute_stmt(s: &ExcuteStmt, frame: f32, hitboxes: &mut Vec<Hitbox>, hurt: &mut WalkAccum) {
     match s {
         ExcuteStmt::Attack(call) => {
+            let start = script_frame(frame);
+            let mut row = call.to_hitbox(start);
+            if hurt.remember_replacements && call.func == "ATTACK" && hitboxes.iter().any(|h|
+                h.category == 0 && h.part == call.part && h.active_start < start && h.active_end == u32::MAX)
+            {
+                row.transition = HitTransition::Automatic;
+            }
             if let Some(existing) = hitboxes
                 .iter_mut()
                 .find(|h| h.id == call.id && h.active_end == u32::MAX)
             {
                 existing.active_end = (script_frame(frame)).saturating_sub(1);
             }
-            hitboxes.push(call.to_hitbox(script_frame(frame)));
+            hitboxes.push(row);
         }
         ExcuteStmt::AttackFp(call) => {
             let spawn = script_frame(frame);
@@ -6432,6 +6479,9 @@ fn eval_excute_stmt(s: &ExcuteStmt, frame: f32, hitboxes: &mut Vec<Hitbox>, hurt
         // AttackModule clears attack hitboxes only — a grab box survives it and
         // is ended by GrabModule::clear_all instead.
         ExcuteStmt::Clear(id) => {
+            if let Some(clears) = &mut hurt.individual_clears {
+                clears.push((*id, script_frame(frame)));
+            }
             let end = script_frame(frame).saturating_sub(1);
             for hitbox in hitboxes.iter_mut().filter(|hitbox| {
                 is_attack_category(hitbox.category)
