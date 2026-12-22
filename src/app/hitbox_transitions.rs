@@ -1,6 +1,9 @@
 //! ATTACK rows describe inclusive windows. Only the boundary tells us whether
 //! the native Part should stay alive when the next window begins.
+use super::VisionaryApp;
 use crate::data::{HitTransition, Hitbox};
+use crate::game_link::{HitboxRuleWire, InjectRuleWire, CAT_ATTACK_LIFETIME};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum End {
@@ -30,74 +33,6 @@ pub(super) fn end_event(old: &Hitbox, rows: &[Hitbox]) -> End {
     }
     end
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::data::{AcmdScript, AcmdStmt, ExcuteStmt};
-    use crate::app::rebuild_script_from_hitboxes;
-
-    fn row(id: u32, start: u32, end: u32, transition: HitTransition) -> Hitbox {
-        Hitbox { id, active_start: start, active_end: end, transition, ..Default::default() }
-    }
-
-    fn events(rows: &[Hitbox]) -> Vec<String> {
-        let script = rebuild_script_from_hitboxes(&AcmdScript::default(), rows);
-        script.stmts.iter().flat_map(|stmt| match stmt {
-            AcmdStmt::Excute(body) => body.iter().map(|event| match event {
-                ExcuteStmt::Clear(id) => format!("clear{id}"),
-                ExcuteStmt::Attack(hit) => format!("hit{}", hit.id),
-                _ => panic!("unexpected command"),
-            }).collect::<Vec<_>>(),
-            _ => Vec::new(),
-        }).collect()
-    }
-
-    #[test]
-    fn contiguous_windows_can_describe_two_different_strikes() {
-        use HitTransition::*;
-        let mut rows = [row(0, 3, 5, Legacy), row(1, 3, 5, Legacy),
-                        row(0, 6, 8, Continue), row(1, 6, 8, Continue)];
-        let continuous = ["hit0","hit1","hit0","hit1","clear0","clear1"];
-        let independent = ["hit0","hit1","clear0","clear1","hit0","hit1","clear0","clear1"];
-        assert_eq!(events(&rows), continuous);
-        let source = rebuild_script_from_hitboxes(&AcmdScript::default(), &rows);
-        assert_eq!(events(&source.editor_hitboxes()), continuous);
-        for mode in [NewHit, Legacy] {
-            rows[2].transition = mode;
-            rows[3].transition = mode;
-            assert_eq!(events(&rows), independent);
-            let source = rebuild_script_from_hitboxes(&AcmdScript::default(), &rows);
-            assert_eq!(events(&source.editor_hitboxes()), independent);
-        }
-    }
-
-    #[test]
-    fn changing_ids_keeps_the_part_alive_only_across_an_adjacent_boundary() {
-        use HitTransition::*;
-        let mut rows = [row(3, 5, 6, Legacy), row(1, 7, 9, Continue)];
-        assert_eq!(events(&rows), ["hit3","hit1","clear3","clear1"]);
-        rows[1].part = 1;
-        assert_eq!(end_event(&rows[0], &rows), End::Clear);
-        rows[1].part = 0;
-        rows[1].active_start = 8;
-        assert_eq!(end_event(&rows[0], &rows), End::Clear);
-    }
-
-    #[test]
-    fn legacy_rows_and_explicit_choices_round_trip() {
-        for mode in [HitTransition::Legacy, HitTransition::Automatic, HitTransition::Continue, HitTransition::NewHit] {
-            let hit = row(0, 6, 8, mode);
-            let json = serde_json::to_value(&hit).unwrap();
-            assert_eq!(json.get("transition").is_none(), mode == HitTransition::Legacy);
-            assert_eq!(serde_json::from_value::<Hitbox>(json).unwrap(), hit);
-        }
-    }
-}
-
-use super::VisionaryApp;
-use crate::game_link::{HitboxRuleWire, CAT_ATTACK_LIFETIME, InjectRuleWire};
-use std::collections::BTreeSet;
 
 pub(super) fn phase_ids(rows: &[Hitbox]) -> Result<BTreeSet<u32>, &'static str> {
     let mut ids = BTreeSet::new();
@@ -216,5 +151,226 @@ impl VisionaryApp {
         events.sort_by_key(|(frame, order, _)| (*frame, *order));
         rules.extend(events.into_iter().map(|(_,_,rule)| rule));
         Ok(rules)
+    }
+}
+
+pub(super) fn free_attack_id(rows: &[Hitbox]) -> Option<u32> {
+    let used = |id| rows.iter().any(|h| matches!(h.category, 0 | crate::data::CAT_ATTACK_FP) && h.id == id);
+    let next = rows.iter().filter(|h| matches!(h.category, 0 | crate::data::CAT_ATTACK_FP))
+        .map(|h| h.id).max().map_or(0, |id| id.saturating_add(1));
+    if next < 8 { Some(next) } else { (0..8).find(|&id| !used(id)) }
+}
+
+/// Duplicate the whole selected window, keeping each zone's geometry and ID.
+/// Editing a copy lets us reject an overlap without leaving a partial split.
+fn add_phase(rows: &mut Vec<Hitbox>, index: usize, frame: u32) -> Result<usize, &'static str> {
+    let source = &rows[index];
+    if !attack(source) || source.active_end >= 9999 || source.active_end < source.active_start {
+        return Err("Set a finite ATTACK window before adding a phase.");
+    }
+    let split = frame > source.active_start && frame <= source.active_end;
+    let start = if split { frame } else { source.active_end + 1 };
+    let end = if split { source.active_end } else { start + source.active_end - source.active_start };
+    let mut result = rows.clone();
+    let mut selected = index;
+    for (i, h) in rows.iter().enumerate() {
+        if attack(h) && (h.part, h.active_start, h.active_end)
+            == (source.part, source.active_start, source.active_end)
+        {
+            if i == index { selected = result.len(); }
+            result[i].active_end = start - 1;
+            result.push(Hitbox {
+                active_start: start, active_end: end, transition: HitTransition::Continue,
+                ..h.clone()
+            });
+        }
+    }
+    phase_ids(&result)?;
+    *rows = result;
+    Ok(selected)
+}
+
+impl VisionaryApp {
+    pub(super) fn draw_hit_transitions(&mut self, ui: &mut egui::Ui) {
+        use HitTransition::*;
+        let Some(index) = self.selected_hitbox else { return };
+        let Some(hit) = self.state.hitboxes.get(index).filter(|h| attack(h)) else { return };
+        let (part, start) = (hit.part, hit.active_start);
+        let adjacent = self.state.hitboxes.iter().any(|h| attack(h) && h.part == part
+            && h.active_end.checked_add(1) == Some(start));
+        let automatic = match hit.transition {
+            Legacy if adjacent => "Project default",
+            Automatic if adjacent => "Automatic (continuous)",
+            _ => "Automatic",
+        };
+        let mut choice = hit.transition;
+        let mut add = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Collision");
+            egui::ComboBox::from_id_salt("attack_transition")
+                .selected_text(match choice {
+                    Continue => "Continue previous hit",
+                    NewHit => "New hit",
+                    _ => automatic,
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut choice, Legacy, "Automatic")
+                        .on_hover_text("Use the original move or the project's default behavior.");
+                    ui.selectable_value(&mut choice, Continue, "Continue previous hit")
+                        .on_hover_text("Keep the previous phase active until replacement. Set Rehit to 0 for one hit per target.");
+                    ui.selectable_value(&mut choice, NewHit, "New hit")
+                        .on_hover_text("End the previous strike first so it can hit the same target again.");
+                });
+            add = ui.button("Add Phase")
+                .on_hover_text("Split at the playhead inside this window, or append a copy. Includes all zones with the same Part and frames.")
+                .clicked();
+        });
+        if choice != hit.transition {
+            for row in self.state.hitboxes.iter_mut().filter(|h| attack(h)
+                && h.part == part && h.active_start == start)
+            {
+                row.transition = if choice == Legacy {
+                    self.state.hitboxes_pristine.iter().find(|p| attack(p)
+                        && p.id == row.id && p.part == part && p.active_start == start)
+                        .map_or(Legacy, |p| p.transition)
+                } else { choice };
+            }
+        }
+        if add {
+            match add_phase(&mut self.state.hitboxes, index, self.state.current_frame) {
+                Ok(new) => self.selected_hitbox = Some(new),
+                Err(message) => self.state.status = message.into(),
+            }
+        }
+        if let Err(message) = phase_ids(&self.state.hitboxes) {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        } else if adjacent && choice == Legacy {
+            ui.small("Adjacent windows can hit twice. Choose Continue previous hit for one strike.");
+        } else if choice == Continue && self.state.hitboxes.iter().any(|h| attack(h)
+            && h.part == part && h.ground_or_air != 0)
+        {
+            ui.small("Rehit is enabled in this Part. The same target may be hit again.");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{AcmdScript, AcmdStmt, ExcuteStmt};
+    use crate::app::rebuild_script_from_hitboxes;
+
+    fn row(id: u32, start: u32, end: u32, transition: HitTransition) -> Hitbox {
+        Hitbox { id, active_start: start, active_end: end, transition, ..Default::default() }
+    }
+
+    fn events(rows: &[Hitbox]) -> Vec<String> {
+        let script = rebuild_script_from_hitboxes(&AcmdScript::default(), rows);
+        script.stmts.iter().flat_map(|stmt| match stmt {
+            AcmdStmt::Excute(body) => body.iter().map(|event| match event {
+                ExcuteStmt::Clear(id) => format!("clear{id}"),
+                ExcuteStmt::Attack(hit) => format!("hit{}", hit.id),
+                _ => panic!("unexpected command"),
+            }).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }).collect()
+    }
+
+    #[test]
+    fn contiguous_windows_can_describe_two_different_strikes() {
+        use HitTransition::*;
+        let mut rows = [row(0, 3, 5, Legacy), row(1, 3, 5, Legacy),
+                        row(0, 6, 8, Continue), row(1, 6, 8, Continue)];
+        let continuous = ["hit0","hit1","hit0","hit1","clear0","clear1"];
+        let independent = ["hit0","hit1","clear0","clear1","hit0","hit1","clear0","clear1"];
+        assert_eq!(events(&rows), continuous);
+        let source = rebuild_script_from_hitboxes(&AcmdScript::default(), &rows);
+        assert_eq!(events(&source.editor_hitboxes()), continuous);
+        for mode in [NewHit, Legacy] {
+            rows[2].transition = mode;
+            rows[3].transition = mode;
+            assert_eq!(events(&rows), independent);
+            let source = rebuild_script_from_hitboxes(&AcmdScript::default(), &rows);
+            assert_eq!(events(&source.editor_hitboxes()), independent);
+        }
+    }
+
+    #[test]
+    fn changing_ids_keeps_the_part_alive_only_across_an_adjacent_boundary() {
+        use HitTransition::*;
+        let mut rows = [row(3, 5, 6, Legacy), row(1, 7, 9, Continue)];
+        assert_eq!(events(&rows), ["hit3","hit1","clear3","clear1"]);
+        rows[1].part = 1;
+        assert_eq!(end_event(&rows[0], &rows), End::Clear);
+        rows[1].part = 0;
+        rows[1].active_start = 8;
+        assert_eq!(end_event(&rows[0], &rows), End::Clear);
+    }
+
+    #[test]
+    fn split_all_zones_and_reject_a_partial_or_overlapping_transition() {
+        use HitTransition::*;
+        let mut rows = vec![row(0, 3, 7, Legacy), row(1, 3, 7, Legacy)];
+        rows[1].angle = 270;
+        assert_eq!(add_phase(&mut rows, 1, 6), Ok(3));
+        assert_eq!(rows[0].active_end, 5);
+        assert_eq!(rows[3].active_start, 6);
+        assert_eq!(rows[3].angle, 270);
+        assert_eq!(rows[2].transition, Continue);
+        let before = rows.clone();
+        assert!(add_phase(&mut rows, 0, 1).is_err());
+        assert_eq!(rows, before);
+        rows[3].transition = NewHit;
+        assert!(phase_ids(&rows).is_err());
+        rows[2].transition = NewHit;
+        assert!(phase_ids(&rows).is_ok());
+        rows.push(row(2, 4, 8, Legacy));
+        assert!(phase_ids(&rows).is_err());
+    }
+
+    #[test]
+    fn slot_allocator_reuses_a_gap_and_never_issues_id_eight() {
+        let mut rows: Vec<_> = (0..8).map(|id| row(id, 3, 5, HitTransition::Legacy)).collect();
+        rows[7].category = crate::data::CAT_ATTACK_FP;
+        assert_eq!(free_attack_id(&rows), None);
+        rows.remove(2);
+        assert_eq!(free_attack_id(&rows), Some(2));
+    }
+
+    #[test]
+    fn two_zones_keep_their_slot_across_the_original_clear() {
+        use HitTransition::*;
+        let native = [row(0, 4, 7, Legacy), row(1, 4, 7, Legacy)];
+        let mut rows = vec![row(0, 4, 6, Legacy), row(1, 4, 6, Legacy),
+                            row(0, 7, 8, Continue), row(1, 7, 8, Continue)];
+        rows[2].ground_or_air = 4;
+        let (rules, missing, err, refused) = VisionaryApp::collision_rules_for(123, &native, &rows, &[]);
+        assert!(!missing && !refused && err.is_none());
+        let injections: Vec<_> = rules.iter().filter_map(|r| r.inject.as_ref()).collect();
+        assert_eq!(injections.len(), 4);
+        for id in 0..2 {
+            let spawn = injections[id];
+            assert_eq!(spawn.frame, 6.0);
+            assert_eq!(spawn.command.as_deref(), Some("ATTACK_PHASE"));
+            assert_eq!(spawn.args[0], crate::game_link::LuaArgWire::Int(id as i64));
+            assert_eq!(spawn.args[22], crate::game_link::LuaArgWire::Int(if id == 0 { 4 } else { 0 }));
+            assert!(rules.iter().any(|r| r.hitbox_id == Some(id as u64)
+                && r.category == CAT_ATTACK_LIFETIME && r.frame_start.is_some_and(|s| s <= 7.0)
+                && r.frame_end.is_some_and(|e| e >= 7.0)));
+            assert_eq!(injections[2 + id].frame, 8.0);
+        }
+        rows[2].active_start += 1;
+        let (rules, _, err, _) = VisionaryApp::collision_rules_for(123, &native, &rows, &[]);
+        assert!(rules.is_empty() && err.is_some());
+    }
+
+    #[test]
+    fn legacy_rows_and_explicit_choices_round_trip() {
+        for mode in [HitTransition::Legacy, HitTransition::Automatic, HitTransition::Continue, HitTransition::NewHit] {
+            let hit = row(0, 6, 8, mode);
+            let json = serde_json::to_value(&hit).unwrap();
+            assert_eq!(json.get("transition").is_none(), mode == HitTransition::Legacy);
+            assert_eq!(serde_json::from_value::<Hitbox>(json).unwrap(), hit);
+        }
     }
 }

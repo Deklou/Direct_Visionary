@@ -11331,16 +11331,17 @@ impl VisionaryApp {
                     2 => "Add Wind Box",
                     _ => "Add Attack Hitbox",
                 };
-                if ui.button(add_label).clicked() {
-                    let next_id = self
-                        .state
-                        .hitboxes
-                        .iter()
-                        .filter(|hitbox| hitbox.category == self.add_hitbox_category)
-                        .map(|h| h.id)
-                        .max()
-                        .map(|m| m + 1)
-                        .unwrap_or(0);
+                let next_id = if self.add_hitbox_category == 0 {
+                    hitbox_transitions::free_attack_id(&self.state.hitboxes)
+                } else {
+                    Some(self.state.hitboxes.iter().filter(|h| h.category == self.add_hitbox_category)
+                        .map(|h| h.id).max().map_or(0, |id| id.saturating_add(1)))
+                };
+                if ui.add_enabled(next_id.is_some(), egui::Button::new(add_label))
+                    .on_disabled_hover_text("All eight attack slots are in use. Select an existing hitbox and use Add Phase.")
+                    .clicked()
+                {
+                    let Some(next_id) = next_id else { return };
                     let active_start = self.state.current_frame.max(FIRST_GAME_FRAME);
                     let active_end = active_start.saturating_add(5);
                     let mut hb = Hitbox {
@@ -11557,6 +11558,7 @@ impl VisionaryApp {
                     .max_height(detail_height)
                     .show(ui, |ui| {
                         self.draw_attack_mod_section(ui);
+                        self.draw_hit_transitions(ui);
                         // Property editor for selected hitbox — fields shown depend on the collision
                         // family. Its detail scroll stays independent from the master list above.
                         if let Some(idx) = self.selected_hitbox {
@@ -11729,7 +11731,7 @@ impl VisionaryApp {
                                         });
                                     }
                                     ui.horizontal(|ui| {
-                                        ui.label("ID:");
+                                        ui.label("ID:").on_hover_text("ATTACK slot (0–7). Different IDs can share the same strike.");
                                         draw_modified_number(ui, &mut hb.id, original.number(|h| Some(h.id)), |ui, value| {
                                             ui.add(egui::DragValue::new(value))
                                         });
@@ -11740,7 +11742,7 @@ impl VisionaryApp {
                                             || hb.category == crate::data::CAT_SEARCH
                                             || hb.category == crate::data::CAT_ATTACK_FP
                                         {
-                                            ui.label("Part:");
+                                            ui.label("Part:").on_hover_text("ATTACK zones in the same active Part share collision history per target.");
                                             draw_modified_number(ui, &mut hb.part, original.number(|h| Some(h.part)), |ui, value| {
                                             ui.add(egui::DragValue::new(value))
                                         });
@@ -11858,7 +11860,7 @@ impl VisionaryApp {
                                         );
                                         lr_check_combo(ui, &mut hb.lr_check, "fp_lr_check");
                                         draw_modified_number(ui, &mut hb.ground_or_air, original.number(|h| Some(h.ground_or_air)), |ui, value| {
-                                            ui.add(egui::DragValue::new(value).prefix("Rehit: "))
+                                            ui.add(egui::DragValue::new(value).prefix("Situation mask: "))
                                         });
                                         ui.checkbox(&mut hb.is_clang, "Clang");
                                         ui.checkbox(&mut hb.is_reflectable, "Reflectable");
@@ -12169,7 +12171,7 @@ impl VisionaryApp {
                                     editor_collapsing(
                                         ui,
                                         "Hit behavior",
-                                        "How the attack interacts after contact: hitlag, SDI, rehit timing, facing checks, clanging, reflection, absorption, shields, and finish-camera behavior.",
+                                        "Hitlag, SDI, rehit timing, facing, clanging, reflection, absorption and friendly fire.",
                                         |ui| {
                                         if let Some(controls) = hitlag.as_mut() {
                                             controls.draw(ui, hb, original.number(|h| Some(h.hitlag_mult)));
@@ -12188,23 +12190,24 @@ impl VisionaryApp {
                                             ui,
                                             &mut hb.hitbox_attr,
                                             -10.0..=10.0,
-                                            "Hitbox Attr",
+                                            "Trip",
                                             original.number(|h| Some(h.hitbox_attr)),
                                         );
                                         draw_modified_number(ui, &mut hb.ground_or_air, original.number(|h| Some(h.ground_or_air)), |ui, value| {
                                             ui.add(egui::DragValue::new(value).prefix("Rehit: "))
+                                                .on_hover_text("0 prevents periodic hits. A positive interval allows another hit while this Part stays active.")
                                         });
 
                                         setoff_combo(ui, &mut hb.setoff_kind, "setoff_kind");
                                         lr_check_combo(ui, &mut hb.lr_check, "lr_check");
 
-                                        ui.checkbox(&mut hb.is_clang, "Clang");
-                                        ui.checkbox(&mut hb.is_mtk, "MTK (intangible)");
-                                        ui.checkbox(&mut hb.is_shield_disable, "Shield Disable");
-                                        ui.checkbox(&mut hb.is_reflectable, "Reflectable");
-                                        ui.checkbox(&mut hb.is_absorbable, "Absorbable");
-                                        ui.checkbox(&mut hb.is_landing_attack, "Landing Attack");
-                                        ui.checkbox(&mut hb.no_finish_camera, "No Finish Camera");
+                                        ui.checkbox(&mut hb.is_clang, "Set Weight");
+                                        ui.checkbox(&mut hb.is_mtk, "Reflectable");
+                                        ui.checkbox(&mut hb.is_shield_disable, "Absorbable");
+                                        ui.checkbox(&mut hb.is_reflectable, "Flinchless");
+                                        ui.checkbox(&mut hb.is_absorbable, "Disable Hitlag");
+                                        ui.checkbox(&mut hb.is_landing_attack, "Direct");
+                                        ui.checkbox(&mut hb.no_finish_camera, "Friendly Fire");
                                         },
                                     );
                                     editor_collapsing(
