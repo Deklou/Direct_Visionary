@@ -229,6 +229,19 @@ fn conflicting_stalls_keep_the_independent_horizontal_impulse() {
     a["rules"][H] = json!([movement(8,0.,5,14,50)]);
     b["rules"][H] = json!([movement(10,0.,10,20,100),x]);
     let first = plan(&[a.clone(),b.clone()]).unwrap();
+    let mut registry = Registry::default();
+    for m in [&b, &a] { registry.insert(m.clone(),500).unwrap(); }
+    let (_,_,choices) = registry.plan_report().unwrap();
+    assert_eq!(choices.len(),1);
+    for m in [&b, &a] {
+        let winner = m["id"].as_str().unwrap();
+        registry.priorities.insert(choices[0].key.clone(),winner.to_owned());
+        let (picked,_,report) = registry.plan_report().unwrap();
+        assert_eq!(report[0].applied.as_deref(),Some(winner));
+        let hits = picked[H].as_array().unwrap();
+        assert_eq!(hits.len(),2);
+        assert!(hits.contains(&x) && hits.contains(&m["rules"][H][0]));
+    }
     let mut live = live_rules();
     live[H] = a["rules"][H].clone();
     for base in [&first.0, &b["rules"]] {
@@ -757,4 +770,36 @@ fn equivalent_recovery_and_native_hitlag_apply_once() {
     let (out, notes) = plan(&[a.clone(),b]).unwrap();
     assert!(notes.is_empty());
     assert_eq!(out,a["rules"]);
+}
+
+#[test]
+fn priority_is_scoped_to_the_property_and_invalidates_only_if_it_changes() {
+    let a = fixture(1,21,123,1,7.);
+    let mut b = fixture(2,21,123,1,9.);
+    b["rules"][H][0]["costume_slots"] = json!([2]);
+    let build = |b: &Value| {
+        let mut registry = Registry::default();
+        for m in [b, &a] { registry.insert(m.clone(),500).unwrap(); }
+        registry
+    };
+    let (_,_,choices) = build(&b).plan_report().unwrap();
+    assert_eq!(choices.len(),1);
+    let winner = b["id"].as_str().unwrap().to_owned();
+    let mut priorities = compose::priorities::Priorities::new();
+    priorities.insert(choices[0].key.clone(),winner.clone());
+    b["rules"][H][0]["overrides"]["size"] = json!(8.);
+    let mut registry = build(&b);
+    registry.priorities = priorities.clone();
+    let (active,_,choices) = registry.plan_report().unwrap();
+    assert_eq!(choices[0].applied.as_deref(),Some(winner.as_str()));
+    assert!(active[H].as_array().unwrap().iter().any(|r| r["costume_slots"] == json!([2])
+        && r["overrides"] == json!({"size":8.,"damage":9.})));
+    assert_eq!(registry.without(&winner).unwrap(),a["rules"]);
+    b["rules"][H][0]["overrides"]["damage"] = json!(11.);
+    let mut changed = build(&b);
+    changed.priorities = priorities;
+    let (active,_,choices) = changed.plan_report().unwrap();
+    assert!(choices[0].applied.is_none());
+    assert!(active[H].as_array().unwrap().iter().any(|r| r["costume_slots"] == json!([2])
+        && r["overrides"] == json!({"size":8.})));
 }

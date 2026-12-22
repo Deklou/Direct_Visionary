@@ -1,6 +1,11 @@
 //! Host-testable startup planner. Only the owner holds parsed data.
 #[path = "../../../../src/shared_scripts.rs"]
 mod shared_scripts;
+#[path = "../../../../src/mod_priorities.rs"]
+pub mod priorities;
+#[path = "decisions.rs"]
+mod decisions;
+use decisions::Decisions;
 use shared_scripts::ScriptGroup;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +30,7 @@ pub struct Registry {
     files: BTreeMap<String, Value>,
     bytes: usize,
     overflow: bool,
+    pub priorities: priorities::Priorities,
 }
 
 impl Registry {
@@ -111,7 +117,12 @@ impl Registry {
     }
 
     pub fn plan(&self) -> Result<(Value, Vec<String>), String> {
+        self.plan_report().map(|(rules, notes, _)| (rules,notes))
+    }
+
+    pub fn plan_report(&self) -> Result<(Value, Vec<String>, Vec<priorities::Choice>), String> {
         if self.overflow { return Err("registry capacity exceeded".into()); }
+        let mut decisions = Decisions::new(&self.priorities);
         let mut notes = Vec::new();
         let mut paths = BTreeMap::new();
         for (id, files) in &self.files {
@@ -130,26 +141,19 @@ impl Registry {
             Some((id, v.as_ref()?))
         }).collect();
         let Some((_, first)) = active.first() else { return Err("no active project".into()) };
-        if active.len() == 1 { return Ok(((*first).clone(), notes)); }
+        if active.len() == 1 { return Ok(((*first).clone(), notes, Vec::new())); }
 
         let mut out = json!({"format_version":1,"game_version":"13.0.5"});
         let mut traits = BTreeMap::new();
-        let mut blocked = BTreeSet::new();
         for &(id, rules) in &active {
             for (key, value) in trait_fields(rules)? {
-                if blocked.contains(&key) { continue; }
-                if let Some((owner, previous)) = traits.get(&key) {
-                    if previous != &value {
-                        notes.push(format!("Traits {}.{} suspended: {owner} {previous} / {id} {value}", key.0, key.1));
-                        traits.remove(&key);
-                        blocked.insert(key);
-                    }
-                } else {
-                    traits.insert(key, (id, value));
-                }
+                traits.entry(key).or_insert_with(BTreeMap::new).insert(id.as_str(),value);
             }
         }
-        write_traits(&mut out, traits.into_iter().map(|(key, (_, value))| (key, value)));
+        write_traits(&mut out, traits.into_iter().filter_map(|(key, values)| {
+            decisions.field(json!(["trait", key]), format!("Traits {}.{}", key.0, key.1),
+                values.iter().map(|(&id,v)| (id,v)).collect()).map(|v| (key,v))
+        }));
         for family in [HITS, CANCELS, RECOVERY, SPAWNS] {
             let mut groups = BTreeMap::<String, BTreeMap<&str, Vec<&Value>>>::new();
             for &(id, rules) in &active {
@@ -169,7 +173,7 @@ impl Registry {
                 // A native duration can accompany a property edit. Never split a
                 // spawn or a suppression from its clear and combat modifiers.
                 if family == HITS && sources.values().flatten().all(|r| simple(r) || category(r) == 37) {
-                    attacks(&sources, &context, &mut rows, &mut notes)?;
+                    attacks(&sources, &context, &mut rows, &mut decisions)?;
                     sources.retain(|_, group| {
                         group.retain(|r| category(r) == 37);
                         !group.is_empty()
@@ -183,6 +187,7 @@ impl Registry {
                     merge_settings(family, &sources, &context, &mut rows, &mut notes)?;
                     continue;
                 }
+                let selected = if family == HITS { decisions.stalls(&key,&sources)? } else { None };
                 // Do not reorder or splice dependent events inside an author's sequence.
                 for (id, group) in &sources {
                     let mut suspended = BTreeSet::new();
@@ -194,6 +199,8 @@ impl Registry {
                             if other == id { continue; }
                             for r in rules {
                                 if independent(family, row, r) { continue; }
+                                if vertical_stall(row) && vertical_stall(r)
+                                    && selected.as_ref().is_some_and(|(winner,_)| winner == *id) { continue; }
                                 for slot in r["costume_slots"].as_array().ok_or("missing slots")? {
                                     occupied[slot.as_u64().filter(|n| *n <= 255).ok_or("slot")? as usize] = true;
                                 }
@@ -202,7 +209,8 @@ impl Registry {
                         let keep: Vec<_> = slots.iter().filter(|slot|
                             !slot.as_u64().is_some_and(|n| n <= 255 && occupied[n as usize])
                         ).cloned().collect();
-                        suspended.extend(slots.iter().filter(|s| !keep.contains(s)).filter_map(Value::as_u64));
+                        suspended.extend(slots.iter().filter(|s| !keep.contains(s)).filter_map(Value::as_u64)
+                            .filter(|s| !vertical_stall(row) || !selected.as_ref().is_some_and(|(_,set)| set.contains(s))));
                         if !keep.is_empty() {
                             copy["costume_slots"] = Value::Array(keep);
                             rows.push(copy);
@@ -250,7 +258,8 @@ impl Registry {
         }
         let settings: config::Snapshot = serde_json::from_value(merged.clone()).map_err(|e| e.to_string())?;
         if settings.active() || settings.ledge_hogging { out["mechanics"] = merged; }
-        Ok((out, notes))
+        notes.extend(decisions.notes);
+        Ok((out, notes, decisions.choices))
     }
 }
 
@@ -394,7 +403,7 @@ fn merge_settings(family: &str, sources: &BTreeMap<&str, Vec<&Value>>, context: 
 }
 
 fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
-           output: &mut Vec<Value>, notes: &mut Vec<String>) -> Result<(), String> {
+           output: &mut Vec<Value>, decisions: &mut Decisions<'_>) -> Result<(), String> {
     let mut sites = BTreeMap::<(u64, u64), BTreeMap<&str, Vec<&Value>>>::new();
     let mut expanded = 0;
     for (&id, rows) in sources {
@@ -438,25 +447,27 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
                 }
             }
             if ambiguous {
-                notes.push(format!("ambiguous ATTACK suspended {context} id={id} slot={slot} frame={}", row["frame_start"]));
+                decisions.notes.push(format!("ambiguous ATTACK suspended {context} id={id} slot={slot} frame={}", row["frame_start"]));
                 continue;
             }
             let mut result = row.clone();
             result["costume_slots"] = json!([slot]);
-            let mut fields = BTreeMap::<String, Option<Value>>::new();
-            for (_, candidate) in matching {
+            let mut fields = BTreeMap::new();
+            for (source, candidate) in matching {
                 for (field, value) in candidate["overrides"].as_object().unwrap() {
-                    let entry = fields.entry(field.clone()).or_insert_with(|| Some(value.clone()));
-                    if entry.as_ref() != Some(value) {
-                        if let Some(old) = entry.take() {
-                            notes.push(format!("native {context} id={id} slot={slot} field={field} values={old}/{value}"));
-                        }
-                    }
+                    fields.entry(field).or_insert_with(BTreeMap::new).insert(source,value);
                 }
             }
             let mut overrides = json!({});
-            for (field, value) in fields {
-                if let Some(v) = value { overrides[&field] = v; }
+            for (field, values) in fields {
+                let value = if values.len() == 1 { values.values().next().copied().cloned() } else {
+                    let key = scope(HITS,row);
+                    let site = json!([key, slot, row["func"], row["frame_start"], row["frame_end"],
+                        row["overrides"]["source_attack"], field]);
+                    let target = format!("{key} · ID {id} · c{slot:02} · {} · {field}", row["frame_start"]);
+                    decisions.field(site,target,values)
+                };
+                if let Some(value) = value { overrides[field.as_str()] = value; }
             }
             if overrides.as_object().unwrap().keys().any(|k| k != "source_attack") {
                 result["overrides"] = overrides;
