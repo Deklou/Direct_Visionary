@@ -42,7 +42,7 @@ impl Menu {
         if self.choices.is_empty() { return; }
         ui.collapsing(format!("Conflict priorities ({})", self.choices.len()), |ui| {
             ui.label("Changes apply on the next Smash start, even without Visionary. Changed operations require a new choice.");
-            if self.edit.is_none() || ui.button("Reload saved choices").clicked() {
+            if (self.edit.is_none() && self.error.is_none()) || ui.button("Reload saved choices").clicked() {
                 match path().and_then(|path| priorities::read(&path).map(|previous| Edit {
                     path, draft: previous.clone(), previous,
                 })) {

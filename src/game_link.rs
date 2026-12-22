@@ -1828,12 +1828,12 @@ impl GameLink {
         let Ok(mut shared) = self.shared.lock() else { return false; };
         let Some(client) = shared.client_id else { return false; };
         if shared.status != LinkStatus::Connected
-            || !(shared.wavedash_mechanics_supported || shared.ledge_hogging_supported) {
+            || !(shared.live.enabled || shared.wavedash_mechanics_supported || shared.ledge_hogging_supported) {
             return false;
         }
         // Older plugins deny unknown snapshot fields; send only their supported settings.
         let mut snapshot = snapshot.clone();
-        if !shared.ledge_hogging_supported { snapshot.ledge_hogging = false; }
+        if !shared.live.enabled && !shared.ledge_hogging_supported { snapshot.ledge_hogging = false; }
         let Ok(payload) = serde_json::to_string(&serde_json::json!({
             "mechanics_client": client, "wavedash_mechanics": snapshot
         })) else { return false; };
