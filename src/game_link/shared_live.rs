@@ -19,8 +19,13 @@ pub(super) struct Live {
     rules: Value,
     dirty: bool,
     generation: u64,
+    submitted: Option<std::time::Instant>,
+    latency_ms: std::collections::VecDeque<u64>,
     pub pending: Option<String>,
     installed: Vec<String>,
+    packages: Vec<String>,
+    warnings: Vec<String>,
+    reported: bool,
     mechanics: Value,
     native_mechanics: std::collections::BTreeSet<String>,
     project: Option<PathBuf>,
@@ -32,6 +37,8 @@ pub(super) struct Live {
 
 impl Live {
     pub(super) fn begin_project(&mut self) {
+        self.submitted = None;
+        self.latency_ms.clear();
         self.rules = Value::Null;
         self.pending = None;
         self.replace = false;
@@ -85,6 +92,7 @@ impl Live {
         }
         self.dirty = false;
         self.generation += 1;
+        self.submitted = None;
         let replace = self
             .id
             .as_ref()
@@ -115,7 +123,7 @@ impl Live {
         } else {
             mechanics["global"][key] == defaults["global"][key]
         });
-        let message = json!({"nro2_live":{"client":client,"generation":self.generation,
+        let message = json!({"nro2_live":{"client":client,"generation":self.generation,"report":!self.reported,
             "replace":replace,"rules":rules,"native_mechanics":self.native_mechanics}});
         if message.to_string().len() > 2 * 1024 * 1024 {
             self.error = Some("Live snapshot exceeds 2 MiB".into());
@@ -123,6 +131,19 @@ impl Live {
             return;
         }
         self.pending = Some(format!("<TCP_MESSAGE>{message}</TCP_MESSAGE>"));
+        self.submitted = Some(std::time::Instant::now());
+    }
+
+    pub(super) fn receive_report(&mut self, client: Option<u64>, body: &Value) {
+        if !self.enabled || client.is_none() || body["client"].as_u64() != client { return; }
+        if let (Ok(packages), Ok(warnings)) = (
+            serde_json::from_value(body["packages"].clone()),
+            serde_json::from_value(body["warnings"].clone()),
+        ) {
+            self.packages = packages;
+            self.warnings = warnings;
+            self.reported = true;
+        }
     }
 
     pub fn acknowledge(&mut self, client: Option<u64>, body: &Value) {
@@ -134,12 +155,31 @@ impl Live {
             return;
         }
         self.error = body["error"].as_str().map(str::to_owned);
+        if let Some(sent) = self.submitted.take().filter(|_| self.error.is_none()) {
+            if self.latency_ms.len() == 128 { self.latency_ms.pop_front(); }
+            self.latency_ms.push_back(sent.elapsed().as_millis() as u64);
+        }
         self.mechanics = body["mechanics"].clone();
         self.installed = serde_json::from_value(body["installed"].clone()).unwrap_or_default();
     }
 }
 
 impl Shared {
+    // The editor republishes all eight families for the new connection epoch.
+    // Before negotiation even an empty legacy list can erase installed rules.
+    pub(super) fn take_outbox(&mut self) -> Vec<String> {
+        let mut frames = std::mem::take(&mut self.outbox);
+        if self.client_id.is_none() || self.live.enabled {
+            frames.retain(|frame| {
+                let Some(body) = frame.strip_prefix("<TCP_MESSAGE>{\"") else { return true };
+                let Some((key, _)) = body.split_once('"') else { return true };
+                !KEYS.iter().any(|family| *family == key || family.strip_suffix("_scoped") == Some(key))
+                    && !matches!(key, "mechanics_client" | "recovery_client")
+            });
+        }
+        frames
+    }
+
     pub(super) fn queue_rules(&mut self, frame: String) {
         if !self.live.stage(&frame) {
             queue_latest_full_replace(&mut self.outbox, frame);
@@ -148,6 +188,16 @@ impl Shared {
 }
 
 impl GameLink {
+    pub fn cancel_shared_replacement(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            let live = &mut shared.live;
+            live.replace = false;
+            live.id = None;
+            live.pending = None;
+            live.dirty = live.enabled;
+        }
+    }
+
     pub fn flush_shared_live(&self, project: Option<&Path>) {
         if self.sends_suppressed() {
             return;
@@ -163,9 +213,37 @@ impl GameLink {
         let Ok(mut s) = self.shared.lock() else {
             return;
         };
-        let live = &mut s.live;
-        if !live.enabled {
+        if !s.live.enabled {
+            if s.client_id.is_some() {
+                ui.colored_label(ui.visuals().warn_fg_color, "Legacy Live plugin. Update it before installing shared mods.");
+            }
             return;
+        }
+        let live = &mut s.live;
+        let n = live.latency_ms.len();
+        if n > 0 {
+            let mut times: Vec<_> = live.latency_ms.iter().copied().collect();
+            times.sort_unstable();
+            ui.weak(format!("Live applied · {n} updates · median {} ms · p95 {} ms",
+                times[(n - 1) / 2], times[(95 * n).div_ceil(100) - 1]))
+                .on_hover_text("From queuing a snapshot to its game-thread acknowledgement. Excludes rejected and superseded updates.");
+        }
+        if live.reported {
+            ui.label(format!("{} registered mods", live.packages.len()));
+            egui::ScrollArea::vertical().id_salt("installed_mods").max_height(172.).show(ui, |ui| {
+                for package in &live.packages { ui.label(package); }
+                for warning in &live.warnings {
+                    ui.colored_label(ui.visuals().warn_fg_color, warning);
+                }
+                if !live.warnings.is_empty() {
+                    ui.weak("Edit the conflicting settings or keep one version. Restart Smash after changing installed files.");
+                }
+                if live.packages.iter().any(|name| name.ends_with(" · ACMD")) {
+                    ui.weak("ACMD scripts stay installed during Live edits. Re-export and restart to change them.");
+                }
+            });
+        } else {
+            ui.weak("No mod report yet. Start a match and check the Live plugin version.");
         }
         if let Some(reason) = &live.error {
             ui.colored_label(
@@ -201,7 +279,7 @@ impl GameLink {
                 }
             });
         }
-        if !live.installed.is_empty() {
+        if !live.installed.is_empty() || !live.packages.is_empty() {
             ui.collapsing("Use native ATTACK values for this preview", |ui| {
                 ui.weak("Applies to the current edit only. Removing an edit restores the installed mod.");
                 for row in live.rules["hitbox_rules_scoped"].as_array().into_iter().flatten() {
@@ -247,12 +325,76 @@ impl GameLink {
     pub fn live_rejected(&self) -> bool {
         self.shared.lock().is_ok_and(|s| s.live.error.is_some())
     }
+
+    pub fn mod_warnings(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| !s.live.warnings.is_empty()
+            || (s.client_id.is_some() && !s.live.enabled))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::game_link::{handle_frame, LinkStatus};
+
+    #[test]
+    fn only_latest_applied_updates_are_timed_once() {
+        let mut live = Live { enabled: true, ..Default::default() };
+        for generation in 1..=140 {
+            live.generation = generation;
+            live.submitted = Some(std::time::Instant::now());
+            live.acknowledge(Some(7), &json!({"client":7,"generation":generation-1}));
+            assert!(live.submitted.is_some());
+            let ack = json!({"client":7,"generation":generation});
+            live.acknowledge(Some(7), &ack);
+            live.acknowledge(Some(7), &ack);
+            assert_eq!(live.latency_ms.len(), (generation as usize).min(128));
+        }
+        live.begin_project();
+        live.submitted = Some(std::time::Instant::now());
+        live.acknowledge(Some(7), &json!({"client":7,"generation":140,"error":"refused"}));
+        assert!(live.latency_ms.is_empty());
+    }
+
+    #[test]
+    fn reports_belong_to_the_current_connection() {
+        let mut live = Live { enabled: true, ..Default::default() };
+        let report = json!({"client":7,"packages":["A"],"warnings":["conflict"]});
+        live.receive_report(Some(8), &report);
+        assert!(!live.reported);
+        live.receive_report(Some(7), &report);
+        assert_eq!(live.warnings, ["conflict"]);
+        assert!(live.reported);
+    }
+
+    #[test]
+    fn startup_clears_never_reach_a_shared_socket() {
+        let link = GameLink::default();
+        let publish = || {
+            link.send_scoped_hitbox_rules(&[]);
+            link.send_scoped_spawn_rules(&[]);
+            link.send_scoped_effect_control_rules(&[]);
+            link.clear_cancel_rules();
+            link.send_hurtbox_geometry_rules(&[]);
+        };
+        publish();
+        let mut s = link.shared.lock().unwrap();
+        assert_eq!(s.outbox.len(), 5);
+        s.outbox.push(r#"<TCP_MESSAGE>{"command":"ping"}</TCP_MESSAGE>"#.into());
+        let sent = s.take_outbox();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("ping"));
+        drop(s);
+        publish();
+        let mut s = link.shared.lock().unwrap();
+        s.client_id = Some(1);
+        s.live.enabled = true;
+        assert!(s.take_outbox().is_empty());
+        s.live.enabled = false;
+        drop(s);
+        publish();
+        assert_eq!(link.shared.lock().unwrap().take_outbox().len(), 5);
+    }
 
     #[test]
     fn native_mechanics_are_temporary_and_yield_to_project_edits() {

@@ -50,7 +50,11 @@ function Start-Visionary {
     }
     $env:VISIONARY_SD_DIR = $gameSdDir
     Write-Host 'Lancement de Visionary...'
-    & $gui
+    if ($Action -eq 'Editor') {
+        & $gui --no-auto-deploy
+    } else {
+        & $gui
+    }
 }
 
 if ($Action -eq 'Launch') {
@@ -70,8 +74,8 @@ Push-Location $repo
 try {
     $branch = (& git branch --show-current).Trim()
     Test-LastExit 'git branch'
-    if ($branch -cnotmatch '^test/.+') {
-        throw "Branche '$branch' : compilation de test non autorisee."
+    if ($branch -cnotmatch '^(main|test/.+)$') {
+        throw "Branche '$branch' : utilise main ou test/*."
     }
     if (Get-Process -Name visionary -ErrorAction SilentlyContinue) {
         throw 'Ferme Visionary avant de compiler.'

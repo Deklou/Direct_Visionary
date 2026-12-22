@@ -101,6 +101,15 @@ struct Table {
 }
 
 impl TraitRule {
+    pub(crate) fn supported(&self) -> bool {
+        let mut offsets = BTreeSet::new();
+        self.valid() && self.fields.iter().all(|(key, value)| {
+            lookup(key).is_some_and(|field| {
+                offsets.insert(field.offset) && value.as_bits(field.kind).is_some()
+            })
+        })
+    }
+
     pub(crate) fn valid(&self) -> bool {
         !self.fighter.is_empty()
             && self.fighter.len() <= 40
@@ -252,8 +261,7 @@ pub fn tick() {
     if !state.dirty && state.applied.is_empty() && state.frames % 120 != 0 {
         return;
     }
-    let rules = RULES.read().clone();
-    if rules.is_empty() && state.applied.is_empty() {
+    if state.applied.is_empty() && RULES.read().is_empty() {
         state.dirty = false;
         return;
     }
@@ -303,6 +311,8 @@ pub fn tick() {
         }
     }
 
+    // Clone only on a change or a table reload, never during the steady-state scan.
+    let rules = RULES.read().clone();
     let mut matched = 0usize;
     let mut written = 0usize;
     let mut skipped = 0usize;

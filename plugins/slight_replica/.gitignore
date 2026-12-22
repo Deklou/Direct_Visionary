@@ -1,5 +1,6 @@
 # Rust build output (includes the compiled lib_effect_viewer.nro)
 /target/
+/target-runtime-sound/
 
 # ── Copyrighted / proprietary game assets (Smash Ultimate extracts) ─────────
 # Never commit ripped shaders, effects, models, textures, or dumps.

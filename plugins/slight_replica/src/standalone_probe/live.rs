@@ -13,7 +13,12 @@ use std::sync::{
     OnceLock,
 };
 
+mod state;
+use state::Families;
+
 struct Base {
+    packages: Vec<String>,
+    warnings: Vec<String>,
     registry: compose::Registry,
     families: Families,
     rules: Value,
@@ -22,7 +27,6 @@ struct Base {
 
 #[derive(Default, serde::Deserialize)]
 struct Extras {
-    trait_rules: Vec<fighter_traits::TraitRule>,
     hurtbox_geometry_rules_scoped: Vec<hurtbox_geometry::GeometryRule>,
     effect_control_rules_scoped: Vec<control_rules::ControlRule>,
 }
@@ -35,8 +39,6 @@ struct Update {
     families: Families,
 }
 
-// Compare exact serialized families so changing a hit never resets unrelated latches.
-type Families = [Vec<u8>; 8];
 const KEYS: [&str; 8] = [
     "mechanics",
     "hitbox_rules_scoped",
@@ -50,7 +52,7 @@ const KEYS: [&str; 8] = [
 
 fn families(rules: &Value, extras: &Value) -> Families {
     std::array::from_fn(|i| {
-        let v = if i < 5 {
+        let v = if i < 5 || i == 7 {
             &rules[KEYS[i]]
         } else {
             &extras[KEYS[i]]
@@ -66,14 +68,12 @@ fn families(rules: &Value, extras: &Value) -> Families {
     })
 }
 
-thread_local! {
-    static LAST: std::cell::RefCell<Option<Families>> = const { std::cell::RefCell::new(None) };
-}
 static BASE: OnceLock<Base> = OnceLock::new();
 static PENDING: Mutex<Option<Update>> = Mutex::new(None);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: Option<Snapshot>) {
+pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: Option<Snapshot>,
+    packages: Vec<String>, warnings: Vec<String>) {
     let rules = rules
         .filter(|_| pending.is_some())
         .unwrap_or_else(compose::empty);
@@ -86,8 +86,11 @@ pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: O
         recovery_rules_scoped: vec![],
         spawn_rules_scoped: vec![],
         mechanics: None,
+        trait_rules: vec![],
     });
     let _ = BASE.set(Base {
+        packages,
+        warnings,
         registry,
         rules,
         snapshot,
@@ -113,7 +116,7 @@ fn report(client: u64, generation: u64, error: Option<String>) {
 
 fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Update, String> {
     let rules = &msg["rules"];
-    if rules.as_object().is_none_or(|r| r.len() != KEYS.len()) {
+    if rules.as_object().is_none_or(|r| r.len() != KEYS.len()) || !rules["trait_rules"].is_array() {
         return Err("unknown or missing Live family".into());
     }
     let settings: wavedash_edge::config::Snapshot =
@@ -143,13 +146,6 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
         .any(|r| r.category > 46 || !super::valid_motion(r.motion))
         || !hitbox_viewer::verified_runtime_hooks(hits)
         || !hurtbox_geometry::valid_snapshot(&extras.hurtbox_geometry_rules_scoped)
-        || extras.trait_rules.len() > fighter_traits::ROW_COUNT
-        || extras.trait_rules.iter().enumerate().any(|(i, r)| {
-            !r.valid()
-                || extras.trait_rules[..i]
-                    .iter()
-                    .any(|other| other.fighter == r.fighter)
-        })
         || extras.effect_control_rules_scoped.len() > 4096
         || extras.effect_control_rules_scoped.iter().any(|r| {
             r.fighter_kind.is_none_or(|k| k < 0) || !super::valid_scope(r.costume_slots.as_deref())
@@ -159,9 +155,6 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
     }
     super::validate_dependencies(&snapshot)?;
     super::validate_subsystems(&snapshot)?;
-    if !extras.trait_rules.is_empty() && super::smash_utils::subsystem_disabled("traits") {
-        return Err("required traits subsystem disabled".into());
-    }
     Ok(Update {
         client,
         generation,
@@ -199,6 +192,10 @@ impl Receiver {
             return;
         };
         let client = tcp::client_id();
+        if msg["report"] == true {
+            tcp::queue(json!({"header":"ModReport","body":{"client":client,
+                "packages":base.packages,"warnings":base.warnings}}).to_string());
+        }
         match prepare(base, &msg, client, generation) {
             Ok(update) => {
                 let mut next = Some(update);
@@ -221,35 +218,31 @@ fn install(
     extras: Extras,
     next: Option<Families>,
 ) -> Result<(), &'static str> {
-    LAST.with(|last| {
-        let mut last = last.borrow_mut();
-        let old = last.as_ref().unwrap_or(&base.families);
-        let new = next.as_ref().unwrap_or(&base.families);
-        if old[0] != new[0] {
+    state::install(&base.families, next, |changed| {
+        if changed[0] {
             wavedash_edge::apply_standalone(snapshot.mechanics.unwrap_or_default())?;
         }
-        if old[1] != new[1] {
+        if changed[1] {
             hitbox_viewer::set_rules(snapshot.hitbox_rules_scoped);
         }
-        if old[2] != new[2] {
+        if changed[2] {
             jab_cancel::set_rules(snapshot.cancel_rules_scoped);
         }
-        if old[3] != new[3] {
+        if changed[3] {
             recovery_trace::set_standalone_rules(snapshot.recovery_rules_scoped);
         }
-        if old[4] != new[4] {
+        if changed[4] {
             spawn_rules::set_rules(snapshot.spawn_rules_scoped);
         }
-        if old[5] != new[5] {
+        if changed[5] {
             control_rules::set_rules(extras.effect_control_rules_scoped);
         }
-        if old[6] != new[6] {
+        if changed[6] {
             hurtbox_geometry::set_rules(extras.hurtbox_geometry_rules_scoped);
         }
-        if old[7] != new[7] {
-            fighter_traits::set_rules(extras.trait_rules);
+        if changed[7] {
+            fighter_traits::set_rules(snapshot.trait_rules);
         }
-        *last = next;
         Ok(())
     })
 }

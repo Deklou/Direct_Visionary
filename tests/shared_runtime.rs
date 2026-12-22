@@ -1,5 +1,7 @@
 #[path = "../plugins/slight_replica/src/standalone_probe/compose.rs"]
 mod compose;
+#[path = "../plugins/slight_replica/src/standalone_probe/live/state.rs"]
+mod live_state;
 use compose::Registry;
 use serde_json::{json, Value};
 
@@ -101,11 +103,12 @@ fn replay_real_exports() {
     let mods = ["Marth","Dr_Mario","bowser_test"].map(|name| {
         let bytes = std::fs::read(std::path::Path::new(&dir).join(name).join("runtime_rules.json")).unwrap();
         let id = match name { "Marth" => 1,"Dr_Mario" => 2,_ => 3 };
-        package(id,serde_json::from_slice(&bytes).unwrap())
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        if value.get("abi").is_some() { value } else { package(id, value) }
     });
     let mut live = live_rules();
     live[H] = mods[2]["rules"][H].clone();
-    let (out, notes) = permutations(mods);
+    let (out, notes) = permutations(mods.clone());
     let rows = out[H].as_array().unwrap();
     assert_eq!(rows.len(),223);
     assert_eq!(out[C].as_array().unwrap().len(),45);
@@ -117,6 +120,58 @@ fn replay_real_exports() {
     assert!(changed[H].as_array().unwrap().contains(horizontal));
     assert_eq!(out["mechanics"]["global"]["early_cancel"],true);
     assert!(!out["mechanics"]["fighters"].as_object().unwrap().is_empty());
+    measure_sessions(&mods, &live);
+}
+
+fn measure_sessions(mods: &[Value], live: &Value) {
+    use std::time::Instant;
+    let mut session = compose::Session::default();
+    let base = plan(mods).unwrap().0;
+    let expected = preview(&base, live).unwrap();
+    let mut plans = Vec::new();
+    let mut previews = Vec::new();
+    for client in 1..=100 {
+        let msg = json!({"client":client,"generation":1});
+        assert_eq!(session.accept(client, &msg).unwrap(), 1);
+        assert!(session.accept(client, &msg).is_err());
+        let start = Instant::now();
+        let next = plan(mods).unwrap().0;
+        plans.push(start.elapsed().as_micros());
+        let start = Instant::now();
+        let result = preview(&next, live).unwrap();
+        previews.push(start.elapsed().as_micros());
+        assert_eq!(result, expected);
+        assert_eq!(next, base);
+    }
+    plans.sort_unstable();
+    previews.sort_unstable();
+    println!("{} packages, 100 sessions, median/p95 us: plan {}/{}, preview {}/{}",
+        mods.len(), plans[49], plans[94], previews[49], previews[94]);
+}
+
+#[test]
+fn repeated_sessions_keep_the_same_base_and_preview() {
+    let mut mods = [1, 2, 3].map(|id| {
+        let mut m = fixture(id, id as i32, 123, 75, 4.);
+        for (i, row) in m["rules"][H].as_array_mut().unwrap().iter_mut().enumerate() {
+            row["motion"] = json!(123 + i / 3);
+            row["hitbox_id"] = json!(i % 3);
+        }
+        m
+    });
+    let mut live = live_rules();
+    live[H] = json!([mods[0]["rules"][H][0]]);
+    live[H][0]["overrides"]["damage"] = json!(7.);
+    for m in &mut mods {
+        m["requires"] = json!(["runtime-v1","traits-v1"]);
+        m["rules"]["trait_rules"] = json!([{"fighter":"mario","fields":{"weight":{"Float":100.0}}}]);
+    }
+    let combined = plan(&mods).unwrap().0;
+    assert_eq!(combined[H].as_array().unwrap().len(), 225);
+    let mut one = package(4, combined);
+    one["requires"] = mods[0]["requires"].clone();
+    measure_sessions(&[one], &live);
+    measure_sessions(&mods, &live);
 }
 
 #[test]
@@ -222,6 +277,34 @@ fn live_rules() -> Value {
 
 fn preview(base: &Value, live: &Value) -> Result<Value,String> {
     compose::preview(base, live, &live_rules()["wavedash_mechanics"])
+}
+
+#[test]
+fn shared_traits_compose_by_field_and_restore_after_live() {
+    let make = |id, fields: Value| {
+        let mut p = fixture(id, id as i32, 123, 1, 5.);
+        p["requires"] = json!(["runtime-v1","traits-v1"]);
+        p["rules"]["trait_rules"] = json!([{"fighter":"mario","fields":fields}]);
+        p
+    };
+    let a = make(1, json!({"weight":{"Float":100.0},"dash_speed":{"Float":1.5}}));
+    let b = make(2, json!({"weight":{"Float":105.0},"ground_brake":{"Float":0.1}}));
+    let c = make(3, json!({"weight":{"Float":100.0}}));
+    let (base, notes) = permutations([a.clone(), b, c]);
+    let fields = &base["trait_rules"][0]["fields"];
+    assert!(fields.get("weight").is_none());
+    assert_eq!(fields["dash_speed"]["Float"], 1.5);
+    assert_eq!(fields["ground_brake"]["Float"], 0.1);
+    assert!(notes.iter().any(|note| note.contains("mario.weight")));
+    let mut live = live_rules();
+    live["trait_rules"] = json!([{"fighter":"mario","fields":{"dash_speed":{"Float":2.0}}}]);
+    let changed = preview(&base, &live).unwrap();
+    assert_eq!(changed["trait_rules"][0]["fields"]["dash_speed"]["Float"], 2.0);
+    assert_eq!(changed["trait_rules"][0]["fields"]["ground_brake"]["Float"], 0.1);
+    assert_eq!(preview(&base, &live_rules()).unwrap()["trait_rules"], base["trait_rules"]);
+    let mut old = a;
+    old["requires"] = json!(["runtime-v1"]);
+    assert!(plan(&[old]).is_err());
 }
 
 #[test]
@@ -568,4 +651,43 @@ fn same_costume_group_can_install_different_scripts_but_not_the_same_one() {
     b["script_groups"][0]["scripts"] = json!([200]);
     b["script_groups"][0]["slots"] = json!([0,1]);
     assert_eq!(permutations([a,b,c.clone()]).0,c["rules"]);
+}
+
+#[test]
+fn disconnect_restores_traits_and_hits_across_frame_threads() {
+    fn rules(damage: u8, speed: u8) -> live_state::Families {
+        let mut families = live_state::Families::default();
+        families[1] = vec![damage];
+        families[7] = vec![speed];
+        families
+    }
+
+    let base = rules(6, 10);
+    let install = |next| {
+        let mut writes = [false; 8];
+        live_state::install(&base, next, |changed| {
+            writes = changed;
+            Ok(())
+        }).unwrap();
+        writes
+    };
+
+    let mut hits = [false; 8];
+    hits[1] = true;
+    let mut traits = [false; 8];
+    traits[7] = true;
+
+    assert_eq!(install(Some(rules(20, 10))), hits);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert_eq!(install(Some(rules(20, 2))), traits);
+            assert_eq!(install(Some(rules(20, 10))), traits);
+            assert_eq!(install(Some(rules(20, 2))), traits);
+        }).join().unwrap();
+    });
+    let mut both = hits;
+    both[7] = true;
+    assert_eq!(install(None), both);
+    assert_eq!(install(Some(base.clone())), [false; 8]);
+    assert_eq!(install(None), [false; 8]);
 }

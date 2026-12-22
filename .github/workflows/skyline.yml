@@ -1,0 +1,100 @@
+name: Skyline builds
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - plugins/slight_replica/**
+      - src/shared_scripts.rs
+      - tests/shared_runtime.rs
+      - src/app/standalone_runtime*
+      - src/app/standalone_runtime/**
+      - .github/workflows/skyline.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skyline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  planner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test release planner without the Windows editor
+        run: |
+          cd "$RUNNER_TEMP"
+          cp "$GITHUB_WORKSPACE/Cargo.lock" .
+          cat > Cargo.toml <<EOF
+          [package]
+          name = "planner"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies]
+          serde = { version = "1", features = ["derive"] }
+          serde_json = "1"
+          [[test]]
+          name = "shared_runtime"
+          path = "$GITHUB_WORKSPACE/tests/shared_runtime.rs"
+          EOF
+          cargo test --release --test shared_runtime --no-run --message-format=json-render-diagnostics > build.jsonl
+          cp "$(jq -r 'select(.target.name=="shared_runtime" and .executable!=null) | .executable' build.jsonl)" shared_runtime
+          ./shared_runtime --nocapture --test-threads=1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared-runtime-tests-linux
+          path: ${{ runner.temp }}/shared_runtime
+          retention-days: 1
+
+  plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: plugins/slight_replica
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Skyline
+        run: |
+          # Match cargo-skyline's base nightly without an anonymous GitHub API request.
+          src="$RUNNER_TEMP/rust-src"
+          git clone --branch skyline --single-branch --depth 64 --filter=blob:none --sparse https://github.com/skyline-rs/rust-src "$src"
+          git -C "$src" sparse-checkout set library
+          git -C "$src" submodule update --init --recursive --depth 1 -- library
+          date=$(git -C "$src" log -1 --author=bors --format=%as)
+          test -n "$date"
+          git -C "$src" rev-parse HEAD
+          rustup toolchain install "nightly-$date" --profile minimal
+          toolchain="$RUNNER_TEMP/skyline"
+          cp -a "$(rustc "+nightly-$date" --print sysroot)" "$toolchain"
+          mkdir -p "$toolchain/lib/rustlib/src"
+          ln -s "$src" "$toolchain/lib/rustlib/src/rust"
+          rustup toolchain link skyline-v3 "$toolchain"
+          cargo install cargo-skyline --locked --version 3.5.0
+      - name: Live with reduced effects
+        run: |
+          echo acmd > "$RUNNER_TEMP/off.txt"
+          python3 tools/build_plugin.py --debug-off "$RUNNER_TEMP/off.txt"
+          grep -aFq visionary_register_v1 target/output/lib_effect_viewer.nro
+      - name: Live with full effects
+        run: |
+          python3 tools/build_plugin.py
+          grep -aFq visionary_register_v1 target/output/lib_effect_viewer.nro
+      - name: Standalone mod
+        run: |
+          export VISIONARY_RUNTIME_RULES="$RUNNER_TEMP/runtime_rules.json"
+          jq '{abi:1, id:"00000000000000000000000000000001", requires:["runtime-v1"], scripts:"", files:{}, rules:.}' src/standalone_probe.json > "$VISIONARY_RUNTIME_RULES"
+          cargo skyline build --release --features shared-runtime,effect-transform-test
+          grep -aFq visionary_register_v1 target/aarch64-skyline-switch/release/lib_effect_viewer.nro
+          export VISIONARY_STANDALONE_SOURCE="$RUNNER_TEMP/effects.rs"
+          echo 'pub fn install() {}' > "$VISIONARY_STANDALONE_SOURCE"
+          cargo skyline build --release --features shared-runtime,effect-transform-test,standalone-source-effects
+          grep -aFq visionary_register_v1 target/aarch64-skyline-switch/release/lib_effect_viewer.nro
+          git diff --exit-code -- Cargo.lock

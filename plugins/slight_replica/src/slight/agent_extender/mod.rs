@@ -218,6 +218,9 @@ fn run_one_frame() {
     }
 
     crate::slight::main_smash::on_fighter_frame();
+    // With no TCP facade, the standalone owner drives table reloads itself.
+    #[cfg(all(feature = "shared-runtime", not(feature = "shared-live")))]
+    crate::slight::fighter_traits::tick();
     crate::slight::main_smash::on_weapon_frame();
     crate::slight::hitbox_viewer::throw_hitstun_tick();
 
@@ -228,6 +231,7 @@ fn run_one_frame() {
     // Measured before the throttled tick below, so the sample reflects the recurring per-frame
     // cost rather than being skewed once every 30 frames by the SD poll and the diag flush.
     crate::slight::diag::note_frame_ticks(
+        frame_start,
         unsafe { skyline::nn::os::GetSystemTick() }.wrapping_sub(frame_start),
     );
 

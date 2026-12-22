@@ -3,31 +3,121 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+// Keep file-only mods and unverified parameters on the existing PRC path.
+// The temporary PRC is also our reference for the value and type actually exported.
+pub(super) fn embed_traits(
+    root: &Path,
+    project: &crate::mod_project::ModProjectFile,
+    snapshot: &mut Value,
+) -> Result<()> {
+    use crate::mod_project::ParamValue;
+    use crate::roster::traits::{edits_for, FighterTraits, FIGHTER_PARAM_PATH};
+    let path = root.join(FIGHTER_PARAM_PATH);
+    let mut rows = std::collections::BTreeMap::new();
+    for (fighter, edits) in &project.fighters {
+        let fields = edits_for(&edits.params);
+        if fields.is_empty() { continue; }
+        let labels = fields.keys().map(|key| (hash40::hash40(key).0, key.clone())).collect();
+        let table = FighterTraits::open(&path, fighter, &labels)?;
+        for (field, value) in fields {
+            if !matches!(field.as_str(), "air_accel_x_mul" | "air_brake_x" | "air_speed_x_stable"
+                | "dash_speed" | "ground_brake" | "run_accel_add" | "walk_accel_mul"
+                | "walk_speed_max" | "weight")
+                || !matches!(value, ParamValue::Float(n) if n.is_finite() && n.abs() <= 1_000_000.0) {
+                return Ok(());
+            }
+            if table.get(field) != Some(value) {
+                bail!("fighter_param.prc: {fighter}.{field} differs from the saved edit");
+            }
+        }
+        rows.insert(fighter, fields);
+    }
+    if !rows.is_empty() {
+        snapshot["trait_rules"] = Value::Array(rows.into_iter().map(|(fighter, fields)|
+            json!({"fighter":fighter,"fields":fields})).collect());
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// Created only on explicit shared export. Opening or saving a V24 project stays unchanged.
-fn identity(project: &Path) -> Result<String> {
+fn new_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("project ID: {e}"))?;
+    Ok(hex(&bytes))
+}
+
+fn write_id(project: &Path, id: &str) -> Result<()> {
+    use std::io::Write;
     let path = project.with_extension("visionary-id");
-    if !path.try_exists()? {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("project ID: {e}"))?;
-        let id = u128::from_le_bytes(bytes);
-        let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("project directory")?)?;
-        use std::io::Write;
-        writeln!(temp, "{id:032x}")?;
-        temp.persist_noclobber(&path)?;
-    }
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("project directory")?)?;
+    writeln!(temp, "{id}")?;
+    temp.persist_noclobber(&path)?;
+    Ok(())
+}
+
+fn read_id(project: &Path) -> Result<Option<String>> {
+    let path = project.with_extension("visionary-id");
+    if !path.try_exists()? { return Ok(None); }
     let id = std::fs::read_to_string(path)?.trim().to_owned();
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         bail!("invalid .visionary-id next to project");
     }
+    Ok(Some(id))
+}
+
+fn identity(project: &Path) -> Result<String> {
+    if let Some(id) = read_id(project)? { return Ok(id); }
+    let id = new_id()?;
+    write_id(project, &id)?;
     Ok(id)
 }
 
+pub(in crate::app) fn save_copy(
+    project: &crate::mod_project::ModProjectFile, source: Option<&Path>,
+    dest: &Path, assets: &str, independent: bool,
+) -> Result<()> {
+    let dir = dest.parent().context("missing project folder")?;
+    if dest.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("json")) {
+        bail!("Choose a .json project file");
+    }
+    let id = if independent {
+        if dir.read_dir()?.next().is_some() {
+            bail!("Choose an empty folder for the independent mod and its assets");
+        }
+        Some(new_id()?)
+    } else {
+        source.map(read_id).transpose()?.flatten()
+    };
+    let existing = read_id(dest)?;
+    if existing.is_some() && existing != id {
+        bail!("Destination belongs to another mod. Choose a new project file.");
+    }
+    crate::mod_export::write_portable_project(project, dest, assets)?;
+    if let (None, Some(id)) = (existing, id) {
+        write_id(dest, &id).context("Project written but its identity could not be saved")?;
+    }
+    Ok(())
+}
+
 // Report only collisions between known exports. ARCropolis owns the actual files.
-fn inventory(root: &Path, dir: &Path, files: &mut Value) -> Result<()> {
+pub(super) fn file_digest(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut input = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 { break; }
+        digest.update(&buf[..n]);
+    }
+    Ok(hex(&digest.finalize()))
+}
+
+pub(super) fn inventory(root: &Path, dir: &Path, files: &mut Value) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -38,23 +128,15 @@ fn inventory(root: &Path, dir: &Path, files: &mut Value) -> Result<()> {
             let key = path.strip_prefix(root)?.to_str().context("non-UTF8 resource")?
                 .replace('\\', "/").to_ascii_lowercase();
             if matches!(key.as_str(), "info.toml" | "readme.md") { continue; }
-            let mut input = std::fs::File::open(&path)?;
-            let mut digest = Sha256::new();
-            let mut buf = [0u8; 16384];
-            loop {
-                use std::io::Read;
-                let n = input.read(&mut buf)?;
-                if n == 0 { break; }
-                digest.update(&buf[..n]);
-            }
             if !files[&key].is_null() { bail!("ambiguous resource path {key}"); }
-            files[&key] = json!(hex(&digest.finalize()));
+            files[&key] = json!(file_digest(&path)?);
         }
     }
     Ok(())
 }
 
-pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<super::HybridSource>) -> Result<(Value, Option<String>)> {
+pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<super::HybridSource>,
+    model: &crate::mod_project::ModProjectFile) -> Result<(Value, Option<String>)> {
     let id = identity(project)?;
     let mut scripts = String::new();
     let (mut source, script_groups) = match source {
@@ -76,8 +158,21 @@ pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<
     let mut files = json!({});
     inventory(root, root, &mut files)?;
     let revision = hex(&Sha256::digest(serde_json::to_vec(&(&rules, &scripts, &files))?));
+    let mut requires = vec!["runtime-v1"];
+    if rules.get("trait_rules").is_some() { requires.push("traits-v1"); }
+    let mut targets = std::collections::BTreeMap::new();
+    for (fighter, edits) in &model.fighters {
+        let Some(kind) = super::fighter_kind_id(fighter) else { continue };
+        let display = crate::data::fighter_display_name(fighter);
+        for motion in edits.scoped_acmd.iter().flat_map(|b| b.edits.move_sources.keys())
+            .chain(edits.cancel_rules.keys()).chain(edits.move_sources.keys()) {
+            let hash = super::VisionaryApp::motion_hash_from_name(motion);
+            targets.insert(format!("{kind}:{hash}"), format!("{display} / {motion}"));
+        }
+    }
     let envelope = json!({"abi":1,"id":id,"engine":env!("CARGO_PKG_VERSION"),"revision":revision,
-        "requires":["runtime-v1"],"scripts":scripts,"script_groups":script_groups,"rules":rules,"files":files});
+        "name":model.name,"targets":targets,
+        "requires":requires,"scripts":scripts,"script_groups":script_groups,"rules":rules,"files":files});
     if serde_json::to_vec_pretty(&envelope)?.len() > 2 * 1024 * 1024 {
         bail!("shared snapshot exceeds 2 MiB");
     }
@@ -134,6 +229,51 @@ pub(super) fn verify_endpoint(image: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn only_verified_traits_replace_the_staged_common_file() {
+        use crate::mod_project::{ModProjectFile, ParamValue};
+        use crate::roster::traits::{test_file, FIGHTER_PARAM_PATH};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FIGHTER_PARAM_PATH);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        prc::save(&file, &test_file(&[("mario", 98., 3)])).unwrap();
+        let mut project = ModProjectFile::default();
+        let edit = |project: &mut ModProjectFile, key: &str, value| {
+            let params = &mut project.fighters.entry("mario".into()).or_default().params;
+            params.files.insert(FIGHTER_PARAM_PATH.into(), [(key.to_owned(), value)].into());
+        };
+        let mut snapshot = json!({});
+        edit(&mut project, "jump_squat_frame", ParamValue::I32(3));
+        embed_traits(dir.path(), &project, &mut snapshot).unwrap();
+        assert!(file.is_file() && snapshot.get("trait_rules").is_none());
+        edit(&mut project, "weight", ParamValue::Float(99.));
+        assert!(embed_traits(dir.path(), &project, &mut snapshot).is_err());
+        assert!(file.is_file());
+        edit(&mut project, "weight", ParamValue::Float(98.));
+        embed_traits(dir.path(), &project, &mut snapshot).unwrap();
+        assert!(!file.exists());
+        assert_eq!(snapshot["trait_rules"][0]["fields"]["weight"]["Float"], 98.0);
+    }
+
+    #[test]
+    fn save_as_preserves_identity_and_independent_copy_cannot_replace_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.json");
+        let copy = dir.path().join("copy.json");
+        let fresh = dir.path().join("fresh");
+        std::fs::create_dir(&fresh).unwrap();
+        let fork = fresh.join("modproject.json");
+        let project = crate::mod_project::ModProjectFile::default();
+        let id = identity(&original).unwrap();
+        save_copy(&project, Some(&original), &copy, "assets", false).unwrap();
+        assert_eq!(identity(&copy).unwrap(), id);
+        save_copy(&project, Some(&copy), &fork, "assets", true).unwrap();
+        assert_ne!(identity(&fork).unwrap(), id);
+        assert!(save_copy(&project, Some(&fork), &copy, "assets", false).is_err());
+        assert!(save_copy(&project, Some(&copy), &copy, "assets", true).is_err());
+        assert_eq!(identity(&copy).unwrap(), id);
+    }
+
+    #[test]
     fn identity_survives_reexport_and_does_not_depend_on_display_name() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.json");
@@ -188,9 +328,10 @@ mod binary_tests {
         let project = dir.path().join("modproject.json");
         std::fs::write(&project, "{}").unwrap();
         std::fs::write(&file, "abc").unwrap();
-        let (a, _) = package(&project, &root, json!({}), None).unwrap();
+        let model = crate::mod_project::ModProjectFile::default();
+        let (a, _) = package(&project, &root, json!({}), None, &model).unwrap();
         std::fs::write(&file, "def").unwrap();
-        let (b, _) = package(&project, &root, json!({}), None).unwrap();
+        let (b, _) = package(&project, &root, json!({}), None, &model).unwrap();
         assert_eq!(a["id"], b["id"]);
         assert_ne!(a["files"]["fighter/param.prc"], b["files"]["fighter/param.prc"]);
         assert_ne!(a["revision"], b["revision"]);

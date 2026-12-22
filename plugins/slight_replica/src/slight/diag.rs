@@ -146,9 +146,44 @@ pub fn note_edit(id: u64, found: bool, exists: bool, applied: bool) {
     ));
 }
 
-/// Record one `run_one_frame` duration. Cheap enough for the per-frame path: four relaxed
-/// atomics, no allocation, no locking.
-pub fn note_frame_ticks(ticks: u64) {
+// The gap between callbacks includes the game, SD polls and pauses. It is
+// distinct from the driver's own cost and is not the renderer's frame time.
+#[derive(Default)]
+struct FrameWindow {
+    last: Option<u64>,
+    driver: Vec<u64>,
+    gap: Vec<u64>,
+}
+
+thread_local! {
+    static WINDOW: std::cell::RefCell<FrameWindow> = Default::default();
+}
+
+impl FrameWindow {
+    fn record(&mut self, start: u64, ticks: u64) {
+        const N: usize = 600;
+        let Some(last) = self.last.replace(start) else {
+            self.driver.reserve_exact(N);
+            self.gap.reserve_exact(N);
+            return;
+        };
+        self.driver.push(ticks);
+        self.gap.push(start.wrapping_sub(last));
+        if self.driver.len() == N {
+            let summary = |values: &mut Vec<u64>| {
+                values.sort_unstable();
+                let [p50, p95, p99] = [50, 95, 99].map(|p| values[N * p / 100 - 1] as f64 / TICKS_PER_MS);
+                values.clear();
+                format!("{p50:.3}/{p95:.3}/{p99:.3}")
+            };
+            push(format!("PERF n={N} p50/p95/p99 driver_ms={} gap_ms={}",
+                summary(&mut self.driver), summary(&mut self.gap)));
+        }
+    }
+}
+
+pub fn note_frame_ticks(start: u64, ticks: u64) {
+    WINDOW.with(|window| window.borrow_mut().record(start, ticks));
     FRAME_TICKS_MIN.fetch_min(ticks, Ordering::Relaxed);
     FRAME_TICKS_MAX.fetch_max(ticks, Ordering::Relaxed);
     FRAME_TICKS_SUM.fetch_add(ticks, Ordering::Relaxed);

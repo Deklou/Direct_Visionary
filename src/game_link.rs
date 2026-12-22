@@ -2731,7 +2731,7 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
         // Outbound edits first — they're latency-sensitive.
         let pending: Vec<String> = {
             let mut s = shared.lock().unwrap();
-            let mut pending = std::mem::take(&mut s.outbox);
+            let mut pending = s.take_outbox();
             // A scoped snapshot from a previous socket is not valid before this handshake.
             // The editor republishes its current, revalidated state after GiveClientId.
             if !s.scoped_cancels_supported {
@@ -3238,6 +3238,10 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                     s.collision_requests.insert(kind as i32, revision);
                 }
             }
+        }
+        "ModReport" => {
+            let client = s.client_id;
+            s.live.receive_report(client, &body);
         }
         "Nro2Live" => {
             let client = s.client_id;

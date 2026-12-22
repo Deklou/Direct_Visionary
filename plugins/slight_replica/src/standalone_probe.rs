@@ -25,6 +25,8 @@ pub(crate) struct Snapshot {
     spawn_rules_scoped: Vec<crate::slight::effect_viewer::spawn_rules::SpawnRule>,
     #[serde(default)]
     mechanics: Option<crate::slight::wavedash_edge::config::Snapshot>,
+    #[serde(default)]
+    trait_rules: Vec<crate::slight::fighter_traits::TraitRule>,
 }
 
 fn valid_scope(slots: Option<&[u8]>) -> bool {
@@ -401,6 +403,7 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
     if snapshot.hitbox_rules_scoped.is_empty() && snapshot.cancel_rules_scoped.is_empty()
         && snapshot.recovery_rules_scoped.is_empty() && snapshot.spawn_rules_scoped.is_empty()
         && snapshot.mechanics.is_none()
+        && snapshot.trait_rules.is_empty()
         && !scripts {
         return Err("empty snapshot".into());
     }
@@ -704,6 +707,12 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
 // Live also accepts editor-only operations. Check shared invariants without
 // imposing the standalone exporter's narrower list of supported commands.
 fn validate_dependencies(snapshot: &Snapshot) -> Result<(), String> {
+    let traits = &snapshot.trait_rules;
+    if traits.len() > crate::slight::fighter_traits::ROW_COUNT
+        || traits.iter().enumerate().any(|(i, row)| !row.supported()
+            || traits[..i].iter().any(|other| other.fighter == row.fighter)) {
+        return Err("unsupported or duplicate fighter traits".into());
+    }
     // Added-hitbox modifiers must refer to the same scoped runtime spawn and
     // its actual clear, never a native ATTACK or an ACMD source replacement.
     for rule in snapshot.hitbox_rules_scoped.iter().filter(|r| r.func.as_deref() == Some("ATTACK_INJECTED")) {
@@ -774,6 +783,9 @@ fn validate(raw: &str, scripts: bool) -> Result<Snapshot, String> {
 }
 
 fn validate_subsystems(snapshot: &Snapshot) -> Result<(), String> {
+    if !snapshot.trait_rules.is_empty() && smash_utils::subsystem_disabled("traits") {
+        return Err("required traits subsystem disabled".into());
+    }
     if let Some(mechanics) = &snapshot.mechanics {
         if mechanics.active() && smash_utils::subsystem_disabled("wavedash_edge") {
             return Err("required wavedash subsystem disabled".into());
@@ -832,6 +844,10 @@ pub(crate) fn apply(snapshot: Snapshot) -> bool {
         }
     }
     let hitboxes = snapshot.hitbox_rules_scoped.len();
+    if !snapshot.trait_rules.is_empty() {
+        crate::slight::fighter_traits::set_rules(snapshot.trait_rules);
+        crate::slight::fighter_traits::tick();
+    }
     let cancels = snapshot.cancel_rules_scoped.len();
     hitbox_viewer::set_rules(snapshot.hitbox_rules_scoped);
     jab_cancel::set_rules(snapshot.cancel_rules_scoped);

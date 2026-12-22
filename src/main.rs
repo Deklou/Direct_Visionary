@@ -75,16 +75,16 @@ fn main() -> anyhow::Result<()> {
         println!("{}", carrier_support::install(&sd)?.display());
         return Ok(());
     }
-    if let Some(sd) = scratch_dirs::emulator_sd_root() {
-        if let Err(error) = carrier_support::install(&sd) {
-            eprintln!("[visionary] Live asset support: {error:#}");
+    // Editor-only validation must also skip repairs of the Live asset pool on the SD.
+    if action.as_deref() != Some(std::ffi::OsStr::new("--no-auto-deploy")) {
+        if let Some(sd) = scratch_dirs::emulator_sd_root() {
+            if let Err(error) = carrier_support::install(&sd) {
+                eprintln!("[visionary] Live asset support: {error:#}");
+            }
         }
-    }
-    // Best-effort auto-deploy the Skyline plugin to the local Eden install so the
-    // user only has to run Eden + Visionary to test. This is non-blocking and
-    // never fails the desktop launch — check stderr for "[visionary] Plugin auto-deploy".
-    if std::env::var_os("VISIONARY_SKIP_AUTO_DEPLOY").is_none() {
-        plugin_deploy::spawn_background_check();
+        if std::env::var_os("VISIONARY_SKIP_AUTO_DEPLOY").is_none() {
+            plugin_deploy::spawn_background_check();
+        }
     }
 
     // RADV can fail silently during wgpu's Linux auto-detection. Keep the working Vulkan

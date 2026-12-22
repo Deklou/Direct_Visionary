@@ -171,18 +171,24 @@ class DevModes(unittest.TestCase):
                 r"C:\Emulateurs\Ryujinx_Modding\portable",
                 str(portable).replace("'", "''"),
             )
-            (root / "dev.ps1").write_text(script)
+            script = script.replace("Join-Path (Join-Path $HOME 'Desktop') 'Visionary_Test'", "$PSScriptRoot")
+            (root / "dev.ps1").write_text(script.replace("& $gui", "Invoke-MockEditor"))
             harness = root / "harness.ps1"
             harness.write_text(
                 "param([string]$Mode)\n"
                 "function Get-Process { param($Name, $ErrorAction) }\n"
-                "function cargo { Write-Host 'MOCK-CARGO'; $global:LASTEXITCODE = 0 }\n"
+                "function cargo { Write-Host 'MOCK-CARGO'; Set-Content -LiteralPath (Join-Path $PSScriptRoot 'target/release/visionary.exe') -Value 'mock'; $global:LASTEXITCODE = 0 }\n"
+                "function Invoke-MockEditor { Write-Host \"MOCK-GUI $args\" }\n"
                 "function wsl.exe { Write-Host 'MOCK-WSL'; $global:LASTEXITCODE = 17 }\n"
                 "& (Join-Path $PSScriptRoot 'dev.ps1') -Action $Mode\n"
             )
-            for mode, cargo, wsl in (("Editor", True, False), ("Plugin", False, True),
-                                     ("All", True, True), ("Build", True, True)):
-                with self.subTest(mode=mode):
+            for branch, mode, cargo, wsl in (
+                ("test/modes", "Editor", True, False), ("test/modes", "Plugin", False, True),
+                ("test/modes", "All", True, True), ("test/modes", "Build", True, True),
+                ("main", "Build", True, True), ("other", "Build", False, False),
+            ):
+                with self.subTest(branch=branch, mode=mode):
+                    subprocess.run(["git", "symbolic-ref", "HEAD", f"refs/heads/{branch}"], cwd=root, check=True)
                     if mode == "Editor":
                         gui.unlink(missing_ok=True)
                     else:
@@ -195,6 +201,7 @@ class DevModes(unittest.TestCase):
                     )
                     self.assertEqual("MOCK-CARGO" in result.stdout, cargo, result.stdout)
                     self.assertEqual("MOCK-WSL" in result.stdout, wsl, result.stdout)
+                    self.assertEqual("MOCK-GUI --no-auto-deploy" in result.stdout, mode == "Editor", result.stdout)
                     self.assertEqual(target.read_bytes(), b"untouched NRO")
 
 
