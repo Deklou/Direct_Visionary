@@ -3239,6 +3239,10 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
                 }
             }
         }
+        "ModReport" => {
+            let client = s.client_id;
+            s.live.receive_report(client, &body);
+        }
         "Nro2Live" => {
             let client = s.client_id;
             s.live.acknowledge(client,&body);

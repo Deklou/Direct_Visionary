@@ -14,6 +14,8 @@ use std::sync::{
 };
 
 struct Base {
+    packages: Vec<String>,
+    warnings: Vec<String>,
     registry: compose::Registry,
     families: Families,
     rules: Value,
@@ -72,7 +74,8 @@ static BASE: OnceLock<Base> = OnceLock::new();
 static PENDING: Mutex<Option<Update>> = Mutex::new(None);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: Option<Snapshot>) {
+pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: Option<Snapshot>,
+    packages: Vec<String>, warnings: Vec<String>) {
     let rules = rules
         .filter(|_| pending.is_some())
         .unwrap_or_else(compose::empty);
@@ -88,6 +91,8 @@ pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: O
         trait_rules: vec![],
     });
     let _ = BASE.set(Base {
+        packages,
+        warnings,
         registry,
         rules,
         snapshot,
@@ -189,6 +194,10 @@ impl Receiver {
             return;
         };
         let client = tcp::client_id();
+        if msg["report"] == true {
+            tcp::queue(json!({"header":"ModReport","body":{"client":client,
+                "packages":base.packages,"warnings":base.warnings}}).to_string());
+        }
         match prepare(base, &msg, client, generation) {
             Ok(update) => {
                 let mut next = Some(update);

@@ -98,6 +98,10 @@ impl Registry {
 
     pub fn overflowed(&self) -> bool { self.overflow }
 
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.sources.keys().map(String::as_str)
+    }
+
     pub fn scripts_enabled(&self, id: &str) -> bool {
         let Some((_, groups)) = self.hybrids.get(id) else { return false };
         self.sources[id].is_some() && self.hybrids.iter().all(|(other, (_, occupied))| {
@@ -168,7 +172,7 @@ impl Registry {
                 }
                 // Do not reorder or splice dependent events inside an author's sequence.
                 for (id, group) in &sources {
-                    let mut suspended = false;
+                    let mut suspended = BTreeSet::new();
                     for row in group {
                         let slots = row["costume_slots"].as_array().ok_or("missing slots")?;
                         let mut copy = (*row).clone();
@@ -185,13 +189,15 @@ impl Registry {
                         let keep: Vec<_> = slots.iter().filter(|slot|
                             !slot.as_u64().is_some_and(|n| n <= 255 && occupied[n as usize])
                         ).cloned().collect();
-                        suspended |= keep.len() != slots.len();
+                        suspended.extend(slots.iter().filter(|s| !keep.contains(s)).filter_map(Value::as_u64));
                         if !keep.is_empty() {
                             copy["costume_slots"] = Value::Array(keep);
                             rows.push(copy);
                         }
                     }
-                    if suspended { notes.push(format!("overlapping sequence suspended {context} source={id}")); }
+                    if !suspended.is_empty() {
+                        notes.push(format!("overlapping sequence suspended {context} source={id} slots={suspended:?}"));
+                    }
                 }
             }
             if (matches!(family, CANCELS | RECOVERY) && rows.len() > 512) || (family == SPAWNS && rows.len() > 4096) {

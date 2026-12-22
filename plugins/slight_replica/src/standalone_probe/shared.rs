@@ -18,6 +18,10 @@ struct Boot {
     rules: Option<serde_json::Value>,
     scripts: Vec<(String, Enable)>,
     notes: Vec<String>,
+    packages: Vec<String>,
+    targets: std::collections::BTreeMap<String, String>,
+    warnings: Vec<String>,
+    failure: Option<String>,
 }
 
 fn token() -> usize { std::ptr::addr_of!(CLOSED) as usize }
@@ -35,14 +39,31 @@ impl Boot {
             return Err("required sound, rate, hitlag or hitstun hook unavailable".into());
         }
         let id = package["id"].as_str().ok_or("missing ID")?.to_owned();
+        let label = package["name"].as_str().unwrap_or("Unnamed mod").chars()
+            .filter(|c| !c.is_control() && *c != '<').take(72).collect::<String>();
+        let targets = package["targets"].as_object().cloned().unwrap_or_default();
+        let revision = package["revision"].as_str().unwrap_or("?").chars().take(10).collect::<String>();
         let message = self.registry.insert(package, raw.len())?;
         diag::note(format!("NRO2 {message}"));
+        let package = format!("{label} [{} / {revision}]{}", &id[..8], if hybrid { " · ACMD" } else { "" });
+        if message.starts_with("registered ") {
+            self.packages.push(package);
+            for (key, target) in targets {
+                if self.targets.len() >= 4096 { break; }
+                if let Some(name) = target.as_str().filter(|s| s.len() <= 120 && !s.contains('<')) {
+                    self.targets.entry(key).or_insert_with(|| name.to_owned());
+                }
+            }
+        } else if self.warnings.len() < 64 {
+            self.warnings.push(format!("{package}: {message}. Keep only one copy of this mod."));
+        }
         let install = callback.is_some() && self.registry.scripts_enabled(&id)
             && !self.scripts.iter().any(|(registered, _)| registered == &id);
         // Register guarded scripts now, but enable them only after a successful
         // publication. Later arrivals can resolve an intermediate conflict.
         if let Some(cb) = callback.filter(|_| install) { self.scripts.push((id, cb)); }
-        if let Err(error) = self.rebuild() {
+        self.failure = self.rebuild().err();
+        if let Some(error) = &self.failure {
             diag::note(format!("NRO2 generation refused: {error}"));
         }
         Ok(install)
@@ -78,6 +99,7 @@ pub unsafe extern "C" fn visionary_register_v1(data: *const u8, len: usize, cb: 
         Ok(false) => 1,
         Err(error) => {
             if boot.registry.overflowed() { boot.pending = None; }
+            if boot.warnings.len() < 64 { boot.warnings.push(format!("Package refused: {error}")); }
             diag::note(format!("NRO2 refused: {error}"));
             0
         }
@@ -128,14 +150,34 @@ pub(crate) fn publish() {
     if CLOSED.load(Ordering::Acquire) { return; }
     let Some(mut state) = BOOT.try_lock() else { return };
     if CLOSED.swap(true, Ordering::AcqRel) { return; }
-    let boot = state.take().unwrap_or_default();
+    let mut boot = state.take().unwrap_or_default();
     drop(state);
+    for package in &boot.packages { diag::note(format!("Visionary mod: {package}")); }
+    if let Some(error) = boot.failure.take() {
+        boot.warnings.push(format!("No autonomous rules applied: {error}"));
+    }
+    if boot.pending.is_none() && !boot.packages.is_empty() {
+        boot.warnings.push("Autonomous base unavailable. Check sd:/slight/diag.txt.".into());
+    }
+    for note in boot.notes.iter().take(48) {
+        let mut line = note.chars().take(512).collect::<String>();
+        for id in boot.registry.ids() { line = line.replace(id, &id[..8]); }
+        for word in note.split_whitespace() {
+            let key = word.split(':').take(2).collect::<Vec<_>>().join(":");
+            if let Some(label) = boot.targets.get(&key) {
+                line = line.replace(word, label);
+            }
+        }
+        boot.warnings.push(line.replace("hitbox_rules_scoped", "attack / movement")
+            .replace("cancel_rules_scoped", "cancel").replace("spawn_rules_scoped", "effect"));
+    }
+    if boot.notes.len() > 48 { boot.warnings.push("More conflicts in sd:/slight/diag.txt".into()); }
     let callbacks: Vec<_> = boot.scripts.into_iter()
         .filter_map(|(id, cb)| boot.registry.scripts_enabled(&id).then_some(cb)).collect();
     for note in boot.notes { diag::note(format!("NRO2 {note}")); }
     let Some(snapshot) = boot.pending else {
         #[cfg(feature = "shared-live")]
-        super::live::seal(Registry::default(), None, None);
+        super::live::seal(Registry::default(), None, None, boot.packages, boot.warnings);
         if cfg!(feature = "shared-live") { diag::note("NRO2 Live without autonomous rules"); }
         else { diag::note("NRO2 no valid generation"); }
         return;
@@ -146,11 +188,14 @@ pub(crate) fn publish() {
     let base = snapshot.clone();
     if !apply(snapshot) {
         #[cfg(feature = "shared-live")]
-        super::live::seal(Registry::default(), None, None);
+        {
+            boot.warnings.push("Autonomous rules could not be applied.".into());
+            super::live::seal(Registry::default(), None, None, boot.packages, boot.warnings);
+        }
         return;
     }
     #[cfg(feature = "shared-live")]
-    super::live::seal(boot.registry, boot.rules, Some(base));
+    super::live::seal(boot.registry, boot.rules, Some(base), boot.packages, boot.warnings);
     for enable in callbacks { enable(); }
     diag::note(format!("NRO2 published hits/cancels/recovery/spawns={counts:?}"));
 }

@@ -2664,7 +2664,7 @@ impl VisionaryApp {
         }
         let (snapshot, effect_source) = if shared {
             let path = self.project_path.as_deref().context("save the project before shared export")?;
-            shared_export::package(path, &mod_dir, snapshot, effect_source)?
+            shared_export::package(path, &mod_dir, snapshot, effect_source, &project)?
         } else { (snapshot, effect_source.map(|source| source.text)) };
         if needs_plugin {
             std::fs::write(&rules, serde_json::to_string_pretty(&snapshot)?)?;
@@ -3350,7 +3350,7 @@ if macros::is_excute(agent) {
         assert!(source.text.contains("effect_attacks3"));
         let dir = tempfile::tempdir().unwrap();
         let (package, guarded) = shared_export::package(&dir.path().join("modproject.json"),
-            dir.path(), json!({}), Some(source)).unwrap();
+            dir.path(), json!({}), Some(source), &project).unwrap();
         assert_eq!(package["script_groups"], json!([{
             "agent": hash40::hash40("mario").0, "slots": [0],
             "scripts": [hash40::hash40("effect_attacks3").0]

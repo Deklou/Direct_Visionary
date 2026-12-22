@@ -4800,7 +4800,9 @@ impl VisionaryApp {
             ui.menu_button("Game", |ui| self.game_menu(ui));
             ui.menu_button("View", |ui| self.view_menu(ui));
             ui.menu_button("Options", |ui| self.options_menu(ui));
-            let status = if self.game_link.live_rejected() { "Status · Live rejected" } else { "Status" };
+            let status = if self.game_link.live_rejected() { "Status · Live rejected" }
+                else if self.game_link.mod_warnings() { "Status · Mod warnings" }
+                else { "Status" };
             ui.menu_button(status, |ui| self.status_menu(ui))
                 .response.on_hover_text("Latest operation, ACMD source and project save status");
             ui.separator();

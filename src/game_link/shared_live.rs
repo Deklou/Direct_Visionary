@@ -21,6 +21,9 @@ pub(super) struct Live {
     generation: u64,
     pub pending: Option<String>,
     installed: Vec<String>,
+    packages: Vec<String>,
+    warnings: Vec<String>,
+    reported: bool,
     mechanics: Value,
     native_mechanics: std::collections::BTreeSet<String>,
     project: Option<PathBuf>,
@@ -115,7 +118,7 @@ impl Live {
         } else {
             mechanics["global"][key] == defaults["global"][key]
         });
-        let message = json!({"nro2_live":{"client":client,"generation":self.generation,
+        let message = json!({"nro2_live":{"client":client,"generation":self.generation,"report":!self.reported,
             "replace":replace,"rules":rules,"native_mechanics":self.native_mechanics}});
         if message.to_string().len() > 2 * 1024 * 1024 {
             self.error = Some("Live snapshot exceeds 2 MiB".into());
@@ -123,6 +126,18 @@ impl Live {
             return;
         }
         self.pending = Some(format!("<TCP_MESSAGE>{message}</TCP_MESSAGE>"));
+    }
+
+    pub(super) fn receive_report(&mut self, client: Option<u64>, body: &Value) {
+        if !self.enabled || client.is_none() || body["client"].as_u64() != client { return; }
+        if let (Ok(packages), Ok(warnings)) = (
+            serde_json::from_value(body["packages"].clone()),
+            serde_json::from_value(body["warnings"].clone()),
+        ) {
+            self.packages = packages;
+            self.warnings = warnings;
+            self.reported = true;
+        }
     }
 
     pub fn acknowledge(&mut self, client: Option<u64>, body: &Value) {
@@ -188,9 +203,29 @@ impl GameLink {
         let Ok(mut s) = self.shared.lock() else {
             return;
         };
-        let live = &mut s.live;
-        if !live.enabled {
+        if !s.live.enabled {
+            if s.client_id.is_some() {
+                ui.colored_label(ui.visuals().warn_fg_color, "Legacy Live plugin. Update it before installing shared mods.");
+            }
             return;
+        }
+        let live = &mut s.live;
+        if live.reported {
+            ui.label(format!("{} registered mods", live.packages.len()));
+            egui::ScrollArea::vertical().id_salt("installed_mods").max_height(172.).show(ui, |ui| {
+                for package in &live.packages { ui.label(package); }
+                for warning in &live.warnings {
+                    ui.colored_label(ui.visuals().warn_fg_color, warning);
+                }
+                if !live.warnings.is_empty() {
+                    ui.weak("Edit the conflicting settings or keep one version. Restart Smash after changing installed files.");
+                }
+                if live.packages.iter().any(|name| name.ends_with(" · ACMD")) {
+                    ui.weak("ACMD scripts stay installed during Live edits. Re-export and restart to change them.");
+                }
+            });
+        } else {
+            ui.weak("No mod report yet. Start a match and check the Live plugin version.");
         }
         if let Some(reason) = &live.error {
             ui.colored_label(
@@ -226,7 +261,7 @@ impl GameLink {
                 }
             });
         }
-        if !live.installed.is_empty() {
+        if !live.installed.is_empty() || !live.packages.is_empty() {
             ui.collapsing("Use native ATTACK values for this preview", |ui| {
                 ui.weak("Applies to the current edit only. Removing an edit restores the installed mod.");
                 for row in live.rules["hitbox_rules_scoped"].as_array().into_iter().flatten() {
@@ -272,12 +307,28 @@ impl GameLink {
     pub fn live_rejected(&self) -> bool {
         self.shared.lock().is_ok_and(|s| s.live.error.is_some())
     }
+
+    pub fn mod_warnings(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| !s.live.warnings.is_empty()
+            || (s.client_id.is_some() && !s.live.enabled))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::game_link::{handle_frame, LinkStatus};
+
+    #[test]
+    fn reports_belong_to_the_current_connection() {
+        let mut live = Live { enabled: true, ..Default::default() };
+        let report = json!({"client":7,"packages":["A"],"warnings":["conflict"]});
+        live.receive_report(Some(8), &report);
+        assert!(!live.reported);
+        live.receive_report(Some(7), &report);
+        assert_eq!(live.warnings, ["conflict"]);
+        assert!(live.reported);
+    }
 
     #[test]
     fn startup_clears_never_reach_a_shared_socket() {

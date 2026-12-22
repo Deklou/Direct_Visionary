@@ -131,7 +131,8 @@ fn inventory(root: &Path, dir: &Path, files: &mut Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<super::HybridSource>) -> Result<(Value, Option<String>)> {
+pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<super::HybridSource>,
+    model: &crate::mod_project::ModProjectFile) -> Result<(Value, Option<String>)> {
     let id = identity(project)?;
     let mut scripts = String::new();
     let (mut source, script_groups) = match source {
@@ -155,7 +156,18 @@ pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<
     let revision = hex(&Sha256::digest(serde_json::to_vec(&(&rules, &scripts, &files))?));
     let mut requires = vec!["runtime-v1"];
     if rules.get("trait_rules").is_some() { requires.push("traits-v1"); }
+    let mut targets = std::collections::BTreeMap::new();
+    for (fighter, edits) in &model.fighters {
+        let Some(kind) = super::fighter_kind_id(fighter) else { continue };
+        let display = crate::data::fighter_display_name(fighter);
+        for motion in edits.scoped_acmd.iter().flat_map(|b| b.edits.move_sources.keys())
+            .chain(edits.cancel_rules.keys()).chain(edits.move_sources.keys()) {
+            let hash = super::VisionaryApp::motion_hash_from_name(motion);
+            targets.insert(format!("{kind}:{hash}"), format!("{display} / {motion}"));
+        }
+    }
     let envelope = json!({"abi":1,"id":id,"engine":env!("CARGO_PKG_VERSION"),"revision":revision,
+        "name":model.name,"targets":targets,
         "requires":requires,"scripts":scripts,"script_groups":script_groups,"rules":rules,"files":files});
     if serde_json::to_vec_pretty(&envelope)?.len() > 2 * 1024 * 1024 {
         bail!("shared snapshot exceeds 2 MiB");
@@ -312,9 +324,10 @@ mod binary_tests {
         let project = dir.path().join("modproject.json");
         std::fs::write(&project, "{}").unwrap();
         std::fs::write(&file, "abc").unwrap();
-        let (a, _) = package(&project, &root, json!({}), None).unwrap();
+        let model = crate::mod_project::ModProjectFile::default();
+        let (a, _) = package(&project, &root, json!({}), None, &model).unwrap();
         std::fs::write(&file, "def").unwrap();
-        let (b, _) = package(&project, &root, json!({}), None).unwrap();
+        let (b, _) = package(&project, &root, json!({}), None, &model).unwrap();
         assert_eq!(a["id"], b["id"]);
         assert_ne!(a["files"]["fighter/param.prc"], b["files"]["fighter/param.prc"]);
         assert_ne!(a["revision"], b["revision"]);
