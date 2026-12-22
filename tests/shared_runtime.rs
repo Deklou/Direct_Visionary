@@ -116,6 +116,21 @@ fn replay_real_exports() {
     assert_eq!(rows.iter().filter(|r| r["motion"] == 56559821323u64 && r["category"] == 45).count(),1);
     assert!(notes.iter().all(|n| n.contains("56559821323")));
     let horizontal = rows.iter().find(|r| r["motion"] == 56559821323u64 && r["category"] == 45).unwrap();
+    let mut registry = Registry::default();
+    for m in &mods { registry.insert(m.clone(), m.to_string().len()).unwrap(); }
+    let (_, _, choices) = registry.plan_report().unwrap();
+    let choice = choices.iter().find(|c| c.target.contains("gravity")).unwrap();
+    assert_eq!(choice.options.len(),2);
+    for id in choice.options.keys() {
+        registry.priorities.insert(choice.key.clone(),id.clone());
+        let (selected, _, _) = registry.plan_report().unwrap();
+        let hits = selected[H].as_array().unwrap();
+        assert_eq!(hits.len(),224);
+        assert!(hits.contains(horizontal));
+        let provider = mods.iter().find(|m| m["id"] == *id).unwrap();
+        assert!(provider["rules"][H].as_array().unwrap().iter().any(|r|
+            r["motion"] == 56559821323u64 && r["category"] == 45 && r != horizontal && hits.contains(r)));
+    }
     let changed = preview(&out, &live).unwrap();
     assert!(changed[H].as_array().unwrap().contains(horizontal));
     assert_eq!(out["mechanics"]["global"]["early_cancel"],true);
@@ -229,6 +244,19 @@ fn conflicting_stalls_keep_the_independent_horizontal_impulse() {
     a["rules"][H] = json!([movement(8,0.,5,14,50)]);
     b["rules"][H] = json!([movement(10,0.,10,20,100),x]);
     let first = plan(&[a.clone(),b.clone()]).unwrap();
+    let mut registry = Registry::default();
+    for m in [&b, &a] { registry.insert(m.clone(),500).unwrap(); }
+    let (_,_,choices) = registry.plan_report().unwrap();
+    assert_eq!(choices.len(),1);
+    for m in [&b, &a] {
+        let winner = m["id"].as_str().unwrap();
+        registry.priorities.insert(choices[0].key.clone(),winner.to_owned());
+        let (picked,_,report) = registry.plan_report().unwrap();
+        assert_eq!(report[0].applied.as_deref(),Some(winner));
+        let hits = picked[H].as_array().unwrap();
+        assert_eq!(hits.len(),2);
+        assert!(hits.contains(&x) && hits.contains(&m["rules"][H][0]));
+    }
     let mut live = live_rules();
     live[H] = a["rules"][H].clone();
     for base in [&first.0, &b["rules"]] {
@@ -298,7 +326,9 @@ fn shared_traits_compose_by_field_and_restore_after_live() {
     assert!(notes.iter().any(|note| note.contains("mario.weight")));
     let mut live = live_rules();
     live["trait_rules"] = json!([{"fighter":"mario","fields":{"dash_speed":{"Float":2.0}}}]);
-    let changed = preview(&base, &live).unwrap();
+    let (changed,masks) = compose::preview_report(&base,&live,&live_rules()["wavedash_mechanics"]).unwrap();
+    assert_eq!(masks.len(),1);
+    assert!(masks[0].contains("mario.dash_speed"));
     assert_eq!(changed["trait_rules"][0]["fields"]["dash_speed"]["Float"], 2.0);
     assert_eq!(changed["trait_rules"][0]["fields"]["ground_brake"]["Float"], 0.1);
     assert_eq!(preview(&base, &live_rules()).unwrap()["trait_rules"], base["trait_rules"]);
@@ -433,7 +463,10 @@ fn explicit_native_masks_only_one_field_until_cleared() {
     let mut live = live_rules();
     live[H] = base[H].clone();
     live[H][0]["overrides"] = json!({"damage":null});
-    assert_eq!(preview(&base,&live).unwrap()[H][0]["overrides"],json!({"hitlag":1.7}));
+    let (combined, masks) = compose::preview_report(&base,&live,&live_rules()["wavedash_mechanics"]).unwrap();
+    assert_eq!(combined[H][0]["overrides"],json!({"hitlag":1.7}));
+    assert_eq!(masks.len(),1);
+    assert!(masks[0].contains("damage") && masks[0].contains("native") && !masks[0].contains("hitlag"));
     live[H] = json!([]);
     assert_eq!(preview(&base,&live).unwrap()[H],base[H]);
 }
@@ -690,4 +723,129 @@ fn disconnect_restores_traits_and_hits_across_frame_threads() {
     assert_eq!(install(None), both);
     assert_eq!(install(Some(base.clone())), [false; 8]);
     assert_eq!(install(None), [false; 8]);
+}
+
+#[test]
+fn shared_cancel_does_not_remove_siblings_or_disjoint_windows() {
+    let a = package(1, compose::empty());
+    let cancel = |target: &str, start, end| json!({"fighter":"zelda","motion":123,
+        "costume_slots":[0,1],"enabled":true,"condition":"anytime","target":target,
+        "start_frame":start,"end_frame":end,"sync_combo":false});
+    let mut group = a;
+    group["rules"][C] = json!([cancel("grab",4,10),cancel("jump",4,10)]);
+    let mut b = package(2, compose::empty());
+    b["rules"][C] = json!([cancel("grab",4,10),cancel("input",11,15)]);
+    let (merged, warnings) = permutations([group.clone(), b.clone(), fixture(3,18,123,1,1.)]);
+    assert!(warnings.is_empty());
+    assert_eq!(merged[C].as_array().unwrap().len(),3);
+    let mut live = live_rules();
+    live[C] = b["rules"][C].clone();
+    assert_eq!(preview(&group["rules"], &live).unwrap()[C].as_array().unwrap().len(),3);
+    b["rules"][C] = json!([cancel("input",10,15)]);
+    assert_eq!(plan(&[group.clone(), b.clone()]).unwrap().0[C],json!([]));
+    b["rules"][C][0]["start_frame"] = json!(12);
+    b["rules"][C][0]["sync_combo"] = json!(true);
+    assert_eq!(plan(&[group, b]).unwrap().0[C],json!([]));
+}
+
+#[test]
+fn a_field_edit_preserves_other_attack_phases_and_a_native_lifetime() {
+    let mut a = fixture(1,24,123,0,0.);
+    let phase = |frame,damage| json!({"fighter_kind":24,"motion":123,"hitbox_id":0,
+        "costume_slots":[0],"frame_start":frame,"frame_end":frame,"func":"ATTACK",
+        "overrides":{"source_attack":[damage,70,85,0,50],"damage":damage}});
+    let mut b = fixture(2,24,123,0,0.);
+    let mut change = phase(9,12);
+    change["overrides"].as_object_mut().unwrap().remove("damage");
+    change["overrides"]["size"] = json!(6);
+    b["rules"][H] = json!([change]);
+    let other = phase(12,9);
+    a["rules"][H] = json!([phase(9,12),other]);
+    for lifetime in [false,true] {
+        if lifetime {
+            a["rules"][H].as_array_mut().unwrap().extend([
+                json!({"category":37,"fighter_kind":24,"motion":123,"hitbox_id":0,
+                    "costume_slots":[0],"frame_start":18.5,"frame_end":20.5}),
+                json!({"category":37,"fighter_kind":24,"motion":123,"hitbox_id":0,
+                    "costume_slots":[0],"inject":{"command":"ATTACK_CLEAR_ID","frame":21}})
+            ]);
+        }
+        let (out, warnings) = plan(&[a.clone(), b.clone()]).unwrap();
+        assert!(warnings.is_empty());
+        let rows = out[H].as_array().unwrap();
+        assert_eq!(rows.len(), if lifetime {4} else {2});
+        assert!(rows.contains(&other));
+        assert!(rows.iter().any(|r| r["overrides"]["size"]==6 && r["overrides"]["damage"]==12));
+    }
+}
+
+#[test]
+fn equivalent_recovery_and_native_hitlag_apply_once() {
+    let mut a = package(1,compose::empty());
+    a["rules"][H] = json!([{"fighter_kind":17,"motion":123,"category":43,"costume_slots":[0,1],
+        "hitbox_id":3,"frame_start":32.5,"frame_end":33.5,"overrides":{"atk_mod_value":0.0}}]);
+    a["rules"]["recovery_rules_scoped"] = json!([{"fighter_kind":6,"motions":[456],
+        "costume_slots":[0,1],"status":509,"trigger":"forced_descent","freefall":{"limit":20}}]);
+    let b = package(2,a["rules"].clone());
+    let (out, notes) = plan(&[a.clone(),b]).unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(out,a["rules"]);
+}
+
+#[test]
+fn priority_is_scoped_to_the_property_and_invalidates_only_if_it_changes() {
+    let a = fixture(1,21,123,1,7.);
+    let mut b = fixture(2,21,123,1,9.);
+    b["rules"][H][0]["costume_slots"] = json!([2]);
+    let build = |b: &Value| {
+        let mut registry = Registry::default();
+        for m in [b, &a] { registry.insert(m.clone(),500).unwrap(); }
+        registry
+    };
+    let (_,_,choices) = build(&b).plan_report().unwrap();
+    assert_eq!(choices.len(),1);
+    let winner = b["id"].as_str().unwrap().to_owned();
+    let mut priorities = compose::priorities::Priorities::new();
+    priorities.insert(choices[0].key.clone(),winner.clone());
+    b["rules"][H][0]["overrides"]["size"] = json!(8.);
+    let mut registry = build(&b);
+    registry.priorities = priorities.clone();
+    let (active,_,choices) = registry.plan_report().unwrap();
+    assert_eq!(choices[0].applied.as_deref(),Some(winner.as_str()));
+    assert!(active[H].as_array().unwrap().iter().any(|r| r["costume_slots"] == json!([2])
+        && r["overrides"] == json!({"size":8.,"damage":9.})));
+    assert_eq!(registry.without(&winner).unwrap(),a["rules"]);
+    b["rules"][H][0]["overrides"]["damage"] = json!(11.);
+    let mut changed = build(&b);
+    changed.priorities = priorities;
+    let (active,_,choices) = changed.plan_report().unwrap();
+    assert!(choices[0].applied.is_none());
+    assert!(active[H].as_array().unwrap().iter().any(|r| r["costume_slots"] == json!([2])
+        && r["overrides"] == json!({"size":8.})));
+}
+
+#[test]
+fn scripted_fighters_are_isolated_only_with_complete_ownership() {
+    let mut a = fixture(1,18,123,1,7.);
+    let mut b = fixture(2,18,123,1,8.);
+    for m in [&mut a,&mut b] {
+        m["scripts"] = json!("compiled");
+        m["script_groups"] = json!([{"agent":91,"slots":[0],"scripts":[100]}]);
+        m["script_fighters"] = json!({"91":[18,"mariod"]});
+    }
+    let other = fixture(4,21,321,1,6.);
+    a["rules"][H].as_array_mut().unwrap().push(other["rules"][H][0].clone());
+    a["rules"][C] = json!([{"fighter":"mariod","motion":123},{"fighter":"marth","motion":321}]);
+    let c = fixture(3,24,789,1,9.);
+    let (out,notes) = permutations([a.clone(),b.clone(),c]);
+    assert_eq!(notes.len(),2);
+    assert_eq!(out[H].as_array().unwrap().len(),2);
+    assert!(out[H].as_array().unwrap().contains(&other["rules"][H][0]));
+    assert_eq!(out[C], json!([{"fighter":"marth","motion":321}]));
+    let mut registry = Registry::default();
+    for m in [&a,&b] { registry.insert(m.clone(),500).unwrap(); }
+    assert!(registry.replaceable().is_empty());
+    assert!(registry.ids().all(|id| !registry.scripts_enabled(id)));
+    a["script_fighters"] = json!({"92":[18,"mariod"]});
+    assert!(plan(&[a,b]).is_err());
 }

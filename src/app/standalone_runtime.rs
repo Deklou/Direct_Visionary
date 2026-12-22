@@ -2586,7 +2586,8 @@ impl VisionaryApp {
             bail!("preflight failed:\n{}{inactive_note}", issues.join("\n"));
         }
         let mut snapshot = snapshot.context("missing validated runtime snapshot")?;
-        let needs_plugin = snapshot_has_runtime_rules(&snapshot) || effect_source.is_some();
+        let needs_plugin = snapshot_has_runtime_rules(&snapshot) || effect_source.is_some()
+            || shared_export::can_embed_traits(&resources);
         if !inactive.is_empty() && rfd::MessageDialog::new()
             .set_title("Inactive historical edits")
             .set_description(format!("These saved entries have no confirmed owner and are inactive in live mode. Export active edits only? The original project will be preserved.\n\n{}", inactive.join("\n")))
@@ -2681,7 +2682,7 @@ impl VisionaryApp {
             std::fs::write(mod_dir.join("info.toml"), format!("display_name = {name}\nauthors = \"Visionary\"\nversion = \"1.0.0\"\ndescription = \"Exported by Visionary\"\ncategory = \"Misc\"\n"))?;
         }
         let description = if needs_plugin {
-            format!("Works alone or with compatible Visionary mods and Live. Replace the previous folder when updating. Disable legacy Visionary plugins first. Check installed mods in Visionary or read sd:/slight/diag.txt.\n\nMod ID {}  \nRevision {}  \nRequires {}\n\nRules are embedded in plugin.nro. Editing runtime_rules.json will not update the mod.",
+            format!("Works alone or with compatible Visionary mods and Live. Replace the previous folder when updating. Disable legacy Visionary plugins first. Check installed mods in Visionary or read sd:/slight/diag.txt.\n\nMod ID {}  \nRevision {}  \nRequires {}\n\nRules are embedded in plugin.nro. Editing runtime_rules.json will not update the mod. Live overlays affect runtime rules only. Files and compiled scripts require a new export and restart.",
                 snapshot["id"].as_str().unwrap_or_default(), snapshot["revision"].as_str().unwrap_or_default(),
                 snapshot["requires"])
         } else {

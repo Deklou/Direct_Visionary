@@ -19,6 +19,7 @@ use state::Families;
 struct Base {
     packages: Vec<String>,
     warnings: Vec<String>,
+    choices: Vec<compose::priorities::Choice>,
     registry: compose::Registry,
     families: Families,
     rules: Value,
@@ -37,6 +38,7 @@ struct Update {
     snapshot: Snapshot,
     extras: Extras,
     families: Families,
+    overrides: Vec<String>,
 }
 
 const KEYS: [&str; 8] = [
@@ -73,7 +75,7 @@ static PENDING: Mutex<Option<Update>> = Mutex::new(None);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: Option<Snapshot>,
-    packages: Vec<String>, warnings: Vec<String>) {
+    packages: Vec<String>, warnings: Vec<String>, choices: Vec<compose::priorities::Choice>) {
     let rules = rules
         .filter(|_| pending.is_some())
         .unwrap_or_else(compose::empty);
@@ -91,6 +93,7 @@ pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: O
     let _ = BASE.set(Base {
         packages,
         warnings,
+        choices,
         registry,
         rules,
         snapshot,
@@ -98,7 +101,7 @@ pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: O
     });
 }
 
-fn report(client: u64, generation: u64, error: Option<String>) {
+fn report(client: u64, generation: u64, error: Option<String>, overrides: &[String]) {
     if let Some(reason) = &error {
         diag::note(format!("NRO2 Live refused {client}/{generation}: {reason}"));
     }
@@ -109,7 +112,7 @@ fn report(client: u64, generation: u64, error: Option<String>) {
     let mechanics = BASE.get().map(|base| &base.rules["mechanics"]);
     tcp::queue(
         json!({"header":"Nro2Live","body":{"client":client,"generation":generation,
-        "error":error,"installed":ids,"mechanics":mechanics}})
+        "error":error,"installed":ids,"mechanics":mechanics,"overrides":overrides}})
         .to_string(),
     );
 }
@@ -135,7 +138,13 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
         _ => return Err("invalid replacement ID".into()),
     };
     let defaults = json!(wavedash_edge::config::Snapshot::default());
-    let mut combined = compose::preview(original, rules, &defaults)?;
+    let (mut combined, mut overrides) = compose::preview_report(original, rules, &defaults)?;
+    if let Some(id) = msg["replace"].as_str() {
+        overrides.insert(0, format!("Replaced project {}", &id[..8]));
+    }
+    for field in msg["native_mechanics"].as_array().into_iter().flatten() {
+        overrides.push(format!("Global {field} → native"));
+    }
     compose::reset_globals(&mut combined["mechanics"], &defaults, &msg["native_mechanics"])?;
     let families = families(&combined, rules);
     let snapshot: Snapshot = serde_json::from_value(combined).map_err(|e| e.to_string())?;
@@ -153,6 +162,9 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
     {
         return Err("invalid rules or unavailable hooks".into());
     }
+    if !extras.effect_control_rules_scoped.is_empty() && super::smash_utils::subsystem_disabled("effect") {
+        return Err("required effect subsystem disabled".into());
+    }
     super::validate_dependencies(&snapshot)?;
     super::validate_subsystems(&snapshot)?;
     Ok(Update {
@@ -161,6 +173,7 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
         snapshot,
         extras,
         families,
+        overrides,
     })
 }
 
@@ -192,9 +205,10 @@ impl Receiver {
             return;
         };
         let client = tcp::client_id();
+        if msg["client"].as_u64() != Some(client) { return; }
         if msg["report"] == true {
             tcp::queue(json!({"header":"ModReport","body":{"client":client,
-                "packages":base.packages,"warnings":base.warnings}}).to_string());
+                "packages":base.packages,"warnings":base.warnings,"choices":base.choices,"planner":2}}).to_string());
         }
         match prepare(base, &msg, client, generation) {
             Ok(update) => {
@@ -207,7 +221,7 @@ impl Receiver {
                     std::thread::yield_now();
                 }
             }
-            Err(error) => report(client, generation, Some(error)),
+            Err(error) => report(client, generation, Some(error), &[]),
         }
     }
 }
@@ -277,5 +291,5 @@ pub(crate) fn tick() {
         }
         Err(reason) => Some(reason.to_owned()),
     };
-    report(current, next.generation, error);
+    report(current, next.generation, error, &next.overrides);
 }

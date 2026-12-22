@@ -1,6 +1,11 @@
 //! Host-testable startup planner. Only the owner holds parsed data.
 #[path = "../../../../src/shared_scripts.rs"]
 mod shared_scripts;
+#[path = "../../../../src/mod_priorities.rs"]
+pub mod priorities;
+#[path = "decisions.rs"]
+mod decisions;
+use decisions::Decisions;
 use shared_scripts::ScriptGroup;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,9 +27,11 @@ const SPAWNS: &str = "spawn_rules_scoped";
 pub struct Registry {
     sources: BTreeMap<String, Option<Value>>,
     hybrids: BTreeMap<String, (String, Vec<ScriptGroup>)>,
+    owners: BTreeMap<String, BTreeMap<u64, (i32, String)>>,
     files: BTreeMap<String, Value>,
     bytes: usize,
     overflow: bool,
+    pub priorities: priorities::Priorities,
 }
 
 impl Registry {
@@ -44,6 +51,11 @@ impl Registry {
         }
         let rules = &package["rules"];
         trait_fields(rules)?;
+        for family in FAMILIES {
+            if rules[family].as_array().is_some_and(|v| v.len() > limit(family)) {
+                return Err(format!("project limit exceeded: {family}"));
+            }
+        }
         let script = package["scripts"].as_str().unwrap_or("");
         let hybrid = if script.is_empty() { None } else {
             // Previous v1 packages did not describe their agents. Treat them as
@@ -65,9 +77,22 @@ impl Registry {
             };
             Some((script.to_owned(), groups))
         };
+        let owners = match (&hybrid, package.get("script_fighters")) {
+            (Some((_,groups)), Some(map)) if !groups.is_empty() => {
+                let owners: BTreeMap<u64,(i32,String)> = serde_json::from_value(map.clone())
+                    .map_err(|_| "invalid script fighter map")?;
+                if !owners.is_empty() && (!groups.iter().all(|g| owners.contains_key(&g.agent))
+                    || owners.iter().any(|(agent,(kind,name))| *kind < 0 || name.is_empty()
+                        || !groups.iter().any(|g| g.agent == *agent))) {
+                    return Err("incomplete script fighter map".into());
+                }
+                (!owners.is_empty()).then_some(owners)
+            }
+            _ => None,
+        };
         if let Some(old) = self.sources.get_mut(id) {
             if old.as_ref() == Some(rules) && self.files.get(id) == Some(&package["files"])
-                && self.hybrids.get(id) == hybrid.as_ref() {
+                && self.hybrids.get(id) == hybrid.as_ref() && self.owners.get(id) == owners.as_ref() {
                 return Ok(format!("duplicate {id}"));
             }
             // A disputed revision may already have registered its Smashline
@@ -89,6 +114,7 @@ impl Registry {
             self.overflow = true;
             return Err("registry capacity exceeded".into());
         }
+        if let Some(map) = owners { self.owners.insert(id.to_owned(),map); }
         if let Some(spec) = hybrid { self.hybrids.insert(id.to_owned(), spec); }
         self.files.insert(id.to_owned(), package["files"].clone());
         self.bytes += bytes;
@@ -102,6 +128,15 @@ impl Registry {
         self.sources.keys().map(String::as_str)
     }
 
+    pub fn status(&self, id: &str) -> &'static str {
+        if !matches!(self.sources.get(id), Some(Some(_))) { "revision suspended" }
+        else if self.hybrids.contains_key(id) && !self.scripts_enabled(id) {
+            if self.owners.contains_key(id) { "scripts suspended · other fighters only" }
+            else { "script conflict · suspended" }
+        }
+        else { "included in base" }
+    }
+
     pub fn scripts_enabled(&self, id: &str) -> bool {
         let Some((_, groups)) = self.hybrids.get(id) else { return false };
         self.sources[id].is_some() && self.hybrids.iter().all(|(other, (_, occupied))| {
@@ -111,7 +146,12 @@ impl Registry {
     }
 
     pub fn plan(&self) -> Result<(Value, Vec<String>), String> {
+        self.plan_report().map(|(rules, notes, _)| (rules,notes))
+    }
+
+    pub fn plan_report(&self) -> Result<(Value, Vec<String>, Vec<priorities::Choice>), String> {
         if self.overflow { return Err("registry capacity exceeded".into()); }
+        let mut decisions = Decisions::new(&self.priorities);
         let mut notes = Vec::new();
         let mut paths = BTreeMap::new();
         for (id, files) in &self.files {
@@ -122,34 +162,53 @@ impl Registry {
                 }
             }
         }
+        // A module has a single enable callback. If it loses a script, keep
+        // only rules proven independent of every compiled agent in the module.
+        let mut partial = BTreeMap::new();
+        for (id, (_, groups)) in &self.hybrids {
+            if self.scripts_enabled(id) || self.sources[id].is_none() { continue; }
+            let Some(owners) = self.owners.get(id) else {
+                notes.push(format!("competing script package suspended {id} (unknown dependencies)"));
+                continue;
+            };
+            let mut rules = self.sources[id].as_ref().unwrap().clone();
+            for family in FAMILIES.into_iter().chain(["trait_rules"]) {
+                if let Some(rows) = rules.get_mut(family).and_then(Value::as_array_mut) {
+                    rows.retain(|row| match family {
+                        CANCELS | "trait_rules" => row["fighter"].as_str().is_some_and(|s|
+                            owners.values().all(|(_,name)| !name.eq_ignore_ascii_case(s))),
+                        _ => row["fighter_kind"].as_i64().is_some_and(|k|
+                            owners.values().all(|(kind,_)| i64::from(*kind) != k)),
+                    });
+                }
+            }
+            rules.as_object_mut().unwrap().remove("mechanics");
+            let scope = groups.iter().take(8).map(|g| format!("{} {:?}",owners[&g.agent].1,g.slots))
+                .collect::<Vec<_>>().join(", ");
+            notes.push(format!("ACMD conflict {id}: all scripts, mechanics and scripted fighters suspended ({scope}). Separate their script groups or costumes."));
+            partial.insert(id,rules);
+        }
         let active: Vec<_> = self.sources.iter().filter_map(|(id, v)| {
             if self.hybrids.contains_key(id) && !self.scripts_enabled(id) {
-                notes.push(format!("competing script package suspended {id}"));
-                return None;
+                return partial.get(id).map(|rules| (id,rules));
             }
             Some((id, v.as_ref()?))
         }).collect();
         let Some((_, first)) = active.first() else { return Err("no active project".into()) };
-        if active.len() == 1 { return Ok(((*first).clone(), notes)); }
+        if active.len() == 1 { return Ok(((*first).clone(), notes, Vec::new())); }
 
         let mut out = json!({"format_version":1,"game_version":"13.0.5"});
         let mut traits = BTreeMap::new();
-        let mut blocked = BTreeSet::new();
         for &(id, rules) in &active {
             for (key, value) in trait_fields(rules)? {
-                if blocked.contains(&key) { continue; }
-                if let Some((owner, previous)) = traits.get(&key) {
-                    if previous != &value {
-                        notes.push(format!("Traits {}.{} suspended: {owner} {previous} / {id} {value}", key.0, key.1));
-                        traits.remove(&key);
-                        blocked.insert(key);
-                    }
-                } else {
-                    traits.insert(key, (id, value));
-                }
+                traits.entry(key).or_insert_with(BTreeMap::new).insert(id.as_str(),value);
             }
         }
-        write_traits(&mut out, traits.into_iter().map(|(key, (_, value))| (key, value)));
+        write_traits(&mut out, traits.into_iter().filter_map(|(key, values)| {
+            decisions.field(json!(["trait", key]), format!("Traits {}.{}", key.0, key.1),
+                values.iter().map(|(&id,v)| (id,v)).collect()).map(|v| (key,v))
+        }));
+        let mut budget = 1_000_000usize;
         for family in [HITS, CANCELS, RECOVERY, SPAWNS] {
             let mut groups = BTreeMap::<String, BTreeMap<&str, Vec<&Value>>>::new();
             for &(id, rules) in &active {
@@ -159,17 +218,35 @@ impl Registry {
                 }
             }
             let mut rows = Vec::new();
-            for (key, sources) in groups {
+            for (key, mut sources) in groups {
                 let first = sources.values().next().unwrap();
                 if sources.len() == 1 {
                     rows.extend(first.iter().copied().cloned());
                     continue;
                 }
+                let count = sources.values().map(Vec::len).sum::<usize>();
+                let slots = sources.values().flatten().map(|r| r["costume_slots"].as_array().map_or(0,Vec::len)).sum::<usize>();
+                budget = budget.checked_sub(count.saturating_mul(slots))
+                    .ok_or_else(|| format!("overlap limit exceeded: {family} {key}"))?;
                 let context = format!("{family} {key} {:?}", sources.keys().collect::<Vec<_>>());
-                if family == HITS && sources.values().flatten().all(|r| simple(r)) {
-                    attacks(&sources, &context, &mut rows, &mut notes)?;
+                // A native duration can accompany a property edit. Never split a
+                // spawn or a suppression from its clear and combat modifiers.
+                if family == HITS && sources.values().flatten().all(|r| simple(r) || category(r) == 37) {
+                    attacks(&sources, &context, &mut rows, &mut decisions)?;
+                    sources.retain(|_, group| {
+                        group.retain(|r| category(r) == 37);
+                        !group.is_empty()
+                    });
+                }
+                if family == CANCELS || family == RECOVERY || family == SPAWNS
+                    || (family == HITS && sources.values().flatten().all(|r|
+                        matches!(category(r), 1 | 4 | 5 | 7 | 12 | 43 | 44) && r["inject"].is_null()
+                        && r["func"] != "ATTACK_INJECTED"))
+                {
+                    merge_settings(family, &sources, &context, &mut rows, &mut notes)?;
                     continue;
                 }
+                let selected = if family == HITS { decisions.stalls(&key,&sources)? } else { None };
                 // Do not reorder or splice dependent events inside an author's sequence.
                 for (id, group) in &sources {
                     let mut suspended = BTreeSet::new();
@@ -181,6 +258,8 @@ impl Registry {
                             if other == id { continue; }
                             for r in rules {
                                 if independent(family, row, r) { continue; }
+                                if vertical_stall(row) && vertical_stall(r)
+                                    && selected.as_ref().is_some_and(|(winner,_)| winner == *id) { continue; }
                                 for slot in r["costume_slots"].as_array().ok_or("missing slots")? {
                                     occupied[slot.as_u64().filter(|n| *n <= 255).ok_or("slot")? as usize] = true;
                                 }
@@ -189,7 +268,8 @@ impl Registry {
                         let keep: Vec<_> = slots.iter().filter(|slot|
                             !slot.as_u64().is_some_and(|n| n <= 255 && occupied[n as usize])
                         ).cloned().collect();
-                        suspended.extend(slots.iter().filter(|s| !keep.contains(s)).filter_map(Value::as_u64));
+                        suspended.extend(slots.iter().filter(|s| !keep.contains(s)).filter_map(Value::as_u64)
+                            .filter(|s| !vertical_stall(row) || !selected.as_ref().is_some_and(|(_,set)| set.contains(s))));
                         if !keep.is_empty() {
                             copy["costume_slots"] = Value::Array(keep);
                             rows.push(copy);
@@ -200,10 +280,8 @@ impl Registry {
                     }
                 }
             }
-            if (matches!(family, CANCELS | RECOVERY) && rows.len() > 512) || (family == SPAWNS && rows.len() > 4096) {
-                return Err(format!("combined limit exceeded: {family}"));
-            }
             if family == HITS { align_movement_slots(&mut rows)?; }
+            if rows.len() > limit(family) { return Err(format!("combined limit exceeded: {family}")); }
             out[family] = Value::Array(rows);
         }
         let mut merged = json!(config::Snapshot::default());
@@ -237,7 +315,8 @@ impl Registry {
         }
         let settings: config::Snapshot = serde_json::from_value(merged.clone()).map_err(|e| e.to_string())?;
         if settings.active() || settings.ledge_hogging { out["mechanics"] = merged; }
-        Ok((out, notes))
+        notes.extend(decisions.notes);
+        Ok((out, notes, decisions.choices))
     }
 }
 
@@ -335,12 +414,58 @@ fn simple(r: &Value) -> bool {
         && r["overrides"].is_object() && r["hitbox_id"].is_u64()
 }
 
+// These families describe settings, not repeated events. Compare the
+// actual owners of each operation before dropping duplicates. A shared
+// permission must not conflict with its siblings in the same project.
+fn merge_settings(family: &str, sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
+                  output: &mut Vec<Value>, notes: &mut Vec<String>) -> Result<(), String> {
+    let mut by_slot = BTreeMap::<u64, BTreeMap<String, BTreeSet<&str>>>::new();
+    let mut unique = BTreeMap::new();
+    let mut expanded = 0;
+    for (&owner, group) in sources {
+        for &row in group {
+            let mut value = row.clone();
+            value.as_object_mut().ok_or("invalid setting")?.remove("costume_slots");
+            let key = value.to_string();
+            unique.insert(key.clone(),value);
+            for slot in slots(row)? {
+                expanded += 1;
+                if expanded > 16384 { return Err(format!("too many settings in {context}")); }
+                by_slot.entry(slot.as_u64().unwrap()).or_default()
+                    .entry(key.clone()).or_default().insert(owner);
+            }
+        }
+    }
+    let mut kept = BTreeMap::<&str, Vec<u64>>::new();
+    let mut rejected = BTreeMap::<&str, Vec<u64>>::new();
+    for (&slot, operations) in &by_slot {
+        for (key, authors) in operations {
+            if operations.iter().any(|(other, owners)| authors.is_disjoint(owners)
+                && !independent(family, &unique[key], &unique[other])) {
+                for owner in authors { rejected.entry(owner).or_default().push(slot); }
+            } else {
+                kept.entry(key).or_default().push(slot);
+            }
+        }
+    }
+    for (key, slots) in kept {
+        let mut row = unique.remove(key).unwrap();
+        row["costume_slots"] = json!(slots);
+        output.push(row);
+    }
+    for (owner, slots) in rejected {
+        notes.push(format!("overlapping settings suspended {context} source={owner} slots={slots:?}"));
+    }
+    Ok(())
+}
+
 fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
-           output: &mut Vec<Value>, notes: &mut Vec<String>) -> Result<(), String> {
+           output: &mut Vec<Value>, decisions: &mut Decisions<'_>) -> Result<(), String> {
     let mut sites = BTreeMap::<(u64, u64), BTreeMap<&str, Vec<&Value>>>::new();
     let mut expanded = 0;
     for (&id, rows) in sources {
         for &r in rows {
+            if !simple(r) { continue; }
             for slot in r["costume_slots"].as_array().ok_or("missing slots")? {
                 expanded += 1;
                 if expanded > 16384 { return Err("too many ATTACK sites".into()); }
@@ -359,43 +484,52 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
             }
             continue;
         }
-        let windows: Vec<_> = by_source.values().flatten().copied().collect();
-        let disjoint = windows.iter().enumerate().all(|(i, a)|
-            windows[..i].iter().all(|b| distinct_windows(a, b)));
-        if disjoint {
-            for r in windows {
-                let mut copy = r.clone();
-                copy["costume_slots"] = json!([slot]);
-                output.push(copy);
-            }
-            continue;
-        }
-        let mut result = rows[0].clone();
-        result["costume_slots"] = json!([slot]);
-        let selector = |r: &Value| json!([r["func"], r["frame_start"], r["frame_end"], r["overrides"]["source_attack"]]);
-        if by_source.values().any(|rs| rs.len() != 1 || selector(rs[0]) != selector(&result)) {
-            notes.push(format!("ambiguous ATTACK suspended {context} id={id} slot={slot}"));
-            continue;
-        }
-        let mut fields = BTreeMap::<String, Option<Value>>::new();
-        for row in by_source.values().flatten() {
-            for (field, value) in row["overrides"].as_object().unwrap() {
-                let entry = fields.entry(field.clone()).or_insert_with(|| Some(value.clone()));
-                if entry.as_ref() != Some(value) {
-                    if let Some(old) = entry.take() {
-                        notes.push(format!("native {context} id={id} slot={slot} field={field} values={old}/{value}"));
-                    }
+        let windows: Vec<_> = by_source.iter().flat_map(|(&owner, rows)|
+            rows.iter().map(move |&row| (owner, row))).collect();
+        let same_site = |a: &Value, b: &Value| {
+            ["func", "frame_start", "frame_end"].iter().all(|k| a[*k] == b[*k])
+                && a["overrides"]["source_attack"] == b["overrides"]["source_attack"]
+        };
+        let mut handled = BTreeSet::new();
+        for (i, &(owner, row)) in windows.iter().enumerate() {
+            if !handled.insert(i) { continue; }
+            let mut matching = Vec::new();
+            let mut ambiguous = false;
+            for (j, &(other, candidate)) in windows.iter().enumerate() {
+                if same_site(row, candidate) {
+                    handled.insert(j);
+                    matching.push((other, candidate));
+                } else if other != owner && !distinct_windows(row,candidate) {
+                    ambiguous = true;
                 }
             }
-        }
-        let mut overrides = json!({});
-        for (field, value) in fields {
-            if let Some(v) = value { overrides[&field] = v; }
-
-        }
-        if overrides.as_object().unwrap().keys().any(|k| k != "source_attack") {
-            result["overrides"] = overrides;
-            output.push(result);
+            if ambiguous {
+                decisions.notes.push(format!("ambiguous ATTACK suspended {context} id={id} slot={slot} frame={}", row["frame_start"]));
+                continue;
+            }
+            let mut result = row.clone();
+            result["costume_slots"] = json!([slot]);
+            let mut fields = BTreeMap::new();
+            for (source, candidate) in matching {
+                for (field, value) in candidate["overrides"].as_object().unwrap() {
+                    fields.entry(field).or_insert_with(BTreeMap::new).insert(source,value);
+                }
+            }
+            let mut overrides = json!({});
+            for (field, values) in fields {
+                let value = if values.len() == 1 { values.values().next().copied().cloned() } else {
+                    let key = scope(HITS,row);
+                    let site = json!([key, slot, row["func"], row["frame_start"], row["frame_end"],
+                        row["overrides"]["source_attack"], field]);
+                    let target = format!("{key} · ID {id} · c{slot:02} · {} · {field}", row["frame_start"]);
+                    decisions.field(site,target,values)
+                };
+                if let Some(value) = value { overrides[field.as_str()] = value; }
+            }
+            if overrides.as_object().unwrap().keys().any(|k| k != "source_attack") {
+                result["overrides"] = overrides;
+                output.push(result);
+            }
         }
     }
     Ok(())
@@ -403,6 +537,10 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
 
 // Live is always composed against the sealed registry, never the previous preview.
 pub const FAMILIES: [&str; 4] = [HITS, CANCELS, RECOVERY, SPAWNS];
+
+fn limit(family: &str) -> usize {
+    match family { CANCELS | RECOVERY => 512, SPAWNS => 4096, _ => 16384 }
+}
 
 pub fn empty() -> Value {
     json!({"format_version":1,"game_version":"13.0.5","hitbox_rules_scoped":[],
@@ -469,6 +607,13 @@ fn distinct_windows(a: &Value, b: &Value) -> bool {
 
 fn independent(family: &str, a: &Value, b: &Value) -> bool {
     match family {
+        CANCELS => {
+            let before = |x: &Value, y: &Value| x["end_frame"].as_u64().zip(y["start_frame"].as_u64())
+                .is_some_and(|(end, start)| end < start);
+            a["sync_combo"] != true && b["sync_combo"] != true && (before(a,b) || before(b,a))
+        }
+        HITS if matches!(category(a), 5 | 43 | 44) && a["func"] != "ATTACK_INJECTED"
+            && b["func"] != "ATTACK_INJECTED" => distinct_windows(a,b),
         // Movement events share an ID space. Keep independent axes together
         // only when the runtime can validate both events without renumbering.
         HITS if category(a) == 45 && category(b) == 45 => a["hitbox_id"] != b["hitbox_id"]
@@ -492,8 +637,57 @@ fn slots(row: &Value) -> Result<&Vec<Value>, String> {
         .ok_or_else(|| "invalid Live costumes".into())
 }
 
-fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Value>, String> {
+#[derive(Default)]
+struct Masks {
+    entries: BTreeMap<String, BTreeSet<u64>>,
+    truncated: bool,
+}
+
+impl Masks {
+    fn record(&mut self, label: String, slot: Option<u64>) {
+        if self.entries.len() >= 64 && !self.entries.contains_key(&label) {
+            self.truncated = true;
+            return;
+        }
+        self.entries.entry(label).or_default().extend(slot);
+    }
+
+    fn finish(self) -> Vec<String> {
+        let mut lines: Vec<_> = self.entries.into_iter().map(|(label,slots)| {
+            if slots.is_empty() { label } else { format!("{label} · slots {slots:?}") }
+        }).collect();
+        if self.truncated { lines.push("More than 64 overrides. Only the first 64 are listed.".into()); }
+        lines
+    }
+}
+
+fn overlay_rows(family: &str, base: &[Value], live: &[Value], masks: &mut Masks) -> Result<Vec<Value>, String> {
     if live.is_empty() { return Ok(base.to_vec()); }
+    // An unchanged permission must not mask other installed destinations.
+    let mut additions = Vec::new();
+    if family == CANCELS {
+        let mut installed = BTreeSet::new();
+        let key = |row: &Value| {
+            let mut data = row.clone();
+            data.as_object_mut().map(|m| m.remove("costume_slots"));
+            data.to_string()
+        };
+        for row in base {
+            let k = key(row);
+            for slot in slots(row)? { installed.insert((k.clone(), slot.as_u64().unwrap())); }
+        }
+        for row in live {
+            let k = key(row);
+            let extra: Vec<_> = slots(row)?.iter().filter(|s|
+                !installed.contains(&(k.clone(), s.as_u64().unwrap()))).cloned().collect();
+            if !extra.is_empty() {
+                let mut copy = row.clone();
+                copy["costume_slots"] = Value::Array(extra);
+                additions.push(copy);
+            }
+        }
+    }
+    let live = if family == CANCELS { additions.as_slice() } else { live };
     let mut groups = BTreeMap::<String, Vec<&Value>>::new();
     for row in live {
         slots(row)?;
@@ -539,6 +733,14 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Valu
                         return Err(format!("multiple Live matches {key} slot={slot}"));
                     }
                     originals.push(row);
+                    for (field, value) in change["overrides"].as_object().unwrap() {
+                        if row["overrides"].get(field).is_some_and(|old| old != value) {
+                            let next = if value.is_null() { "native".to_owned() } else { value.to_string() };
+                            masks.record(format!("ATTACK {key} {field} · {} → {next}",row["overrides"][field]),slot.as_u64());
+                        }
+                    }
+                } else if row != *change {
+                    masks.record(format!("{} {key}", family.trim_end_matches("_rules_scoped")),slot.as_u64());
                 }
                 // Linked sequences are replaced together, including their clears.
                 covered = true;
@@ -600,15 +802,25 @@ pub fn reset_globals(settings: &mut Value, defaults: &Value, fields: &Value) -> 
 }
 
 pub fn preview(base: &Value, live: &Value, defaults: &Value) -> Result<Value, String> {
+    preview_report(base,live,defaults).map(|(value,_)| value)
+}
+
+pub fn preview_report(base: &Value, live: &Value, defaults: &Value) -> Result<(Value, Vec<String>), String> {
+    let mut masks = Masks::default();
     let mut out = empty();
     let mut traits = trait_fields(base)?;
-    traits.extend(trait_fields(live)?);
+    for (key,value) in trait_fields(live)? {
+        if let Some(old) = traits.get(&key).filter(|v| **v != value) {
+            masks.record(format!("Traits {}.{} · {old} → {value}",key.0,key.1),None);
+        }
+        traits.insert(key,value);
+    }
     write_traits(&mut out, traits);
     for family in FAMILIES {
         let rows = live[family].as_array().ok_or_else(|| format!("missing {family}"))?;
-        let limit = match family { CANCELS | RECOVERY => 512, SPAWNS => 4096, _ => 16384 };
+        let limit = limit(family);
         if rows.len() > limit { return Err(format!("Live limit exceeded: {family}")); }
-        let combined = overlay_rows(family,base[family].as_array().map_or(&[],Vec::as_slice),rows)?;
+        let combined = overlay_rows(family,base[family].as_array().map_or(&[],Vec::as_slice),rows,&mut masks)?;
         if combined.len() > limit { return Err(format!("combined limit exceeded: {family}")); }
         out[family] = Value::Array(combined);
     }
@@ -616,14 +828,23 @@ pub fn preview(base: &Value, live: &Value, defaults: &Value) -> Result<Value, St
     if !m.is_object() { return Err("missing Live mechanics".into()); }
     let mut settings = if base["mechanics"].is_null() { defaults.clone() } else { base["mechanics"].clone() };
     for (field, value) in m["global"].as_object().ok_or("missing global settings")? {
-        if value != &defaults["global"][field] { settings["global"][field] = value.clone(); }
+        if value != &defaults["global"][field] {
+            let old = &settings["global"][field];
+            if old != &defaults["global"][field] && old != value {
+                masks.record(format!("Global {field} · {old} → {value}"),None);
+            }
+            settings["global"][field] = value.clone();
+        }
     }
     if m["ledge_hogging"] == true { settings["ledge_hogging"] = json!(true); }
     for (kind, value) in m["fighters"].as_object().ok_or("missing fighter settings")? {
+        if settings["fighters"].get(kind).is_some_and(|old| old != value) {
+            masks.record(format!("Mechanics · fighter {kind}"),None);
+        }
         settings["fighters"][kind] = value.clone();
     }
     out["mechanics"] = settings;
-    Ok(out)
+    Ok((out,masks.finish()))
 }
 
 #[derive(Default)]

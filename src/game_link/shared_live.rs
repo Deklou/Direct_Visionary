@@ -1,3 +1,8 @@
+#[path = "../mod_priorities.rs"]
+mod priorities;
+#[path = "priority_menu.rs"]
+mod priority_menu;
+
 use super::{queue_latest_full_replace, GameLink, Shared};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -20,12 +25,16 @@ pub(super) struct Live {
     dirty: bool,
     generation: u64,
     submitted: Option<std::time::Instant>,
+    incomplete: Option<std::time::Instant>,
+    confirmed: Option<u64>,
+    overrides: Vec<String>,
     latency_ms: std::collections::VecDeque<u64>,
     pub pending: Option<String>,
     installed: Vec<String>,
     packages: Vec<String>,
     warnings: Vec<String>,
     reported: bool,
+    priorities: priority_menu::Menu,
     mechanics: Value,
     native_mechanics: std::collections::BTreeSet<String>,
     project: Option<PathBuf>,
@@ -38,6 +47,8 @@ pub(super) struct Live {
 impl Live {
     pub(super) fn begin_project(&mut self) {
         self.submitted = None;
+        self.incomplete = self.enabled.then(std::time::Instant::now);
+        self.error = None;
         self.latency_ms.clear();
         self.rules = Value::Null;
         self.pending = None;
@@ -77,6 +88,10 @@ impl Live {
         false
     }
 
+    fn delayed(&self) -> bool {
+        self.submitted.or(self.incomplete).is_some_and(|t| t.elapsed().as_secs() >= 5)
+    }
+
     fn flush(&mut self, client: u64, project: Option<&Path>) {
         if !self.enabled || !self.dirty {
             return;
@@ -88,8 +103,11 @@ impl Live {
             self.replace = false;
         }
         if KEYS.iter().any(|key| self.rules.get(*key).is_none()) {
+            self.incomplete.get_or_insert_with(std::time::Instant::now);
             return;
         }
+        self.incomplete = None;
+        self.error = None;
         self.dirty = false;
         self.generation += 1;
         self.submitted = None;
@@ -142,6 +160,10 @@ impl Live {
         ) {
             self.packages = packages;
             self.warnings = warnings;
+            if body["planner"] != 2 {
+                self.warnings.push("Older shared engine. Update the Live plugin to enable conflict priorities.".into());
+            }
+            self.priorities.choices = serde_json::from_value(body["choices"].clone()).unwrap_or_default();
             self.reported = true;
         }
     }
@@ -150,12 +172,15 @@ impl Live {
         if !self.enabled
             || client.is_none()
             || body["client"].as_u64() != client
+            || self.submitted.is_none()
             || body["generation"].as_u64() != Some(self.generation)
         {
             return;
         }
         self.error = body["error"].as_str().map(str::to_owned);
         if let Some(sent) = self.submitted.take().filter(|_| self.error.is_none()) {
+            self.confirmed = Some(self.generation);
+            self.overrides = serde_json::from_value(body["overrides"].clone()).unwrap_or_default();
             if self.latency_ms.len() == 128 { self.latency_ms.pop_front(); }
             self.latency_ms.push_back(sent.elapsed().as_millis() as u64);
         }
@@ -220,6 +245,33 @@ impl GameLink {
             return;
         }
         let live = &mut s.live;
+        if let Some(generation) = live.confirmed {
+            ui.label(format!("Last confirmed Live update #{generation}"));
+            if !live.overrides.is_empty() {
+                ui.collapsing("Installed settings overridden by this update", |ui| {
+                    egui::ScrollArea::vertical().id_salt("live_masks").max_height(172.).show(ui, |ui| {
+                        for line in &live.overrides { ui.label(line); }
+                    });
+                });
+            }
+        }
+        if live.incomplete.is_some() && live.delayed() {
+            let missing = KEYS.iter().copied().filter(|k| live.rules.get(*k).is_none()).collect::<Vec<_>>();
+            ui.colored_label(ui.visuals().warn_fg_color,format!(
+                "Project not sent. Missing {}. Check plugin capabilities and reconnect.",missing.join(", ")));
+        } else if live.submitted.is_some() {
+            if live.delayed() {
+                ui.colored_label(ui.visuals().warn_fg_color,format!(
+                    "No confirmation for #{}. Start or resume a match. If it persists, resend or reconnect.",live.generation));
+            } else {
+                ui.weak(format!("Waiting for Live update #{}",live.generation));
+            }
+        }
+        if live.incomplete.is_none() && (live.delayed() || live.error.is_some() || !live.reported)
+            && !live.rules.is_null() && ui.button("Resend current project and refresh mod report").clicked() {
+            live.dirty = true;
+            live.reported = false;
+        }
         let n = live.latency_ms.len();
         if n > 0 {
             let mut times: Vec<_> = live.latency_ms.iter().copied().collect();
@@ -230,6 +282,8 @@ impl GameLink {
         }
         if live.reported {
             ui.label(format!("{} registered mods", live.packages.len()));
+            ui.weak("The base lists installed rules. Actual hits depend on the fighter, costume and action. Live cannot replace files or compiled scripts.");
+            live.priorities.show(ui);
             egui::ScrollArea::vertical().id_salt("installed_mods").max_height(172.).show(ui, |ui| {
                 for package in &live.packages { ui.label(package); }
                 for warning in &live.warnings {
@@ -327,7 +381,7 @@ impl GameLink {
     }
 
     pub fn mod_warnings(&self) -> bool {
-        self.shared.lock().is_ok_and(|s| !s.live.warnings.is_empty()
+        self.shared.lock().is_ok_and(|s| s.live.delayed() || !s.live.warnings.is_empty()
             || (s.client_id.is_some() && !s.live.enabled))
     }
 }
@@ -357,9 +411,27 @@ mod tests {
     }
 
     #[test]
+    fn lost_and_late_acknowledgements_keep_the_last_confirmed_preview() {
+        let mut live = Live { enabled: true, generation: 1, ..Default::default() };
+        live.submitted = Some(std::time::Instant::now());
+        live.acknowledge(Some(7), &json!({"client":7,"generation":1,"overrides":["weight"]}));
+        live.generation = 2;
+        live.submitted = Some(std::time::Instant::now() - std::time::Duration::from_secs(6));
+        assert!(live.delayed());
+        live.acknowledge(Some(7), &json!({"client":7,"generation":2,"error":"refused"}));
+        assert!(!live.delayed());
+        assert_eq!(live.confirmed,Some(1));
+        assert_eq!(live.overrides,["weight"]);
+        live.begin_project();
+        live.acknowledge(Some(7), &json!({"client":7,"generation":2}));
+        assert_eq!(live.confirmed,Some(1));
+        assert!(live.error.is_none());
+    }
+
+    #[test]
     fn reports_belong_to_the_current_connection() {
         let mut live = Live { enabled: true, ..Default::default() };
-        let report = json!({"client":7,"packages":["A"],"warnings":["conflict"]});
+        let report = json!({"client":7,"packages":["A"],"warnings":["conflict"],"planner":2});
         live.receive_report(Some(8), &report);
         assert!(!live.reported);
         live.receive_report(Some(7), &report);
