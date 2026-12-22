@@ -42,8 +42,9 @@ jobs:
           name = "shared_runtime"
           path = "$GITHUB_WORKSPACE/tests/shared_runtime.rs"
           EOF
-          cargo test --release --test shared_runtime -- --nocapture --test-threads=1
-          cp "$(find target/release/deps -name 'shared_runtime-*' -executable -type f)" shared_runtime
+          cargo test --release --test shared_runtime --no-run --message-format=json-render-diagnostics > build.jsonl
+          cp "$(jq -r 'select(.target.name=="shared_runtime" and .executable!=null) | .executable' build.jsonl)" shared_runtime
+          ./shared_runtime --nocapture --test-threads=1
       - uses: actions/upload-artifact@v4
         with:
           name: shared-runtime-tests-linux
