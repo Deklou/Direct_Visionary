@@ -159,15 +159,28 @@ impl Registry {
                 }
             }
             let mut rows = Vec::new();
-            for (key, sources) in groups {
+            for (key, mut sources) in groups {
                 let first = sources.values().next().unwrap();
                 if sources.len() == 1 {
                     rows.extend(first.iter().copied().cloned());
                     continue;
                 }
                 let context = format!("{family} {key} {:?}", sources.keys().collect::<Vec<_>>());
-                if family == HITS && sources.values().flatten().all(|r| simple(r)) {
+                // A native duration can accompany a property edit. Never split a
+                // spawn or a suppression from its clear and combat modifiers.
+                if family == HITS && sources.values().flatten().all(|r| simple(r) || category(r) == 37) {
                     attacks(&sources, &context, &mut rows, &mut notes)?;
+                    sources.retain(|_, group| {
+                        group.retain(|r| category(r) == 37);
+                        !group.is_empty()
+                    });
+                }
+                if family == CANCELS || family == RECOVERY || family == SPAWNS
+                    || (family == HITS && sources.values().flatten().all(|r|
+                        matches!(category(r), 1 | 4 | 5 | 7 | 12 | 43 | 44) && r["inject"].is_null()
+                        && r["func"] != "ATTACK_INJECTED"))
+                {
+                    merge_settings(family, &sources, &context, &mut rows, &mut notes)?;
                     continue;
                 }
                 // Do not reorder or splice dependent events inside an author's sequence.
@@ -335,12 +348,58 @@ fn simple(r: &Value) -> bool {
         && r["overrides"].is_object() && r["hitbox_id"].is_u64()
 }
 
+// These families describe settings, not repeated events. Compare the
+// actual owners of each operation before dropping duplicates. A shared
+// permission must not conflict with its siblings in the same project.
+fn merge_settings(family: &str, sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
+                  output: &mut Vec<Value>, notes: &mut Vec<String>) -> Result<(), String> {
+    let mut by_slot = BTreeMap::<u64, BTreeMap<String, BTreeSet<&str>>>::new();
+    let mut unique = BTreeMap::new();
+    let mut expanded = 0;
+    for (&owner, group) in sources {
+        for &row in group {
+            let mut value = row.clone();
+            value.as_object_mut().ok_or("invalid setting")?.remove("costume_slots");
+            let key = value.to_string();
+            unique.insert(key.clone(),value);
+            for slot in slots(row)? {
+                expanded += 1;
+                if expanded > 16384 { return Err(format!("too many settings in {context}")); }
+                by_slot.entry(slot.as_u64().unwrap()).or_default()
+                    .entry(key.clone()).or_default().insert(owner);
+            }
+        }
+    }
+    let mut kept = BTreeMap::<&str, Vec<u64>>::new();
+    let mut rejected = BTreeMap::<&str, Vec<u64>>::new();
+    for (&slot, operations) in &by_slot {
+        for (key, authors) in operations {
+            if operations.iter().any(|(other, owners)| authors.is_disjoint(owners)
+                && !independent(family, &unique[key], &unique[other])) {
+                for owner in authors { rejected.entry(owner).or_default().push(slot); }
+            } else {
+                kept.entry(key).or_default().push(slot);
+            }
+        }
+    }
+    for (key, slots) in kept {
+        let mut row = unique.remove(key).unwrap();
+        row["costume_slots"] = json!(slots);
+        output.push(row);
+    }
+    for (owner, slots) in rejected {
+        notes.push(format!("overlapping settings suspended {context} source={owner} slots={slots:?}"));
+    }
+    Ok(())
+}
+
 fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
            output: &mut Vec<Value>, notes: &mut Vec<String>) -> Result<(), String> {
     let mut sites = BTreeMap::<(u64, u64), BTreeMap<&str, Vec<&Value>>>::new();
     let mut expanded = 0;
     for (&id, rows) in sources {
         for &r in rows {
+            if !simple(r) { continue; }
             for slot in r["costume_slots"].as_array().ok_or("missing slots")? {
                 expanded += 1;
                 if expanded > 16384 { return Err("too many ATTACK sites".into()); }
@@ -359,43 +418,50 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
             }
             continue;
         }
-        let windows: Vec<_> = by_source.values().flatten().copied().collect();
-        let disjoint = windows.iter().enumerate().all(|(i, a)|
-            windows[..i].iter().all(|b| distinct_windows(a, b)));
-        if disjoint {
-            for r in windows {
-                let mut copy = r.clone();
-                copy["costume_slots"] = json!([slot]);
-                output.push(copy);
+        let windows: Vec<_> = by_source.iter().flat_map(|(&owner, rows)|
+            rows.iter().map(move |&row| (owner, row))).collect();
+        let same_site = |a: &Value, b: &Value| {
+            ["func", "frame_start", "frame_end"].iter().all(|k| a[*k] == b[*k])
+                && a["overrides"]["source_attack"] == b["overrides"]["source_attack"]
+        };
+        let mut handled = BTreeSet::new();
+        for (i, &(owner, row)) in windows.iter().enumerate() {
+            if !handled.insert(i) { continue; }
+            let mut matching = Vec::new();
+            let mut ambiguous = false;
+            for (j, &(other, candidate)) in windows.iter().enumerate() {
+                if same_site(row, candidate) {
+                    handled.insert(j);
+                    matching.push((other, candidate));
+                } else if other != owner && !distinct_windows(row,candidate) {
+                    ambiguous = true;
+                }
             }
-            continue;
-        }
-        let mut result = rows[0].clone();
-        result["costume_slots"] = json!([slot]);
-        let selector = |r: &Value| json!([r["func"], r["frame_start"], r["frame_end"], r["overrides"]["source_attack"]]);
-        if by_source.values().any(|rs| rs.len() != 1 || selector(rs[0]) != selector(&result)) {
-            notes.push(format!("ambiguous ATTACK suspended {context} id={id} slot={slot}"));
-            continue;
-        }
-        let mut fields = BTreeMap::<String, Option<Value>>::new();
-        for row in by_source.values().flatten() {
-            for (field, value) in row["overrides"].as_object().unwrap() {
-                let entry = fields.entry(field.clone()).or_insert_with(|| Some(value.clone()));
-                if entry.as_ref() != Some(value) {
-                    if let Some(old) = entry.take() {
-                        notes.push(format!("native {context} id={id} slot={slot} field={field} values={old}/{value}"));
+            if ambiguous {
+                notes.push(format!("ambiguous ATTACK suspended {context} id={id} slot={slot} frame={}", row["frame_start"]));
+                continue;
+            }
+            let mut result = row.clone();
+            result["costume_slots"] = json!([slot]);
+            let mut fields = BTreeMap::<String, Option<Value>>::new();
+            for (_, candidate) in matching {
+                for (field, value) in candidate["overrides"].as_object().unwrap() {
+                    let entry = fields.entry(field.clone()).or_insert_with(|| Some(value.clone()));
+                    if entry.as_ref() != Some(value) {
+                        if let Some(old) = entry.take() {
+                            notes.push(format!("native {context} id={id} slot={slot} field={field} values={old}/{value}"));
+                        }
                     }
                 }
             }
-        }
-        let mut overrides = json!({});
-        for (field, value) in fields {
-            if let Some(v) = value { overrides[&field] = v; }
-
-        }
-        if overrides.as_object().unwrap().keys().any(|k| k != "source_attack") {
-            result["overrides"] = overrides;
-            output.push(result);
+            let mut overrides = json!({});
+            for (field, value) in fields {
+                if let Some(v) = value { overrides[&field] = v; }
+            }
+            if overrides.as_object().unwrap().keys().any(|k| k != "source_attack") {
+                result["overrides"] = overrides;
+                output.push(result);
+            }
         }
     }
     Ok(())
@@ -469,6 +535,13 @@ fn distinct_windows(a: &Value, b: &Value) -> bool {
 
 fn independent(family: &str, a: &Value, b: &Value) -> bool {
     match family {
+        CANCELS => {
+            let before = |x: &Value, y: &Value| x["end_frame"].as_u64().zip(y["start_frame"].as_u64())
+                .is_some_and(|(end, start)| end < start);
+            a["sync_combo"] != true && b["sync_combo"] != true && (before(a,b) || before(b,a))
+        }
+        HITS if matches!(category(a), 5 | 43 | 44) && a["func"] != "ATTACK_INJECTED"
+            && b["func"] != "ATTACK_INJECTED" => distinct_windows(a,b),
         // Movement events share an ID space. Keep independent axes together
         // only when the runtime can validate both events without renumbering.
         HITS if category(a) == 45 && category(b) == 45 => a["hitbox_id"] != b["hitbox_id"]
@@ -494,6 +567,31 @@ fn slots(row: &Value) -> Result<&Vec<Value>, String> {
 
 fn overlay_rows(family: &str, base: &[Value], live: &[Value]) -> Result<Vec<Value>, String> {
     if live.is_empty() { return Ok(base.to_vec()); }
+    // An unchanged permission must not mask other installed destinations.
+    let mut additions = Vec::new();
+    if family == CANCELS {
+        let mut installed = BTreeSet::new();
+        let key = |row: &Value| {
+            let mut data = row.clone();
+            data.as_object_mut().map(|m| m.remove("costume_slots"));
+            data.to_string()
+        };
+        for row in base {
+            let k = key(row);
+            for slot in slots(row)? { installed.insert((k.clone(), slot.as_u64().unwrap())); }
+        }
+        for row in live {
+            let k = key(row);
+            let extra: Vec<_> = slots(row)?.iter().filter(|s|
+                !installed.contains(&(k.clone(), s.as_u64().unwrap()))).cloned().collect();
+            if !extra.is_empty() {
+                let mut copy = row.clone();
+                copy["costume_slots"] = Value::Array(extra);
+                additions.push(copy);
+            }
+        }
+    }
+    let live = if family == CANCELS { additions.as_slice() } else { live };
     let mut groups = BTreeMap::<String, Vec<&Value>>::new();
     for row in live {
         slots(row)?;
