@@ -2715,7 +2715,7 @@ fn injection_fingerprint(
 
 fn injections_for(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<(u64, u8, InjectRule)> {
     let rules = RULES.lock();
-    rules
+    let mut result: Vec<_> = rules
         .iter()
         .filter(|r| {
             target.matches(r.fighter_kind, r.costume_slots.as_deref())
@@ -2737,7 +2737,10 @@ fn injections_for(target: RuntimeTarget, motion: u64, frame: f32) -> Vec<(u64, u
                 injection,
             )
         })
-        .collect()
+        .collect();
+    drop(rules);
+    rule_match::order_attack_phases(&mut result);
+    result
 }
 
 // ── ATTACK hooks ─────────────────────────────────────────────────────────────

@@ -25738,12 +25738,18 @@ If you step every basis for a                          type and NONE of them mat
 
         let mut cur_used = vec![false; current.len()];
         let mut pri_used = vec![false; pristine.len()];
-        let mut rules: Vec<crate::game_link::HitboxRuleWire> = Vec::new();
+        let mut rules = match Self::plan_attack_phases(
+            motion, pristine, current, &mut pri_used, &mut cur_used,
+        ) {
+            Ok(rules) => rules,
+            Err(error) => return (Vec::new(), false, Some(error), false),
+        };
         let mut missing_donor = false;
         let mut lifetime_error: Option<&'static str> = None;
 
         // Phase 1 — exact (id, start) pairs: unchanged → nothing, changed → scoped override.
         for (pi, p) in pristine.iter().enumerate() {
+            if pri_used[pi] { continue; }
             if let Some(ci) = current.iter().enumerate().position(|(ci, h)| {
                 !cur_used[ci]
                     && h.category == p.category
@@ -25911,6 +25917,11 @@ If you step every basis for a                          type and NONE of them mat
             }
         }
 
+        if (missing_donor || lifetime_error.is_some() || refused_retime)
+            && current.iter().any(|h| h.transition.explicit())
+        {
+            rules.clear();
+        }
         (rules, missing_donor, lifetime_error, refused_retime)
     }
 

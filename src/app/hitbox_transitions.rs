@@ -94,3 +94,127 @@ mod tests {
         }
     }
 }
+
+use super::VisionaryApp;
+use crate::game_link::{HitboxRuleWire, CAT_ATTACK_LIFETIME, InjectRuleWire};
+use std::collections::BTreeSet;
+
+pub(super) fn phase_ids(rows: &[Hitbox]) -> Result<BTreeSet<u32>, &'static str> {
+    let mut ids = BTreeSet::new();
+    for hit in rows.iter().filter(|h| h.transition.explicit()) {
+        if !attack(hit) {
+            return Err("Phase choices require ordinary ATTACK hitboxes.");
+        }
+        let start = hit.active_start;
+        let mut previous = false;
+        for other in rows.iter().filter(|h| h.category == 0 && h.part == hit.part) {
+            if other.active_start == start && other.transition != hit.transition {
+                return Err("Choose one collision behavior for all zones starting in this Part.");
+            }
+            if other.active_start < start && other.active_end >= start
+                && hit.transition == HitTransition::NewHit
+            {
+                return Err("New hit requires every previous zone in this Part to end first.");
+            }
+            if other.active_end.checked_add(1) == Some(start) {
+                ids.insert(other.id);
+                previous = true;
+            }
+        }
+        if !previous && hit.transition == HitTransition::Continue {
+            return Err("Continue previous hit requires adjacent phases in the same Part.");
+        }
+        ids.insert(hit.id);
+    }
+    for &id in &ids {
+        let mut end = 0;
+        let mut group: Vec<_> = rows.iter().filter(|h| h.id == id &&
+            matches!(h.category, 0 | crate::data::CAT_ATTACK_FP)).collect();
+        group.sort_by_key(|h| h.active_start);
+        for h in group {
+            if !attack(h) || id > 7 || h.active_start <= end || h.active_start > h.active_end
+                || h.active_end >= 9999 || h.ground_or_air < 0
+            {
+                return Err("Phases need a free ATTACK slot (0–7), finite non-overlapping frames and a non-negative Rehit.");
+            }
+            end = h.active_end;
+        }
+    }
+    Ok(ids)
+}
+
+impl VisionaryApp {
+    /// Claim linked slots together before the ordinary retiming planner processes the rest.
+    /// Keep native spawns where possible, including their original unmodeled arguments.
+    pub(super) fn plan_attack_phases(
+        motion: u64, pristine: &[Hitbox], current: &[Hitbox],
+        pri_used: &mut [bool], cur_used: &mut [bool],
+    ) -> Result<Vec<HitboxRuleWire>, &'static str> {
+        let ids = phase_ids(current)?;
+        if ids.is_empty() { return Ok(Vec::new()); }
+        let mut rules = Vec::new();
+        let mut events = Vec::new();
+        let claimed = |h: &Hitbox| ids.contains(&h.id)
+            && matches!(h.category, 0 | crate::data::CAT_ATTACK_FP);
+        for (i,p) in pristine.iter().enumerate().filter(|(_,p)| claimed(p)) {
+            if !attack(p) || pristine.iter().filter(|h| claimed(h) && h.id == p.id
+                && h.active_start == p.active_start).count() != 1
+            {
+                return Err("The native ATTACK slot cannot be identified uniquely.");
+            }
+            pri_used[i] = true;
+            let retained = current.iter().enumerate().find(|(_,h)| claimed(h) && h.id == p.id
+                && h.active_start == p.active_start && h.transition != HitTransition::NewHit);
+            if let Some((j,h)) = retained {
+                cur_used[j] = true;
+                let overrides = Self::scoped_attack_overrides(h,p,pristine,current);
+                let mut original = p.clone();
+                original.active_end = h.active_end;
+                original.transition = h.transition;
+                if original != *h {
+                    let (frame_start,frame_end) = Self::rule_frame_window(p.active_start);
+                    rules.push(HitboxRuleWire {
+                        motion, category: 0, hitbox_id: Some(h.id.into()), suppress: false,
+                        frame_start, frame_end, overrides: Some(overrides), inject: None,
+                        func: Some("ATTACK".into()),
+                    });
+                }
+            } else {
+                rules.push(Self::collision_suppression_rule(motion, p, pristine));
+            }
+        }
+        for (j,h) in current.iter().enumerate().filter(|(_,h)| claimed(h)) {
+            let frame = Self::script_to_motion_frame(h.active_start);
+            if !cur_used[j] {
+                let args = Self::attack_args_from_hitbox(h)
+                    .ok_or("Cannot encode every argument of this ATTACK phase.")?;
+                let linked = matches!(h.transition, HitTransition::Continue | HitTransition::Automatic);
+                let command = if linked { "ATTACK_PHASE" } else { "ATTACK_NEW" };
+                events.push((h.active_start, if linked { 1 } else { 3 }, HitboxRuleWire {
+                    motion, category: 0, hitbox_id: None, suppress: false,
+                    frame_start: None, frame_end: None, overrides: None, func: None,
+                    inject: Some(InjectRuleWire { frame, args, command: Some(command.into()) }),
+                }));
+            }
+            cur_used[j] = true;
+            let end = end_event(h, current);
+            // The vanilla clear_all can coincide with a handoff, even before inject_tick.
+            let protect_until = h.active_end + u32::from(end != End::Clear);
+            rules.push(HitboxRuleWire {
+                motion, category: CAT_ATTACK_LIFETIME, hitbox_id: Some(h.id.into()),
+                suppress: false, frame_start: Some((frame - 0.5).max(0.0)),
+                frame_end: Some(Self::script_to_motion_frame(protect_until) + 0.5),
+                overrides: None, inject: None, func: None,
+            });
+            if end != End::Replace {
+                let mut clear = Self::attack_clear_id_rule(motion, h.id, h.active_end, current);
+                // All events for these IDs are replayed in order even when a tick skips a frame.
+                clear.frame_end = None;
+                events.push((h.active_end + 1, 2, clear));
+            }
+        }
+        events.sort_by_key(|(frame, order, _)| (*frame, *order));
+        rules.extend(events.into_iter().map(|(_,_,rule)| rule));
+        Ok(rules)
+    }
+}

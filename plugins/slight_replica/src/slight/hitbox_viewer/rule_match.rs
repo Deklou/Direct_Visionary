@@ -326,7 +326,7 @@ pub(super) fn injected_attack_override(
         .filter_map(|rule| rule.inject.as_ref())
         .filter(|inj| inj.args.first().and_then(numeric_arg_f32) == Some(id as f32));
     let spawn = spawns.next()?;
-    if spawns.next().is_some() || spawn.command.as_deref() != Some("ATTACK")
+    if spawns.next().is_some() || !matches!(spawn.command.as_deref(), Some("ATTACK" | "ATTACK_PHASE" | "ATTACK_NEW"))
         || spawn.args.len() != 36 || spawn.args.get(1).and_then(numeric_arg_f32) != Some(0.0)
         || !spawn.frame.is_finite() || spawn.frame < 0.0 || frame < spawn.frame
     { return None; }
@@ -402,7 +402,7 @@ pub(super) fn select_attack_rule<'a>(
         .find(|r| {
             // A native-only suppression must never swallow the replacement injection,
             // even when a fast frame step places it inside the original frame window.
-            if injected && r.suppress && r.overrides.as_ref().is_some_and(|o| o.source_attack.is_some()) {
+            if injected && r.suppress {
                 return false;
             }
             attack_rule_matches(r, target, motion, id, frame, args, func, use_signature)
@@ -483,6 +483,34 @@ mod speed_range_priority_tests {
         assert!(custom_speed_range_active(&rules, target, 123, 15.9, false));
         assert!(custom_speed_range_active(&rules, target, 123, 16.0, false));
         assert!(!custom_speed_range_active(&rules, target, 123, 21.0, false));
+    }
+}
+
+/// Composition groups rules by slot. Restore chronological order across slots
+/// without changing the order or positions of unrelated commands.
+pub(super) fn order_attack_phases(events: &mut [(u64, u8, InjectRule)]) {
+    if !events.iter().any(|(_, cat, inj)| *cat == CAT_ATTACK
+        && matches!(inj.command.as_deref(), Some("ATTACK_PHASE" | "ATTACK_NEW")))
+    { return; }
+    let priority = |inj: &InjectRule| match inj.command.as_deref() {
+        Some("ATTACK_PHASE") => 0,
+        Some("ATTACK_CLEAR_ID") => 1,
+        _ => 2,
+    };
+    let mut previous: Vec<usize> = Vec::new();
+    for i in 0..events.len() {
+        if !matches!(events[i].1, CAT_ATTACK | CAT_ATTACK_LIFETIME) { continue; }
+        let mut j = i;
+        for &k in previous.iter().rev() {
+            let a = &events[j].2;
+            let b = &events[k].2;
+            if a.frame.total_cmp(&b.frame).then_with(|| priority(a).cmp(&priority(b))).is_ge() {
+                break;
+            }
+            events.swap(j, k);
+            j = k;
+        }
+        previous.push(i);
     }
 }
 

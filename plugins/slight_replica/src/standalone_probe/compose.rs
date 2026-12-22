@@ -706,11 +706,17 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value], masks: &mut Masks)
         let mut keep = Vec::new();
         for slot in slots(row)? {
             let mut covered = false;
+            // A complete phase sequence replaces the slot, including any native
+            // overrides. A sparse edit alone still cannot overwrite an injection.
+            let phased = family == HITS && changes.iter().any(|change|
+                matches!(change["inject"]["command"].as_str(), Some("ATTACK_PHASE" | "ATTACK_NEW"))
+                    && change["costume_slots"].as_array().unwrap().contains(slot));
             for change in changes {
                 comparisons += 1;
                 if comparisons > 1_000_000 { return Err("Live overlap limit exceeded".into()); }
                 if !change["costume_slots"].as_array().unwrap().contains(slot) { continue; }
                 if independent(family, row, change) { continue; }
+                if phased && simple(change) { continue; }
                 if family == HITS && simple(change) && category(row) == 0 && row["suppress"] == true {
                     if distinct_windows(row, change) { continue; }
                     return Err(format!("native edit overlaps a suppressed ATTACK {key} slot={slot}"));
