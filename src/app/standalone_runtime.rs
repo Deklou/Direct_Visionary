@@ -2434,11 +2434,14 @@ fn append_complete_family(
     out: &mut Vec<Value>,
     family: &str,
     expected: usize,
-    rules: Vec<(i32, &[u8], HitboxRuleWire)>,
+    mut rules: Vec<(i32, &[u8], HitboxRuleWire)>,
 ) -> Result<()> {
     if rules.len() != expected {
         bail!("{family}: {} of {expected} rules could be resolved; check saved owners, phases and values", rules.len());
     }
+    // Loading a project flattens a HashMap of fighters. Keep each fighter's
+    // authored sequence intact, including paired speed changes and restorations.
+    rules.sort_by_key(|(kind, _, _)| *kind);
     for (kind, slots, rule) in rules {
         if kind < 0 || slots.is_empty() || !slots.windows(2).all(|pair| pair[0] < pair[1]) {
             bail!("{family}: invalid runtime owner");
@@ -3433,6 +3436,23 @@ if macros::is_excute(agent) {
         assert!(issues.iter().any(|issue| issue.contains("captain/attack_12")));
         assert!(issues.iter().any(|issue| issue.contains("mario/attack_12")));
         assert!(build_snapshot(&project, |_| true, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn combat_exports_are_stable_across_fighter_load_orders() {
+        let export = |order: [i32; 3]| {
+            let rules = order.into_iter().map(|kind| {
+                let edit = MovementEdit {
+                    binding: binding(), motion: 0xdde67d935, points: vec![Point::default()],
+                    native: Vec::new(), cape_timing: None, control_tuning: None,
+                };
+                (kind, &[0u8][..], edit.wire().into_iter().next().unwrap())
+            }).collect();
+            let mut rows = Vec::new();
+            append_complete_family(&mut rows, "test", 3, rules).unwrap();
+            rows
+        };
+        assert_eq!(export([1, 0, 1]), export([0, 1, 1]));
     }
 
     #[test]

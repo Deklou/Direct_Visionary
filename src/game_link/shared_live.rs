@@ -140,6 +140,21 @@ impl Live {
 }
 
 impl Shared {
+    // The editor republishes all eight families for the new connection epoch.
+    // Before negotiation even an empty legacy list can erase installed rules.
+    pub(super) fn take_outbox(&mut self) -> Vec<String> {
+        let mut frames = std::mem::take(&mut self.outbox);
+        if self.client_id.is_none() || self.live.enabled {
+            frames.retain(|frame| {
+                let Some(body) = frame.strip_prefix("<TCP_MESSAGE>{\"") else { return true };
+                let Some((key, _)) = body.split_once('"') else { return true };
+                !KEYS.iter().any(|family| *family == key || family.strip_suffix("_scoped") == Some(key))
+                    && !matches!(key, "mechanics_client" | "recovery_client")
+            });
+        }
+        frames
+    }
+
     pub(super) fn queue_rules(&mut self, frame: String) {
         if !self.live.stage(&frame) {
             queue_latest_full_replace(&mut self.outbox, frame);
@@ -253,6 +268,35 @@ impl GameLink {
 mod tests {
     use super::*;
     use crate::game_link::{handle_frame, LinkStatus};
+
+    #[test]
+    fn startup_clears_never_reach_a_shared_socket() {
+        let link = GameLink::default();
+        let publish = || {
+            link.send_scoped_hitbox_rules(&[]);
+            link.send_scoped_spawn_rules(&[]);
+            link.send_scoped_effect_control_rules(&[]);
+            link.clear_cancel_rules();
+            link.send_hurtbox_geometry_rules(&[]);
+        };
+        publish();
+        let mut s = link.shared.lock().unwrap();
+        assert_eq!(s.outbox.len(), 5);
+        s.outbox.push(r#"<TCP_MESSAGE>{"command":"ping"}</TCP_MESSAGE>"#.into());
+        let sent = s.take_outbox();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("ping"));
+        drop(s);
+        publish();
+        let mut s = link.shared.lock().unwrap();
+        s.client_id = Some(1);
+        s.live.enabled = true;
+        assert!(s.take_outbox().is_empty());
+        s.live.enabled = false;
+        drop(s);
+        publish();
+        assert_eq!(link.shared.lock().unwrap().take_outbox().len(), 5);
+    }
 
     #[test]
     fn native_mechanics_are_temporary_and_yield_to_project_edits() {
