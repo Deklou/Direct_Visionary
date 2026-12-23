@@ -32,7 +32,7 @@ jobs:
       - name: Dépendances Linux et Rust stable
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libasound2-dev libwayland-dev libxkbcommon-dev libssl-dev libudev-dev libx11-dev pkg-config mesa-vulkan-drivers libvulkan1 xvfb xauth x11-utils fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends libasound2-dev libwayland-dev libxkbcommon-dev libssl-dev libudev-dev libx11-dev libxi6 libxcursor1 libxrandr2 pkg-config mesa-vulkan-drivers libvulkan1 xvfb xauth x11-utils fonts-dejavu-core
           rustup toolchain install stable --profile minimal
           rustc +stable --version
       - name: Tests de l'éditeur et du profil de compilation
@@ -43,8 +43,22 @@ jobs:
       - name: Compiler et emballer l'éditeur
         if: matrix.task == 'release'
         run: |
+          mkdir -p Visionary/{Data,Cache,Projects,lib}
+          # winit loads these at runtime. Test the shipped copies on the runner.
+          mkdir xkb
+          (
+            cd xkb
+            apt-get download libxkbcommon-x11-0 libxcb-xkb1
+            for pkg in *.deb; do dpkg-deb -x "$pkg" unpacked; done
+          )
+          libs=xkb/unpacked/usr/lib/x86_64-linux-gnu
+          install -m644 "$libs/libxkbcommon-x11.so.0" "$libs/libxcb-xkb.so.1" Visionary/lib/
+          for pair in libxkbcommon-x11-0:libxkbcommon0 libxcb-xkb1:libxcb1; do
+            license="xkb/unpacked/usr/share/doc/${pair%:*}/copyright"
+            if [[ ! -f "$license" ]]; then license="/usr/share/doc/${pair#*:}/copyright"; fi
+            install -m644 "$license" "Visionary/lib/${pair%:*}.copyright"
+          done
           cargo +stable build --release --locked
-          mkdir -p Visionary/{Data,Cache,Projects}
           install -m755 target/release/visionary scripts/Visionary.sh Visionary/
           install -m644 scripts/check_pack.py Visionary/
           tar -czf Visionary-linux-x64.tar.gz Visionary

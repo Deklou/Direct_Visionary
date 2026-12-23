@@ -12,6 +12,8 @@ if [[ -d "$standalone" ]]; then
     ryu=$standalone
 fi
 
+# Only these two X11 libraries are bundled. Keep the system GPU drivers.
+export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export VISIONARY_SD_DIR="$ryu/portable/sdcard"
 export VISIONARY_CACHE_DIR="$here/Cache"
 export XDG_CACHE_HOME="$here/Cache/xdg"

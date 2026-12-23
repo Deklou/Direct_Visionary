@@ -47,7 +47,10 @@ def check(editor):
             missing.append("architecture x86_64")
         if not os.environ.get("DISPLAY"):
             warnings.append("affichage X11 ou XWayland pour Ryujinx")
-        for lib in ("libvulkan.so.1", "libasound.so.2", "libX11.so.6", "libxkbcommon.so.0"):
+        libraries = ["libvulkan.so.1", "libasound.so.2", "libssl.so.3", "libcrypto.so.3", "libxkbcommon.so.0"]
+        if os.environ.get("DISPLAY"):
+            libraries.extend(["libX11.so.6", "libXi.so.6", "libxkbcommon-x11.so.0", "libXcursor.so.1"])
+        for lib in libraries:
             try:
                 ctypes.CDLL(lib)
             except OSError:
