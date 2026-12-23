@@ -9,10 +9,56 @@ pub struct WalkSpeeds {
     edits: BTreeMap<String, Edit>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Edit {
     address: usize,
     original: u32,
     written: u32,
+}
+
+// One observation per battle object slot, never a pointer to dereference.
+#[derive(Clone, Copy)]
+pub struct Walk {
+    pub object: u32,
+    pub accessor: usize,
+    pub kind: i32,
+    pub ratios: [u32; 3],
+}
+
+#[derive(Default)]
+pub struct Walking(BTreeMap<u32, (Walk, Option<Edit>)>);
+
+impl Walking {
+    pub fn leave(&mut self, slot: u32) {
+        self.0.remove(&slot);
+    }
+
+    // Only recalculate a continuing walk. Entry already initializes the ratios.
+    pub fn observe(
+        &mut self, slot: u32, current: Walk, fighter: &str, speeds: &WalkSpeeds,
+    ) -> Option<(usize, u32)> {
+        let next = speeds.edits.get(fighter).copied();
+        let (last, old) = self.0.insert(slot, (current, next))?;
+        if old == next || last.object != current.object || last.accessor != current.accessor
+            || last.kind != current.kind || last.ratios != current.ratios
+        {
+            return None;
+        }
+        let edit = next.or(old)?;
+        if let Some(previous) = old {
+            if previous.address != edit.address || previous.original != edit.original {
+                return None;
+            }
+        }
+        let target = next.map_or(edit.original, |e| e.written);
+        Some((edit.address, target))
+    }
+
+    pub fn refreshed(&mut self, slot: u32, ratios: [u32; 3]) {
+        if let Some((walk, _)) = self.0.get_mut(&slot) {
+            walk.ratios = ratios;
+        }
+    }
 }
 
 impl WalkSpeeds {
@@ -61,4 +107,43 @@ fn t05_walk_requires_the_original_getter_and_owned_field() {
         assert_eq!(speeds.resolve("ganon", base), base);
     }
     assert_eq!(WALK_SPEED_MAX, 63936669792);
+}
+
+#[test]
+fn t05_walk_refreshes_each_continuing_object_once_including_restore() {
+    let mut walking = Walking::default();
+    let mut speeds = WalkSpeeds::default();
+    let base = 0.767_f32.to_bits();
+    let slow = 0.2_f32.to_bits();
+    let fast = 4.0_f32.to_bits();
+    let mut a = Walk { object: 1, accessor: 10, kind: 24, ratios: [1; 3] };
+    let b = Walk { object: 2, accessor: 20, ..a };
+    assert_eq!(walking.observe(1, a, "ganon", &speeds), None);
+    speeds.register("ganon", 16, base, slow);
+    assert_eq!(walking.observe(1, a, "ganon", &speeds), Some((16, slow)));
+    assert_eq!(walking.observe(2, b, "ganon", &speeds), None);
+    a.ratios = [2; 3];
+    walking.refreshed(1, a.ratios);
+    speeds.register("ganon", 16, base, fast);
+    for (slot, walk) in [(1, a), (2, b)] {
+        assert_eq!(walking.observe(slot, walk, "ganon", &speeds), Some((16, fast)));
+        assert_eq!(walking.observe(slot, walk, "ganon", &speeds), None);
+    }
+    speeds.clear();
+    assert_eq!(walking.observe(1, a, "ganon", &speeds), Some((16, base)));
+    walking.leave(2);
+    assert_eq!(walking.observe(2, b, "ganon", &speeds), None);
+}
+
+#[test]
+fn t05_walk_skips_recycled_objects_and_changed_ratios() {
+    let a = Walk { object: 1, accessor: 10, kind: 24, ratios: [1; 3] };
+    for other in [Walk { object: 513, ..a }, Walk { accessor: 11, ..a },
+                  Walk { kind: 1, ..a }, Walk { ratios: [1, 2, 1], ..a }] {
+        let mut walking = Walking::default();
+        let mut speeds = WalkSpeeds::default();
+        walking.observe(1, a, "ganon", &speeds);
+        speeds.register("ganon", 16, 0.767_f32.to_bits(), 4.0_f32.to_bits());
+        assert_eq!(walking.observe(1, other, "ganon", &speeds), None);
+    }
 }

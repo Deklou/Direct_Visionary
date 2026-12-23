@@ -47,6 +47,7 @@ struct LiveState {
     applied: Vec<AppliedValue>,
     air_motion: BTreeMap<String, AirMotion>,
     walk: walk_speed::WalkSpeeds,
+    walking: walk_speed::Walking,
     dirty: bool,
     frames: u64,
 }
@@ -78,6 +79,81 @@ pub(super) unsafe fn walk_param(
     let Some(state) = STATE.try_lock() else { return native; };
     if state.dirty { return native; }
     state.walk.resolve(fighter, native)
+}
+
+pub(crate) unsafe fn walk_ratios(boma: *mut smash::app::BattleObjectModuleAccessor) -> [f32; 3] {
+    use smash::app::lua_bind::WorkModule;
+    use smash::lib::lua_const::*;
+    [
+        *FIGHTER_STATUS_WALK_WORK_FLOAT_SPEED_FAST_RATIO,
+        *FIGHTER_STATUS_WALK_WORK_FLOAT_SPEED_MIDDLE_RATIO,
+        *FIGHTER_STATUS_WALK_WORK_FLOAT_SPEED_SLOW_RATIO,
+    ].map(|id| WorkModule::get_float(boma, id))
+}
+
+pub(super) fn forget_walks() {
+    STATE.lock().walking = walk_speed::Walking::default();
+}
+
+/// WALK stores three motion ratios at entry. Re-reading walk_speed_max alone
+/// changes the acceleration calculation but leaves these ratios in place.
+pub(super) unsafe fn refresh_walk(
+    agent: &mut smash::lua2cpp::L2CFighterBase, boma: *mut smash::app::BattleObjectModuleAccessor,
+) {
+    use smash::app::{lua_bind::{MotionModule, StatusModule, WorkModule}, utility};
+    use smash::lib::lua_const::*;
+    use smash::lua2cpp::{L2CFighterBase, L2CFighterCommon};
+
+    if !ENABLED.load(Ordering::Acquire) || boma.is_null()
+        || utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER
+    {
+        return;
+    }
+    const MOTIONS: [u64; 3] = [
+        smash::hash40("walk_fast"), smash::hash40("walk_middle"), smash::hash40("walk_slow"),
+    ];
+    let object = (*boma).battle_object_id;
+    let slot = object & super::agents::BOID_MASK;
+    if StatusModule::status_kind(boma) != *FIGHTER_STATUS_KIND_WALK
+        || StatusModule::situation_kind(boma) != *SITUATION_KIND_GROUND
+        || !MOTIONS.contains(&MotionModule::motion_kind(boma))
+    {
+        STATE.lock().walking.leave(slot);
+        return;
+    }
+    let kind = utility::get_kind(&mut *boma);
+    let Some(name) = super::slight_consts::fighters::game_kind_name(kind) else { return; };
+    let current = walk_speed::Walk {
+        object, accessor: boma as usize, kind, ratios: walk_ratios(boma).map(f32::to_bits),
+    };
+    let entering = StatusModule::is_changing(boma);
+    let (address, target) = {
+        let mut state = STATE.lock();
+        if state.dirty { return; }
+        let LiveState { walk, walking, .. } = &mut *state;
+        if entering { walking.leave(slot); }
+        let Some(change) = walking.observe(slot, current, name, walk) else { return; };
+        change
+    };
+    // A restore may have lost ownership. Never use a saved address without
+    // checking the current table and the effective getter, which re-enters us.
+    let Some(table) = read_table() else { return; };
+    if read_bits(table, address, ValueKind::Float) != Some(Bits::Float(target))
+        || WorkModule::get_param_float(boma, walk_speed::WALK_SPEED_MAX, 0).to_bits() != target
+    {
+        return;
+    }
+    // init_move_speed limits the input. The separate ratio reset does not.
+    let limit = WorkModule::get_param_float(boma, smash::hash40("common"), smash::hash40("ground_speed_x_limit"));
+    let speed = f32::from_bits(target);
+    if !(speed > 0.0 && limit.is_finite() && speed <= limit) { return; }
+
+    // 13.0.5 FighterStatusUniqProcessWalk_calc_param only re-evaluates
+    // walk_fast, walk_middle and walk_slow. It does not restart the status.
+    let fighter = &mut *(agent as *mut L2CFighterBase as *mut L2CFighterCommon);
+    fighter.FighterStatusUniqProcessWalk_calc_param();
+    let updated = walk_ratios(boma).map(f32::to_bits);
+    STATE.lock().walking.refreshed(slot, updated);
 }
 
 /// Only successful writes count. A saved field equal to its base value is inert.

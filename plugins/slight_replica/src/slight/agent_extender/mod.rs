@@ -107,6 +107,7 @@ unsafe extern "C" fn fighter_line_main(agent: &mut L2CFighterBase) {
     crate::slight::hitbox_viewer::capture_tick(lua_state);
     handle_frame(lua_state);
     if let Some(boma) = boma_from_lua(lua_state) {
+        crate::slight::fighter_traits::refresh_walk(agent, boma);
         crate::slight::recovery_trace::tick(boma);
         crate::slight::wavedash_edge::tick(boma);
         crate::slight::jab_cancel::tick(agent, boma);
@@ -272,6 +273,7 @@ pub fn driver_has_ticked() -> bool {
 }
 
 fn teardown_match() {
+    crate::slight::fighter_traits::forget_walks();
     crate::slight::hurtbox_geometry::forget_match();
     crate::slight::collision_view::forget_match();
     FIGHT_STARTED.store(false, Ordering::Relaxed);

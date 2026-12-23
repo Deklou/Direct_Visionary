@@ -140,6 +140,7 @@ pub(crate) unsafe fn observe(boma: *mut BattleObjectModuleAccessor) {
     // the same tick as the generation, including transitions between walk speeds.
     let walk = if kind == watch.kind && status == *FIGHTER_STATUS_KIND_WALK {
         Some(json!({
+            "ratios": crate::slight::fighter_traits::walk_ratios(boma),
             "stick": ControlModule::get_stick_x(boma),
             "speed": KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_ALL),
             "pos": PostureModule::pos_x(boma),
