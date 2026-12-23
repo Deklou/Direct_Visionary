@@ -28,7 +28,18 @@ def digest(path):
 def load_rules():
     data = json.dumps(RULES, sort_keys=True, separators=(",", ":")).encode()
     check(hashlib.sha256(data).hexdigest() == RULE_HASH, "Scenarios modifies.")
-    return RULES
+    rules = dict(RULES)
+    for project in ("10", "11"):
+        witness = json.loads(json.dumps(RULES[project]))
+        changes = 0
+        for rule in witness["hitbox_rules_scoped"]:
+            if (rule["fighter_kind"] == 17 and rule["motion"] == 44385752901
+                    and rule.get("overrides", {}).get("hitlag") == 0):
+                rule["overrides"]["hitlag"] = 1.0
+                changes += 1
+        check(changes == 12, "Temoin Zelda incomplet.")
+        rules["temoin" + project] = witness
+    return rules
 
 
 def closed(name):
@@ -350,6 +361,57 @@ def mario_smash(live, report, watch):
             return
 
 
+def zelda_smash(live, report, watch):
+    # Les projets 10 et 11 ont un hitlag nul avant le finisher. Les témoins
+    # rétablissent le même hitlag dans les deux variantes pour comparer les délais.
+    for project in (10, 11, "temoin10", "temoin11"):
+        generation = live.publish(project, watch)
+        case = dict(projet=project, generation=generation, essais=[])
+        report["cas"].append(case)
+        deadline = now() + 95
+        previous = None
+        trial = None
+        while True:
+            row = next_row(live, deadline, watch)
+            if row["generation"] != generation:
+                continue
+            if previous is not None:
+                check(row["seq"] == previous["seq"] + 1, "Sequence discontinue, conserver le bilan.")
+            same = row["motion"] == watch["motion"]
+            if trial is not None and (not same or row["frame"] + 0.5 < previous["frame"]):
+                trial["interruption"] = row
+                trial = None
+            if trial is None and same and previous is not None and 5 <= row["frame"] < 8:
+                if len(case["essais"]) >= 4:
+                    break
+                trial = dict(mesures=[], premier_contact=None, complete=False)
+                case["essais"].append(trial)
+            previous = row
+            if trial is None:
+                continue
+            rows = trial["mesures"]
+            add_row(rows, row)
+            check(len(rows) < 400, "Animation trop longue.")
+            if row["contact"] and trial["premier_contact"] is None:
+                trial["premier_contact"] = row["frame"]
+            if row["frame"] < 35:
+                continue
+            trial["complete"] = True
+            first = trial["premier_contact"]
+            # Le nombre de ralentissements ultérieurs ne décide jamais de la sélection.
+            if first is not None and 8 <= first < 12:
+                case["contact_initial"] = True
+                break
+            print("Replace Zelda contre le CPU avant le prochain smash haut.", flush=True)
+            trial = None
+            if len(case["essais"]) >= 4:
+                break
+        if not case.get("contact_initial"):
+            report["incomplet"] = "Contact initial manquant. Conserver le bilan."
+            return
+        print("Serie", len(report["cas"]), "/ 4", flush=True)
+
+
 def impacts(live, report, watch):
     for project in (10, 11):
         generation = live.publish(project, watch)
@@ -398,6 +460,8 @@ def measure(live, report):
         recovery(live, report, watch)
     elif number == 7:
         mario_smash(live, report, watch)
+    elif number == 9:
+        zelda_smash(live, report, watch)
     else:
         impacts(live, report, watch)
     report["conclusion"] = report.get("incomplet", "Mesures terminees, bilan a analyser.")
@@ -433,7 +497,7 @@ def main():
         raise SystemExit("Usage : python mesures.py <6-9> <dossier du depot>")
     number = sys.argv[1]
     repo = Path(sys.argv[2])
-    report = dict(commit=SHA, regles=RULE_HASH, seance=int(number), sessions=[], cas=[], traces=[],
+    report = dict(commit=SHA, regles=RULE_HASH, seance=int(number), lanceur=digest(Path(__file__)), sessions=[], cas=[], traces=[],
                   serie_terminee=False, conclusion="a analyser",
                   portee="Pas de lecture des touches. Contact cumule frappe ou bouclier. Un arret ne compte pas les impacts.")
     folder = Path.home() / "Desktop" / "Visionary_Bilans"
@@ -443,6 +507,8 @@ def main():
         try:
             rules = load_rules()
             sd = sd_path(repo)
+            if number == "9":
+                report["temoins"] = "temoin10 et temoin11 reprennent 10 et 11 avec hitlag 1 sur les 12 ATTACK de F9 et F25."
             report["nro"], installed = local_check(repo, sd)
             check(report["nro"]=="fa314caf424c3d8eae2b351ff5318c08fdf1a336485c3bc07a02da9d7a5748e6","Le build differe des essais precedents.")
             pos = log_position(sd)
