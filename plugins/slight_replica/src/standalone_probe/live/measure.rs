@@ -9,7 +9,10 @@ use parking_lot::Mutex;
 use serde_json::json;
 use smash::app::{
     self,
-    lua_bind::{AttackModule, HitModule, MotionModule, StatusModule, StopModule},
+    lua_bind::{
+        AttackModule, ControlModule, HitModule, KineticModule, MotionModule, PostureModule,
+        StatusModule, StopModule,
+    },
     BattleObjectModuleAccessor,
 };
 use smash::lib::lua_const::*;
@@ -133,12 +136,23 @@ pub(crate) unsafe fn observe(boma: *mut BattleObjectModuleAccessor) {
             || AttackModule::is_infliction_status(boma, *COLLISION_KIND_MASK_SHIELD));
     let (locked, timer) = recovery_trace::measure_recovery(id, boma as usize);
     let whiff = jab_cancel::measure_whiff(id, boma as usize, motion, status);
+    // A movement trace can be delivered after a project switch. Sample WALK on
+    // the same tick as the generation, including transitions between walk speeds.
+    let walk = if kind == watch.kind && status == *FIGHTER_STATUS_KIND_WALK {
+        Some(json!({
+            "stick": ControlModule::get_stick_x(boma),
+            "speed": KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_ALL),
+            "pos": PostureModule::pos_x(boma),
+        }))
+    } else {
+        None
+    };
     let body = json!({
         "client":client,"generation":generation,"seq":seq,"object":id,"incarnation":incarnation,
         "kind":kind,"costume":target.costume,"motion":motion,"frame":frame,"status":status,
         "stopped":stopped,"air":StatusModule::situation_kind(boma)==*SITUATION_KIND_AIR,
         "attacks":attacks,"contact":contact,"whole":whole,"parts":parts,
-        "stall":stall,"locked":locked,"timer":timer,"whiff":whiff
+        "stall":stall,"locked":locked,"timer":timer,"whiff":whiff,"walk":walk
     });
     tcp::queue(json!({"header":"TrainingFrame","body":body}).to_string());
 }

@@ -169,6 +169,46 @@ impl Playback {
     }
 }
 
+/// A connected editor may introduce a phase into a move with no prior rules.
+/// Without a client, keep only the visits still protecting a fired command.
+pub fn observe_playback(
+    states: &mut std::collections::HashMap<u32, Playback>,
+    visit: Visit,
+    frame: f32,
+    has_events: bool,
+    connected: bool,
+) -> Option<f32> {
+    if has_events || connected {
+        return states.entry(visit.id).or_default().observe(visit, frame);
+    }
+    let state = states.get_mut(&visit.id)?;
+    let previous = state.observe(visit, frame);
+    if state.fired.is_empty() {
+        states.remove(&visit.id);
+    }
+    previous
+}
+
+#[test]
+fn t05_empty_live_project_tracks_the_move_before_its_first_phase() {
+    let v = Visit { id: 8, accessor: 44, kind: 0, costume: 0, status: 47, motion: 900 };
+    let other = Visit { id: 9, accessor: 45, ..v };
+    let mut states = std::collections::HashMap::new();
+    assert_eq!(observe_playback(&mut states, v, 5., false, true), None);
+    assert_eq!(observe_playback(&mut states, v, 51., false, true), Some(5.));
+    assert_eq!(observe_playback(&mut states, other, 17., false, true), None);
+    assert_eq!(observe_playback(&mut states, v, 52., true, true), Some(51.));
+    assert_eq!(observe_playback(&mut states, other, 22., true, true), Some(17.));
+    assert_eq!(observe_playback(&mut states, v, 5., true, true), None);
+    states.get_mut(&v.id).unwrap().fired.insert(42);
+    observe_playback(&mut states, v, 20., false, false);
+    assert!(states[&v.id].fired.contains(&42));
+    observe_playback(&mut states, Visit { status: 0, ..v }, 0., false, false);
+    assert!(!states.contains_key(&v.id));
+    observe_playback(&mut states, other, 24., false, false);
+    assert!(states.is_empty());
+}
+
 #[test]
 fn t05_frame_zero_rearms_after_idle_restart_or_replacement_only() {
     let a = Visit {

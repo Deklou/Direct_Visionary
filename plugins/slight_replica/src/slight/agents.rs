@@ -48,7 +48,9 @@ impl AgentRegistry {
                     self.by_boid.insert(boid, rec);
                 }
                 None => {
-                    self.by_boid.remove(&boid);
+                    if self.by_boid.remove(&boid).is_some_and(|rec| rec.category == 0) {
+                        super::hitbox_viewer::forget_playback(boid);
+                    }
                 }
             }
         }

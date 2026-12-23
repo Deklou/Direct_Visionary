@@ -4233,6 +4233,10 @@ unsafe fn reapply_native_hurtbox_endpoints(boma: *mut smash::app::BattleObjectMo
 static PLAYBACK: LazyLock<Mutex<HashMap<u32, Playback>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+pub(crate) fn forget_playback(boid: u32) {
+    PLAYBACK.lock().remove(&boid);
+}
+
 /// Native ranges must follow motion *visits*, not just the last frame where an
 /// injection fired. A smash can enter its hold motion and resume past the start.
 #[derive(Default)]
@@ -4372,7 +4376,8 @@ mod native_hurt_playback_tests {
 
 /// Called every frame per agent (agent_extender line callback) with the AGENT'S lua state.
 pub unsafe fn inject_tick(lua_state: u64) {
-    if !any_rules() && OWNED_RANGES.lock().is_empty() && PLAYBACK.lock().is_empty() {
+    let connected = crate::rust_extender::net::simple_server::has_client();
+    if !connected && !any_rules() && OWNED_RANGES.lock().is_empty() && PLAYBACK.lock().is_empty() {
         return;
     }
     let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
@@ -4403,17 +4408,9 @@ pub unsafe fn inject_tick(lua_state: u64) {
         || !OWNED_RANGES.lock().is_empty() {
         tick_native_hurtbox_endpoints(boma, target, motion, frame, &injections);
     }
-    let previous = {
-        let mut states = PLAYBACK.lock();
-        if injections.is_empty() {
-            if let Some(p) = states.get_mut(&boid) {
-                p.observe(visit, frame);
-                if p.fired.is_empty() { states.remove(&boid); }
-            }
-            return;
-        }
-        states.entry(boid).or_default().observe(visit, frame)
-    };
+    let previous = native_state::observe_playback(
+        &mut PLAYBACK.lock(), visit, frame, !injections.is_empty(), connected,
+    );
     for &(fingerprint, category, ref inj) in &injections {
         if category == CAT_HURT && is_native_hurtbox_rule(inj) {
             continue; // native ranges and endpoints have their own frame path
