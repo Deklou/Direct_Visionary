@@ -4,7 +4,7 @@ use crate::data::{HitTransition, Hitbox};
 
 #[allow(dead_code)]
 #[path = "../../../plugins/slight_replica/src/standalone_probe/compose.rs"]
-mod compose;
+pub(super) mod compose;
 
 const H: &str = "hitbox_rules_scoped";
 
@@ -184,9 +184,8 @@ fn t02_t10_source_only_rates_never_mask_installed_edits() {
     assert_eq!(standalone.len(), 1);
     base[H] = json!([scoped_wire(0, &[0], &standalone[0]).unwrap()]);
 
-    let reload = |project: &ModProjectFile| {
-        let bytes = serde_json::to_vec(project).unwrap();
-        let mut decoded: ModProjectFile = serde_json::from_slice(&bytes).unwrap();
+    let decode = |bytes: &[u8]| {
+        let mut decoded: ModProjectFile = serde_json::from_slice(bytes).unwrap();
         decoded.migrate().unwrap();
         let mut reopened = editor();
         reopened.active_acmd_binding = None;
@@ -211,6 +210,7 @@ fn t02_t10_source_only_rates_never_mask_installed_edits() {
         rows.sort_by_key(|r| r["motion"].as_u64());
         (rows, reopened.build_project())
     };
+    let reload = |project: &ModProjectFile| decode(&serde_json::to_vec(project).unwrap());
     let defaults = json!({"global":{},"fighters":{}});
     let overlay = |rows: Vec<Value>| {
         let mut live = compose::empty();
@@ -264,6 +264,38 @@ fn t02_t10_source_only_rates_never_mask_installed_edits() {
     let (rows, saved) = reload(&project);
     assert_eq!(rows, [scoped_wire(0, &[0], &delta[0]).unwrap()]);
     assert_eq!(rows, reload(&saved).0);
+    // Reload both supported inputs, export into independent roots, then
+    // register both copies as the game does. Names do not own the rules.
+    let temp = tempfile::tempdir().unwrap();
+    let original = temp.path().join("original");
+    std::fs::create_dir(&original).unwrap();
+    let mut previous = None;
+    let mut registry = compose::Registry::default();
+    for version in [24, 25] {
+        let mut input = project.clone();
+        input.version = version;
+        let mut path = original.join("modproject.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&input).unwrap()).unwrap();
+        if version == 25 {
+            let moved = temp.path().join("projet déplacé");
+            std::fs::rename(&original, &moved).unwrap();
+            path = moved.join("modproject.json");
+        }
+        let (live, reopened) = decode(&std::fs::read(&path).unwrap());
+        assert_eq!(live, rows);
+        let root = temp.path().join(version.to_string());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("config.json"), b"{}").unwrap();
+        let snapshot = build_snapshot(&reopened, |_| true, Vec::new()).unwrap();
+        assert_eq!(snapshot[H], json!(live));
+        let (package, _) = shared_export::package(&path, &root, snapshot, None, &reopened).unwrap();
+        let encoded = serde_json::to_vec_pretty(&package).unwrap();
+        if let Some(first) = &previous { assert_eq!(first, &encoded); }
+        let message = registry.insert(package, encoded.len()).unwrap();
+        assert!(message.starts_with(if previous.is_none() { "registered " } else { "duplicate " }));
+        previous = Some(encoded);
+    }
+    assert_eq!(registry.plan().unwrap().0[H], json!(rows));
     let (rates, notes) = overlay(rows);
     assert_eq!(rates, [0.25]);
     assert!(!notes.is_empty());

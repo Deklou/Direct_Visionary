@@ -1056,6 +1056,10 @@ mod tests {
         );
         let project_path = temp.path().join("bundle/modproject.json");
         write_portable_project(&project, &project_path, "assets").unwrap();
+        std::fs::remove_file(input).unwrap();
+        let moved = temp.path().join("projet déplacé");
+        std::fs::rename(project_path.parent().unwrap(), &moved).unwrap();
+        let project_path = moved.join("modproject.json");
         let mut loaded: ModProjectFile =
             serde_json::from_str(&std::fs::read_to_string(&project_path).unwrap()).unwrap();
         let stored = &loaded.fighters["kirby"].eff.as_ref().unwrap().textures[0].png_path;
@@ -1064,7 +1068,7 @@ mod tests {
         resolve_project_assets(&mut loaded, &project_path).unwrap();
         let resolved = &loaded.fighters["kirby"].eff.as_ref().unwrap().textures[0].png_path;
         assert!(Path::new(resolved).is_absolute(), "{resolved}");
-        assert!(Path::new(resolved).is_file());
+        assert_eq!(std::fs::read(resolved).unwrap(), b"png fixture");
     }
 
     #[test]

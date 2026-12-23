@@ -1,4 +1,5 @@
 //! Read-only preflight. A folder on disk does not prove ARCropolis loaded it.
+mod packages;
 use super::shared_export::{inventory, verify_endpoint};
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -52,6 +53,21 @@ fn resources(root: &Path, dir: &Path, found: &mut BTreeMap<String, PathBuf>) -> 
     Ok(())
 }
 
+// ARCropolis reads config.json per mod. It belongs to the export, but
+// different mods are not competing for a single copy of this file.
+fn check_config(path: &Path, name: &str, expected: &Value, notes: &mut Vec<String>) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {
+            if expected.as_str() != Some(super::shared_export::file_digest(path)?.as_str()) {
+                notes.push(format!("{name}: config.json has changed since export."));
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => notes.push(format!("{name}: missing config.json. Reinstall the complete folder.")),
+    }
+    Ok(())
+}
+
 fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     let plugins = sd.join(PLUGINS);
@@ -90,8 +106,7 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
                             notes.push(format!("{name}: runtime_rules.json differs from plugin.nro. Only the embedded rules run. Reinstall both files together."));
                         }
                     }
-                    if package["abi"] != 1 || package["rules"]["game_version"] != "13.0.5"
-                        || package["rules"]["format_version"] != 1 || !package["id"].is_string() {
+                    if !packages::supported(&package) {
                         notes.push(format!("{name}: missing or incompatible runtime_rules.json. Re-export this mod."));
                         package = json!({});
                     }
@@ -102,6 +117,8 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
             folders.push((name, package));
         }
     }
+    folders[usize::from(candidate.is_some())..].sort_by(|a, b| a.0.cmp(&b.0));
+    packages::check_scripts(&folders, &mut notes);
     for (index, (name, package)) in folders.iter().enumerate() {
         let is_candidate = index == 0 && candidate.is_some();
         if let Some(id) = package["id"].as_str() {
@@ -110,14 +127,14 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
                 let action = if old == rev && rev.is_some() {
                     "Duplicate mod. Install only one copy."
                 } else {
-                    "Different revisions of one mod are suspended. Replace the old folder or duplicate the project as an independent mod."
+                    "Same project ID with different revisions. Conflicting versions can be suspended. Replace the old folder or duplicate the project as an independent mod."
                 };
                 notes.push(format!("{other} / {name}: {action}"));
             }
         }
         if let Some(export) = candidate.filter(|_| !is_candidate) {
             if export["name"].is_string() && export["name"] == package["name"] && export["id"] != package["id"] {
-                notes.push(format!("{name}: same name, different ID. These mods will coexist. For an update, check the original .visionary-id file."));
+                notes.push(format!("{name}: same name, different ID. This export will not replace that mod. For an update, check the original .visionary-id file."));
             }
         }
         let mut found = BTreeMap::new();
@@ -127,8 +144,12 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
         }
         for key in package["files"].as_object().into_iter().flat_map(|m| m.keys()) {
             if is_candidate {
+                if key == "config.json" { continue; }
                 paths.entry(key.clone()).or_default().push((index,None));
-            } else if !found.contains_key(key) && key != "config.json" {
+            } else if key == "config.json" {
+                let config = mods.join(name).join("config.json");
+                check_config(&config, name, &package["files"][key], &mut notes)?;
+            } else if !found.contains_key(key) {
                 notes.push(format!("{name}: missing resource {key}. Reinstall the complete folder."));
             }
         }
@@ -215,6 +236,59 @@ pub(in crate::app) fn show_inventory() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_hybrid_export_gets_the_same_script_checks_as_the_engine() {
+        use super::super::nro3::compose;
+        let group = json!({"agent":91,"slots":[0],"scripts":[1]});
+        let mut package = json!({"abi":1,"id":"a".repeat(32),"rules":compose::empty(),
+            "requires":["runtime-v1"],"scripts":"compiled"});
+        let check = |p: &Value, valid: bool| {
+            let mut notes = Vec::new();
+            packages::check_scripts(&[("A".into(), p.clone())], &mut notes);
+            assert_eq!(compose::Registry::default().insert(p.clone(), 500).is_ok(), valid);
+            assert_eq!(notes.is_empty(), valid, "{notes:?}");
+        };
+        check(&package, true);
+        for invalid in [json!([]), json!({}), json!([group, group]),
+            json!([{"agent":91,"slots":[1,0],"scripts":[1]}])] {
+            package["script_groups"] = invalid;
+            check(&package, false);
+        }
+        package["script_groups"] = json!([group]);
+        for (owners, valid) in [
+            (json!({}), true), (json!({"91":[0,"mario"]}), true),
+            (Value::Null, false), (json!({"91":[-1,"mario"]}), false),
+            (json!({"91":[0,""]}), false), (json!({"92":[0,"mario"]}), false),
+            (json!({"91":[0,"mario"],"92":[1,"link"]}), false),
+        ] {
+            package["script_fighters"] = owners;
+            check(&package, valid);
+        }
+        package["script_groups"] = Value::Null;
+        check(&package, true);
+    }
+
+    #[test]
+    fn config_is_checked_per_mod_without_modifying_it() {
+        let sd = tempfile::tempdir().unwrap();
+        let mut notes = Vec::new();
+        for name in ["A", "B"] {
+            let folder = sd.path().join("ultimate/mods").join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let config = folder.join("config.json");
+            fs::write(&config, name).unwrap();
+            let digest = json!(super::super::shared_export::file_digest(&config).unwrap());
+            check_config(&config, name, &digest, &mut notes).unwrap();
+            assert!(notes.is_empty());
+            check_config(&config, name, &json!("changed"), &mut notes).unwrap();
+            assert!(notes.pop().unwrap().contains("changed"));
+            assert_eq!(fs::read_to_string(&config).unwrap(), name);
+        }
+        assert!(check(sd.path(), None).unwrap().is_empty());
+        check_config(&sd.path().join("config.json"), "C", &json!("x"), &mut notes).unwrap();
+        assert!(notes[0].contains("missing"));
+    }
 
     #[test]
     fn loose_resources_are_compared_without_a_manifest() {

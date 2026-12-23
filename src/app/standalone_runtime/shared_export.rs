@@ -1,3 +1,4 @@
+use crate::mod_project::read_mod_id;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -74,18 +75,8 @@ fn write_id(project: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_id(project: &Path) -> Result<Option<String>> {
-    let path = project.with_extension("visionary-id");
-    if !path.try_exists()? { return Ok(None); }
-    let id = std::fs::read_to_string(path)?.trim().to_owned();
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
-        bail!("invalid .visionary-id next to project");
-    }
-    Ok(Some(id))
-}
-
 fn identity(project: &Path) -> Result<String> {
-    if let Some(id) = read_id(project)? { return Ok(id); }
+    if let Some(id) = read_mod_id(project)? { return Ok(id); }
     let id = new_id()?;
     write_id(project, &id)?;
     Ok(id)
@@ -105,9 +96,9 @@ pub(in crate::app) fn save_copy(
         }
         Some(new_id()?)
     } else {
-        source.map(read_id).transpose()?.flatten()
+        source.map(read_mod_id).transpose()?.flatten()
     };
-    let existing = read_id(dest)?;
+    let existing = read_mod_id(dest)?;
     if existing.is_some() && existing != id {
         bail!("Destination belongs to another mod. Choose a new project file.");
     }

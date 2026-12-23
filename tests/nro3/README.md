@@ -1,4 +1,4 @@
-# NRO 3 — suivi des scénarios, lots 1 à 6
+# NRO 3 — suivi des scénarios, lots 1 à 7
 
 Les tests de caractérisation reproduisent un défaut connu. Quand une correction arrive, remplacer l’attente correspondante par la garantie visée et garder les témoins positifs. Une suite verte ne signifie donc pas que tous les problèmes sont corrigés.
 
@@ -13,7 +13,7 @@ Les tests de caractérisation reproduisent un défaut connu. Quand une correctio
 | T07 | Le décodeur refuse les champs inconnus de la règle de hitbox, des propriétés et de l’injection. La sélection native vérifie ATTACK et ATTACK_IGNORE_THROW même sans signature. | Vérifier les appels du jeu et les anciens paquets sans fonction. Les autres familles ont leur propre contrat. |
 | T08 | Les 32 mouvements indépendants inversés ne suspendent plus un projet. Deux écritures du même hitlag f32 coexistent. Deux flottants voisins, deux clés entières et une inversion des appels dans le même mouvement restent distincts. Les 3 600 comparaisons par costume et mode restent actives. | Étendre les contrôles aux autres familles après étude de leurs dépendances. |
 | T09 | Limites avant composition, union de traits et cancels, expansion des mouvements, enveloppe Live, chevauchement de capsules et échec d’installation simulé. | Mesurer la mémoire et le débit à forte charge en jeu. Le test de cardinalité seul ne valide pas les opérations métier. |
-| T10 | Migration, reconstruction dans un nouvel éditeur, nouvelle sauvegarde et seconde ouverture. Les tests historiques couvrent séparément les anciens formats et l’identité au réexport. | Comparer les sorties complètes sur deux machines et après redémarrage. |
+| T10 | Les exports V24 et V25 d’une édition de vitesse gardent la même identité et les mêmes règles après déplacement du dossier. Le moteur reconnaît le doublon. Une texture embarquée est relue après retrait de la source. | Comparer les sorties complètes sur deux machines et après redémarrage. |
 
 ## Portée du lot 2
 
@@ -68,6 +68,10 @@ T05 sur BSD 13.0.5, à vérifier avec un deuxième combattant témoin et le prof
 5. Pour la marche de Ganondorf, comparer la vitesse horizontale stabilisée et le déplacement en 00, à 0,2 et à 4, puis après déconnexion. La trace du paramètre natif précède la correction et peut rester à 0,767. Maintenir une marche pendant chaque bascule, y compris le retour en 00. Comparer les trois rapports de vitesse de la même instance (rapide, moyenne, lente) avant et après, puis au départ suivant. Le jeu peut limiter la vitesse obtenue.
 
 Le contrôle automatique couvre les décisions de conservation et de restitution. Il ne prouve ni le passage dans les callbacks sur BSD ni la lecture effective des capsules. Il ne distingue pas deux écritures identiques sans appel observé, ou une recréation sans changement observable. Les anciens endpoints isolés ne fournissent pas de plage complète.
+
+## Lot 7 · Identité et contrôle des mods installés
+
+Le remplacement Live est bloqué si l’identité du projet change ou devient illisible. Le contrôle des dossiers compare les groupes de scripts, même pour un mod isolé, et vérifie chaque config.json dans son propre dossier. Pour les anciens mods sans groupes, la portée reste inconnue. Seul le bilan Live indique quels mods ont été enregistrés.
 
 ## Rejouer
 
