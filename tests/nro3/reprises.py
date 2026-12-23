@@ -236,18 +236,36 @@ def mario(live, report):
         row = next_row(live, deadline, watch)
         if not row["air"] and row["motion"] != watch["motion"]:
             break
-    source = live.publish(10, watch)
-    print("Mario - Repete les smashs lateraux sans charge jusqu'au message FIN.", flush=True)
+    steps = [(11, 10), (10, None)]
+    if report["seance"] == "mario":
+        steps.insert(0, (10, 11))
+    source = live.publish(steps[0][0], watch)
+    print("Preparation du changement de projet...", flush=True)
     # F34 dans l'éditeur correspond à la mesure 33 du moteur. La nouvelle
     # génération doit être visible après le retrait, sur la même attaque.
-    for a, b in ((10, 11), (11, 10), (10, None)):
+    for index, (a, b) in enumerate(steps):
         target = live.publish(b, watch, 34) if b else source
+        if b:
+            live.send(status_v1=True)
         rows = []
         case = dict(projets=[a, b], source=source, cible=target, mesures=rows)
         report["cas"].append(case)
-        deadline = now() + 70
+        # Une sortie peut arriver avant que le jeu ait préparé le changement.
+        # Lire aussi les trames en attente, sans renvoyer la règle.
+        ready = not b
+        deadline = now() + (70 if ready else 15)
         while True:
-            r = next_row(live, deadline, watch)
+            r = live.read(deadline)
+            if not ready and target in (live.prepared, live.active):
+                case["confirmation_apres_seq"] = live.seq
+                ready = True
+                deadline = now() + 70
+                if index == 0:
+                    print("GO - Repete les smashs lateraux sans charge jusqu'a FIN.", flush=True)
+            if r is None:
+                continue
+            check(r["kind"] == watch["kind"], "Mauvais combattant en joueur 1.")
+            check(math.isfinite(r["frame"]), "Frame illisible.")
             if r["generation"] not in (source, target):
                 continue
             same = r["motion"] == watch["motion"] and r["status"] == 47
@@ -256,6 +274,17 @@ def mario(live, report):
                 if not same or not (4.5 <= r["frame"] < 14):
                     continue
             elif not same or r["frame"] + 0.5 < rows[-1]["frame"]:
+                if b and all(t["generation"] == source for t in rows) and r["generation"] == source:
+                    check(r["seq"] == rows[-1]["seq"] + 1, "Sortie de mouvement discontinue.")
+                    prior = case.setdefault("avant_bascule", [])
+                    confirmed = case.get("confirmation_apres_seq")
+                    if confirmed is not None and any(t["seq"] > confirmed and round(t["frame"]) == 33
+                                                     and not t["stopped"] for t in rows):
+                        report["alerte"] = "Changement prepare mais absent a la frame attendue."
+                    prior.append(dict(mesures=rows[:], sortie=r))
+                    check(len(prior) <= 30, "Changement de projet toujours en attente.")
+                    rows.clear()
+                    continue
                 case["sortie"] = r
                 break
             add_row(rows, r)
@@ -362,7 +391,7 @@ def measure(report, rules, port, installed):
     with connect(port) as sock:
         live = Live(sock, rules, report, installed)
         live.handshake()
-        if report["seance"] == "mario":
+        if report["seance"] in ("mario", "mario-retour"):
             try:
                 mario(live, report)
             finally:
@@ -471,8 +500,8 @@ def main():
         except Exception as exc:
             raise SystemExit("Arret avant installation - " + str(exc))
         return
-    if len(sys.argv) != 4 or sys.argv[1] not in ("mario", "marche") or not re.fullmatch("[0-9a-fA-F]{64}", sys.argv[3]):
-        raise SystemExit("Usage : python reprises.py <mario|marche> <dossier du depot> <SHA256 du NRO>")
+    if len(sys.argv) != 4 or sys.argv[1] not in ("mario", "mario-retour", "marche") or not re.fullmatch("[0-9a-fA-F]{64}", sys.argv[3]):
+        raise SystemExit("Usage : python reprises.py <mario|mario-retour|marche> <dossier du depot> <SHA256 du NRO>")
     number = sys.argv[1]
     repo = Path(sys.argv[2])
     report = dict(commit=SHA, regles=RULE_HASH, seance=number, lanceur=digest(Path(__file__)), sessions=[], cas=[],
