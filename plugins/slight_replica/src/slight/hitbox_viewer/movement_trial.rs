@@ -22,6 +22,7 @@ struct Brake {
 }
 
 struct Stall {
+    point: Point,
     address: usize,
     kinetic: i32,
     original: f32,
@@ -319,7 +320,7 @@ impl Visit {
             trace(format!("MOVEMENT_FALL_CAP phase=begin boid={} original={before:?} applied={after:?}", self.boid));
         }
         let start_y = PostureModule::pos(boma).as_ref().map(|pos| pos.y).unwrap_or(f32::NAN);
-        self.stall = Some(Stall { address: p as usize, kinetic: KineticModule::get_kinetic_type(boma),
+        self.stall = Some(Stall { point, address: p as usize, kinetic: KineticModule::get_kinetic_type(boma),
             original, applied, suspended, scale_native: cape_context && !suspended,
             start_frame: MotionModule::frame(boma), end_frame: point.stall_end, getter_reads: 0, fast_fall_clamps: 0, fall_cap, brake, start_y, samples: 0 });
         if let Some(b) = brake {
@@ -581,11 +582,20 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     }
     TRACKING.store(true, Ordering::Release);
     let visit = visits.get_mut(&boid).unwrap();
-    if events.as_ref() != Some(&visit.events) {
+    if visit.cancelled { return; }
+    let Some(events) = events else {
         visit.restore(boma, "rule_changed");
         visit.cancelled = true;
+        return;
+    };
+    if events != visit.events {
+        if visit.stall.as_ref().is_some_and(|s| !events.iter().any(|p| p.same_stall(s.point))
+            || s.point.can_suspend(&visit.events) != s.point.can_suspend(&events)) {
+            visit.restore(boma, "rule_changed");
+        }
+        visit.schedule.reconcile(&visit.events, &events);
+        visit.events = events;
     }
-    if visit.cancelled { return; }
     if let Some(previous_frame) = visit.impulse_sample.take() {
         let all_x = KineticModule::get_sum_speed_x(boma, *KINETIC_ENERGY_RESERVE_ATTRIBUTE_ALL);
         let pos_x = PostureModule::pos(boma).as_ref().map(|pos| pos.x).unwrap_or(f32::NAN);

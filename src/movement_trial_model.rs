@@ -138,6 +138,14 @@ impl Point {
             || self.operation == Operation::Add && self.y != 0.0
     }
 
+    pub fn same_stall(self, other: Self) -> bool {
+        self.stall && other.stall && self.stall_start == other.stall_start
+            && self.stall_end == other.stall_end && self.gravity_percent == other.gravity_percent
+            && self.initial_y == other.initial_y && self.keep_initial_y == other.keep_initial_y
+            && self.once_per_airtime == other.once_per_airtime && self.fall_speed_cap == other.fall_speed_cap
+            && self.horizontal_brake == other.horizontal_brake
+    }
+
     pub fn can_suspend(self, points: &[Point]) -> bool {
         self.stall && self.gravity_percent == 0 && self.initial_y == 0.0 && !self.keep_initial_y && self.fall_speed_cap.is_none()
             && !points.iter().any(|p| p.affects_vertical()
@@ -235,6 +243,27 @@ pub struct Schedule {
 impl Schedule {
     pub fn new(len: usize) -> Self {
         Self { crossings: (0..len).map(|_| (Crossing::default(), Crossing::default())).collect() }
+    }
+
+    // Carry only existing actions into a running motion. A changed or newly
+    // inserted impulse must wait for the next visit. Match duplicates once.
+    pub fn reconcile(&mut self, old: &[Point], new: &[Point]) {
+        let mut used = vec![false; old.len()];
+        let muted = || Crossing { previous: None, fired: true };
+        let mut next = Vec::with_capacity(new.len());
+        for point in new {
+            let impulse = old.iter().enumerate().position(|(i, p)| !used[i]
+                && p.frame == point.frame && p.operation == point.operation
+                && p.x == point.x && p.y == point.y && p.direction == point.direction);
+            let gravity = old.iter().position(|p| p.same_stall(*point));
+            let x = impulse.map(|i| {
+                used[i] = true;
+                std::mem::take(&mut self.crossings[i].0)
+            }).unwrap_or_else(muted);
+            let y = gravity.map(|i| std::mem::take(&mut self.crossings[i].1)).unwrap_or_else(muted);
+            next.push((x, y));
+        }
+        self.crossings = next;
     }
 
     pub fn observe(&mut self, points: &[Point], frame: f32, airborne: bool) -> Vec<(u32, Action, usize)> {
@@ -339,6 +368,27 @@ mod tests {
         assert_eq!(scale(0.031, 8.0), None);
         assert_eq!(scale(0.087, f32::NAN), None);
         assert_eq!(gravity_getter_value(0.087, -0.087, 0.0, 5.0, 4.0, 14), Some(0.0));
+    }
+
+    #[test]
+    fn nro3_t05_other_impulse_does_not_restart_or_cancel_gravity() {
+        let point = Point { stall: true, y: 0., x: 1., ..Point::default() };
+        let changed = Point { x: 2., ..point };
+        let later = Point { frame: 15, ..Point::default() };
+        let mut a = Schedule::new(2);
+        let mut b = Schedule::new(2);
+        let old = [point, later];
+        let new = [later, changed];
+        for s in [&mut a, &mut b] {
+            assert!(s.observe(&old, 1., true).is_empty());
+            assert_eq!(s.observe(&old, 4., true), vec![(5, Action::Gravity, 0)]);
+        }
+        a.reconcile(&old, &new);
+        assert!(a.observe(&new, 10., true).is_empty());
+        assert_eq!(b.observe(&old, 10., true), vec![(10, Action::Impulse, 0)]);
+        a.reconcile(&new, &old);
+        assert_eq!(a.observe(&old, 14., true), vec![(15, Action::Impulse, 1)]);
+        assert!(!point.same_stall(Point { gravity_percent: 50, ..point }));
     }
 
     #[test]
