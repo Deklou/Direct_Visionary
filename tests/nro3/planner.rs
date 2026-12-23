@@ -1,6 +1,8 @@
 //! Cross-package observations. Keep known failures explicit until each fix
 //! replaces its characterization with the intended invariant.
 use super::*;
+#[path = "session.rs"]
+mod session;
 
 #[test]
 fn t04_disjoint_windows_depend_on_packaging() {

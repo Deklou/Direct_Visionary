@@ -1,0 +1,82 @@
+#[path = "../../plugins/slight_replica/src/standalone_probe/live/delivery.rs"]
+mod delivery;
+#[path = "../../plugins/slight_replica/src/standalone_probe/live/status.rs"]
+mod status;
+use delivery::{Delivery, Details};
+
+fn next(id: u64) -> Result<(u64, Details), String> {
+    Ok((
+        id,
+        Details {
+            overrides: vec![format!("edit {id}")],
+            conflicts: vec![serde_json::json!(id)],
+        },
+    ))
+}
+
+#[test]
+fn t06_reading_the_active_generation_does_not_consume_a_pending_update() {
+    let mut q = Delivery::default();
+    q.connect(1);
+    q.submit(1, next(1));
+    assert_eq!(q.publish(|_| Ok(())), Some((1, None)));
+    q.submit(2, next(2));
+    q.submit(3, Err("bad payload".into()));
+    let (a, details) = q.receipt();
+    assert!(a.valid(3));
+    assert_eq!((a.active, a.prepared, a.requested), (1, Some(2), 3));
+    assert_eq!(details.overrides, ["edit 1"]);
+    assert_eq!(q.receipt().0, a);
+    assert_eq!(q.publish(|_| Ok(())), Some((2, None)));
+    let (b, details) = q.receipt();
+    assert!(b.valid(3) && b.revision > a.revision);
+    assert_eq!((b.active, b.prepared, b.requested), (2, None, 3));
+    assert_eq!(b.rejection.as_deref(), Some("bad payload"));
+    assert_eq!(details.overrides, ["edit 2"]);
+    assert_eq!(details.conflicts, [serde_json::json!(2)]);
+    q.submit(4, next(4));
+    q.submit(5, next(5));
+    assert_eq!(
+        q.publish(|n| {
+            assert_eq!(n, 5);
+            Err("install failed")
+        }),
+        Some((5, Some("install failed".into())))
+    );
+    let c = q.receipt().0;
+    assert!(c.valid(5));
+    assert_eq!(c.active, 2);
+    assert_eq!(c.rejection.as_deref(), Some("install failed"));
+    assert!(q.publish(|_| panic!()).is_none());
+    q.submit(6, next(6));
+    q.publish(|_| Ok(()));
+    assert_eq!(q.receipt().0.active, 6);
+    assert!(q.receipt().0.rejection.is_none());
+}
+
+#[test]
+fn t06_reconnection_cannot_claim_the_old_installation_or_skip_restoration() {
+    let mut q = Delivery::default();
+    q.connect(1);
+    q.submit(1, next(1));
+    q.publish(|_| Ok(()));
+    q.submit(2, next(2));
+    q.connect(0);
+    assert!(q.publish(|_| panic!()).is_none());
+    q.connect(2);
+    q.submit(1, next(1));
+    let (s, details) = q.receipt();
+    assert!(s.valid(1) && s.restoring && s.active == 0 && details.overrides.is_empty());
+    assert!(q.publish(|_| panic!()).is_none());
+    q.restored();
+    assert!(!q.restoring());
+    assert_eq!(
+        q.publish(|n| {
+            assert_eq!(n, 1);
+            Ok(())
+        }),
+        Some((1, None))
+    );
+    assert_eq!(q.receipt().0.active, 1);
+    assert!(q.publish(|_| panic!()).is_none());
+}

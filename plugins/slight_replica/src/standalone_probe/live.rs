@@ -8,11 +8,12 @@ use crate::slight::{
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    OnceLock,
-};
+use std::sync::{Arc, OnceLock};
 
+mod status;
+mod delivery;
+use delivery::{Delivery, Details};
+use status::Status;
 mod state;
 use state::Families;
 
@@ -33,13 +34,9 @@ struct Extras {
 }
 
 struct Update {
-    client: u64,
-    generation: u64,
     snapshot: Snapshot,
     extras: Extras,
     families: Families,
-    overrides: Vec<String>,
-    conflicts: Vec<Value>,
 }
 
 const KEYS: [&str; 8] = [
@@ -72,8 +69,11 @@ fn families(rules: &Value, extras: &Value) -> Families {
 }
 
 static BASE: OnceLock<Base> = OnceLock::new();
-static PENDING: Mutex<Option<Update>> = Mutex::new(None);
-static ACTIVE: AtomicU64 = AtomicU64::new(0);
+static DELIVERY: OnceLock<Mutex<Delivery<Update>>> = OnceLock::new();
+
+fn delivery() -> &'static Mutex<Delivery<Update>> {
+    DELIVERY.get_or_init(|| Mutex::new(Delivery::default()))
+}
 
 pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: Option<Snapshot>,
     packages: Vec<String>, warnings: Vec<String>, choices: Vec<compose::priorities::Choice>) {
@@ -102,10 +102,11 @@ pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: O
     });
 }
 
-fn report(client: u64, generation: u64, error: Option<String>, overrides: &[String], conflicts: &[Value]) {
+fn report(client: u64, generation: u64, error: Option<String>, receipt: (Status, Arc<Details>)) {
     if let Some(reason) = &error {
         diag::note(format!("NRO2 Live refused {client}/{generation}: {reason}"));
     }
+    let (state, details) = receipt;
     let ids = BASE
         .get()
         .map(|base| base.registry.replaceable())
@@ -113,7 +114,8 @@ fn report(client: u64, generation: u64, error: Option<String>, overrides: &[Stri
     let mechanics = BASE.get().map(|base| &base.rules["mechanics"]);
     tcp::queue(
         json!({"header":"Nro2Live","body":{"client":client,"generation":generation,
-        "error":error,"installed":ids,"mechanics":mechanics,"overrides":overrides,"attack_conflicts":conflicts}})
+        "error":error,"installed":ids,"mechanics":mechanics,"state":state,
+        "overrides":details.overrides,"attack_conflicts":details.conflicts}})
         .to_string(),
     );
 }
@@ -167,7 +169,7 @@ fn validate_attacks(rules: &Value) -> Result<(), String> {
     super::validate_dependencies(&checked)
 }
 
-fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Update, String> {
+fn prepare(base: &Base, msg: &Value) -> Result<(Update, Details), String> {
     let rules = &msg["rules"];
     if rules.as_object().is_none_or(|r| r.len() != KEYS.len()) || !rules["trait_rules"].is_array() {
         return Err("unknown or missing Live family".into());
@@ -224,15 +226,7 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
     }
     super::validate_dependencies(&snapshot)?;
     super::validate_subsystems(&snapshot)?;
-    Ok(Update {
-        client,
-        generation,
-        snapshot,
-        extras,
-        families,
-        overrides,
-        conflicts,
-    })
+    Ok((Update { snapshot, extras, families }, Details { overrides, conflicts }))
 }
 
 // A connection may finish its handshake before the first fighter seals the registry.
@@ -240,6 +234,7 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
 pub(crate) struct Receiver {
     session: compose::Session,
     waiting: Option<(u64, Value)>,
+    query: Option<u64>,
 }
 
 impl Receiver {
@@ -252,6 +247,12 @@ impl Receiver {
             return;
         };
         let msg = &value["nro2_live"];
+        if msg["status_v1"] == true {
+            if client != 0 && msg["client"].as_u64() == Some(client) {
+                self.query = Some(client);
+            }
+            return;
+        }
         if let Ok(generation) = self.session.accept(client, msg) {
             self.waiting = Some((generation, msg.clone()));
         }
@@ -259,27 +260,33 @@ impl Receiver {
 
     pub fn service(&mut self) {
         let Some(base) = BASE.get() else { return };
-        let Some((generation, msg)) = self.waiting.take() else {
-            return;
-        };
         let client = tcp::client_id();
-        if msg["client"].as_u64() != Some(client) { return; }
-        if msg["report"] == true {
-            tcp::queue(json!({"header":"ModReport","body":{"client":client,
-                "packages":base.packages,"warnings":base.warnings,"choices":base.choices,"planner":2}}).to_string());
-        }
-        match prepare(base, &msg, client, generation) {
-            Ok(update) => {
-                let mut next = Some(update);
-                loop {
-                    if let Some(mut slot) = PENDING.try_lock() {
-                        std::mem::swap(&mut *slot, &mut next);
-                        break;
-                    }
-                    std::thread::yield_now();
-                }
+        let query = self.query.take() == Some(client);
+        let waiting = self.waiting.take().filter(|(_, msg)| msg["client"].as_u64() == Some(client));
+        if client == 0 || (!query && waiting.is_none()) { return; }
+        let mut reply = None;
+        if let Some((generation, msg)) = waiting {
+            if msg["report"] == true {
+                tcp::queue(json!({"header":"ModReport","body":{"client":client,
+                    "packages":base.packages,"warnings":base.warnings,"choices":base.choices,"planner":2}}).to_string());
             }
-            Err(error) => report(client, generation, Some(error), &[], &[]),
+            let next = prepare(base,&msg);
+            if tcp::client_id() != client { return; }
+            if let Err(reason) = &next { reply = Some((generation, Some(reason.clone()))); }
+            let mut queue = delivery().lock();
+            queue.connect(client);
+            queue.submit(generation, next);
+        }
+        if query || reply.is_some() {
+            let receipt = {
+                let mut queue = delivery().lock();
+                if tcp::client_id() != client { return; }
+                queue.connect(client);
+                queue.receipt()
+            };
+            // Query replies are never legacy acknowledgements of an update.
+            let (generation,error) = reply.unwrap_or((0,None));
+            report(client,generation,error,receipt);
         }
     }
 }
@@ -321,40 +328,28 @@ fn install(
 
 pub(crate) fn tick() {
     let Some(base) = BASE.get() else { return };
-    let active = ACTIVE.load(Ordering::Acquire);
-    let current = if tcp::has_client() {
-        tcp::client_id()
-    } else {
-        0
-    };
-    if active != 0 && active != current {
+    let Some(mut queue) = delivery().try_lock() else { return };
+    let current = if tcp::has_client() { tcp::client_id() } else { 0 };
+    queue.connect(current);
+    if queue.restoring() {
         if let Err(reason) = install(base, base.snapshot.clone(), Extras::default(), None) {
             diag::note(format!("NRO2 restore failed: {reason}"));
             return;
         }
-        ACTIVE.store(0, Ordering::Release);
-        diag::note(format!("NRO2 Live {active} restored base"));
+        queue.restored();
+        diag::note("NRO2 Live restored base");
     }
-    let Some(next) = PENDING.try_lock().and_then(|mut slot| slot.take()) else {
-        return;
-    };
-    if next.client != current || !tcp::has_client() || tcp::client_id() != current {
-        return;
-    }
-    let error = match install(base, next.snapshot, next.extras, Some(next.families)) {
-        Ok(()) => {
-            ACTIVE.store(current, Ordering::Release);
-            if next.conflicts.is_empty() {
-                diag::note(format!("NRO2 Live applied {current}/{}", next.generation));
-            } else {
-                diag::note(format!("NRO3 Live partial {current}/{} · first conflict {}", next.generation, next.conflicts[0]));
-            }
-            None
+    if current == 0 || !tcp::has_client() || tcp::client_id() != current { return; }
+    let Some((generation,error)) = queue.publish(|next|
+        install(base, next.snapshot, next.extras, Some(next.families))) else { return; };
+    let receipt = queue.receipt();
+    drop(queue);
+    if error.is_none() {
+        if let Some(first) = receipt.1.conflicts.first() {
+            diag::note(format!("NRO3 Live partial {current}/{generation} · first conflict {first}"));
+        } else {
+            diag::note(format!("NRO2 Live applied {current}/{generation}"));
         }
-        Err(reason) => Some(reason.to_owned()),
-    };
-    match error {
-        Some(reason) => report(current, next.generation, Some(reason), &[], &[]),
-        None => report(current, next.generation, None, &next.overrides, &next.conflicts),
     }
+    report(current,generation,error,receipt);
 }
