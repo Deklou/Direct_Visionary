@@ -621,9 +621,7 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
             }
             hitbox_viewer::CAT_HURT if hitbox_viewer::valid_standalone_hurt_range(rule) => {
                 for &slot in rule.costume_slots.as_deref().unwrap() {
-                    if !hurt_structural.insert((kind, slot, rule.motion)) {
-                        return Err("multiple structural hurtbox ranges".into());
-                    }
+                    hurt_structural.insert((kind, slot, rule.motion));
                 }
             }
             hitbox_viewer::CAT_HURT if rule.inject.is_some() => {
@@ -714,6 +712,29 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
 // Live also accepts editor-only operations. Check shared invariants without
 // imposing the standalone exporter's narrower list of supported commands.
 fn validate_dependencies(snapshot: &Snapshot) -> Result<(), String> {
+    // A group index can alias any bone. Only distinct named nodes may
+    // share a motion and costume, with one complete schedule per node.
+    let mut ranges = HashMap::new();
+    for rule in &snapshot.hitbox_rules_scoped {
+        if rule.inject.as_ref().and_then(|i| i.command.as_deref()) != Some("HURT_RANGE_NATIVE") {
+            continue;
+        }
+        let kind = rule.fighter_kind.filter(|k| *k >= 0).ok_or("missing hurtbox fighter")?;
+        if !hitbox_viewer::valid_standalone_hurt_range(rule)
+            || !valid_scope(rule.costume_slots.as_deref()) || !valid_motion(rule.motion)
+        {
+            return Err(format!("invalid hurtbox range fighter {kind} motion {} target {:?}", rule.motion, rule.hitbox_id));
+        }
+        let bone = rule.func.as_deref() == Some("HIT_NODE");
+        let target = rule.hitbox_id.unwrap();
+        for &slot in rule.costume_slots.iter().flatten() {
+            let (named, ids) = ranges.entry((kind, slot, rule.motion))
+                .or_insert_with(|| (bone, HashSet::new()));
+            if (!ids.is_empty() && (!bone || !*named)) || !ids.insert(target) {
+                return Err(format!("conflicting hurtbox range fighter {kind} c{slot:02} motion {} target {target}", rule.motion));
+            }
+        }
+    }
     let traits = &snapshot.trait_rules;
     if traits.len() > crate::slight::fighter_traits::ROW_COUNT
         || traits.iter().enumerate().any(|(i, row)| !row.supported()

@@ -268,3 +268,95 @@ fn t02_t10_source_only_rates_never_mask_installed_edits() {
     assert_eq!(rates, [0.25]);
     assert!(!notes.is_empty());
 }
+
+#[test]
+fn t04_native_nodes_restore_independently_and_reordering_is_not_an_edit() {
+    use crate::data::{HurtTarget, HurtboxStatus};
+    use crate::game_link::LuaArgWire as A;
+    let native = crate::acmd::parse_acmd_script(
+        r#"unsafe extern "C" fn game_attackairhi(agent: &mut L2CAgentBase) {
+frame(agent.lua_state_agent, 7.0);
+if macros::is_excute(agent) {
+    macros::HIT_NODE(agent, Hash40::new("mouth"), *HIT_STATUS_XLU);
+    macros::HIT_NODE(agent, Hash40::new("neck6"), *HIT_STATUS_XLU);
+}
+wait(agent.lua_state_agent, 3.0);
+if macros::is_excute(agent) {
+    macros::HIT_NODE(agent, Hash40::new("mouth"), *HIT_STATUS_NORMAL);
+    macros::HIT_NODE(agent, Hash40::new("neck6"), *HIT_STATUS_NORMAL);
+}
+}"#,
+    );
+    let (old, _) = native.to_hurtboxes();
+    let live = |script: &crate::data::AcmdScript| {
+        let (rules, warning) = VisionaryApp::hurtbox_rules_for(
+            123,
+            old.clone(),
+            vec![],
+            vec![],
+            script.to_hurtboxes().0,
+            vec![],
+            vec![],
+        );
+        assert!(warning.is_none());
+        json!(rules)
+    };
+    let export =
+        |script: &crate::data::AcmdScript| structural_hurtbox_rules(&native, script, 123, "packun");
+    let mut edited = native.clone();
+    for stmt in &mut edited.stmts {
+        if let crate::data::AcmdStmt::Excute(calls) = stmt {
+            calls.reverse();
+        }
+    }
+    assert!(export(&edited).unwrap().is_empty());
+    assert_eq!(live(&edited), json!([]));
+    for (bone, start, end) in [("neck6", 6, 9), ("mouth", 7, 11)] {
+        let target = HurtTarget::Bone(bone.to_owned());
+        edited
+            .replace_native_hurtbox_range_matching(
+                &old,
+                start,
+                end,
+                HurtboxStatus::Xlu,
+                |candidate| candidate == &target,
+            )
+            .unwrap();
+        assert_eq!(live(&edited), json!(export(&edited).unwrap()));
+    }
+    let rules = export(&edited).unwrap();
+    assert_eq!(rules.len(), 2);
+    for (rule, (bone, start, end)) in rules.iter().zip([("mouth", 6., 11.), ("neck6", 5., 9.)]) {
+        let inj = rule.inject.as_ref().unwrap();
+        let id = VisionaryApp::hurtbox_target_key(&HurtTarget::Bone(bone.into()));
+        assert_eq!(rule.hitbox_id, Some(id));
+        assert_eq!(inj.command.as_deref(), Some("HURT_RANGE_NATIVE"));
+        assert_eq!(inj.frame, start);
+        assert_eq!(
+            inj.args,
+            [
+                A::Hash(id),
+                A::Int(2),
+                A::Num(end),
+                A::Num(start),
+                A::Num(end)
+            ]
+        );
+    }
+    assert!(structural_hurtbox_rules(&native, &edited, 123, "kirby").is_err());
+    let mut wrong = edited.clone();
+    wrong
+        .stmts
+        .push(crate::data::AcmdStmt::Raw("unrelated();".into()));
+    assert!(export(&wrong).is_err());
+    for stmt in &mut edited.stmts {
+        if let crate::data::AcmdStmt::Excute(calls) = stmt {
+            calls.retain(|call| {
+                !matches!(call, crate::data::ExcuteStmt::HitStatus {
+                target: HurtTarget::Bone(name), status
+            } if name == "mouth" && status == "HIT_STATUS_NORMAL")
+            });
+        }
+    }
+    assert!(export(&edited).unwrap_err().to_string().contains("mouth"));
+}
