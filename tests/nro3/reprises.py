@@ -11,7 +11,7 @@ import sys
 import time
 from datetime import datetime
 
-SHA = "772d87dbcbfc81488b3ef7ae1a9fe99ae46808b5"
+SHA = "a58d4a197e7206eabef66067ee6e2631b59085ef"
 RULE_HASH = "8b37d8ee4ef3504cb669720eb46a702e911937416bbd795a6436b2cd5ca1c4c0"
 OPEN, CLOSE = b"<TCP_MESSAGE>", b"</TCP_MESSAGE>"
 now = time.monotonic
@@ -243,13 +243,17 @@ def finish(live):
 
 def mario(live, report):
     watch = report["cible"] = dict(kind=0, motion=49267883474)
-    live.publish(0, watch)
+    base = live.publish(0, watch)
     live.stage = "premiere trame de Mario en entrainement"
     next_row(live, now() + 40, watch)
     steps = [(11, 10), (10, None)]
     if report["seance"] == "mario":
         steps.insert(0, (10, 11))
-    source = live.publish(steps[0][0], watch)
+    if report["seance"] == "mario-vide":
+        steps = [(0, 11), (11, None)]
+        source = base
+    else:
+        source = live.publish(steps[0][0], watch)
     # Le joueur peut déjà être en train de frapper lors de la connexion.
     # Attendre la fin de la fenêtre de bascule avant d’armer le coup suivant.
     live.stage = "debut du projet source hors smash"
@@ -319,6 +323,10 @@ def mario(live, report):
         case["actives_apres_retrait"] = [t["seq"] for t in rows if t["frame"] >= 30 and t["attacks"]]
         case["masques_inattendus"] = [t["seq"] for t in rows if t["attacks"] !=
                                       (3 if 14 <= t["frame"] < 21 else 1 if 21 <= t["frame"] < 30 else 0)]
+        if a == 0:
+            # La première phase est celle du jeu. Seule la fin est commune aux deux variantes.
+            case["masques_inattendus"] = case["actives_apres_retrait"]
+            check(any(t["attacks"] for t in rows if t["frame"] < 30), "Smash de reference absent.")
         case["phases_observees"] = all(any(start <= t["frame"] < end for t in rows)
                                        for start, end in [(14, 21), (21, 30), (30, 34), (34, 37)])
         if not case["phases_observees"] or case["masques_inattendus"]:
@@ -362,7 +370,9 @@ def record_trace(live, trace):
 
 
 def observe(live,name,generation):
-    group = dict(phase=name,client=live.client,generation=generation,fin_seq=None,lectures=[],marches=[],etats=[],trous=[],ticks=0,marche=0)
+    group = dict(phase=name, client=live.client, generation=generation, fin_seq=None,
+                 lectures=[], marches=[], etats=[], trous=[], ticks=0, marche=0, trajectoire=[], stick_max=0)
+    streak = 0
     live.report["cas"].append(group)
     live.stage = "mesure de marche " + name
     live.phase = group
@@ -395,16 +405,25 @@ def observe(live,name,generation):
             check(r["kind"]==GANON,"Choisis Ganondorf en joueur 1.")
             if group["fin_seq"] is not None and r["seq"]!=group["fin_seq"]+1:
                 group["trous"].append([group["fin_seq"],r["seq"]])
+                streak = 0
             group["fin_seq"] = r["seq"]
             group["ticks"] += 1
             if r["status"]==WALK and not r["air"] and not r["stopped"]:
                 group["marche"] += 1
+                w = r.get("walk")
+                check(w and all(math.isfinite(w[k]) for k in ("stick", "speed", "pos")),
+                      "Mesure de marche absente ou invalide.")
+                group["trajectoire"].append([r["seq"], w["stick"], w["speed"], w["pos"]])
+                streak = streak + 1 if abs(w["stick"]) >= 0.9 else 0
+                group["stick_max"] = max(group["stick_max"], streak)
+            else:
+                streak = 0
             key = [r[k] for k in ("object","incarnation","costume","status","motion","air","stopped")]
             if not group["etats"] or key!=group["etats"][-1][2:]:
                 group["etats"].append([r["seq"],r["seq"]]+key)
             else:
                 group["etats"][-1][1]=r["seq"]
-            captured = any(len(ev["mesures"]) >= 12 for ev in group["marches"])
+            captured = group["stick_max"] >= 12
             if group["ticks"] >= MAX_FRAMES or (group["ticks"] >= MIN_FRAMES and captured
                                                and group["marche"] >= 90 and r["status"] != WALK):
                 break
@@ -442,13 +461,14 @@ def measure(report, rules, port, installed):
     else:
         print("Retourne dans Smash et repete les smashs lateraux de Mario jusqu'a la fenetre de fin.", flush=True)
     with session(port, rules, report, installed) as live:
-        if report["seance"] in ("mario", "mario-retour"):
+        if report["seance"] in ("mario", "mario-retour", "mario-vide"):
             try:
                 mario(live, report)
             finally:
                 finish(live)
             return
         report["cible"] = WATCH
+        report["colonnes_trajectoire"] = ["seq", "stick_x", "vitesse_x", "position_x"]
         report["colonnes"] = ["frame", "x", "pos_x", "lr", "situation"]
         try:
             for tag in (0, "lent", "rapide"):
@@ -467,7 +487,9 @@ def measure(report, rules, port, installed):
         finally:
             finish(new)
     for group in report["cas"]:
-        if group["trous"] or not any(len(ev["mesures"]) >= 12 for ev in group["marches"]):
+        enough = group["stick_max"] >= 12 if group["generation"] else any(
+            len(ev["mesures"]) >= 12 for ev in group["marches"])
+        if group["trous"] or not enough:
             report["incomplet"] = "Certaines marches sont trop courtes ou discontinues."
 
 
@@ -502,6 +524,27 @@ def diagnostics(report, start, sd):
         time.sleep(0.15)
 
 
+def check_late(report):
+    if report["seance"] != "mario-vide" or not report.get("serie_terminee"):
+        return
+    log = report.get("journal_session", [])
+    session = report["sessions"][-1]
+    first = "NRO2 Live applied %s/%s" % (session["client"], report["cas"][0]["cible"])
+    if first not in log or report.get("journal_tronque") or not report.get("journal_final_confirme"):
+        report["incomplet"] = "Journal de la bascule incomplet."
+        return
+    injections = []
+    for line in log[log.index(first)+1:]:
+        match = re.fullmatch(r"injected collision cat 0 \(motion 0xb78983dd2 frame ([0-9.]+)\)", line)
+        if match:
+            injections.append(float(match[1]))
+    report["frames_injection"] = injections
+    if not injections:
+        report["incomplet"] = "Injection du coup suivant non retrouvee dans le journal."
+    elif any(frame >= 30 for frame in injections):
+        report["alerte"] = "Injection tardive dans le journal."
+
+
 def preflight(repo):
     closed("visionary.exe")
     closed("Ryujinx.exe")
@@ -512,8 +555,8 @@ def preflight(repo):
     check({f.name.lower() for f in plugins.glob("*.nro")} == {
         "lib_effect_viewer.nro", "libarcropolis.nro", "libnro_hook.nro", "libsmashline_plugin.nro"
     }, "Liste des plugins differente de la reference.")
-    check(digest(plugins / "lib_effect_viewer.nro") == "fa314caf424c3d8eae2b351ff5318c08fdf1a336485c3bc07a02da9d7a5748e6",
-          "Le NRO installe ne correspond pas a la premiere serie.")
+    check(digest(plugins / "lib_effect_viewer.nro") == "c46a12dbc7475f60c274ee102060c6850642809d245a56684483a46e72466208",
+          "Le NRO installe ne correspond pas a la serie precedente.")
     owners = {}
     for folder in (sd / "ultimate/mods").iterdir():
         if not folder.is_dir() or folder.name.startswith("."):
@@ -528,7 +571,7 @@ def preflight(repo):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(repo), *args]).decode("utf-8-sig").strip()
 
-    check(git("rev-parse", "HEAD") == "905a9523f4ba692c4fec545cb1a5ee050f48022d", "Revision locale inattendue.")
+    check(git("rev-parse", "HEAD") == "772d87dbcbfc81488b3ef7ae1a9fe99ae46808b5", "Revision locale inattendue.")
     check(git("branch", "--show-current") == "test/nro3-restauration", "Branche locale inattendue.")
     check(re.fullmatch(r"https://github\.com/Deklou/Direct_Visionary(?:\.git)?/?",
                        git("remote", "get-url", "origin"), re.I), "Origine Git inattendue.")
@@ -539,6 +582,39 @@ def preflight(repo):
     print("Cible BSD verifiee -", plugins / "lib_effect_viewer.nro")
 
 
+def run_case(number, repo, expected):
+    report = dict(seance=number, sessions=[], cas=[], serie_terminee=False)
+    try:
+        sd = sd_path(repo)
+        nro, installed = local_check(repo, sd)
+        check(nro == expected, "Le NRO differe du deploiement attendu.")
+        report["nro"] = nro
+        pos = log_position(sd)
+        try:
+            measure(report, load_rules(), listen_port(sd), installed)
+            report["serie_terminee"] = "incomplet" not in report
+        finally:
+            diagnostics(report, pos, sd)
+        check_late(report)
+        if "incomplet" in report:
+            report["serie_terminee"] = False
+    except (KeyboardInterrupt, Exception) as exc:
+        report["serie_terminee"] = False
+        report["arret"] = type(exc).__name__ + " " + str(exc)
+        if report["sessions"] and report["sessions"][-1].get("fin") == "retour 00 non confirme":
+            report["arret"] += " - Retour 00 non confirme, quitte le jeu avant de reprendre."
+    return report
+
+
+def switch_fighter():
+    import ctypes
+    message = ("Mario terminé. Garde cette fenêtre ouverte. Dans Smash, choisis Ganondorf en J1 "
+               "et retourne en entraînement.\n\nUne fois prêt, clique sur OK puis marche de gauche à droite "
+               "en inclinant progressivement le stick à fond. Continue jusqu’à la fenêtre de fin. "
+               "Annuler conserve le bilan de Mario.")
+    return ctypes.windll.user32.MessageBoxW(None, message, "Visionary 70 - Ganondorf", 0x10001) == 1
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "controle":
         try:
@@ -546,36 +622,36 @@ def main():
         except Exception as exc:
             raise SystemExit("Arret avant installation - " + str(exc))
         return
-    if len(sys.argv) != 4 or sys.argv[1] not in ("mario", "mario-retour", "marche") or not re.fullmatch("[0-9a-fA-F]{64}", sys.argv[3]):
-        raise SystemExit("Usage : python reprises.py <mario|mario-retour|marche> <dossier du depot> <SHA256 du NRO>")
+    if len(sys.argv) != 4 or sys.argv[1] not in ("mario", "mario-retour", "mario-vide", "marche", "duo") or not re.fullmatch("[0-9a-fA-F]{64}", sys.argv[3]):
+        raise SystemExit("Usage : python reprises.py <mario|mario-retour|mario-vide|marche|duo> <dossier du depot> <SHA256 du NRO>")
     number = sys.argv[1]
     repo = Path(sys.argv[2])
-    report = dict(commit=SHA, regles=RULE_HASH, seance=number, lanceur=digest(Path(__file__)), sessions=[], cas=[],
-                  serie_terminee=False, conclusion="a analyser",
-                  portee="Masques des attaques et vitesses. Lectures natives avant correction. Aucun comptage des degats.")
+    report = dict(commit=SHA, regles=RULE_HASH, seance=number, lanceur=digest(Path(__file__)),
+                  portee="Mesures en entrainement. Pas de comptage des degats.")
     folder = Path.home() / "Desktop" / "Visionary_Bilans"
     folder.mkdir(exist_ok=True)
     path = folder / ("Bilan_Auto_"+datetime.now().strftime("%Y%m%d_%H%M%S_%f")+".json")
     with path.open("x", encoding="utf-8") as file:
-        try:
-            rules = load_rules()
-            sd = sd_path(repo)
-            report["nro"], installed = local_check(repo, sd)
-            check(report["nro"] == sys.argv[3].lower(), "Le NRO differe du deploiement attendu.")
-            pos = log_position(sd)
-            try:
-                measure(report, rules, listen_port(sd), installed)
-                report["serie_terminee"] = "incomplet" not in report
-                report["conclusion"] = report.get("incomplet", report.get("alerte", "Mesures terminees, bilan a analyser."))
-            finally:
-                diagnostics(report, pos, sd)
-        except (KeyboardInterrupt,Exception) as exc:
-            report["arret"] = type(exc).__name__+" "+str(exc)
-            if report["sessions"] and report["sessions"][-1].get("fin")=="retour 00 non confirme":
-                report["arret"] += " - Retour 00 non confirme, quitte le jeu avant de reprendre."
-            print("Arret -", report["arret"])
-        finally:
-            json.dump(report,file,ensure_ascii=False,indent=1)
+        expected = sys.argv[3].lower()
+        if number == "duo":
+            first = run_case("mario-vide", repo, expected)
+            report["essais"] = [first]
+            if first.get("journal_final_confirme") and not first.get("arret"):
+                json.dump(report, file, ensure_ascii=False, indent=1)
+                file.flush()
+                if switch_fighter():
+                    report["essais"].append(run_case("marche", repo, expected))
+                file.seek(0)
+                file.truncate()
+            report["serie_terminee"] = len(report["essais"]) == 2 and all(r["serie_terminee"] for r in report["essais"])
+            for r in report["essais"]:
+                if "arret" in r:
+                    report["arret"] = r["arret"]
+        else:
+            report.update(run_case(number, repo, expected))
+        report["conclusion"] = ("Mesures terminees, bilan a analyser." if report["serie_terminee"]
+                                else "Mesures incompletes. Envoie le bilan sans recommencer.")
+        json.dump(report, file, ensure_ascii=False, indent=1)
     print("FIN -", report["conclusion"])
     print("Envoie uniquement", path)
     if sys.platform == "win32":
