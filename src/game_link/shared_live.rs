@@ -429,6 +429,30 @@ mod tests {
     }
 
     #[test]
+    fn nro3_t06_refusal_can_precede_the_previous_success() {
+        let mut live = Live { enabled: true, ..Default::default() };
+        let submit = |live: &mut Live, generation| {
+            live.generation = generation;
+            live.submitted = Some(std::time::Instant::now());
+        };
+        submit(&mut live, 1);
+        live.acknowledge(Some(7), &json!({"client":7,"generation":1,"overrides":["weight"]}));
+        submit(&mut live, 2);
+        submit(&mut live, 3);
+        // G2 prepared, G3 refused before the tick that publishes G2.
+        live.acknowledge(Some(7), &json!({"client":7,"generation":3,"error":"refused"}));
+        live.acknowledge(Some(7), &json!({"client":7,"generation":2,"overrides":["damage"]}));
+        assert_eq!(live.error.as_deref(), Some("refused"));
+        assert_eq!(live.confirmed, Some(1)); // currently behind the game
+        assert_eq!(live.overrides, ["weight"]);
+        submit(&mut live, 4);
+        live.acknowledge(Some(7), &json!({"client":7,"generation":4,"overrides":["size"]}));
+        assert_eq!(live.confirmed, Some(4));
+        assert_eq!(live.overrides, ["size"]);
+        assert!(live.error.is_none());
+    }
+
+    #[test]
     fn reports_belong_to_the_current_connection() {
         let mut live = Live { enabled: true, ..Default::default() };
         let report = json!({"client":7,"packages":["A"],"warnings":["conflict"],"planner":2});

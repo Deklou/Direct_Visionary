@@ -2806,6 +2806,9 @@ impl VisionaryApp {
 }
 
 #[cfg(test)]
+mod nro3;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mod_project::MovementEdit;

@@ -7,7 +7,7 @@ use crate::self_damage::{Edit as SelfDamageEdit, Source};
 const MOTION: u64 = 0x1234;
 const OTHER_MOTION: u64 = 0x5678;
 
-fn editor() -> VisionaryApp {
+pub(super) fn editor() -> VisionaryApp {
     let mut app = VisionaryApp::initial_state(
         egui::Context::default(),
         Default::default(),
@@ -588,7 +588,7 @@ fn edit_consistency_speed_order_keeps_collision_sound_effect_and_hurtbox_rules()
     assert!(app.animation_speed_wire_rules().is_empty());
 }
 
-fn editor_with_native_rate() -> VisionaryApp {
+pub(super) fn editor_with_native_rate() -> VisionaryApp {
     let mut app = editor();
     app.state.loaded_body = r#"unsafe extern "C" fn game_attack11(agent: &mut L2CAgentBase) {
     frame(agent.lua_state_agent, 4.0);
