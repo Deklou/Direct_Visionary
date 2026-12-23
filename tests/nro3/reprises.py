@@ -11,7 +11,7 @@ import sys
 import time
 from datetime import datetime
 
-SHA = "a58d4a197e7206eabef66067ee6e2631b59085ef"
+SHA = "3224bbdd827f36764f1bf865cd7b7dce845e1d66"
 RULE_HASH = "8b37d8ee4ef3504cb669720eb46a702e911937416bbd795a6436b2cd5ca1c4c0"
 OPEN, CLOSE = b"<TCP_MESSAGE>", b"</TCP_MESSAGE>"
 now = time.monotonic
@@ -160,6 +160,8 @@ class Live:
             if not self.client or b["client"] != self.client:
                 continue
             if h == "TrainingFrame":
+                if self.report["seance"] == "marche":
+                    record_walk_window(self.connection, b)
                 self.seq = b["seq"]
                 frames = self.connection["trames"].setdefault(str(b["generation"]), {"n": 0, "debut": self.seq})
                 frames.update(n=frames["n"] + 1, fin=self.seq, statut=b.get("status"), mouvement=b["motion"])
@@ -345,6 +347,19 @@ OBSERVE_SECONDS = 6.0
 WALK_FIELDS = {0xee2ec2860:"walk_speed_max",0xef53a098c:"walk_accel_mul",0xea1225bca:"walk_accel_add"}
 
 
+def record_walk_window(connection, frame):
+    # La confirmation peut arriver plusieurs secondes après l'envoi.
+    # Garder aussi la fin de la génération source pendant cette attente.
+    windows = connection.setdefault("transitions", {})
+    phase = windows.setdefault(str(frame["generation"]), dict(debut=[], fin=[]))
+    sample = {k: frame[k] for k in ("seq", "object", "incarnation", "costume", "kind", "status",
+                                    "motion", "air", "stopped", "walk")}
+    if len(phase["debut"]) < 24:
+        phase["debut"].append(sample)
+    phase["fin"].append(sample)
+    del phase["fin"][:-90]
+
+
 def record_trace(live, trace):
     block = live.phase
     if block is None or trace.get("client")!=live.client or trace.get("kind")!=GANON:
@@ -413,7 +428,10 @@ def observe(live,name,generation):
                 w = r.get("walk")
                 check(w and all(math.isfinite(w[k]) for k in ("stick", "speed", "pos")),
                       "Mesure de marche absente ou invalide.")
-                group["trajectoire"].append([r["seq"], w["stick"], w["speed"], w["pos"]])
+                ratios = w.get("ratios")
+                check(isinstance(ratios, list) and len(ratios) == 3 and all(math.isfinite(x) for x in ratios),
+                      "Rapports de marche absents ou invalides.")
+                group["trajectoire"].append([r["seq"], w["stick"], w["speed"], w["pos"], *ratios])
                 streak = streak + 1 if abs(w["stick"]) >= 0.9 else 0
                 group["stick_max"] = max(group["stick_max"], streak)
             else:
@@ -468,7 +486,7 @@ def measure(report, rules, port, installed):
                 finish(live)
             return
         report["cible"] = WATCH
-        report["colonnes_trajectoire"] = ["seq", "stick_x", "vitesse_x", "position_x"]
+        report["colonnes_trajectoire"] = ["seq", "stick_x", "vitesse_x", "position_x", "ratio_rapide", "ratio_moyen", "ratio_lent"]
         report["colonnes"] = ["frame", "x", "pos_x", "lr", "situation"]
         try:
             for tag in (0, "lent", "rapide"):
@@ -555,7 +573,7 @@ def preflight(repo):
     check({f.name.lower() for f in plugins.glob("*.nro")} == {
         "lib_effect_viewer.nro", "libarcropolis.nro", "libnro_hook.nro", "libsmashline_plugin.nro"
     }, "Liste des plugins differente de la reference.")
-    check(digest(plugins / "lib_effect_viewer.nro") == "c46a12dbc7475f60c274ee102060c6850642809d245a56684483a46e72466208",
+    check(digest(plugins / "lib_effect_viewer.nro") == "b311262578ba635829cdab3931746035251917945cf882eefb5c4a1d37f08ad8",
           "Le NRO installe ne correspond pas a la serie precedente.")
     owners = {}
     for folder in (sd / "ultimate/mods").iterdir():
@@ -571,7 +589,7 @@ def preflight(repo):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(repo), *args]).decode("utf-8-sig").strip()
 
-    check(git("rev-parse", "HEAD") == "772d87dbcbfc81488b3ef7ae1a9fe99ae46808b5", "Revision locale inattendue.")
+    check(git("rev-parse", "HEAD") == "a58d4a197e7206eabef66067ee6e2631b59085ef", "Revision locale inattendue.")
     check(git("branch", "--show-current") == "test/nro3-restauration", "Branche locale inattendue.")
     check(re.fullmatch(r"https://github\.com/Deklou/Direct_Visionary(?:\.git)?/?",
                        git("remote", "get-url", "origin"), re.I), "Origine Git inattendue.")
