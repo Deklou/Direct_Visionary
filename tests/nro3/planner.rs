@@ -204,6 +204,26 @@ fn t01_replay_local_conflict_and_control() {
     assert!(base == plan(&[b.clone(), a.clone()]).unwrap().0);
     let error = preview(&base, &conflict).unwrap_err();
     assert!(error.starts_with("ambiguous Live ATTACK "));
+    let (accepted, _, report) = partial(&base, &conflict).unwrap();
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0]["reason"], "ambiguous");
+    let other: Vec<_> = conflict[H]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            !base[H]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["fighter_kind"] == row["fighter_kind"])
+        })
+        .collect();
+    assert!(!other.is_empty());
+    assert!(other
+        .iter()
+        .all(|row| accepted[H].as_array().unwrap().contains(*row)));
+    assert!(partial(&base, &control).unwrap().2.is_empty());
     assert_eq!(
         preview(&plan(&[a]).unwrap().0, &conflict).unwrap_err(),
         error
@@ -362,4 +382,102 @@ fn t03_known_different_parts_can_survive_a_simultaneous_conflict() {
     assert!(result
         .iter()
         .any(|r| r["costume_slots"] == json!([1, 2, 3, 4, 5, 6, 7])));
+}
+
+fn partial(base: &Value, live: &Value) -> Result<(Value, Vec<String>, Vec<Value>), String> {
+    compose::preview_live(base, live, &live["wavedash_mechanics"], true)
+}
+
+#[test]
+fn t01_only_the_disputed_slots_keep_the_complete_installed_attack() {
+    let mut base = fixture(1, 1, 123, 1, 8.)["rules"].clone();
+    base[H][0]["costume_slots"] = json!([1, 3, 7]);
+    let mut edit = fixture(2, 1, 123, 1, 10.)["rules"][H][0].clone();
+    edit["frame_start"] = json!(10.5);
+    edit["frame_end"] = json!(11.499999);
+    let mut add = doctor_side_b()["rules"][H].as_array().unwrap()[2..].to_vec();
+    for row in &mut add {
+        row["fighter_kind"] = json!(1);
+        row["motion"] = json!(123);
+        row["costume_slots"] = edit["costume_slots"].clone();
+        if row["hitbox_id"].is_u64() {
+            row["hitbox_id"] = json!(0);
+        }
+        if row["inject"]["command"] == "ATTACK" {
+            row["inject"]["args"][0]["v"] = json!(0);
+        }
+    }
+    let other = fixture(3, 2, 123, 1, 9.)["rules"][H][0].clone();
+    add.push(edit);
+    let mut live = live_rules();
+    for reverse in [false, true] {
+        if reverse {
+            add.reverse();
+        }
+        live[H] = json!(add);
+        live[H].as_array_mut().unwrap().push(other.clone());
+        let (output, masks, conflicts) = partial(&base, &live).unwrap();
+        assert!(masks.is_empty());
+        assert_eq!(
+            conflicts,
+            vec![
+                json!({"fighter_kind":1,"motion":123,"slots":[1,3,7],"ids":[0],"reason":"ambiguous"})
+            ]
+        );
+        let rows = output[H].as_array().unwrap();
+        assert_eq!(rows.len(), add.len() + 2);
+        assert!(rows.contains(&base[H][0]) && rows.contains(&other));
+        for row in &add {
+            let mut kept = row.clone();
+            kept["costume_slots"] = json!([0, 2, 4, 5, 6]);
+            assert!(rows.contains(&kept));
+        }
+    }
+    // A malformed scope or a combined capacity error is still global.
+    live[H][0]["costume_slots"] = json!([1, 1]);
+    assert!(partial(&base, &live).is_err());
+    live[H][0]["costume_slots"] = json!([1]);
+    live[C] = json!(vec![json!({}); 513]);
+    assert!(partial(&base, &live)
+        .unwrap_err()
+        .contains("limit exceeded"));
+}
+
+#[test]
+fn t03_an_ambiguous_live_member_cannot_publish_its_linked_peer() {
+    let mut base = fixture(1, 1, 123, 1, 8.)["rules"].clone();
+    let mut live = live_rules();
+    let mut first = base[H][0].clone();
+    first["frame_start"] = json!(1.5);
+    first["frame_end"] = json!(2.5);
+    let lifetime = |id, start, end| {
+        json!({"fighter_kind":1,"motion":123,"costume_slots":[0,1],
+        "category":37,"hitbox_id":id,"frame_start":start,"frame_end":end})
+    };
+    let next = json!({"fighter_kind":1,"motion":123,"costume_slots":[0,1],"inject":{
+        "command":"ATTACK_PHASE","frame":5,"args":[{"t":"i","v":1},{"t":"i","v":0}]}});
+    let mut sibling = base[H][0].clone();
+    sibling["hitbox_id"] = json!(7);
+    first["costume_slots"] = json!([0, 1]);
+    live[H] = json!([
+        first,
+        lifetime(0, 1.5, 5.5),
+        lifetime(1, 4.5, 7.5),
+        next,
+        sibling
+    ]);
+    let (out, masks, report) = partial(&base, &live).unwrap();
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0]["ids"], json!([0, 1]));
+    assert!(masks.is_empty());
+    assert_eq!(out[H], json!([base[H][0], sibling]));
+    base[H] = live[H].clone();
+    live[H] = json!([first]);
+    let (out, _, report) = partial(&base, &live).unwrap();
+    assert_eq!(out[H], base[H]);
+    assert_eq!(report[0]["reason"], "linked");
+    live[H] = base[H].clone();
+    let (out, _, report) = partial(&base, &live).unwrap();
+    assert!(report.is_empty());
+    assert_eq!(out[H], live[H]);
 }

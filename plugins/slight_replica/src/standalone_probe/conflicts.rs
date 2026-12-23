@@ -213,3 +213,112 @@ pub(super) fn standalone(
     }
     Ok(blocked)
 }
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Reason {
+    Suppressed,
+    Injected,
+    Ambiguous,
+    Multiple,
+    Linked,
+}
+
+impl Reason {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Suppressed => "native edit overlaps a suppressed ATTACK",
+            Self::Injected => "native edit overlaps an injected ATTACK",
+            Self::Ambiguous => "ambiguous Live ATTACK",
+            Self::Multiple => "multiple Live matches",
+            Self::Linked => "incomplete Live ATTACK sequence",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Live {
+    partial: bool,
+    sites: Sites,
+    blocked: Blocked,
+    groups: BTreeMap<(i64, u64, u8, Reason), Vec<u64>>,
+}
+
+impl Live {
+    pub(super) fn new(base: &[Value], live: &[Value], partial: bool) -> Result<Self, String> {
+        let mut plan = Self {
+            partial,
+            ..Self::default()
+        };
+        if base.is_empty() || live.is_empty() {
+            return Ok(plan);
+        }
+        plan.sites.add(base, false)?;
+        plan.sites.add(live, true)?;
+        let mut incomplete = Vec::new();
+        for (&slot, site) in &plan.sites.entries {
+            let mut shared = site.shared & site.base_linked;
+            while shared != 0 {
+                let group = site.links.expand(1 << shared.trailing_zeros());
+                shared &= !group;
+                if group & site.base_linked & !site.live_lifetimes != 0 {
+                    incomplete.push((slot, group));
+                }
+            }
+        }
+        for (slot, group) in incomplete {
+            plan.suspend(slot, group, Reason::Linked)?;
+        }
+        Ok(plan)
+    }
+
+    fn suspend(&mut self, slot: Slot, group: u8, reason: Reason) -> Result<(), String> {
+        if !self.partial || group == 0 {
+            return Err(format!(
+                "{} {}:{}:attack:{} slot={}",
+                reason.message(),
+                slot.0,
+                slot.1,
+                group.trailing_zeros(),
+                slot.2
+            ));
+        }
+        let bits = self.blocked.0.entry(slot).or_default();
+        if *bits & group == 0 {
+            *bits |= group;
+            self.groups
+                .entry((slot.0, slot.1, group, reason))
+                .or_default()
+                .push(slot.2);
+        }
+        Ok(())
+    }
+
+    pub(super) fn conflict(
+        &mut self,
+        row: &Value,
+        slot: &Value,
+        reason: Reason,
+    ) -> Result<(), String> {
+        let k = key(row, slot)?;
+        let id = bit(row);
+        let group = self
+            .sites
+            .entries
+            .get(&k)
+            .map_or(id, |site| site.links.expand(id));
+        self.suspend(k, group, reason)
+    }
+
+    pub(super) fn finish(self) -> (Blocked, Vec<Value>) {
+        let count = self.groups.len();
+        let mut report: Vec<_> = self.groups.into_iter().take(32).map(|((fighter,motion,bits,reason),mut slots)| {
+            slots.sort_unstable();
+            serde_json::json!({"fighter_kind":fighter,"motion":motion,"ids":ids(bits),"slots":slots,"reason":reason})
+        }).collect();
+        if count > report.len() {
+            report.push(serde_json::json!({"omitted":count-report.len()}));
+        }
+        (self.blocked, report)
+    }
+}

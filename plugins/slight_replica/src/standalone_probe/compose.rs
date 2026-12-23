@@ -9,6 +9,7 @@ pub mod priorities;
 #[path = "decisions.rs"]
 mod decisions;
 use decisions::Decisions;
+use conflicts::Reason;
 #[path = "conflicts.rs"]
 mod conflicts;
 use shared_scripts::ScriptGroup;
@@ -694,7 +695,7 @@ fn slots(row: &Value) -> Result<&Vec<Value>, String> {
         .ok_or_else(|| "invalid Live costumes".into())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Masks {
     entries: BTreeMap<String, BTreeSet<u64>>,
     truncated: bool,
@@ -718,7 +719,7 @@ impl Masks {
     }
 }
 
-fn overlay_rows(family: &str, base: &[Value], live: &[Value], masks: &mut Masks) -> Result<Vec<Value>, String> {
+fn overlay_rows(family: &str, base: &[Value], live: &[Value], masks: &mut Masks, plan: &mut conflicts::Live) -> Result<Vec<Value>, String> {
     if live.is_empty() { return Ok(base.to_vec()); }
     // An unchanged permission must not mask other installed destinations.
     let mut additions = Vec::new();
@@ -776,23 +777,27 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value], masks: &mut Masks)
                 if phased && simple(change) { continue; }
                 if family == HITS && simple(change) && category(row) == 0 && row["suppress"] == true {
                     if distinct_windows(row, change) { continue; }
-                    return Err(format!("native edit overlaps a suppressed ATTACK {key} slot={slot}"));
+                    plan.conflict(row,slot,Reason::Suppressed)?;
+                    continue;
                 }
                 if family == HITS && simple(change) && category(row) == 37 {
                     // A field edit does not reschedule an existing native hit.
                     continue;
                 }
                 if family == HITS && simple(change) && category(row) == 0 && !row["inject"].is_null() {
-                    return Err(format!("native edit overlaps an injected ATTACK {key} slot={slot}"));
+                    plan.conflict(row,slot,Reason::Injected)?;
+                    continue;
                 }
                 if family == HITS && simple(row) && simple(change) {
                     if row["hitbox_id"] != change["hitbox_id"] || distinct_windows(row, change) { continue; }
                     if attack_site(row) != attack_site(change) {
-                        return Err(format!("ambiguous Live ATTACK {key} slot={slot}"));
+                        plan.conflict(row,slot,Reason::Ambiguous)?;
+                        continue;
                     }
                     let originals = inherit.entry((key.clone(),slot.as_u64().unwrap(),row["hitbox_id"].as_u64().unwrap())).or_default();
                     if originals.iter().any(|other| !distinct_windows(other,row)) {
-                        return Err(format!("multiple Live matches {key} slot={slot}"));
+                        plan.conflict(row,slot,Reason::Multiple)?;
+                        continue;
                     }
                     originals.push(row);
                     for (field, value) in change["overrides"].as_object().unwrap() {
@@ -868,7 +873,13 @@ pub fn preview(base: &Value, live: &Value, defaults: &Value) -> Result<Value, St
 }
 
 pub fn preview_report(base: &Value, live: &Value, defaults: &Value) -> Result<(Value, Vec<String>), String> {
+    preview_live(base, live, defaults, false).map(|(value,masks,_)| (value,masks))
+}
+
+pub fn preview_live(base: &Value, live: &Value, defaults: &Value, partial: bool)
+    -> Result<(Value, Vec<String>, Vec<Value>), String> {
     let mut masks = Masks::default();
+    let mut conflicts = Vec::new();
     let mut out = empty();
     let mut traits = trait_fields(base)?;
     for (key,value) in trait_fields(live)? {
@@ -882,7 +893,26 @@ pub fn preview_report(base: &Value, live: &Value, defaults: &Value) -> Result<(V
         let rows = live[family].as_array().ok_or_else(|| format!("missing {family}"))?;
         let limit = limit(family);
         if rows.len() > limit { return Err(format!("Live limit exceeded: {family}")); }
-        let combined = overlay_rows(family,base[family].as_array().map_or(&[],Vec::as_slice),rows,&mut masks)?;
+        let original: &[Value] = base[family].as_array().map_or(&[],Vec::as_slice);
+        let combined = if family == HITS {
+            // The first pass is provisional. If any group is suspended, rebuild
+            // from the immutable base so neither inherited fields nor masks leak.
+            let mut plan = conflicts::Live::new(original, rows, partial)?;
+            let mut trial = masks.clone();
+            let candidate = overlay_rows(family,original,rows,&mut trial,&mut plan)?;
+            let (blocked, report) = plan.finish();
+            let result = if report.is_empty() { candidate } else {
+                conflicts = report;
+                trial = masks.clone();
+                let filtered = blocked.filter(rows)?;
+                let mut check = conflicts::Live::new(original, &filtered, false)?;
+                overlay_rows(family,original,&filtered,&mut trial,&mut check)?
+            };
+            masks = trial;
+            result
+        } else {
+            overlay_rows(family,original,rows,&mut masks,&mut conflicts::Live::default())?
+        };
         if combined.len() > limit { return Err(format!("combined limit exceeded: {family}")); }
         out[family] = Value::Array(combined);
     }
@@ -906,7 +936,7 @@ pub fn preview_report(base: &Value, live: &Value, defaults: &Value) -> Result<(V
         settings["fighters"][kind] = value.clone();
     }
     out["mechanics"] = settings;
-    Ok((out,masks.finish()))
+    Ok((out,masks.finish(),conflicts))
 }
 
 #[derive(Default)]
