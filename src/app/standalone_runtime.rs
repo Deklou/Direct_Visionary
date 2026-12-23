@@ -815,29 +815,11 @@ fn motion_rate_edits(
     edited: &mut crate::data::AcmdScript,
     motion: u64,
 ) -> Result<Vec<HitboxRuleWire>> {
-    let old = original.motion_rate_sites();
-    let new = edited.motion_rate_sites();
-    if original.motion_rate_events() == edited.motion_rate_events() { return Ok(Vec::new()); }
-    if old.len() != new.len() { bail!("motion rate calls must already exist"); }
-    let mut rules = Vec::new();
-    for ((_, before_frame, before), (site, frame, rate)) in old.iter().zip(new) {
-        if *before_frame != frame { bail!("motion rate timing changed"); }
-        if *before == rate { continue; }
-        if !frame.is_finite() || !(0.0..=100000.0).contains(&frame) || frame.fract() != 0.0
-            || old.iter().filter(|(_, other, _)| VisionaryApp::script_to_motion_frame(*other as u32)
-                == VisionaryApp::script_to_motion_frame(frame as u32)).count() != 1
-            || !rate.is_finite() || rate <= 0.0 || rate > 100000.0
-        { bail!("invalid or ambiguous motion rate"); }
-        let (frame_start, frame_end) = VisionaryApp::rule_frame_window(frame as u32);
-        rules.push(HitboxRuleWire {
-            motion, category: crate::game_link::CAT_MOTION_RATE,
-            hitbox_id: None, suppress: false, frame_start, frame_end,
-            overrides: Some(crate::game_link::HbOverridesWire {
-                motion_rate: Some(rate), ..Default::default()
-            }),
-            inject: None, func: None,
-        });
-        *edited.motion_rate_mut(site).context("missing edited rate site")? = *before;
+    let changes = super::motion_rate::changes(&original.motion_rate_events(), edited, motion, None)?;
+    let mut rules = Vec::with_capacity(changes.len());
+    for change in changes {
+        *edited.motion_rate_mut(change.site).context("missing edited rate site")? = change.original;
+        rules.push(change.rule);
     }
     Ok(rules)
 }
@@ -2282,6 +2264,7 @@ fn build_snapshot_inner(
         bail!("Recovery: invalid rule or overlapping saved owners");
     }
     hitboxes.extend(combat_rules);
+    crate::rule_identity::order_hits(&mut hitboxes);
     validate_injected_combat_pairs(&hitboxes)?;
     // A custom animation speed range takes priority over direct native rate setters.
     for rule in hitboxes.iter().filter(|r| r["category"].as_u64() == Some(crate::game_link::CAT_MOTION_MODULE_SET_RATE as u64) && r.get("overrides").is_some_and(|v| !v.is_null())) {

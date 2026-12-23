@@ -64,11 +64,13 @@ fn t08_independent_rows_reversed_under_the_same_id() {
         32
     );
     let other = fixture(3, 2, 123, 1, 7.);
-    assert_eq!(permutations([a, b, other.clone()]).0[H], other["rules"][H]);
+    let (out, notes) = permutations([a, b, other.clone()]);
+    assert_eq!(out[H].as_array().unwrap().len(), 33);
+    assert!(notes.is_empty());
 }
 
 #[test]
-fn t08_equivalent_f32_hitlag_is_disputed_on_all_slots() {
+fn t08_equivalent_f32_hitlag_survives_on_all_slots() {
     let mut a = fixture(1, 1, 123, 1, 5.);
     let mut b = fixture(2, 1, 123, 1, 5.);
     a["rules"][H][0]["overrides"] = json!({"hitlag":0.7});
@@ -77,9 +79,26 @@ fn t08_equivalent_f32_hitlag_is_disputed_on_all_slots() {
     assert_ne!(value(&a), value(&b));
     assert_eq!(value(&a) as f32, value(&b) as f32);
     let other = fixture(3, 2, 123, 1, 7.);
+    let mut revision = b.clone();
+    revision["id"] = a["id"].clone();
+    let (duplicate, warnings) = permutations([a.clone(), revision, other.clone()]);
+    assert!(warnings.is_empty());
+    assert_eq!(duplicate[H].as_array().unwrap().len(), 2);
+
+    let mut live = live_rules();
+    live[H] = b["rules"][H].clone();
+    let (_, masks) =
+        compose::preview_report(&a["rules"], &live, &live["wavedash_mechanics"]).unwrap();
+    assert!(masks.is_empty());
     let (merged, notes) = permutations([a, b, other.clone()]);
-    assert_eq!(merged[H], other["rules"][H]);
-    assert_eq!(notes.len(), 8);
+    assert!(notes.is_empty());
+    let rows = merged[H].as_array().unwrap();
+    assert_eq!(rows.len(), 9);
+    assert!(rows.contains(&other["rules"][H][0]));
+    assert!(rows
+        .iter()
+        .filter(|r| r["fighter_kind"] == 1)
+        .all(|r| r["overrides"]["hitlag"].as_f64().unwrap() as f32 == 0.7f32));
 }
 
 #[test]
@@ -202,4 +221,80 @@ fn t01_replay_local_conflict_and_control() {
     assert!(independent
         .into_iter()
         .all(|row| output[H].as_array().unwrap().contains(row)));
+}
+
+#[test]
+fn t02_only_distinct_native_rate_sites_are_independent() {
+    let rate = |frame: f32, value: f32| {
+        json!({
+            "fighter_kind":1,"motion":123,"costume_slots":[0,1],"category":9,
+            "frame_start":frame-0.5,"frame_end":(frame+0.5).next_down(),
+            "suppress":false,"overrides":{"motion_rate":value}
+        })
+    };
+    let first = rate(3., 1.5);
+    let late = rate(13., 0.75);
+    let mut a = compose::empty();
+    a[H] = json!([first]);
+    let mut b = compose::empty();
+    b[H] = json!([late]);
+    let witness = fixture(3, 2, 123, 1, 7.);
+    let (merged, notes) = permutations([
+        package(1, a.clone()),
+        package(2, b.clone()),
+        witness.clone(),
+    ]);
+    assert!(notes.is_empty());
+    assert_eq!(merged[H], json!([first, late, witness["rules"][H][0]]));
+    let mut live = live_rules();
+    live[H] = json!([late]);
+    assert_eq!(preview(&a, &live).unwrap()[H], json!([first, late]));
+
+    // A real override masks just the first site on c00. Removing it restores both.
+    let mut base = a.clone();
+    base[H] = json!([first, late]);
+    live[H] = json!([rate(3., 2.)]);
+    live[H][0]["costume_slots"] = json!([0]);
+    let out = preview(&base, &live).unwrap();
+    let mut untouched = first.clone();
+    untouched["costume_slots"] = json!([1]);
+    assert_eq!(out[H], json!([untouched, late, live[H][0]]));
+    assert_eq!(preview(&base, &live_rules()).unwrap()[H], base[H]);
+
+    let mut wide = late.clone();
+    wide["frame_end"] = json!(14.);
+    let mut other_family = late.clone();
+    other_family["category"] = json!(29);
+    for disputed in [rate(3., 2.), wide, other_family] {
+        b[H] = json!([disputed]);
+        let (merged, notes) = permutations([
+            package(1, a.clone()),
+            package(2, b.clone()),
+            witness.clone(),
+        ]);
+        assert_eq!(merged[H], witness["rules"][H]);
+        assert!(!notes.is_empty());
+    }
+}
+
+#[test]
+fn t08_dependent_order_integer_keys_and_adjacent_floats_stay_distinct() {
+    for field in ["hitlag", "angle", "bone"] {
+        let mut a = fixture(1, 1, 123, 1, 5.);
+        let mut b = fixture(2, 1, 123, 1, 5.);
+        a["rules"][H][0]["overrides"] = json!({field:16777216});
+        b["rules"][H][0]["overrides"] = json!({field:16777217});
+        if field == "hitlag" {
+            a["rules"][H][0]["overrides"] = json!({"hitlag":0.7f32});
+            b["rules"][H][0]["overrides"] = json!({"hitlag":f32::from_bits(0.7f32.to_bits()+1)});
+        }
+        let other = fixture(3, 2, 123, 1, 7.);
+        assert_eq!(permutations([a, b, other.clone()]).0[H], other["rules"][H]);
+    }
+    for a in [fixture(1, 1, 123, 2, 5.), doctor_side_b()] {
+        let mut b = a.clone();
+        b["rules"][H].as_array_mut().unwrap().reverse();
+        let other = fixture(3, 2, 123, 1, 7.);
+        assert_eq!(permutations([a, b, other.clone()]).0[H], other["rules"][H]);
+    }
 }

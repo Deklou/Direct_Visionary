@@ -134,7 +134,7 @@ fn t03_conflict_on_one_id_can_split_a_continuing_part() {
 }
 
 #[test]
-fn t02_t10_source_only_rates_follow_an_unrelated_saved_edit() {
+fn t02_t10_source_only_rates_never_mask_installed_edits() {
     use super::super::edit_consistency_tests::{editor, editor_with_native_rate};
     let mut app = editor_with_native_rate();
     app.move_source_cache.insert(
@@ -188,6 +188,7 @@ fn t02_t10_source_only_rates_follow_an_unrelated_saved_edit() {
             "{:?}",
             report.missing_source
         );
+        assert!(report.rejected_rates.is_empty());
         let mut rows: Vec<_> = reopened
             .parked_live_acmd
             .iter()
@@ -219,13 +220,39 @@ fn t02_t10_source_only_rates_follow_an_unrelated_saved_edit() {
         |r| r["motion"] == VisionaryApp::motion_hash_from_name("attack_11")
             && r["overrides"]["motion_rate"] == 0.5
     ));
-    // A2: a second move with no edit masks the installed rate.
-    let (rates, notes) = overlay(rows);
-    assert_eq!(rates, [0.75, 1.0]);
-    assert!(!notes.is_empty());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(overlay(rows), (vec![1.5], vec![]));
     project.fighters.get_mut("mario").unwrap().scoped_acmd[0]
         .edits
         .acmd
         .clear();
     assert_eq!(overlay(reload(&project).0), (vec![1.5], vec![]));
+
+    // An actual edit on N must survive both paths. Its second site is inherited.
+    let mut script = native.clone();
+    *script.motion_rate_mut(first).unwrap() = 0.25;
+    let mut validation = script.clone();
+    let delta = motion_rate_edits(&native, &mut validation, motion).unwrap();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(validation.motion_rate_events(), native.motion_rate_events());
+    let record = EditRecord {
+        fighter: "mario".into(),
+        fighter_display: "Mario".into(),
+        move_name: "attack_12".into(),
+        hitboxes: vec![],
+        hitboxes_pristine: vec![],
+        script,
+        slot_scope: Some(0),
+        slot_scopes: vec![],
+    };
+    project.fighters.get_mut("mario").unwrap().scoped_acmd[0]
+        .edits
+        .acmd
+        .insert("attack_12".into(), record);
+    let (rows, saved) = reload(&project);
+    assert_eq!(rows, [scoped_wire(0, &[0], &delta[0]).unwrap()]);
+    assert_eq!(rows, reload(&saved).0);
+    let (rates, notes) = overlay(rows);
+    assert_eq!(rates, [0.25]);
+    assert!(!notes.is_empty());
 }

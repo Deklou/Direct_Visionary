@@ -18,6 +18,26 @@ const KEYS: [&str; 8] = [
     "trait_rules",
 ];
 
+// A native preview belongs to one site and one edit of one field. An
+// unrelated property can change without cancelling the user's selection.
+type NativeField = (String, String, String);
+
+fn unique_attack_sites(rules: &Value) -> (Vec<(usize, String)>, bool) {
+    let mut keys = std::collections::BTreeMap::new();
+    for (index, row) in rules["hitbox_rules_scoped"].as_array().into_iter().flatten().enumerate() {
+        if row["category"].as_u64().unwrap_or(0) != 0 || !row["inject"].is_null()
+            || row["suppress"] == true || !row["hitbox_id"].is_u64() { continue; }
+        let site = json!([row["fighter_kind"], row["motion"], row["hitbox_id"],
+            row["costume_slots"], crate::rule_identity::attack_site(row)]).to_string();
+        keys.entry(site).and_modify(|i| *i = None).or_insert(Some(index));
+    }
+    // Never let a checkbox address two indistinguishable calls.
+    let ambiguous = keys.values().any(Option::is_none);
+    let mut sites: Vec<_> = keys.into_iter().filter_map(|(site, i)| Some((i?, site))).collect();
+    sites.sort_unstable_by_key(|(i, _)| *i);
+    (sites, ambiguous)
+}
+
 #[derive(Default)]
 pub(super) struct Live {
     pub enabled: bool,
@@ -40,7 +60,7 @@ pub(super) struct Live {
     project: Option<PathBuf>,
     id: Option<String>,
     replace: bool,
-    native: std::collections::BTreeSet<(String, String)>,
+    native: std::collections::BTreeSet<NativeField>,
     error: Option<String>,
 }
 
@@ -74,6 +94,11 @@ impl Live {
         };
         for key in KEYS {
             if let Some(rows) = value.get_mut(key) {
+                if key == "hitbox_rules_scoped" {
+                    if let Some(hits) = rows.as_array_mut() {
+                        crate::rule_identity::order_hits(hits);
+                    }
+                }
                 self.rules[key] = rows.take();
             } else if key.ends_with("_scoped")
                 && value.get(key.trim_end_matches("_scoped")).is_some()
@@ -118,14 +143,11 @@ impl Live {
         let mut rules = self.rules.clone();
         let mut retained = std::collections::BTreeSet::new();
         if !self.native.is_empty() {
-            for row in rules["hitbox_rules_scoped"]
-                .as_array_mut()
-                .into_iter()
-                .flatten()
-            {
-                let key = row.to_string();
+            for (index, site) in unique_attack_sites(&rules).0 {
+                let row = &mut rules["hitbox_rules_scoped"][index];
                 for (field, value) in row["overrides"].as_object_mut().into_iter().flatten() {
-                    let mask = (key.clone(), field.clone());
+                    if field == "source_attack" { continue; }
+                    let mask = (site.clone(), field.clone(), value.to_string());
                     if self.native.contains(&mask) {
                         retained.insert(mask);
                         *value = Value::Null;
@@ -336,13 +358,21 @@ impl GameLink {
         if !live.installed.is_empty() || !live.packages.is_empty() {
             ui.collapsing("Use native ATTACK values for this preview", |ui| {
                 ui.weak("Applies to the current edit only. Removing an edit restores the installed mod.");
-                for row in live.rules["hitbox_rules_scoped"].as_array().into_iter().flatten() {
-                    if row["category"].as_u64().unwrap_or(0) != 0 || !row["inject"].is_null()
-                        || row["suppress"] == true || !row["hitbox_id"].is_u64() { continue; }
-                    for field in row["overrides"].as_object().into_iter().flat_map(|o| o.keys()).filter(|k| *k != "source_attack") {
-                        let mask = (row.to_string(),field.clone());
+                let (sites, ambiguous) = unique_attack_sites(&live.rules);
+                if ambiguous {
+                    ui.colored_label(ui.visuals().warn_fg_color, "Native preview unavailable for indistinguishable ATTACK calls.");
+                }
+                for (index, site) in sites {
+                    let row = &live.rules["hitbox_rules_scoped"][index];
+                    for (field, value) in row["overrides"].as_object().into_iter().flatten() {
+                        if field == "source_attack" { continue; }
+                        let mask = (site.clone(), field.clone(), value.to_string());
                         let mut native = live.native.contains(&mask);
-                        let label = format!("Fighter {} · motion {} · ID {} · {} · {}",
+                        let window = match (row["frame_start"].as_f64(), row["frame_end"].as_f64()) {
+                            (Some(lo), Some(hi)) => format!(" · motion frames {lo:.2}–{hi:.2}"),
+                            _ => String::new(),
+                        };
+                        let label = format!("Fighter {} · motion {} · ID {} · {}{window} · {}",
                             row["fighter_kind"],row["motion"],row["hitbox_id"],row["costume_slots"],field);
                         if ui.push_id(&mask,|ui| ui.checkbox(&mut native,label)).inner.changed() {
                             if native { live.native.insert(mask); } else { live.native.remove(&mask); }
@@ -490,6 +520,65 @@ mod tests {
         drop(s);
         publish();
         assert_eq!(link.shared.lock().unwrap().take_outbox().len(), 5);
+    }
+
+    #[test]
+    fn native_field_survives_sibling_edits_but_not_a_new_value_or_site() {
+        let mut live = Live { enabled: true, ..Default::default() };
+        for key in KEYS { live.rules[key] = json!([]); }
+        let h = "hitbox_rules_scoped";
+        let row = json!({"fighter_kind":1,"motion":123,"hitbox_id":0,"costume_slots":[0],
+            "frame_start":3.5,"frame_end":4.49,"overrides":{"damage":19,"size":4}});
+        let mut later = row.clone();
+        later["frame_start"] = json!(7.5);
+        later["frame_end"] = json!(8.49);
+        live.rules[h] = json!([row, later]);
+        let key = (unique_attack_sites(&live.rules).0[0].1.clone(), "damage".into(), "19".into());
+        let send = |live: &mut Live| {
+            live.dirty = true;
+            live.flush(7, None);
+            let frame = live.pending.take().unwrap();
+            let text = frame.strip_prefix("<TCP_MESSAGE>").unwrap().strip_suffix("</TCP_MESSAGE>").unwrap();
+            serde_json::from_str::<Value>(text).unwrap()["nro2_live"]["rules"][h].clone()
+        };
+        live.native.insert(key.clone());
+        live.rules[h][0]["overrides"]["size"] = json!(6);
+        let sent = send(&mut live);
+        assert_eq!(sent[0]["overrides"], json!({"damage":null,"size":6}));
+        assert_eq!(sent[1], later);
+        assert_eq!(live.rules[h][0]["overrides"]["damage"], 19);
+        for (field, value) in [("damage", json!(21)), ("costume_slots", json!([1])),
+            ("func", json!("ATTACK_IGNORE_THROW")), ("source_attack", json!([7,40,30,0,20]))] {
+            live.rules[h] = json!([row]);
+            live.native.insert(key.clone());
+            let target = &mut live.rules[h][0];
+            if field == "damage" || field == "source_attack" {
+                target["overrides"][field] = value;
+            } else {
+                target[field] = value;
+            }
+            assert_eq!(send(&mut live), live.rules[h]);
+            assert!(live.native.is_empty());
+        }
+        live.rules[h] = json!([row, row]);
+        live.native.insert(key);
+        assert_eq!(unique_attack_sites(&live.rules), (vec![], true));
+        assert_eq!(send(&mut live), live.rules[h]);
+        assert!(live.native.is_empty());
+    }
+
+    #[test]
+    fn live_staging_orders_moves_without_reordering_their_calls() {
+        let mut live = Live { enabled: true, ..Default::default() };
+        let row = |motion, id| json!({"fighter_kind":1,"motion":motion,"hitbox_id":id});
+        let a = row(10, 3);
+        let b = row(10, 0);
+        let other = row(20, 2);
+        for input in [json!([other,a,b]), json!([a,other,b]), json!([a,b,other])] {
+            let frame = format!("<TCP_MESSAGE>{}</TCP_MESSAGE>", json!({"hitbox_rules_scoped": input}));
+            assert!(live.stage(&frame));
+            assert_eq!(live.rules["hitbox_rules_scoped"], json!([a,b,other]));
+        }
     }
 
     #[test]
