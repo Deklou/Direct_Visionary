@@ -1,4 +1,5 @@
 """Mesures Live #70 en entraînement. Contrôle des phases et de la marche."""
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -187,7 +188,7 @@ class Live:
         raise TimeoutError("Delai depasse - " + self.stage)
 
     def handshake(self):
-        deadline = now() + 18
+        deadline = now() + (30 if self.report["seance"] == "marche" else 18)
         while self.read(deadline) is not None:
             pass
         check(self.active == 0 and not self.prepared, "Une autre session Live est active.")
@@ -368,16 +369,26 @@ def observe(live,name,generation):
     try:
         # Sans publication après reconnexion, seules les traces natives sont
         # disponibles. Ne surtout pas envoyer 00 avant cette observation.
-        end = now()+(OBSERVE_SECONDS if generation==0 else 35)
-        while now()<end:
+        started = now()
+        end = started + (3 * OBSERVE_SECONDS if generation == 0 else 35)
+        while now() < end:
+            deadline = end
+            if generation == 0:
+                # Le premier lot de traces peut arriver après le délai normal.
+                if now() >= started + OBSERVE_SECONDS:
+                    if any(len(ev["mesures"]) >= 12 for ev in group["marches"]):
+                        break
+                    deadline = min(end, now() + 1)
+                else:
+                    deadline = started + OBSERVE_SECONDS
             try:
-                r = live.read(end)
+                r = live.read(deadline)
             except TimeoutError:
-                if generation==0:
-                    break
-                raise
-            if generation==0:
-                check(r is None and live.active==0 and not live.prepared,"Couche Live inattendue apres reconnexion.")
+                if generation != 0:
+                    raise
+                r = None
+            if generation == 0:
+                check(r is None and live.active == 0 and not live.prepared, "Couche Live inattendue apres reconnexion.")
                 continue
             if r is None or r["generation"]!=generation:
                 continue
@@ -393,7 +404,9 @@ def observe(live,name,generation):
                 group["etats"].append([r["seq"],r["seq"]]+key)
             else:
                 group["etats"][-1][1]=r["seq"]
-            if group["ticks"]>=MAX_FRAMES or (group["ticks"]>=MIN_FRAMES and group["marche"]>=90 and r["status"]!=WALK):
+            captured = any(len(ev["mesures"]) >= 12 for ev in group["marches"])
+            if group["ticks"] >= MAX_FRAMES or (group["ticks"] >= MIN_FRAMES and captured
+                                               and group["marche"] >= 90 and r["status"] != WALK):
                 break
         if generation:
             check(group["ticks"]>=MIN_FRAMES,"Duree de mesure insuffisante.")
@@ -406,31 +419,37 @@ def connect(port):
     return socket.create_connection(("127.0.0.1", port), timeout=5)
 
 
+@contextmanager
+def session(port, rules, report, installed):
+    for attempt in range(2):
+        with connect(port) as sock:
+            live = Live(sock, rules, report, installed)
+            try:
+                live.handshake()
+            except TimeoutError:
+                # Ne réessayer qu'avant tout projet et sans confirmation reçue.
+                if attempt or live.sent or live.connection["confirmations"]:
+                    raise
+                continue
+            yield live
+            return
+
+
 def measure(report, rules, port, installed):
-    if report["seance"] in ("mario", "mario-retour"):
-        print("Retourne dans Smash et repete les smashs lateraux de Mario jusqu'a la fenetre de fin.", flush=True)
-        for attempt in range(2):
-            with connect(port) as sock:
-                live = Live(sock, rules, report, installed)
-                try:
-                    live.handshake()
-                except TimeoutError:
-                    # Une seule reconnexion, avant tout envoi de projet.
-                    if attempt or live.sent or live.connection["confirmations"]:
-                        raise
-                    continue
-                try:
-                    mario(live, report)
-                finally:
-                    finish(live)
-                return
-    with connect(port) as sock:
-        live = Live(sock, rules, report, installed)
-        live.handshake()
-        report["cible"] = WATCH
-        report["colonnes"] = ["frame", "x", "pos_x", "lr", "situation"]
+    if report["seance"] == "marche":
         print("Ganondorf - Marche de gauche a droite. Incline le stick progressivement jusqu'au bout.", flush=True)
         print("Continue pendant la reconnexion automatique jusqu'a FIN.", flush=True)
+    else:
+        print("Retourne dans Smash et repete les smashs lateraux de Mario jusqu'a la fenetre de fin.", flush=True)
+    with session(port, rules, report, installed) as live:
+        if report["seance"] in ("mario", "mario-retour"):
+            try:
+                mario(live, report)
+            finally:
+                finish(live)
+            return
+        report["cible"] = WATCH
+        report["colonnes"] = ["frame", "x", "pos_x", "lr", "situation"]
         try:
             for tag in (0, "lent", "rapide"):
                 observe(live, str(tag), live.publish(tag, WATCH))
@@ -439,9 +458,7 @@ def measure(report, rules, port, installed):
             raise
         live.connection["fin"] = "deconnexion volontaire sans envoi de 00"
     time.sleep(1.0)
-    with connect(port) as sock:
-        new = Live(sock, rules, report, installed)
-        new.handshake()
+    with session(port, rules, report, installed) as new:
         check(new.client != live.client, "Identifiant de connexion inchange.")
         observe(new, "apres deconnexion sans publication", 0)
         try:
@@ -475,8 +492,8 @@ def diagnostics(report, start, sd):
         report["journal_tronque"] = len(lines)>300 or len(buf)>=4194304
         restored = "NRO2 Live restored base"
         report["journal_final_confirme"] = last in lines and restored in lines[lines.index(last):]
-        if report["seance"] == "marche" and len(report["sessions"]) == 2:
-            previous = report["sessions"][0]
+        previous = next((s for s in report["sessions"] if s.get("fin") == "deconnexion volontaire sans envoi de 00"), None)
+        if previous is not None and previous is not session:
             before = "NRO2 Live applied %s/%s" % (previous["client"], previous["publications"][-1]["generation"])
             after = prefix + "1"
             report["restauration_intermediaire"] = before in lines and after in lines and restored in lines[lines.index(before):lines.index(after)]
