@@ -165,7 +165,7 @@ pub(crate) fn owner() -> bool {
 
 pub(crate) fn start() {
     diag::note(format!("NRO2 owner={:#x}", token()));
-    diag::note("Visionary shared planner v2");
+    diag::note(super::compose::PHASE_ENGINE);
     #[cfg(not(feature = "shared-live"))]
     submit(visionary_register_v1);
 }

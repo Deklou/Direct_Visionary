@@ -30,3 +30,25 @@ impl ScriptGroup {
         self.scripts.iter().all(|name| other.scripts.binary_search(name).is_err())
     }
 }
+
+// Older v1 engines may accept only ATTACK. The endpoint alone cannot tell.
+pub const PHASE_ENGINE: &str = "Visionary shared planner v2 + attack-phases-v1";
+
+pub fn phase_commands(rules: &serde_json::Value) -> Vec<&'static str> {
+    let mut commands = std::collections::BTreeSet::new();
+    for row in rules["hitbox_rules_scoped"].as_array().into_iter().flatten() {
+        match row["inject"]["command"].as_str() {
+            Some("ATTACK_NEW") => { commands.insert("ATTACK_NEW"); }
+            Some("ATTACK_PHASE") => { commands.insert("ATTACK_PHASE"); }
+            _ => continue,
+        }
+    }
+    commands.into_iter().collect()
+}
+
+pub fn valid_phase_declaration(package: &serde_json::Value, rules: &serde_json::Value) -> bool {
+    match package.get("required_phase_commands") {
+        None => true, // Legacy manifests have no declaration.
+        Some(declared) => *declared == serde_json::json!(phase_commands(rules)),
+    }
+}

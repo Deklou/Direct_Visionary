@@ -23,6 +23,11 @@ QUICK = [
      CONFLICT, "lost cancel_rules_scoped"),
 ]
 EXTENDED = [
+    ("per-mod config treated as shared", "compose.rs", 'if path == "config.json" { continue; }', "",
+     "coexistence::config_is_local_but_shared_resources_still_conflict", "false resource conflict:"),
+    ("ignored phase declaration", "compose.rs", "if !shared_scripts::valid_phase_declaration(&package, &rules)",
+     "if false", "coexistence::phase_requirements_follow_the_rules_even_with_legacy_packages",
+     "inconsistent phase declaration accepted"),
     ("ignored geometry", "live/state.rs", "i < 5 || i == 7", "i < 5 || i >= 6",
      CONFLICT, "missing hurtbox_geometry_rules_scoped"),
     ("failed restore recorded", "live/state.rs", "apply(std::array::from_fn(|i| old[i] != new[i]))?;",

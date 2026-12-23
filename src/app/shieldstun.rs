@@ -116,7 +116,7 @@ impl VisionaryApp {
             egui::DragValue::new(&mut multiplier)
                 .range(0.1..=100.0).speed(0.05).max_decimals(3).suffix("×"),
         ).changed();
-        ui.weak("Absolute multiplier for all supported attack phases; overrides native shield setoff calls. Disable to use the game's values on the next playback. Live only.");
+        ui.weak("In Live, this multiplier overrides native shield setoff on all supported phases. Standalone export rejects edits to both on the same move and costumes.");
         if !changed {
             return;
         }
@@ -161,7 +161,7 @@ impl VisionaryApp {
             egui::DragValue::new(&mut multiplier)
                 .range(0.0..=100.0).speed(0.05).max_decimals(3).suffix("×"),
         ).changed();
-        ui.weak("Scales the defender's native horizontal recoil after shieldstun is calculated. 0 removes the initial recoil; 1 preserves it. Direct fighter hits only. Live only.");
+        ui.weak("Scales the defender's native horizontal recoil after shieldstun is calculated. 0 removes the initial recoil; 1 preserves it. Direct fighter hits only.");
         if !changed {
             return;
         }

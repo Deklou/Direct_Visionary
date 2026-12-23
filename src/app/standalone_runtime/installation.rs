@@ -2,13 +2,15 @@
 mod packages;
 use super::shared_export::{inventory, verify_endpoint};
 use anyhow::Result;
+use crate::mod_export::shared_scripts::{phase_commands, PHASE_ENGINE};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
 
 const PLUGINS: &str = "atmosphere/contents/01006A800016E000/romfs/skyline/plugins";
 const LIMIT: u64 = 32 * 1024 * 1024;
 
-fn inspect_plugin(path: &Path, label: &str, notes: &mut Vec<String>) -> Result<Option<Vec<u8>>> {
+fn inspect_plugin(path: &Path, label: &str, notes: &mut Vec<String>,
+    unverified_phases: &mut Vec<String>) -> Result<Option<Vec<u8>>> {
     let size = path.metadata()?.len();
     if size > LIMIT {
         notes.push(format!("{label}: plugin too large to inspect."));
@@ -27,6 +29,9 @@ fn inspect_plugin(path: &Path, label: &str, notes: &mut Vec<String>) -> Result<O
     let marker = b"Visionary shared planner v2";
     if !bytes.windows(marker.len()).any(|part| part == marker) {
         notes.push(format!("{label}: older shared engine. Update Live and re-export before relying on priorities or partial script recovery."));
+    }
+    if !bytes.windows(PHASE_ENGINE.len()).any(|part| part == PHASE_ENGINE.as_bytes()) {
+        unverified_phases.push(label.to_owned());
     }
     Ok(Some(bytes))
 }
@@ -72,11 +77,12 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     let plugins = sd.join(PLUGINS);
     let mut live = 0;
+    let mut unverified_phases = Vec::new();
     if plugins.try_exists()? {
         for entry in fs::read_dir(plugins)? {
             let entry = entry?;
             if entry.file_type()?.is_file()
-                && inspect_plugin(&entry.path(), &entry.file_name().to_string_lossy(), &mut notes)?.is_some() {
+                && inspect_plugin(&entry.path(), &entry.file_name().to_string_lossy(), &mut notes, &mut unverified_phases)?.is_some() {
                 live += 1;
             }
         }
@@ -97,7 +103,7 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
             let rules = root.join("runtime_rules.json");
             let mut package = json!({});
             if plugin.try_exists()? && plugin.symlink_metadata()?.is_file() {
-                if let Some(image) = inspect_plugin(&plugin, &name, &mut notes)? {
+                if let Some(image) = inspect_plugin(&plugin, &name, &mut notes, &mut unverified_phases)? {
                     if rules.is_file() && rules.symlink_metadata()?.is_file() && rules.metadata()?.len() <= 2 * 1024 * 1024 {
                         let data = fs::read(&rules)?;
                         if matches_plugin(&image, &data) {
@@ -119,6 +125,17 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
     }
     folders[usize::from(candidate.is_some())..].sort_by(|a, b| a.0.cmp(&b.0));
     packages::check_scripts(&folders, &mut notes);
+    if !unverified_phases.is_empty() {
+        unverified_phases.sort();
+        // Inspect the rules themselves, including exports predating the declaration.
+        for (name, package) in &folders {
+            let commands = phase_commands(&package["rules"]);
+            if !commands.is_empty() {
+                notes.push(format!("{name} requires {}. Support unconfirmed in {}. An older engine owning the session may reject this mod. Update Live and re-export older mods.",
+                    commands.join(", "), unverified_phases.join(", ")));
+            }
+        }
+    }
     for (index, (name, package)) in folders.iter().enumerate() {
         let is_candidate = index == 0 && candidate.is_some();
         if let Some(id) = package["id"].as_str() {
@@ -236,6 +253,35 @@ pub(in crate::app) fn show_inventory() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_warning_depends_on_actual_commands_and_possible_owners() {
+        use super::super::{nro3::compose, shared_export::binary_tests::endpoint_fixture};
+        let sd = tempfile::tempdir().unwrap();
+        let plugins = sd.path().join(PLUGINS);
+        fs::create_dir_all(&plugins).unwrap();
+        let path = plugins.join("lib_effect_viewer.nro");
+        let mut p = json!({"abi":1,"id":"a".repeat(32),"rules":compose::empty(),"requires":["runtime-v1"]});
+        let mut old = endpoint_fixture();
+        old.extend_from_slice(b"Visionary shared planner v2");
+        fs::write(&path, &old).unwrap();
+        assert!(check(sd.path(), Some(&p)).unwrap().is_empty());
+        p["rules"]["hitbox_rules_scoped"] = json!([{"inject":{"command":"ATTACK_NEW"}}]);
+        assert!(packages::supported(&p));
+        let warnings = check(sd.path(), Some(&p)).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("ATTACK_NEW") && warnings[0].contains("lib_effect_viewer.nro"));
+        p["required_phase_commands"] = json!(["ATTACK_PHASE"]);
+        assert!(!packages::supported(&p));
+        p["required_phase_commands"] = json!(["ATTACK_NEW"]);
+        assert!(packages::supported(&p));
+        assert_eq!(check(sd.path(), Some(&p)).unwrap(), warnings);
+        let mut current = endpoint_fixture();
+        current.extend_from_slice(PHASE_ENGINE.as_bytes());
+        fs::write(&path, &current).unwrap();
+        assert!(check(sd.path(), Some(&p)).unwrap().is_empty());
+        assert_eq!(fs::read(path).unwrap(), current);
+    }
 
     #[test]
     fn a_single_hybrid_export_gets_the_same_script_checks_as_the_engine() {

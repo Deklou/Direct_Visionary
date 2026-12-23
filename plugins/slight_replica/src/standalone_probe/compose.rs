@@ -15,6 +15,8 @@ mod conflicts;
 #[path = "sites.rs"]
 mod sites;
 use shared_scripts::ScriptGroup;
+#[cfg(not(test))]
+pub(super) use shared_scripts::PHASE_ENGINE;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,6 +62,9 @@ impl Registry {
         }
         trait_fields(&rules)?;
         check_limits(&rules, "project")?;
+        if !shared_scripts::valid_phase_declaration(&package, &rules) {
+            return Err("inconsistent attack phase requirements".into());
+        }
         let script = package["scripts"].as_str().unwrap_or("");
         let hybrid = if script.is_empty() { None } else {
             // Previous v1 packages did not describe their agents. Treat them as
@@ -155,6 +160,49 @@ impl Registry {
         })
     }
 
+    // A module has one enable callback. Do not call every disabled group a clash.
+    fn script_report(&self, id: &str, groups: &[ScriptGroup]) -> String {
+        let others = self.hybrids.iter().filter(|(other, _)| other.as_str() != id)
+            .map(|(_, (_, groups))| groups);
+        if groups.is_empty() || others.clone().any(|g| g.is_empty()) {
+            return "unknown ACMD scope".into();
+        }
+        let mut clashes = Vec::new();
+        let mut collateral = Vec::new();
+        // Bound diagnostic work even for large or disputed script manifests.
+        let mut budget = 32_768;
+        'groups: for group in groups {
+            let mut conflict = false;
+            for other in others.clone().flatten() {
+                if budget == 0 { break 'groups; }
+                budget -= 1;
+                if !group.compatible(other) {
+                    conflict = true;
+                    break;
+                }
+            }
+            let names = if conflict { &mut clashes } else { &mut collateral };
+            if names.len() < 3 {
+                let name = self.owners.get(id).and_then(|map| map.get(&group.agent))
+                    .map(|(_, name)| name.chars().filter(|c| !c.is_control() && *c != '<').take(32).collect::<String>())
+                    .unwrap_or_else(|| format!("{:#x}", group.agent));
+                let slots = &group.slots[..group.slots.len().min(8)];
+                let suffix = if group.slots.len() > slots.len() { "..." } else { "" };
+                names.push(format!("{name} {slots:?}{suffix}"));
+            }
+            if clashes.len() == 3 && collateral.len() == 3 { break; }
+        }
+        let mut detail = if clashes.is_empty() { "clash outside displayed groups".into() }
+            else { format!("clash: {}", clashes.join(", ")) };
+        if !collateral.is_empty() {
+            detail.push_str(&format!("; precaution: {}", collateral.join(", ")));
+        }
+        if groups.len() > clashes.len() + collateral.len() {
+            detail.push_str("; more groups omitted");
+        }
+        detail
+    }
+
     pub fn plan(&self) -> Result<(Value, Vec<String>), String> {
         self.plan_report().map(|(rules, notes, _)| (rules,notes))
     }
@@ -166,6 +214,8 @@ impl Registry {
         let mut paths = BTreeMap::new();
         for (id, files) in &self.files {
             for (path, hash) in files.as_object().into_iter().flatten() {
+                // Each ARCropolis folder owns its root config. Keep its digest for revisions.
+                if path == "config.json" { continue; }
                 let (first, original) = paths.entry(path).or_insert((id, hash));
                 if *original != hash {
                     notes.push(format!("ARCropolis conflict {path} mods={first}/{id}, files unchanged"));
@@ -177,8 +227,9 @@ impl Registry {
         let mut partial = BTreeMap::new();
         for (id, (_, groups)) in &self.hybrids {
             if self.scripts_enabled(id) || self.sources[id].is_none() { continue; }
+            let scope = self.script_report(id, groups);
             let Some(owners) = self.owners.get(id) else {
-                notes.push(format!("competing script package suspended {id} (unknown dependencies)"));
+                notes.push(format!("ACMD conflict {id} ({scope}): entire mod suspended (unknown dependencies)"));
                 continue;
             };
             let mut rules = self.sources[id].as_ref().unwrap().clone();
@@ -193,9 +244,7 @@ impl Registry {
                 }
             }
             rules.as_object_mut().unwrap().remove("mechanics");
-            let scope = groups.iter().take(8).map(|g| format!("{} {:?}",owners[&g.agent].1,g.slots))
-                .collect::<Vec<_>>().join(", ");
-            notes.push(format!("ACMD conflict {id}: all scripts, mechanics and scripted fighters suspended ({scope}). Separate their script groups or costumes."));
+            notes.push(format!("ACMD conflict {id} ({scope}): all scripts, mechanics and scripted fighters suspended. Separate their script groups or costumes."));
             partial.insert(id,rules);
         }
         let active: Vec<_> = self.sources.iter().filter_map(|(id, v)| {

@@ -6,10 +6,14 @@ import sys
 
 def check(report):
     matrix = Path(__file__).with_name("coverage.md").read_text(encoding="utf-8")
-    rows = re.findall(r"^\| ([DT]\d+) \| (.+)$", matrix, re.MULTILINE)
+    rows = re.findall(r"^\| ([DTA]\d+) \| (.+)$", matrix, re.MULTILINE)
     required = {f"D{i:02}" for i in range(1, 9)} | {f"T{i:02}" for i in range(1, 11)}
-    if not required.issubset({key for key, _ in rows}):
-        raise SystemExit("Missing coverage row in tests/nro3/coverage.md")
+    required.update(f"A{i:02}" for i in range(1, 24))
+    keys = [key for key, _ in rows]
+    if len(set(keys)) != len(keys):
+        raise SystemExit("Duplicate coverage ID in tests/nro3/coverage.md")
+    if missing_rows := sorted(required.difference(keys)):
+        raise SystemExit("Missing coverage rows: " + ", ".join(missing_rows))
     passed = set(re.findall(r"^test ([\w:]+) \.\.\. ok$", report, re.MULTILINE))
     missing = []
     for key, row in rows:
