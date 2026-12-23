@@ -15,6 +15,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::{EditRecord, EffectCallEdit};
 
+pub(crate) fn read_mod_id(project: &std::path::Path) -> anyhow::Result<Option<String>> {
+    let path = project.with_extension("visionary-id");
+    if !path.try_exists()? { return Ok(None); }
+    let id = std::fs::read_to_string(path)?.trim().to_owned();
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        anyhow::bail!("invalid .visionary-id next to project");
+    }
+    Ok(Some(id))
+}
+
 pub const PROJECT_FILE_NAME: &str = "modproject.json";
 /// 4: effect-call rotations are stored X, Y, Z as the ACMD slots carry them (3 and older stored
 /// them reversed, from reading the slots as zr, yr, xr).

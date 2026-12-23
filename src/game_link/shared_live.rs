@@ -9,6 +9,8 @@ use super::{queue_latest_full_replace, GameLink, Shared};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+const REPLACEMENT_ID: &str = "replacement ID";
+
 const KEYS: [&str; 8] = [
     "hitbox_rules_scoped",
     "spawn_rules_scoped",
@@ -335,6 +337,7 @@ impl GameLink {
             let live = &mut shared.live;
             live.replace = false;
             live.id = None;
+            live.blocked.remove(REPLACEMENT_ID);
             live.pending = None;
             live.dirty = live.enabled;
         }
@@ -344,11 +347,29 @@ impl GameLink {
         if self.sends_suppressed() {
             return;
         }
-        if let Ok(mut s) = self.shared.lock() {
-            if let Some(client) = s.client_id {
-                s.live.flush(client, project);
+        let Ok(mut s) = self.shared.lock() else { return };
+        let Some(client) = s.client_id else { return };
+        if !s.live.enabled || !s.live.dirty { return; }
+        // The sidecar can change while the editor is open. Never redirect a
+        // replacement or silently send it as an overlay. Keep disk I/O off the lock.
+        if s.live.replace && s.live.project.as_deref() == project {
+            drop(s);
+            let current = project.and_then(|path| crate::mod_project::read_mod_id(path).ok().flatten());
+            let Ok(locked) = self.shared.lock() else { return };
+            s = locked;
+            if s.client_id != Some(client) || s.live.project.as_deref() != project { return; }
+            let live = &mut s.live;
+            if live.replace && !current.as_ref().is_some_and(|id|
+                live.id.as_ref() == Some(id) && live.installed.contains(id))
+            {
+                live.blocked.insert(REPLACEMENT_ID.into());
+                if live.pending.take().is_some() { live.submitted = None; }
+                live.dirty = false;
+                return;
             }
         }
+        s.live.blocked.remove(REPLACEMENT_ID);
+        s.live.flush(client, project);
     }
 
     pub fn shared_live_menu(&self, ui: &mut egui::Ui, project: Option<&Path>) {
@@ -405,12 +426,16 @@ impl GameLink {
         if !live.blocked.is_empty() {
             for key in &live.blocked {
                 let reason = match key.as_str() {
+                    REPLACEMENT_ID => "Identity changed, missing or unavailable. Restore the original .visionary-id and retry, or turn off replacement.",
                     "hurtbox_geometry_rules_scoped" => "Invalid or overlapping hurtbox owners. Check fighter, costume and capsule index.",
                     "recovery_rules_scoped" => "Invalid, overlapping or excessive recovery rules.",
                     "wavedash_mechanics" => "Invalid mechanics settings.",
                     _ => "Invalid fighter or costume scope.",
                 };
                 ui.colored_label(ui.visuals().error_fg_color,format!("Project not sent · {key} · {reason}"));
+            }
+            if live.blocked.contains(REPLACEMENT_ID) && ui.button("Retry replacement").clicked() {
+                live.dirty = true;
             }
         } else if live.incomplete.is_some() && live.delayed() {
             let missing = KEYS.iter().copied().filter(|k| live.rules.get(*k).is_none()).collect::<Vec<_>>();
@@ -523,22 +548,25 @@ impl GameLink {
         let Some(path) = project.filter(|p| Some(*p) == live.project.as_deref()) else {
             return;
         };
-        let sidecar = path.with_extension("visionary-id");
         drop(s);
-        let id = std::fs::read_to_string(sidecar)
-            .ok()
-            .map(|s| s.trim().to_owned());
+        let id = crate::mod_project::read_mod_id(path);
         let Ok(mut s) = self.shared.lock() else {
             return;
         };
         let live = &mut s.live;
-        if id.as_ref().is_some_and(|id| live.installed.contains(id)) {
+        if live.project.as_deref() != Some(path) { return; }
+        if let Err(error) = &id {
+            ui.colored_label(ui.visuals().warn_fg_color, format!("Cannot verify .visionary-id · {error}"));
+        }
+        let id = id.ok().flatten();
+        if live.replace || id.as_ref().is_some_and(|id| live.installed.contains(id)) {
             if ui
                 .checkbox(&mut live.replace, "Preview instead of installed mod")
                 .changed()
             {
                 live.native_mechanics.clear();
-                live.id = id;
+                live.id = if live.replace { id } else { None };
+                live.blocked.remove(REPLACEMENT_ID);
                 live.dirty = true;
             }
         }
@@ -879,6 +907,51 @@ mod tests {
         link.flush_shared_live(None);
         assert!(link.shared.lock().unwrap().live.pending.as_ref().unwrap()
             .contains(r#""hurtbox_geometry_rules_scoped":[]"#));
+    }
+
+    #[test]
+    fn replacement_never_follows_a_changed_or_missing_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("test.json");
+        let sidecar = project.with_extension("visionary-id");
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let link = GameLink::default();
+        {
+            let mut s = link.shared.lock().unwrap();
+            s.client_id = Some(7);
+            let live = &mut s.live;
+            live.enabled = true;
+            live.installed = vec![a.clone(), b.clone()];
+            live.project = Some(project.clone());
+            live.id = Some(a.clone());
+            live.replace = true;
+            for key in KEYS { live.rules[key] = json!([]); }
+        }
+        let send = || {
+            link.shared.lock().unwrap().live.dirty = true;
+            link.flush_shared_live(Some(&project));
+            link.shared.lock().unwrap().live.pending.take()
+        };
+        std::fs::write(&sidecar, &a).unwrap();
+        assert!(send().unwrap().contains(&a));
+        for id in [None, Some("invalid"), Some(b.as_str())] {
+            match id {
+                Some(id) => std::fs::write(&sidecar, id).unwrap(),
+                None => std::fs::remove_file(&sidecar).unwrap(),
+            }
+            assert!(send().is_none());
+            assert!(link.live_rejected());
+            assert_eq!(link.shared.lock().unwrap().live.generation, 1);
+        }
+        std::fs::write(&sidecar, &a).unwrap();
+        assert!(send().unwrap().contains(&a));
+        assert!(!link.live_rejected());
+        std::fs::remove_file(&sidecar).unwrap();
+        assert!(send().is_none());
+        link.cancel_shared_replacement();
+        assert!(send().unwrap().contains(r#""replace":null"#));
+        assert!(!link.live_rejected());
     }
 
     #[test]

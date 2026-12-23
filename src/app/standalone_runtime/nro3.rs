@@ -264,6 +264,30 @@ fn t02_t10_source_only_rates_never_mask_installed_edits() {
     let (rows, saved) = reload(&project);
     assert_eq!(rows, [scoped_wire(0, &[0], &delta[0]).unwrap()]);
     assert_eq!(rows, reload(&saved).0);
+    // Reload both supported inputs, export into independent roots, then
+    // register both copies as the game does. Names do not own the rules.
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("project.json");
+    let mut previous = None;
+    let mut registry = compose::Registry::default();
+    for version in [24, 25] {
+        let mut input = project.clone();
+        input.version = version;
+        let (live, reopened) = reload(&input);
+        assert_eq!(live, rows);
+        let root = temp.path().join(version.to_string());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("config.json"), b"{}").unwrap();
+        let snapshot = build_snapshot(&reopened, |_| true, Vec::new()).unwrap();
+        assert_eq!(snapshot[H], json!(live));
+        let (package, _) = shared_export::package(&path, &root, snapshot, None, &reopened).unwrap();
+        let encoded = serde_json::to_vec_pretty(&package).unwrap();
+        if let Some(first) = &previous { assert_eq!(first, &encoded); }
+        let message = registry.insert(package, encoded.len()).unwrap();
+        assert!(message.starts_with(if previous.is_none() { "registered " } else { "duplicate " }));
+        previous = Some(encoded);
+    }
+    assert_eq!(registry.plan().unwrap().0[H], json!(rows));
     let (rates, notes) = overlay(rows);
     assert_eq!(rates, [0.25]);
     assert!(!notes.is_empty());
