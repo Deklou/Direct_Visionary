@@ -530,6 +530,21 @@ pub(super) unsafe fn end(boma: *mut BattleObjectModuleAccessor) {
     TRACKING.store(!visits.is_empty(), Ordering::Release);
 }
 
+#[cfg(feature = "shared-live")]
+pub(crate) unsafe fn measure_stall(boma: *mut BattleObjectModuleAccessor) -> Option<(u32, f32, f32, f32)> {
+    let target = rule_target(boma)?;
+    let (start, original, applied, address) = {
+        let visits = VISITS.try_lock()?;
+        let visit = visits.get(&(*boma).battle_object_id)?;
+        if !visit.same(boma, target) { return None; }
+        let stall = visit.stall.as_ref()?;
+        (stall.start_frame.to_bits(), stall.original, stall.applied, stall.address)
+    };
+    let p = gravity(boma);
+    if p.is_null() || p as usize != address { return None; }
+    Some((start, original, applied, FighterKineticEnergyGravity::get_accel(p.cast())))
+}
+
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     if !ENABLED.load(Ordering::Acquire) { return; }
     let active = ACTIVE.load(Ordering::Acquire);

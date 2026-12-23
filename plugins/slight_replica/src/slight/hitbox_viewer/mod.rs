@@ -37,6 +37,8 @@ mod rate_hooks;
 pub(crate) mod sound_hooks;
 mod self_damage;
 mod movement_trial;
+#[cfg(feature = "shared-live")]
+pub(crate) use movement_trial::measure_stall;
 mod movement_native;
 pub use movement_native::Trace as MovementNativeTrace;
 mod attacker_hitlag;

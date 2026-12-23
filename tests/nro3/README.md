@@ -1,4 +1,4 @@
-# NRO 3 — suivi des scénarios, lots 1 à 5
+# NRO 3 — suivi des scénarios, lots 1 à 6
 
 Les tests de caractérisation reproduisent un défaut connu. Quand une correction arrive, remplacer l’attente correspondante par la garantie visée et garder les témoins positifs. Une suite verte ne signifie donc pas que tous les problèmes sont corrigés.
 
@@ -74,3 +74,19 @@ Depuis la racine du dépôt, utiliser `cargo +stable test --locked nro3` pour le
 Le rejeu privé facultatif lit un répertoire extérieur au dépôt désigné par `VISIONARY_NRO3_REPLAY`. Y placer deux manifestes autonomes complets sous les noms `a.json` (paquet en conflit) et `b.json` (paquet indépendant), puis les objets `nro2_live.rules` sous les noms `conflict.json` et `control.json`. Le témoin doit contenir au moins un autre combattant absent des deux paquets. Lancer `cargo +stable test --locked --test shared_runtime t01_replay_local -- --ignored`. Ce test compare les plans sans connexion au jeu.
 
 Pour un essai en jeu, conserver la révision, le profil compilé, l’empreinte du binaire et le journal de la session. Le champ `build=nro3-…` donne le HEAD du dépôt lors de la compilation ou `unknown` sans information Git. Il ne décrit ni les modifications locales ni les options de compilation. En CI de PR, HEAD peut être le commit de fusion temporaire. La catégorie 9 est affichée sous `motion_rate`.
+
+### Mesures en entraînement sur 13.0.5
+
+Si le serveur annonce `training_frames_v1`, une publication Live peut inclure
+`"measure_v1":{"kind":81,"motion":59565922613,"bones":[24138570903]}`.
+Le pilote envoie des messages `TrainingFrame` avec la génération active, la séquence,
+l’identité du combattant et la frame brute du mouvement (0 pour F1).
+Sur le mouvement demandé, `parts` donne les triplets os, index et statut du groupe 0.
+`attacks` indique les ID actifs de 0 à 7. Le contact ne permet pas de compter les frappes.
+
+Pour changer de règles après la mesure de F3 de la génération 1, ajouter
+`"after":{"generation":1,"frame":3}` à la mesure de la génération suivante.
+La publication attend le bon mouvement hors arrêt. Vérifier la génération suivante
+sur le même coup et écarter les séquences trouées ou les os ambigus.
+La mesure précède la mise à jour des compteurs de récupération et de coup raté.
+Une publication ordinaire ou la restauration après déconnexion arrête la mesure.

@@ -492,6 +492,17 @@ pub(super) unsafe fn reuse_blocked(boma: *mut BattleObjectModuleAccessor, term: 
     }
 }
 
+#[cfg(feature = "shared-live")]
+pub(crate) fn measure_recovery(id: u32, address: usize) -> (bool, Option<u16>) {
+    let same = |o: Owner| o.id == id && o.address == address;
+    let locked = REUSE_LOCKS.with(|v| v.iter().any(|r| same(r.owner) && r.slot == Special::Up));
+    let remaining = TIMERS.with(|v| v.iter().find(|t| same(t.owner)).and_then(|t| match t.timer {
+        Timer::Running(n) => Some(n),
+        Timer::Waiting(_) => None,
+    }));
+    (locked, remaining)
+}
+
 fn arm_timer(source: Snapshot, frames: u16) {
     arm_fall_timer(source, frames, false);
 }

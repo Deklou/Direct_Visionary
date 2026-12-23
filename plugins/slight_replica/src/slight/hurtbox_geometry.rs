@@ -165,6 +165,25 @@ pub(super) unsafe fn native_collision_volume(
         .then_some((bone, a, b, radius))
 }
 
+/// Read every matching part, including ambiguous bones. Never substitute
+/// the requested status or the overlay's cached markers for a native read.
+#[cfg(feature = "shared-live")]
+pub(crate) unsafe fn measure_parts(
+    boma: *mut BattleObjectModuleAccessor, bones: &[u64],
+) -> Option<Vec<(u64, i32, i32)>> {
+    let count = HitModule::get_part_size(boma, 0) as i32;
+    if !(1..=128).contains(&count) { return None; }
+    let mut parts = Vec::new();
+    for index in 0..count {
+        let (_, _, record) = native_record(boma, index as u32)?;
+        let bone = read_at::<u64>(record, 0x28);
+        if bones.contains(&bone) {
+            parts.push((bone, index, HitModule::get_status(boma, index, 0)));
+        }
+    }
+    Some(parts)
+}
+
 /// Resolve a range target against the same verified group-zero records used by
 /// the geometry editor and overlay. A joint must identify exactly one capsule.
 pub(super) unsafe fn native_range_index(
