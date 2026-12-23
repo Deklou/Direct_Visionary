@@ -11,7 +11,7 @@ import sys
 import time
 from datetime import datetime
 
-SHA = "3224bbdd827f36764f1bf865cd7b7dce845e1d66"
+SHA = "263423f3fba6cd29fab292aa41040f06100f2ecd"
 RULE_HASH = "8b37d8ee4ef3504cb669720eb46a702e911937416bbd795a6436b2cd5ca1c4c0"
 OPEN, CLOSE = b"<TCP_MESSAGE>", b"</TCP_MESSAGE>"
 now = time.monotonic
@@ -573,7 +573,7 @@ def preflight(repo):
     check({f.name.lower() for f in plugins.glob("*.nro")} == {
         "lib_effect_viewer.nro", "libarcropolis.nro", "libnro_hook.nro", "libsmashline_plugin.nro"
     }, "Liste des plugins differente de la reference.")
-    check(digest(plugins / "lib_effect_viewer.nro") == "b311262578ba635829cdab3931746035251917945cf882eefb5c4a1d37f08ad8",
+    check(digest(plugins / "lib_effect_viewer.nro") == "ab7835bd1ae49118db38d37b0192cfddc9d3ed79338f7acafa8bcafc1acf32e1",
           "Le NRO installe ne correspond pas a la serie precedente.")
     owners = {}
     for folder in (sd / "ultimate/mods").iterdir():
@@ -589,7 +589,7 @@ def preflight(repo):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(repo), *args]).decode("utf-8-sig").strip()
 
-    check(git("rev-parse", "HEAD") == "a58d4a197e7206eabef66067ee6e2631b59085ef", "Revision locale inattendue.")
+    check(git("rev-parse", "HEAD") == "3224bbdd827f36764f1bf865cd7b7dce845e1d66", "Revision locale inattendue.")
     check(git("branch", "--show-current") == "test/nro3-restauration", "Branche locale inattendue.")
     check(re.fullmatch(r"https://github\.com/Deklou/Direct_Visionary(?:\.git)?/?",
                        git("remote", "get-url", "origin"), re.I), "Origine Git inattendue.")
