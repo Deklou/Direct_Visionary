@@ -53,6 +53,20 @@ L’état confirme l’installation du plan par le pilote. Un effet peut encore 
 
 Les trois variantes isolées de la Plante donnent respectivement 9, 1 et 4 règles de collision en Live et à l’export. La première comprend cinq plages d’os. Le témoin Donkey Kong en donne 12. Rejeu local hors dépôt, sans compilation des scripts hybrides ni exécution des appels natifs. Les projets et les formats de transport sont inchangés.
 
+## Lot 6 · État par combattant
+
+Un changement de costume voisin, de règle indépendante ou d’ordre de publication doit préserver les temporisateurs et les verrous encore applicables. Le contact d’une attaque reste mémorisé tant que son observation OnWhiff est active. Une impulsion modifiée attend la prochaine exécution du coup. Une modification horizontale indépendante conserve le stall en cours.
+
+Pour une plage `HURT_RANGE_NATIVE`, le pilote suit les écritures confirmées par objet et capsule. Le retrait anticipé rend la valeur observée avant l’écriture. La fin de la plage commune ramène au statut normal. Un nouvel appel natif redéfinit la référence. Un changement d’identité, de statut, de mouvement, un recul de frame ou une autre valeur lue annule la restitution. Une géométrie inchangée conserve sa sauvegarde. Un os désactivé peut concerner plusieurs capsules, dont seules celles passées à OFF par le pilote sont à rétablir.
+
+T05 sur BSD 13.0.5, à vérifier avec un deuxième combattant témoin et le profil réduit.
+
+1. Pendant le stall ou le verrou aérien du premier, changer une règle du second, puis inverser les rôles. Vérifier la durée, la réutilisation après atterrissage et le retour à la base après déconnexion.
+2. Sur la Plante, retirer un os puis le dernier pendant la plage active. Vérifier la valeur native à la reprise, les autres os et le coup suivant. Refaire avec interruption et réapparition. Un retrait reçu après la fin de la plage ne valide pas ce cas.
+3. Vérifier une attaque ayant touché puis une attaque manquée, une seule injection pendant le hitlag et le réarmement au coup suivant. Relever build, génération appliquée, combattant, costume, mouvement et frame.
+
+Le contrôle automatique couvre les décisions de conservation et de restitution. Il ne prouve ni le passage dans les callbacks sur BSD ni la lecture effective des capsules. Il ne distingue pas deux écritures identiques sans appel observé, ou une recréation sans changement observable. Les anciens endpoints isolés ne fournissent pas de plage complète.
+
 ## Rejouer
 
 Depuis la racine du dépôt, utiliser `cargo +stable test --locked nro3` pour les cas numérotés et `cargo +stable test --locked --test shared_runtime` pour inclure la restauration et les contrôles historiques du moteur. Les tests de prévisualisation et de restauration des valeurs natives font partie de la suite complète, à lancer avec `cargo +stable test --locked --no-fail-fast`.

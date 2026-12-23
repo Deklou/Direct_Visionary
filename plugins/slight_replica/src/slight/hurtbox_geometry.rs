@@ -310,12 +310,64 @@ pub(super) unsafe fn geometry_for_overlay(
     Some(native_capsule(boma, index).filter(|v| v.bone == bone).map(|v| v.geometry))
 }
 
+// A joint may cover several parts. Restore only those actually switched
+// to OFF and still OFF on the same joint. A native OFF is never ours.
+#[derive(Clone, Debug)]
+struct DisabledJoint {
+    bone: u64,
+    parts: Vec<(i32, Option<i32>)>,
+}
+
+impl DisabledJoint {
+    unsafe fn disable(&mut self, boma: *mut BattleObjectModuleAccessor) {
+        if self.parts.is_empty() {
+            let count = HitModule::get_part_size(boma, 0) as i32;
+            if !(1..=128).contains(&count) { return; }
+            let mut parts = Vec::new();
+            for index in 0..count {
+                let Some((_, _, record)) = native_record(boma, index as u32) else { return; };
+                if read_at::<u64>(record, 0x28) == self.bone { parts.push((index, None)); }
+            }
+            self.parts = parts;
+        }
+        let mut changes = Vec::new();
+        for &(index, _) in &self.parts {
+            let Some((_, _, record)) = native_record(boma, index as u32) else { return; };
+            if read_at::<u64>(record, 0x28) != self.bone { return; }
+            let before = HitModule::get_status(boma, index, 0);
+            if !(0..=3).contains(&before) { return; }
+            if before != 3 { changes.push((index, before)); }
+        }
+        if changes.is_empty() { return; }
+        HitModule::set_status_joint(boma, Hash40::new_raw(self.bone), app::HitStatus(3), 0);
+        for (index, original) in &mut self.parts {
+            if let Some((_, before)) = changes.iter().find(|(i, _)| i == index) {
+                *original = (HitModule::get_status(boma, *index, 0) == 3).then_some(*before);
+            }
+        }
+    }
+
+    unsafe fn restore(self, boma: *mut BattleObjectModuleAccessor) {
+        for (index, original) in self.parts {
+            let Some(before) = original else { continue; };
+            let Some((_, _, record)) = native_record(boma, index as u32) else { continue; };
+            if read_at::<u64>(record, 0x28) == self.bone && HitModule::get_status(boma, index, 0) == 3 {
+                HitModule::set_status(boma, index, app::HitStatus(before), 0);
+            }
+        }
+    }
+}
+
+pub(super) fn disabled(target: RuntimeTarget, bone: Option<u64>, index: i32) -> bool {
+    RULES.read().iter().any(|r| r.disabled && r.matches_target(target)
+        && (bone == Some(r.bone) || index == r.index as i32))
+}
+
 #[derive(Clone, Debug)]
 struct AppliedState {
     target: RuntimeTarget,
     revision: u64,
-    /// Saved default joint statuses, used to undo OFF when a rule disappears.
-    disabled_joints: Vec<(u64, i32)>,
+    disabled_joints: Vec<DisabledJoint>,
     accessor: usize,
     geometry: Vec<AppliedGeometry>,
     geometry_pending: bool,
@@ -365,15 +417,18 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     let revision = REVISION.load(Ordering::Acquire);
     // Distinct full battle-object IDs must never evict each other. In
     // particular, their low nine bits are not a verified lifetime identity.
-    let previous = APPLIED.lock().get(&boid).cloned();
+    let mut previous = APPLIED.lock().get(&boid).cloned();
     let training = app::smashball::is_training_mode();
     let roster_ready = training && crate::slight::collision_view::has_reference_roster(target.fighter_kind);
 
-    if let Some(state) = previous.as_ref() {
+    if let Some(state) = previous.as_mut() {
         let ready = state.geometry_pending && roster_ready;
         if state.target == target && state.revision == revision && state.accessor == boma as usize && !ready {
-            for (bone, _) in &state.disabled_joints {
-                HitModule::set_status_joint(boma, Hash40::new_raw(*bone), app::HitStatus(3), 0);
+            if !state.disabled_joints.is_empty() {
+                for joint in &mut state.disabled_joints { joint.disable(boma); }
+                if let Some(current) = APPLIED.lock().get_mut(&boid) {
+                    current.disabled_joints = std::mem::take(&mut state.disabled_joints);
+                }
             }
             return;
         }
@@ -381,10 +436,10 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
 
     let rules: Vec<_> = RULES.read().iter()
         .filter(|rule| rule.matches_target(target)).cloned().collect();
-    let mut disabled_joints = Vec::new();
+    let mut disabled_joints: Vec<DisabledJoint> = Vec::new();
     for rule in &rules {
-        if rule.disabled && !disabled_joints.iter().any(|(bone, _)| *bone == rule.bone) {
-            disabled_joints.push((rule.bone, rule.status));
+        if rule.disabled && !disabled_joints.iter().any(|joint| joint.bone == rule.bone) {
+            disabled_joints.push(DisabledJoint { bone: rule.bone, parts: Vec::new() });
         }
     }
 
@@ -398,44 +453,40 @@ pub unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
         }
     }
 
-    // Undo the preceding snapshot before applying the replacement. Do not write
-    // old-fighter bones into a new fighter when battle_object_id is recycled.
-    if let Some(state) = previous {
-        if state.target != target || state.accessor != boma as usize {
-            crate::slight::diag::note(format!(
-                "HURTBOX identity replaced boid={boid} previous={:?}/0x{:x} current={target:?}/0x{:x}",
-                state.target, state.accessor, boma as usize,
-            ));
-        }
-        if state.target == target && state.accessor == boma as usize {
-            for edit in state.geometry.iter().copied() {
+    let mut geometry = Vec::new();
+    if let Some(state) = previous.filter(|state| state.target == target && state.accessor == boma as usize) {
+        for edit in state.geometry {
+            let unchanged = rules.iter().any(|r| r.apply_geometry && !r.disabled
+                && r.index == edit.index && r.bone == edit.bone
+                && geometry_matches(edit.written, (r.endpoint1, r.endpoint2, r.radius)));
+            if unchanged && native_capsule(boma, edit.index).is_some_and(|c|
+                c.bone == edit.bone && geometry_matches(c.geometry, edit.written)) {
+                geometry.push(edit);
+            } else {
                 restore_geometry(boma, edit);
             }
         }
-        if state.target == target && state.accessor == boma as usize {
-            for (bone, status) in state.disabled_joints {
-                if !disabled_joints.iter().any(|(new_bone, _)| *new_bone == bone) {
-                    HitModule::set_status_joint(boma, Hash40::new_raw(bone), app::HitStatus(status), 0);
-                }
+        for joint in state.disabled_joints {
+            if let Some(next) = disabled_joints.iter_mut().find(|j| j.bone == joint.bone) {
+                *next = joint;
+            } else {
+                joint.restore(boma);
             }
         }
     }
 
-    let mut geometry = Vec::new();
     let geometry_pending = rules.iter().any(|rule| !rule.disabled && rule.apply_geometry)
         && !roster_ready;
     if training && !geometry_pending {
         for rule in &rules {
-            if rule.disabled || !rule.apply_geometry { continue; }
+            if rule.disabled || !rule.apply_geometry || geometry.iter().any(|e| e.index == rule.index) { continue; }
             if let Some(edit) = apply_geometry(boma, rule) {
                 geometry.push(edit);
             }
         }
     }
 
-    for (bone, _) in &disabled_joints {
-        HitModule::set_status_joint(boma, Hash40::new_raw(*bone), app::HitStatus(3), 0);
-    }
+    for joint in &mut disabled_joints { joint.disable(boma); }
 
     if rules.is_empty() {
         APPLIED.lock().remove(&boid);

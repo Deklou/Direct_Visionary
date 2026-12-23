@@ -1,6 +1,8 @@
 //! Cross-package observations. Keep known failures explicit until each fix
 //! replaces its characterization with the intended invariant.
 use super::*;
+#[path = "../../plugins/slight_replica/src/slight/hitbox_viewer/native_state.rs"]
+mod native_state;
 #[path = "session.rs"]
 mod session;
 
