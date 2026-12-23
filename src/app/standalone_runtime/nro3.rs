@@ -92,7 +92,7 @@ fn t01_reusing_a_native_id_changes_the_live_window() {
 }
 
 #[test]
-fn t03_conflict_on_one_id_can_split_a_continuing_part() {
+fn t03_conflict_on_one_id_suspends_the_continuing_part() {
     use HitTransition::*;
     let original = [
         hit(0, 8, 10, Legacy),
@@ -126,11 +126,7 @@ fn t03_conflict_on_one_id_can_split_a_continuing_part() {
     assert!(!notes.is_empty());
     let rows = out[H].as_array().unwrap();
     assert!(rows.contains(&other));
-    // A3: the other IDs in the same Part remain active without ID 0.
-    assert_eq!(rows.iter().filter(|r| r["fighter_kind"] == 1).count(), 12);
-    assert!(!rows
-        .iter()
-        .any(|r| r["fighter_kind"] == 1 && r["hitbox_id"] == 0));
+    assert_eq!(rows, &[other]);
 }
 
 #[test]

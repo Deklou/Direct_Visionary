@@ -298,3 +298,68 @@ fn t08_dependent_order_integer_keys_and_adjacent_floats_stay_distinct() {
         assert_eq!(permutations([a, b, other.clone()]).0[H], other["rules"][H]);
     }
 }
+
+#[test]
+fn t03_transitive_handoffs_only_suspend_the_shared_costumes() {
+    let lifetime = |id, start, end| {
+        json!({"category":37,"fighter_kind":1,"motion":123,
+        "hitbox_id":id,"frame_start":start,"frame_end":end,"costume_slots":[0,1,2,3,4,5,6,7]})
+    };
+    let mut a = compose::empty();
+    a[H] = json!([
+        lifetime(0, 1.5, 4.5),
+        lifetime(1, 3.5, 7.5),
+        lifetime(2, 6.5, 10.5),
+        lifetime(3, 14.5, 16.5)
+    ]);
+    let other = fixture(3, 2, 123, 1, 8.);
+    for mask in 1..=255 {
+        let mut b = fixture(2, 1, 123, 1, 8.);
+        let affected: Vec<_> = (0..8).filter(|i| mask & (1 << i) != 0).collect();
+        let kept: Vec<_> = (0..8).filter(|i| mask & (1 << i) == 0).collect();
+        b["rules"][H][0]["costume_slots"] = json!(affected);
+        let (out, warnings) = permutations([package(1, a.clone()), b, other.clone()]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("IDs=[0, 1, 2]"));
+        let rows = out[H].as_array().unwrap();
+        assert_eq!(rows.len(), if kept.is_empty() { 2 } else { 5 });
+        assert!(rows.contains(&a[H][3]));
+        assert!(rows.contains(&other["rules"][H][0]));
+        if !kept.is_empty() {
+            for id in 0..3 {
+                let mut expected = a[H][id].clone();
+                expected["costume_slots"] = json!(kept);
+                assert!(rows.contains(&expected));
+            }
+        }
+    }
+}
+
+#[test]
+fn t03_known_different_parts_can_survive_a_simultaneous_conflict() {
+    let mut a = compose::empty();
+    let mut rows = vec![];
+    for (id, part) in [(0, 0), (1, 0), (2, 1)] {
+        rows.push(json!({"fighter_kind":1,"motion":123,"costume_slots":[0],
+            "inject":{"command":"ATTACK_NEW","frame":4,"args":[{"v":id},{"v":part}]}}));
+        rows.push(
+            json!({"category":37,"fighter_kind":1,"motion":123,"costume_slots":[0],
+            "hitbox_id":id,"frame_start":3.5,"frame_end":6.5}),
+        );
+        rows.push(
+            json!({"category":37,"fighter_kind":1,"motion":123,"costume_slots":[0],
+            "hitbox_id":id,"inject":{"command":"ATTACK_CLEAR_ID","frame":7}}),
+        );
+    }
+    a[H] = json!(rows);
+    let mut b = fixture(2, 1, 123, 1, 9.);
+    b["rules"][H][0]["costume_slots"] = json!([0]);
+    let (out, warnings) = permutations([package(1, a), b, fixture(3, 1, 123, 1, 12.)]);
+    assert_eq!(warnings.len(), 1);
+    let result = out[H].as_array().unwrap();
+    assert_eq!(result.len(), 4);
+    assert!(rows[6..].iter().all(|r| result.contains(r)));
+    assert!(result
+        .iter()
+        .any(|r| r["costume_slots"] == json!([1, 2, 3, 4, 5, 6, 7])));
+}

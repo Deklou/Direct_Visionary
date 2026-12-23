@@ -9,6 +9,8 @@ pub mod priorities;
 #[path = "decisions.rs"]
 mod decisions;
 use decisions::Decisions;
+#[path = "conflicts.rs"]
+mod conflicts;
 use shared_scripts::ScriptGroup;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -217,11 +219,17 @@ impl Registry {
             decisions.field(json!(["trait", key]), format!("Traits {}.{}", key.0, key.1),
                 values.iter().map(|(&id,v)| (id,v)).collect()).map(|v| (key,v))
         }));
+        let blocked = conflicts::standalone(&active, &mut notes)?;
         let mut budget = 1_000_000usize;
         for family in [HITS, CANCELS, RECOVERY, SPAWNS] {
             let mut groups = BTreeMap::<String, BTreeMap<&str, Vec<&Value>>>::new();
-            for &(id, rules) in &active {
-                for row in rules[family].as_array().into_iter().flatten() {
+            let sources = active.iter().map(|&(id, rules)| {
+                let rows = rules[family].as_array().map_or(&[] as &[Value], Vec::as_slice);
+                let rows = if family == HITS { blocked.filter(rows)? } else { std::borrow::Cow::Borrowed(rows) };
+                Ok::<_,String>((id, rows))
+            }).collect::<Result<Vec<_>,_>>()?;
+            for (id, source) in &sources {
+                for row in source.iter() {
                     let key = scope(family, row);
                     groups.entry(key).or_default().entry(id).or_default().push(row);
                 }
