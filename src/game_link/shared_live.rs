@@ -587,6 +587,10 @@ impl GameLink {
 }
 
 #[cfg(test)]
+#[path = "../../tests/nro3/inputs.rs"]
+mod inputs;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::game_link::{handle_frame, LinkStatus};
@@ -952,6 +956,46 @@ mod tests {
         link.cancel_shared_replacement();
         assert!(send().unwrap().contains(r#""replace":null"#));
         assert!(!link.live_rejected());
+    }
+
+    #[test]
+    fn switching_project_never_reuses_a_missing_or_blocked_family() {
+        let defaults = json!(crate::mod_project::wavedash_config::Snapshot::default());
+        let values = inputs::witnesses(&[0, 7], &defaults);
+        let mut live = Live { enabled: true, ..Default::default() };
+        let stage = |live: &mut Live, key: &str, data: &Value| {
+            let frame = json!({(key): data[key]});
+            assert!(live.stage(&format!("<TCP_MESSAGE>{frame}</TCP_MESSAGE>")));
+            live.flush(7, None);
+        };
+        let sent = |live: &mut Live| {
+            let frame = live.pending.take().unwrap();
+            let body = frame.strip_prefix("<TCP_MESSAGE>").unwrap()
+                .strip_suffix("</TCP_MESSAGE>").unwrap();
+            serde_json::from_str::<Value>(body).unwrap()["nro2_live"]["rules"].take()
+        };
+        let all = inputs::selection(inputs::ALL, &values, &defaults);
+        for (i, last) in inputs::INPUTS.into_iter().enumerate() {
+            let one = inputs::selection(1 << i, &values, &defaults);
+            live.begin_project();
+            for key in KEYS {
+                if key != last {
+                    stage(&mut live, key, &all);
+                    assert!(live.pending.is_none(), "missing {last}");
+                }
+            }
+            stage(&mut live, last, &all);
+            assert_eq!(sent(&mut live), all);
+            assert!(live.block_family(last));
+            for key in KEYS {
+                if key != last {
+                    stage(&mut live, key, &one);
+                    assert!(live.pending.is_none(), "blocked {last}");
+                }
+            }
+            stage(&mut live, last, &one);
+            assert_eq!(sent(&mut live), one);
+        }
     }
 
     #[test]

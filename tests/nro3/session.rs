@@ -114,3 +114,36 @@ fn t06_t09_queries_are_read_only_and_oversized_submissions_are_addressed() {
         assert!(matches!(session.read(7, query), Ok(Request::Query)));
     }
 }
+
+#[test]
+fn repeated_sessions_never_publish_a_rejected_or_stale_generation() {
+    let mut q = Delivery::default();
+    let rounds = if std::env::var_os("VISIONARY_REGRESSION_FULL").is_some() { 10000 } else { 100 };
+    for client in 1..=rounds {
+        q.connect(client);
+        let token = client * 10;
+        q.submit(1, next(token + 1));
+        q.submit(2, next(token + 2));
+        if client > 1 {
+            assert!(q.restoring());
+            assert!(q.publish(|_| panic!("stale installation")).is_none());
+            q.restored();
+        }
+        q.submit(3, Err("invalid snapshot".into()));
+        let mut applied = None;
+        assert_eq!(q.publish(|value| {
+            applied = Some(value);
+            Ok(())
+        }), Some((2, None)));
+        assert_eq!(applied, Some(token + 2));
+        let (status, details) = q.receipt();
+        assert!(status.valid(3), "invalid receipt");
+        assert_eq!(status.active, 2);
+        assert_eq!(status.rejection.as_deref(), Some("invalid snapshot"));
+        assert_eq!(details.overrides, [format!("edit {}", token + 2)]);
+        q.submit(4, next(token + 4));
+        q.connect(0);
+        assert!(q.pending().is_none(), "stale pending update");
+        assert_eq!(q.receipt().0.active, 0);
+    }
+}
