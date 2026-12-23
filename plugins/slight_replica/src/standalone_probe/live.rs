@@ -75,6 +75,14 @@ fn delivery() -> &'static Mutex<Delivery<Update>> {
     DELIVERY.get_or_init(|| Mutex::new(Delivery::default()))
 }
 
+// As with the effect queues, avoid parking a Skyline worker on contention.
+fn worker_queue() -> parking_lot::MutexGuard<'static, Delivery<Update>> {
+    loop {
+        if let Some(queue) = delivery().try_lock() { return queue; }
+        std::thread::yield_now();
+    }
+}
+
 pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: Option<Snapshot>,
     packages: Vec<String>, warnings: Vec<String>, choices: Vec<compose::priorities::Choice>) {
     let rules = rules
@@ -273,13 +281,13 @@ impl Receiver {
             let next = prepare(base,&msg);
             if tcp::client_id() != client { return; }
             if let Err(reason) = &next { reply = Some((generation, Some(reason.clone()))); }
-            let mut queue = delivery().lock();
+            let mut queue = worker_queue();
             queue.connect(client);
             queue.submit(generation, next);
         }
         if query || reply.is_some() {
             let receipt = {
-                let mut queue = delivery().lock();
+                let mut queue = worker_queue();
                 if tcp::client_id() != client { return; }
                 queue.connect(client);
                 queue.receipt()

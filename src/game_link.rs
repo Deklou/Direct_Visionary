@@ -2759,8 +2759,12 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
         let mut pending = pending;
         retain_latest_full_replace(&mut pending);
         prioritize_collision_messages(&mut pending);
-        if let Some(full) = shared.lock().unwrap().live.pending.take() {
-            pending.push(full);
+        {
+            let mut s = shared.lock().unwrap();
+            let client = s.client_id;
+            if let Some(frame) = s.live.outgoing(client) {
+                pending.push(frame);
+            }
         }
         let mut failed_at: Option<(usize, String)> = None;
         for (index, msg) in pending.iter().enumerate() {
@@ -3251,6 +3255,7 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             s.live = Default::default();
             s.live.enabled = body["GiveClientId"]["nro2_live_v1"] == true;
             s.live.partial_attacks = body["GiveClientId"]["nro3_partial_attacks_v1"] == true;
+            s.live.status_supported = body["GiveClientId"]["nro3_status_v1"] == true;
             s.collision_requests.clear();
             s.movement_native.clear();
             s.movement_native_settings.clear();
