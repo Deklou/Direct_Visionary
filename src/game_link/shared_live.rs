@@ -41,6 +41,8 @@ fn unique_attack_sites(rules: &Value) -> (Vec<(usize, String)>, bool) {
 #[derive(Default)]
 pub(super) struct Live {
     pub enabled: bool,
+    pub(super) partial_attacks: bool,
+    conflicts: Vec<String>,
     rules: Value,
     dirty: bool,
     generation: u64,
@@ -163,8 +165,11 @@ impl Live {
         } else {
             mechanics["global"][key] == defaults["global"][key]
         });
-        let message = json!({"nro2_live":{"client":client,"generation":self.generation,"report":!self.reported,
+        let mut message = json!({"nro2_live":{"client":client,"generation":self.generation,"report":!self.reported,
             "replace":replace,"rules":rules,"native_mechanics":self.native_mechanics}});
+        if self.partial_attacks && replace.is_none() {
+            message["nro2_live"]["partial_attacks_v1"] = json!(true);
+        }
         if message.to_string().len() > 2 * 1024 * 1024 {
             self.error = Some("Live snapshot exceeds 2 MiB".into());
             self.pending = None;
@@ -202,6 +207,8 @@ impl Live {
         self.error = body["error"].as_str().map(str::to_owned);
         if let Some(sent) = self.submitted.take().filter(|_| self.error.is_none()) {
             self.confirmed = Some(self.generation);
+            self.conflicts = body["attack_conflicts"].as_array().into_iter().flatten()
+                .map(attack_conflict).collect();
             self.overrides = serde_json::from_value(body["overrides"].clone()).unwrap_or_default();
             if self.latency_ms.len() == 128 { self.latency_ms.pop_front(); }
             self.latency_ms.push_back(sent.elapsed().as_millis() as u64);
@@ -209,6 +216,24 @@ impl Live {
         self.mechanics = body["mechanics"].clone();
         self.installed = serde_json::from_value(body["installed"].clone()).unwrap_or_default();
     }
+}
+
+fn attack_conflict(group: &Value) -> String {
+    if let Some(n) = group["omitted"].as_u64() {
+        return format!("{n} more conflicts not shown");
+    }
+    let reason = match group["reason"].as_str() {
+        Some("ambiguous") => "Cannot identify the same native attack",
+        Some("multiple") => "Multiple matching attacks",
+        Some("suppressed") => "Native attack suppressed by a mod",
+        Some("injected") => "Slot used by an added attack",
+        Some("linked") => "Only part of a linked sequence was edited",
+        _ => "Unresolved attack conflict",
+    };
+    let slots = group["slots"].as_array().into_iter().flatten().filter_map(Value::as_u64)
+        .map(|slot| format!("c{slot:02}")).collect::<Vec<_>>().join(", ");
+    format!("{reason} · fighter {} · motion {} · IDs {} · {slots}",
+        group["fighter_kind"], group["motion"], group["ids"])
 }
 
 impl Shared {
@@ -268,7 +293,15 @@ impl GameLink {
         }
         let live = &mut s.live;
         if let Some(generation) = live.confirmed {
-            ui.label(format!("Last confirmed Live update #{generation}"));
+            if live.conflicts.is_empty() {
+                ui.label(format!("Last confirmed Live update #{generation}"));
+            } else {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("Live update #{generation} partially applied"));
+                ui.weak("These attacks kept their installed settings. Other changes were applied.");
+                egui::ScrollArea::vertical().id_salt("live_conflicts").max_height(136.).show(ui, |ui| {
+                    for line in &live.conflicts { ui.label(line); }
+                });
+            }
             if !live.overrides.is_empty() {
                 ui.collapsing("Installed settings overridden by this update", |ui| {
                     egui::ScrollArea::vertical().id_salt("live_masks").max_height(172.).show(ui, |ui| {
@@ -298,7 +331,7 @@ impl GameLink {
         if n > 0 {
             let mut times: Vec<_> = live.latency_ms.iter().copied().collect();
             times.sort_unstable();
-            ui.weak(format!("Live applied · {n} updates · median {} ms · p95 {} ms",
+            ui.weak(format!("Live confirmed · {n} updates · median {} ms · p95 {} ms",
                 times[(n - 1) / 2], times[(95 * n).div_ceil(100) - 1]))
                 .on_hover_text("From queuing a snapshot to its game-thread acknowledgement. Excludes rejected and superseded updates.");
         }
@@ -408,6 +441,10 @@ impl GameLink {
 
     pub fn live_rejected(&self) -> bool {
         self.shared.lock().is_ok_and(|s| s.live.error.is_some())
+    }
+
+    pub fn live_partial(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| !s.live.conflicts.is_empty())
     }
 
     pub fn mod_warnings(&self) -> bool {
@@ -598,6 +635,51 @@ mod tests {
         assert!(live.pending.take().unwrap().contains(r#""native_mechanics":["ledge_hogging"]"#));
         live.begin_project();
         assert!(live.native_mechanics.is_empty());
+    }
+
+    #[test]
+    fn nro3_partial_requires_negotiation_and_follows_the_confirmed_generation() {
+        let link = GameLink::default();
+        let handshake = |client, capable| {
+            handle_frame(&link.shared,&json!({"header":"GiveClientId","body":{
+                "GiveClientId":{"client_id":client,"nro2_live_v1":true,"nro3_partial_attacks_v1":capable}
+            }}).to_string())
+        };
+        let submit = |client| {
+            let mut s = link.shared.lock().unwrap();
+            let live = &mut s.live;
+            for key in KEYS { live.rules[key] = json!([]); }
+            live.dirty = true;
+            live.flush(client,None);
+            live.pending.take().unwrap()
+        };
+        handshake(6,false);
+        assert!(!submit(6).contains("partial_attacks_v1"));
+        handshake(7,true);
+        assert!(submit(7).contains(r#""partial_attacks_v1":true"#));
+        let ack = |body: Value| link.shared.lock().unwrap().live.acknowledge(Some(7),&body);
+        let partial = json!({"client":7,"generation":1,"attack_conflicts":[
+            {"reason":"linked","fighter_kind":1,"motion":123,"slots":[0,7],"ids":[2,3]}]});
+        ack(partial.clone());
+        assert!(link.live_partial() && !link.live_rejected());
+        assert!(link.shared.lock().unwrap().live.conflicts[0].contains("c00, c07"));
+        submit(7);
+        ack(json!({"client":7,"generation":2,"error":"invalid"}));
+        assert!(link.live_rejected() && link.live_partial());
+        submit(7);
+        ack(json!({"client":7,"generation":3,"attack_conflicts":[]}));
+        ack(partial);
+        assert!(!link.live_rejected() && !link.live_partial());
+        {
+            let mut s = link.shared.lock().unwrap();
+            s.live.id = Some("one".into());
+            s.live.installed.push("one".into());
+            s.live.replace = true;
+        }
+        let replace = submit(7);
+        assert!(replace.contains(r#""replace":"one""#) && !replace.contains("partial_attacks_v1"));
+        handshake(8,false);
+        assert!(!submit(8).contains("partial_attacks_v1"));
     }
 
     #[test]

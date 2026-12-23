@@ -4807,6 +4807,7 @@ impl VisionaryApp {
             ui.menu_button("View", |ui| self.view_menu(ui));
             ui.menu_button("Options", |ui| self.options_menu(ui));
             let status = if self.game_link.live_rejected() { "Status · Live rejected" }
+                else if self.game_link.live_partial() { "Status · Live partial" }
                 else if self.game_link.mod_warnings() { "Status · Mod warnings" }
                 else { "Status" };
             ui.menu_button(status, |ui| self.status_menu(ui))
