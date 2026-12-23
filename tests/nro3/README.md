@@ -1,4 +1,4 @@
-# NRO 3 — suivi des scénarios, lots 1 à 5
+# NRO 3 — suivi des scénarios, lots 1 à 6
 
 Les tests de caractérisation reproduisent un défaut connu. Quand une correction arrive, remplacer l’attente correspondante par la garantie visée et garder les témoins positifs. Une suite verte ne signifie donc pas que tous les problèmes sont corrigés.
 
@@ -53,6 +53,22 @@ L’état confirme l’installation du plan par le pilote. Un effet peut encore 
 
 Les trois variantes isolées de la Plante donnent respectivement 9, 1 et 4 règles de collision en Live et à l’export. La première comprend cinq plages d’os. Le témoin Donkey Kong en donne 12. Rejeu local hors dépôt, sans compilation des scripts hybrides ni exécution des appels natifs. Les projets et les formats de transport sont inchangés.
 
+## Lot 6 · État par combattant
+
+Un changement de costume voisin, de règle indépendante ou d’ordre de publication doit préserver les temporisateurs et les verrous encore applicables. Le contact d’une attaque reste mémorisé tant que son observation OnWhiff est active. Une impulsion modifiée attend la prochaine exécution du coup. Une modification horizontale indépendante conserve le stall en cours.
+
+Pour une plage `HURT_RANGE_NATIVE`, le pilote suit les écritures confirmées par objet et capsule. Le retrait anticipé rend la valeur observée avant l’écriture. La fin de la plage commune ramène au statut normal. Un nouvel appel natif redéfinit la référence. Un changement d’identité, de statut, de mouvement, un recul de frame ou une autre valeur lue annule la restitution. Une géométrie inchangée conserve sa sauvegarde. Un os désactivé peut concerner plusieurs capsules, dont seules celles passées à OFF par le pilote sont à rétablir.
+
+T05 sur BSD 13.0.5, à vérifier avec un deuxième combattant témoin et le profil réduit.
+
+1. Pendant le stall ou le verrou aérien du premier, changer une règle du second, puis inverser les rôles. Vérifier la durée, la réutilisation après atterrissage et le retour à la base après déconnexion.
+2. Sur la Plante, retirer un os puis le dernier pendant la plage active. Vérifier la valeur native à la reprise, les autres os et le coup suivant. Refaire avec interruption et réapparition. Un retrait reçu après la fin de la plage ne valide pas ce cas.
+3. Vérifier une attaque ayant touché puis une attaque manquée, une seule injection pendant le hitlag et le réarmement au coup suivant. Relever build, génération appliquée, combattant, costume, mouvement et frame.
+4. Sur le smash avant de Mario, passer de la continuation à la nouvelle frappe après le retrait final, puis inverser. Les ID doivent rester inactifs jusqu’au coup suivant. Vérifier aussi la première activation après un projet vide, sans réinjection tardive dans le journal. Une phase franchie en sautant des frames doit encore partir.
+5. Pour la marche de Ganondorf, comparer la vitesse horizontale stabilisée et le déplacement en 00, à 0,2 et à 4, puis après déconnexion. La trace du paramètre natif précède la correction et peut rester à 0,767. Maintenir une marche pendant chaque bascule, y compris le retour en 00. Comparer les trois rapports de vitesse de la même instance (rapide, moyenne, lente) avant et après, puis au départ suivant. Le jeu peut limiter la vitesse obtenue.
+
+Le contrôle automatique couvre les décisions de conservation et de restitution. Il ne prouve ni le passage dans les callbacks sur BSD ni la lecture effective des capsules. Il ne distingue pas deux écritures identiques sans appel observé, ou une recréation sans changement observable. Les anciens endpoints isolés ne fournissent pas de plage complète.
+
 ## Rejouer
 
 Depuis la racine du dépôt, utiliser `cargo +stable test --locked nro3` pour les cas numérotés et `cargo +stable test --locked --test shared_runtime` pour inclure la restauration et les contrôles historiques du moteur. Les tests de prévisualisation et de restauration des valeurs natives font partie de la suite complète, à lancer avec `cargo +stable test --locked --no-fail-fast`.
@@ -60,3 +76,20 @@ Depuis la racine du dépôt, utiliser `cargo +stable test --locked nro3` pour le
 Le rejeu privé facultatif lit un répertoire extérieur au dépôt désigné par `VISIONARY_NRO3_REPLAY`. Y placer deux manifestes autonomes complets sous les noms `a.json` (paquet en conflit) et `b.json` (paquet indépendant), puis les objets `nro2_live.rules` sous les noms `conflict.json` et `control.json`. Le témoin doit contenir au moins un autre combattant absent des deux paquets. Lancer `cargo +stable test --locked --test shared_runtime t01_replay_local -- --ignored`. Ce test compare les plans sans connexion au jeu.
 
 Pour un essai en jeu, conserver la révision, le profil compilé, l’empreinte du binaire et le journal de la session. Le champ `build=nro3-…` donne le HEAD du dépôt lors de la compilation ou `unknown` sans information Git. Il ne décrit ni les modifications locales ni les options de compilation. En CI de PR, HEAD peut être le commit de fusion temporaire. La catégorie 9 est affichée sous `motion_rate`.
+
+### Mesures en entraînement sur 13.0.5
+
+Si le serveur annonce `training_frames_v1`, une publication Live peut inclure
+`"measure_v1":{"kind":81,"motion":59565922613,"bones":[24138570903]}`.
+Le pilote envoie des messages `TrainingFrame` avec la génération active, la séquence,
+l’identité du combattant et la frame brute du mouvement (0 pour F1).
+Pendant la marche du combattant demandé, `walk` donne le stick horizontal, la vitesse et la position X de cette même frame, y compris si l’animation de marche change.
+Sur le mouvement demandé, `parts` donne les triplets os, index et statut du groupe 0.
+`attacks` indique les ID actifs de 0 à 7. Le contact ne permet pas de compter les frappes.
+
+Pour changer de règles après la mesure de F3 de la génération 1, ajouter
+`"after":{"generation":1,"frame":3}` à la mesure de la génération suivante.
+La publication attend le bon mouvement hors arrêt. Vérifier la génération suivante
+sur le même coup et écarter les séquences trouées ou les os ambigus.
+La mesure précède la mise à jour des compteurs de récupération et de coup raté.
+Une publication ordinaire ou la restauration après déconnexion arrête la mesure.

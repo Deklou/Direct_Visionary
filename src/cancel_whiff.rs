@@ -20,6 +20,10 @@ impl WhiffHistory {
         }
     }
 
+    pub fn observations(&self) -> (bool, bool, bool) {
+        (self.observed_start, self.seen_active, self.contacted)
+    }
+
     pub fn observe(&mut self, frame: f32, active: bool, contact: bool) -> bool {
         if frame < self.last_frame || !self.last_frame.is_finite() {
             *self = Self::new(frame);

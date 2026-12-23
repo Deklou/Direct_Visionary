@@ -37,6 +37,8 @@ mod rate_hooks;
 pub(crate) mod sound_hooks;
 mod self_damage;
 mod movement_trial;
+#[cfg(feature = "shared-live")]
+pub(crate) use movement_trial::measure_stall;
 mod movement_native;
 pub use movement_native::Trace as MovementNativeTrace;
 mod attacker_hitlag;
@@ -1400,9 +1402,6 @@ static HAVE_SHIELDSTUN_RULES: std::sync::atomic::AtomicBool = std::sync::atomic:
 static HAVE_SHIELD_PUSHBACK_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HAVE_NATIVE_HURT_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static HAVE_ONESHOT_INJECTIONS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// Full-list replace (same semantics as effect spawn rules).
 #[cfg(any(feature = "standalone-probe", feature = "standalone-runtime"))]
 pub(crate) fn validate_standalone_movement(rules: &[HitboxRule]) -> Result<(), &'static str> {
@@ -1431,9 +1430,6 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
     let n = rules.len();
     let have_shieldstun = rules.iter().any(|rule| rule.category == CAT_SHIELDSTUN);
     let have_shield_pushback = rules.iter().any(|rule| rule.category == CAT_SHIELD_PUSHBACK);
-    let have_oneshot_injections = rules.iter().any(|rule| rule.inject.as_ref().is_some_and(|inj|
-        matches!(rule.category, CAT_SOUND | CAT_EXPRESSION)
-            || (rule.category == CAT_ATTACK && rule_match::phase_spawn(inj))));
     let have_native_ranges = rules.iter().any(|rule| rule.category == CAT_HURT
         && rule.inject.as_ref().is_some_and(is_native_hurtbox_rule));
     {
@@ -1446,14 +1442,9 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
         throw_hitstun::note_rules(&rules);
         *guard = rules;
     }
-    HAVE_ONESHOT_INJECTIONS.store(have_oneshot_injections, std::sync::atomic::Ordering::Release);
-    if !have_oneshot_injections {
-        ONESHOT_PLAYBACK.lock().clear();
-    }
     HAVE_NATIVE_HURT_RANGES.store(have_native_ranges, std::sync::atomic::Ordering::Release);
-    if !have_native_ranges {
-        NATIVE_HURT_PLAYBACK.lock().clear();
-    }
+    if !have_native_ranges { NATIVE_HURT_PLAYBACK.lock().clear(); }
+
     HAVE_SHIELDSTUN_RULES.store(have_shieldstun, std::sync::atomic::Ordering::Release);
     HAVE_SHIELD_PUSHBACK_RULES.store(have_shield_pushback, std::sync::atomic::Ordering::Release);
     HAVE_RULES.store(n != 0, std::sync::atomic::Ordering::Release);
@@ -3972,6 +3963,11 @@ shieldstun_variant_hook!(hook_shieldstun_arg5, smash::app::sv_animcmd::ATK_SET_S
 #[skyline::hook(replace = smash::app::sv_animcmd::HIT_RESET_ALL)]
 unsafe fn hook_hit_reset_all(lua_state: u64) {
     record(lua_state, "HIT_RESET_ALL", &[]);
+    if !is_injecting() {
+        let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
+            as *mut smash::app::BattleObjectModuleAccessor;
+        if !boma.is_null() { OWNED_RANGES.lock().retain(|w| w.visit.id != (*boma).battle_object_id); }
+    }
     original!()(lua_state);
     if any_rules() && !is_injecting() {
         let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
@@ -3989,8 +3985,9 @@ unsafe fn hook_native_hit_status_all(
     arg: i32,
 ) {
     original!()(boma, status, arg);
-    if status.0 == 0 && arg == 0 && any_rules() && !is_injecting() {
-        reapply_native_hurtbox_endpoints(boma);
+    if arg == 0 && !boma.is_null() && !is_injecting() {
+        OWNED_RANGES.lock().retain(|w| w.visit.id != (*boma).battle_object_id);
+        if status.0 == 0 && any_rules() { reapply_native_hurtbox_endpoints(boma); }
     }
 }
 
@@ -4000,6 +3997,55 @@ fn is_native_hurtbox_endpoint(inj: &InjectRule) -> bool {
 
 fn is_native_hurtbox_rule(inj: &InjectRule) -> bool {
     is_native_hurtbox_endpoint(inj) || inj.command.as_deref() == Some("HURT_RANGE_NATIVE")
+}
+
+mod native_state;
+use native_state::{Capsule, Playback, Visit, Write};
+
+static OWNED_RANGES: Mutex<Vec<Write>> = Mutex::new(Vec::new());
+
+unsafe fn current_visit(boma: *mut smash::app::BattleObjectModuleAccessor,
+    target: RuntimeTarget, motion: u64) -> Visit {
+    Visit {
+        id: (*boma).battle_object_id, accessor: boma as usize, kind: target.fighter_kind,
+        costume: target.costume, status: smash::app::lua_bind::StatusModule::status_kind(boma), motion,
+    }
+}
+
+// Detach first. A failed identity or readback check must never leave a delayed
+// restoration for a later visit. No native calls while the ledger is locked.
+unsafe fn release_ranges(boma: *mut smash::app::BattleObjectModuleAccessor,
+    visit: Visit, frame: f32, endpoints: &[&(u64, u8, InjectRule)]) {
+    use smash::app::{lua_bind::HitModule, HitStatus};
+    let target = RuntimeTarget { fighter_kind: visit.kind, costume: visit.costume };
+    let mut release = Vec::new();
+    OWNED_RANGES.lock().retain(|write| {
+        if write.visit.id != visit.id { return true; }
+        if !write.continues(visit, frame) { return false; }
+        if !crate::slight::hurtbox_geometry::disabled(target, write.capsule.bone, write.capsule.index)
+            && endpoints.iter().filter_map(|row| NativeHurtRange::from_injection(&row.2))
+            .any(|p| p.bone == write.capsule.bone
+                && (p.bone.is_some() || p.index == Some(write.capsule.index as u32))
+                && p.desired(frame).is_some()) { return true; }
+        release.push(*write);
+        false
+    });
+    for write in release {
+        let Capsule { index, bone } = write.capsule;
+        let resolved = crate::slight::hurtbox_geometry::native_range_index(
+            boma, bone, bone.is_none().then_some(index as u32));
+        if resolved != Some(index) { continue; }
+        let current = HitModule::get_status(boma, index, 0);
+        if let Some(status) = write.restore(visit, frame, resolved, current) {
+            let _guard = InjectGuard::new();
+            HitModule::set_status(boma, index, HitStatus(status), 0);
+            let after = HitModule::get_status(boma, index, 0);
+            if after != status {
+                crate::slight::diag::note(format!(
+                    "HURT_RANGE restore failed boid={} index={index} requested={status} after={after}", visit.id));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4061,30 +4107,54 @@ impl NativeHurtRange {
     }
 
     unsafe fn apply(self, boma: *mut smash::app::BattleObjectModuleAccessor,
-        target: RuntimeTarget, desired: i32) -> Option<(i32, i32, i32)> {
+        target: RuntimeTarget, desired: i32, native_call: bool) -> Option<(i32, i32, i32)> {
         if self.bone.is_some() && target.fighter_kind == 6 {
             return None;
         }
         use smash::app::{lua_bind::HitModule, HitStatus};
+        use smash::app::lua_bind::MotionModule;
+        crate::slight::agents::boid_from_module(boma)?;
+        let visit = current_visit(boma, target, MotionModule::motion_kind(boma));
+        let frame = MotionModule::frame(boma);
         let index = crate::slight::hurtbox_geometry::native_range_index(boma, self.bone, self.index)?;
         let before = HitModule::get_status(boma, index, 0);
+        if crate::slight::hurtbox_geometry::disabled(target, self.bone, index) {
+            return Some((index, before, before));
+        }
         if before != desired {
             let _guard = InjectGuard::new();
             HitModule::set_status(boma, index, HitStatus(desired), 0);
         }
-        Some((index, before, HitModule::get_status(boma, index, 0)))
+        let after = HitModule::get_status(boma, index, 0);
+        let capsule = Capsule { index, bone: self.bone };
+        let mut writes = OWNED_RANGES.lock();
+        let previous = writes.iter().position(|w| w.visit.id == visit.id && w.capsule.index == index)
+            .map(|i| writes.swap_remove(i));
+        if let Some(write) = Write::record(previous, visit, capsule, frame, self.last,
+            native_call, before, desired, after) {
+            writes.push(write);
+        }
+        Some((index, before, after))
     }
 }
 
 /// Keep vanilla calls intact; after a targeted command, reconcile only its
 /// own edited capsule against the same explicit schedule as the frame callback.
 unsafe fn enforce_native_range_after_call(lua_state: u64, func: &str, key: u64) {
-    if !HAVE_NATIVE_HURT_RANGES.load(std::sync::atomic::Ordering::Acquire) || is_injecting() {
+    if is_injecting() {
         return;
     }
     let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
         as *mut smash::app::BattleObjectModuleAccessor;
     let Some(target) = rule_target(boma) else { return; };
+    // A native command may arrive between removing the last rule and Main.
+    let id = (*boma).battle_object_id;
+    OWNED_RANGES.lock().retain(|w| w.visit.id != id || !match func {
+        "HIT_NODE" => w.capsule.bone == Some(key),
+        "HIT_NO" => w.capsule.index as u64 == key,
+        _ => false,
+    });
+    if !HAVE_NATIVE_HURT_RANGES.load(std::sync::atomic::Ordering::Acquire) { return; }
     let motion = smash::app::lua_bind::MotionModule::motion_kind(boma);
     let frame = smash::app::lua_bind::MotionModule::frame(boma);
     let plans: Vec<_> = RULES.lock().iter()
@@ -4095,7 +4165,7 @@ unsafe fn enforce_native_range_after_call(lua_state: u64, func: &str, key: u64) 
         .collect();
     for plan in plans {
         if let Some(status) = plan.desired(frame) {
-            plan.apply(boma, target, status);
+            plan.apply(boma, target, status, true);
         }
     }
 }
@@ -4141,7 +4211,9 @@ unsafe fn reapply_native_hurtbox_endpoints(boma: *mut smash::app::BattleObjectMo
     for inj in &endpoints {
         if let Some(plan) = NativeHurtRange::from_injection(inj) {
             if let Some(status) = plan.desired(frame) {
-                plan.apply(boma, target, status);
+                // HIT_RESET_ALL can call set_status_all internally. The inner
+                // hook already rebased the write on the native reset.
+                plan.apply(boma, target, status, false);
             }
         } else if is_native_hurtbox_endpoint(inj) && (frame - inj.frame).abs() <= 0.5 {
             apply_native_hurtbox_endpoint(boma, target, inj);
@@ -4157,57 +4229,12 @@ unsafe fn reapply_native_hurtbox_endpoints(boma: *mut smash::app::BattleObjectMo
 
 // ── Injection (per-frame, from the smashline line callback) ──────────────────
 
-/// (boid, exact injection fingerprint) → motion/frame it last fired at. Editing a payload gives
-/// it a new fingerprint and applies it immediately; unchanged injections remain one-shot.
-static FIRED: LazyLock<Mutex<HashMap<(u32, u64), (u64, f32)>>> =
+// All injected commands share one visit, including idle frames without rules.
+static PLAYBACK: LazyLock<Mutex<HashMap<u32, Playback>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-// Sounds, expressions and phased attacks must rearm on a new motion visit.
-#[derive(Default)]
-struct OneShotPlayback {
-    motion: Option<u64>,
-    frame: f32,
-    identity: Option<(RuntimeTarget, usize)>,
-    fired: HashSet<u64>,
-}
-
-impl OneShotPlayback {
-    fn observe(&mut self, identity: (RuntimeTarget, usize), motion: u64, frame: f32) -> bool {
-        let restarted = self.identity != Some(identity) || self.motion != Some(motion) || frame < self.frame;
-        if restarted {
-            self.fired.clear();
-        }
-        self.identity = Some(identity);
-        self.motion = Some(motion);
-        self.frame = frame;
-        restarted
-    }
-}
-
-static ONESHOT_PLAYBACK: LazyLock<Mutex<HashMap<u32, OneShotPlayback>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-#[cfg(test)]
-mod sound_playback_tests {
-    use super::{RuntimeTarget, OneShotPlayback};
-
-    #[test]
-    fn frame_zero_sound_rearms_after_idle_and_same_motion_restart() {
-        let identity = (RuntimeTarget { fighter_kind: 0, costume: 0 }, 1);
-        let mut playback = OneShotPlayback::default();
-        playback.observe(identity, 1, 0.0);
-        playback.fired.insert(42);
-        playback.observe(identity, 1, 0.0);
-        playback.observe(identity, 1, 3.0);
-        assert!(playback.fired.contains(&42));
-        playback.observe(identity, 2, 0.0);
-        playback.observe(identity, 1, 0.0);
-        assert!(playback.fired.is_empty());
-        playback.fired.insert(42);
-        playback.observe(identity, 1, 4.0);
-        playback.observe(identity, 1, 0.0);
-        assert!(playback.fired.is_empty());
-    }
+pub(crate) fn forget_playback(boid: u32) {
+    PLAYBACK.lock().remove(&boid);
 }
 
 /// Native ranges must follow motion *visits*, not just the last frame where an
@@ -4216,7 +4243,7 @@ mod sound_playback_tests {
 struct NativeHurtPlayback {
     motion: Option<u64>,
     frame: f32,
-    identity: Option<(RuntimeTarget, usize)>,
+    identity: Option<Visit>,
     fired: HashSet<u64>,
     // Last requested state and whether the native readback agreed, per plan.
     range_state: HashMap<u64, (i32, bool)>,
@@ -4248,11 +4275,17 @@ unsafe fn tick_native_hurtbox_endpoints(
         *category == CAT_HURT && is_native_hurtbox_rule(inj)).collect();
     // When resuming past several endpoints, execute them in chronological order.
     endpoints.sort_by(|left, right| left.2.frame.total_cmp(&right.2.frame));
+    let visit = current_visit(boma, target, motion);
+    release_ranges(boma, visit, frame, &endpoints);
+    if endpoints.is_empty() {
+        NATIVE_HURT_PLAYBACK.lock().remove(&boid);
+        return;
+    }
     let live: HashSet<_> = endpoints.iter().map(|entry| entry.0).collect();
     {
         let mut playbacks = NATIVE_HURT_PLAYBACK.lock();
         let playback = playbacks.entry(boid).or_default();
-        let identity = Some((target, boma as usize));
+        let identity = Some(visit);
         if playback.identity != identity {
             *playback = NativeHurtPlayback::default();
             playback.identity = identity;
@@ -4263,31 +4296,19 @@ unsafe fn tick_native_hurtbox_endpoints(
     }
     for (fingerprint, _, inj) in endpoints {
         if let Some(plan) = NativeHurtRange::from_injection(inj) {
-            let (previous, finalized) = {
-                let playbacks = NATIVE_HURT_PLAYBACK.lock();
-                let Some(playback) = playbacks.get(&boid) else { continue; };
-                (playback.range_state.get(fingerprint).copied(), playback.fired.contains(fingerprint))
-            };
-            // Restore once at the end, even when motion rate skips over that frame.
-            let (status, finishing) = match plan.desired(frame) {
-                Some(status) => (status, false),
-                None if frame >= plan.last && previous.is_some() && !finalized => (0, true),
-                _ => continue,
-            };
-            let readback = plan.apply(boma, target, status);
+            let Some(status) = plan.desired(frame) else { continue; };
+            let previous = NATIVE_HURT_PLAYBACK.lock().get(&boid)
+                .and_then(|playback| playback.range_state.get(fingerprint).copied());
+            let readback = plan.apply(boma, target, status, false);
             let ok = readback.is_some_and(|(_, _, after)| after == status);
             let result = (status, ok);
-            if !ok && (previous != Some(result) || finishing) {
+            if !ok && previous != Some(result) {
                 crate::slight::diag::note(format!(
                     "HURT_RANGE failed motion={motion:#x} frame={frame:.1} requested={status} index/before/after={readback:?}",
                 ));
             }
             if let Some(playback) = NATIVE_HURT_PLAYBACK.lock().get_mut(&boid) {
                 playback.range_state.insert(*fingerprint, result);
-                if finishing {
-                    // Do not write after the bounded range on subsequent ticks.
-                    playback.fired.insert(*fingerprint);
-                }
             }
             continue;
         }
@@ -4355,7 +4376,8 @@ mod native_hurt_playback_tests {
 
 /// Called every frame per agent (agent_extender line callback) with the AGENT'S lua state.
 pub unsafe fn inject_tick(lua_state: u64) {
-    if !any_rules() {
+    let connected = crate::rust_extender::net::simple_server::has_client();
+    if !connected && !any_rules() && OWNED_RANGES.lock().is_empty() && PLAYBACK.lock().is_empty() {
         return;
     }
     let boma = smash::app::sv_system::battle_object_module_accessor(lua_state)
@@ -4373,61 +4395,32 @@ pub unsafe fn inject_tick(lua_state: u64) {
     let motion = smash::app::lua_bind::MotionModule::motion_kind(boma);
     let frame = smash::app::lua_bind::MotionModule::frame(boma);
     let Some(target) = rule_target(boma) else { return; };
-    let injections = injections_for(target, motion, frame);
-    // Observe the hold motion even when it has no rules of its own.
-    if HAVE_NATIVE_HURT_RANGES.load(std::sync::atomic::Ordering::Acquire) {
-        tick_native_hurtbox_endpoints(boma, target, motion, frame, &injections);
-    }
-    let boid = (*boma).battle_object_id;
-    // Observe every visit, including motions with no injections (idle, walk, etc.).
-    if HAVE_ONESHOT_INJECTIONS.load(std::sync::atomic::Ordering::Acquire) {
-        let mut states = ONESHOT_PLAYBACK.lock();
-        let playback = states.entry(boid).or_default();
-        let restarted = playback.observe((target, boma as usize), motion, frame);
-        if restarted && injections.iter().any(|(_, category, inj)|
-            *category == CAT_ATTACK && rule_match::phase_spawn(inj))
-        {
-            let mut fired = FIRED.lock();
-            for (id, category, _) in &injections {
-                if matches!(*category, CAT_ATTACK | CAT_ATTACK_LIFETIME) {
-                    fired.remove(&(boid, *id));
-                }
-            }
-        }
-        playback.fired.retain(|fingerprint| injections.iter().any(|(id, category, _)|
-            matches!(*category, CAT_SOUND | CAT_EXPRESSION) && id == fingerprint));
-    }
-    if injections.is_empty() {
+    let Some(boid) = crate::slight::agents::boid_from_module(boma) else { return; };
+    let visit = current_visit(boma, target, motion);
+    if !frame.is_finite() || frame < 0.0 {
+        OWNED_RANGES.lock().retain(|w| w.visit.id != boid);
+        PLAYBACK.lock().remove(&boid);
+        NATIVE_HURT_PLAYBACK.lock().remove(&boid);
         return;
     }
-    let live_fingerprints: HashSet<u64> = injections
-        .iter()
-        .map(|(fingerprint, _, _)| *fingerprint)
-        .collect();
-    FIRED
-        .lock()
-        .retain(|(fired_boid, fingerprint), (fired_motion, _)| {
-            *fired_boid != boid
-                || *fired_motion != motion
-                || live_fingerprints.contains(fingerprint)
-        });
-
-    for (fingerprint, category, inj) in injections {
-        if category == CAT_HURT && is_native_hurtbox_rule(&inj) {
+    let injections = injections_for(target, motion, frame);
+    if HAVE_NATIVE_HURT_RANGES.load(std::sync::atomic::Ordering::Acquire)
+        || !OWNED_RANGES.lock().is_empty() {
+        tick_native_hurtbox_endpoints(boma, target, motion, frame, &injections);
+    }
+    let previous = native_state::observe_playback(
+        &mut PLAYBACK.lock(), visit, frame, !injections.is_empty(), connected,
+    );
+    for &(fingerprint, category, ref inj) in &injections {
+        if category == CAT_HURT && is_native_hurtbox_rule(inj) {
             continue; // native ranges and endpoints have their own frame path
         }
-        let key = (boid, fingerprint);
         let due = frame >= inj.frame;
-        let already = if matches!(category, CAT_SOUND | CAT_EXPRESSION) {
-            ONESHOT_PLAYBACK.lock().get(&boid).is_some_and(|p| p.fired.contains(&fingerprint))
-        } else {
-            let fired = FIRED.lock();
-            fired
-                .get(&key)
-                .map(|(m, f)| *m == motion && frame >= *f)
-                .unwrap_or(false)
-        };
+        let already = PLAYBACK.lock().get(&boid).is_some_and(|p| p.fired.contains(&fingerprint));
         if due && !already {
+            if rule_match::elapsed_phase(&injections, category, inj, previous) {
+                continue;
+            }
             #[cfg(feature = "standalone-runtime")]
             if category == CAT_HURT && inj.command.as_deref() == Some("HIT_NO") {
                 let [LuaArg::Int(index), LuaArg::Int(_)] = inj.args.as_slice() else { continue; };
@@ -4469,7 +4462,7 @@ pub unsafe fn inject_tick(lua_state: u64) {
                 _ => false,
             };
             if lifecycle_command {
-                FIRED.lock().insert(key, (motion, frame));
+                record_injection(visit, fingerprint);
                 crate::slight::diag::note(format!(
                     "ended collision cat {category} (motion {motion:#x} frame {frame:.1})"
                 ));
@@ -4496,7 +4489,7 @@ pub unsafe fn inject_tick(lua_state: u64) {
                     let _g = InjectGuard::new();
                     smash::app::lua_bind::MotionModule::set_rate(boma, rate);
                 }
-                FIRED.lock().insert(key, (motion, frame));
+                record_injection(visit, fingerprint);
                 crate::slight::diag::note(format!(
                     "set native recovery rate {rate:.2} (motion {motion:#x} frame {frame:.1})"
                 ));
@@ -4828,32 +4821,25 @@ pub unsafe fn inject_tick(lua_state: u64) {
             }
             agent.clear_lua_stack();
             if matches!(category, CAT_SOUND | CAT_EXPRESSION) {
-                let mut states = ONESHOT_PLAYBACK.lock();
-                let playback = states.entry(boid).or_default();
-                playback.observe((target, boma as usize), motion, frame);
-                playback.fired.insert(fingerprint);
-                drop(states);
+                record_injection(visit, fingerprint);
                 crate::slight::diag::note(format!(
                     "{} injected {} motion={motion:#x} frame={frame:.1}",
                     if category == CAT_SOUND { "SND" } else { "EXPR" },
                     inj.command.as_deref().unwrap_or_default()
                 ));
             } else {
-                FIRED.lock().insert(key, (motion, frame));
+                record_injection(visit, fingerprint);
                 crate::slight::diag::note(format!(
                     "injected collision cat {category} (motion {motion:#x} frame {frame:.1})"
                 ));
             }
         }
-        // Reset the latch when the motion restarts (frame went backwards) or changed.
-        if !due && !matches!(category, CAT_SOUND | CAT_EXPRESSION) {
-            let mut fired = FIRED.lock();
-            if let Some((m, f)) = fired.get(&key).copied() {
-                if m != motion || frame < f {
-                    fired.remove(&key);
-                }
-            }
-        }
+    }
+}
+
+fn record_injection(visit: Visit, fingerprint: u64) {
+    if let Some(state) = PLAYBACK.lock().get_mut(&visit.id).filter(|p| p.visit == Some(visit)) {
+        state.fired.insert(fingerprint);
     }
 }
 

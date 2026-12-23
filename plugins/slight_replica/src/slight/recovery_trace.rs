@@ -1,5 +1,5 @@
 //! Scoped live recovery rules. No gameplay changes until the editor sends a valid snapshot.
-use std::cell::{Cell, RefCell};
+use policy::RecoveryScope;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use smash::app::lua_bind::{MotionModule, StatusModule, StopModule, WorkModule};
 use smash::app::BattleObjectModuleAccessor;
@@ -15,7 +15,6 @@ static LINES: AtomicU32 = AtomicU32::new(0);
 const FALL_SPECIAL_MOTION: u64 = 0xc016dd1c6;
 
 static RULES: parking_lot::RwLock<Vec<RuleWire>> = parking_lot::RwLock::new(Vec::new());
-static GENERATION: AtomicU64 = AtomicU64::new(0);
 static RULES_SESSION: AtomicU64 = AtomicU64::new(0);
 
 /// Called on the game thread by the scoped live snapshot receiver.
@@ -27,9 +26,18 @@ fn set_rules(mut rules: Vec<RuleWire>, session: u64) {
     let mut current = RULES.write();
     if *current == rules && RULES_SESSION.load(Ordering::Acquire) == session { return; }
     let count = rules.len();
+    let unchanged = |scope: RecoveryScope| scope.unchanged(&current, &rules);
+    PREVIOUS.with(|v| v.retain(|p| unchanged(p.scope())));
+    EARLY_PREVIOUS.with(|v| v.retain(|p| unchanged(p.scope())));
+    REUSE_LOCKS.with(|v| v.retain(|p| p.source.locks(&rules, p.slot)));
+    TIMERS.with(|v| v.retain(|p| unchanged(p.owner.scope(p.source_status, p.source_motion))));
+    REWRITES.with(|v| v.retain(|(owner, r)| unchanged(owner.scope(r.source.status, r.source.motion))));
+    NATIVE_PENDING.with(|v| v.retain(|p| p.client == session
+        && p.owner.scope(p.source.status, p.source.motion).unmodified(&rules)));
+    DESCENTS.with(|v| v.retain(|p| unchanged(p.source)));
+    MANUAL_PHASES.with(|v| v.retain(|p| unchanged(p.sample.scope())));
     *current = rules;
     RULES_SESSION.store(session, Ordering::Release);
-    GENERATION.fetch_add(1, Ordering::Release);
     crate::slight::diag::note(format!("RECOVERY rules={count} client={session}"));
 }
 
@@ -55,25 +63,22 @@ pub fn receive(value: &serde_json::Value, session: Option<u64>) {
     }
 }
 
-// Reset transient state on replacement, not on identical re-publication.
-fn sync_generation() {
+fn sync_session() {
     let session = RULES_SESSION.load(Ordering::Acquire);
     if session != 0 && !session_current(session) {
         set_rules(Vec::new(), 0);
     }
-    let now = GENERATION.load(Ordering::Acquire);
-    GENERATION_SEEN.with(|seen| {
-        if seen.replace(now) != now {
-            PREVIOUS.with(|state| state.borrow_mut().clear());
-            EARLY_PREVIOUS.with(|state| state.borrow_mut().clear());
-            REUSE_LOCKS.with(|state| state.borrow_mut().clear());
-            TIMERS.with(|state| state.borrow_mut().clear());
-            REWRITES.with(|state| state.borrow_mut().clear());
-            NATIVE_PENDING.with(|state| state.borrow_mut().clear());
-            DESCENTS.with(|state| state.borrow_mut().clear());
-            MANUAL_PHASES.with(|state| state.borrow_mut().clear());
-        }
-    });
+}
+
+// Fighter callbacks and snapshot publication may run on different threads.
+// Only copied observations live here. Release the lock before native calls.
+struct Entries<T>(parking_lot::Mutex<Vec<T>>);
+impl<T> Entries<T> {
+    const fn new() -> Self { Self(parking_lot::Mutex::new(Vec::new())) }
+
+    fn with<R>(&self, action: impl FnOnce(&mut Vec<T>) -> R) -> R {
+        action(&mut self.0.lock())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,7 +103,15 @@ pub(super) struct Snapshot {
     landing: f32,
 }
 
+impl Owner {
+    fn scope(self, status: i32, motion: u64) -> RecoveryScope {
+        RecoveryScope { kind: self.kind, costume: self.costume, status, motion }
+    }
+}
+
 impl Snapshot {
+    fn scope(self) -> RecoveryScope { self.owner.scope(self.status, self.motion) }
+
     unsafe fn read(boma: *mut BattleObjectModuleAccessor) -> Option<Self> {
         if (!cfg!(any(feature = "standalone-probe", feature = "standalone-runtime"))
                 && RULES_SESSION.load(Ordering::Acquire) == 0) || boma.is_null()
@@ -236,7 +249,6 @@ pub(super) unsafe fn after_native_observation(
     let queue = StatusModule::status_kind_que_from_script(boma) as i32;
     if after != candidate.target && queue != candidate.target { return; }
     NATIVE_PENDING.with(|pending| {
-        let mut pending = pending.borrow_mut();
         pending.retain(|p| p.owner.id != candidate.owner.id);
         if pending.len() >= 16 { pending.remove(0); }
         pending.push(candidate);
@@ -246,10 +258,9 @@ pub(super) unsafe fn after_native_observation(
 /// Confirm actual entry on the fighter callback before advertising a source.
 /// An accepted queue alone does not establish a native recovery path.
 unsafe fn observe_native_entry(boma: *mut BattleObjectModuleAccessor) {
-    if boma.is_null() || NATIVE_PENDING.with(|pending| pending.borrow().is_empty()) { return; }
+    if boma.is_null() || NATIVE_PENDING.with(|pending| pending.is_empty()) { return; }
     let id = (*boma).battle_object_id;
     let Some(candidate) = NATIVE_PENDING.with(|pending| {
-        let pending = pending.borrow();
         pending.iter().find(|p| p.owner.id == id).copied()
     }) else { return; };
     let now = crate::slight::frame_context::match_ticks();
@@ -263,7 +274,7 @@ unsafe fn observe_native_entry(boma: *mut BattleObjectModuleAccessor) {
         && s.status == candidate.source.status && s.motion == candidate.source.motion
         && s.queue == candidate.target && s.situation == *SITUATION_KIND_AIR);
     if !reached && waiting { return; }
-    NATIVE_PENDING.with(|pending| pending.borrow_mut().retain(|p| p.owner.id != id));
+    NATIVE_PENDING.with(|pending| pending.retain(|p| p.owner.id != id));
     if reached {
         let observation = SourceObservation { client: candidate.client,
             costume: candidate.owner.costume, source: candidate.source };
@@ -275,7 +286,7 @@ unsafe fn observe_native_entry(boma: *mut BattleObjectModuleAccessor) {
 pub(super) unsafe fn before_request(
     boma: *mut BattleObjectModuleAccessor, target: i32,
 ) -> Option<Snapshot> {
-    sync_generation();
+    sync_session();
     let source = Snapshot::read(boma)?;
     (source.relevant() || target == *FIGHTER_STATUS_KIND_FALL_SPECIAL
         || target == *FIGHTER_STATUS_KIND_LANDING_FALL_SPECIAL).then_some(source)
@@ -299,8 +310,7 @@ pub(super) unsafe fn request_plan(
     let now = crate::slight::frame_context::match_ticks();
     let allowed = !cancel_active && !crate::slight::frame_context::is_after_win();
     let request = source.and_then(|s| policy_request(s, target, clear_buffer));
-    let repeat = REWRITES.with(|state| {
-        let mut entries = state.borrow_mut();
+    let repeat = REWRITES.with(|entries| {
         let i = entries.iter().position(|(owner, _)| owner.id == id)?;
         let (owner, receipt) = entries[i];
         let plan = if allowed {
@@ -342,8 +352,7 @@ pub(super) unsafe fn after_request(
         if let (Some(request), Some(applied)) = (policy_request(source, target, clear_buffer), fall_kind(applied)) {
             let receipt = RewriteReceipt { source: request, applied,
                 frame_bits: source.frame.to_bits(), tick: crate::slight::frame_context::match_ticks() };
-            REWRITES.with(|state| {
-                let mut entries = state.borrow_mut();
+            REWRITES.with(|entries| {
                 entries.retain(|(owner, _)| owner.id != source.owner.id);
                 if entries.len() >= 16 { entries.remove(0); }
                 entries.push((source.owner, receipt));
@@ -364,6 +373,7 @@ pub(super) unsafe fn after_request(
 }
 
 struct ReuseLock {
+    source: RecoveryScope,
     owner: Owner,
     slot: Special,
     reported: bool,
@@ -378,15 +388,12 @@ struct TimedFall {
     after_cancel: bool,
 }
 
-thread_local! {
-    static GENERATION_SEEN: Cell<u64> = const { Cell::new(0) };
-    static NATIVE_PENDING: RefCell<Vec<NativeCandidate>> = const { RefCell::new(Vec::new()) };
-    static EARLY_PREVIOUS: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
-    static PREVIOUS: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
-    static REUSE_LOCKS: RefCell<Vec<ReuseLock>> = const { RefCell::new(Vec::new()) };
-    static TIMERS: RefCell<Vec<TimedFall>> = const { RefCell::new(Vec::new()) };
-    static REWRITES: RefCell<Vec<(Owner, RewriteReceipt)>> = const { RefCell::new(Vec::new()) };
-}
+static NATIVE_PENDING: Entries<NativeCandidate> = Entries::new();
+static EARLY_PREVIOUS: Entries<Snapshot> = Entries::new();
+static PREVIOUS: Entries<Snapshot> = Entries::new();
+static REUSE_LOCKS: Entries<ReuseLock> = Entries::new();
+static TIMERS: Entries<TimedFall> = Entries::new();
+static REWRITES: Entries<(Owner, RewriteReceipt)> = Entries::new();
 
 // Arm independent locks from the actual airborne animation, not from a
 // guessed end status. Do not rearm or reset the diagnostic on each frame.
@@ -400,26 +407,25 @@ unsafe fn arm_configured_reuse(source: Snapshot) {
         && wire.rule().owns(source.owner.kind, source.owner.costume)
         && wire.motions.contains(&source.motion)).filter_map(|wire| wire.reuse).collect();
     for slot in slots {
-        let exists = REUSE_LOCKS.with(|state| state.borrow().iter()
+        let exists = REUSE_LOCKS.with(|state| state.iter()
             .any(|entry| entry.owner == source.owner && entry.slot == slot));
         if !exists { arm_reuse(source, slot); }
     }
 }
 
 pub(super) unsafe fn observe_special_reuse(boma: *mut BattleObjectModuleAccessor) {
-    sync_generation();
+    sync_session();
     if let Some(source) = Snapshot::read(boma) {
         arm_configured_reuse(source);
     }
 }
 
 fn arm_reuse(source: Snapshot, slot: Special) {
-    REUSE_LOCKS.with(|state| {
-        let mut locks = state.borrow_mut();
+    REUSE_LOCKS.with(|locks| {
         locks.retain(|entry| entry.owner.id != source.owner.id
             || (entry.owner == source.owner && entry.slot != slot));
         if locks.len() >= 64 { locks.remove(0); }
-        locks.push(ReuseLock { owner: source.owner, slot, reported: false });
+        locks.push(ReuseLock { owner: source.owner, source: source.scope(), slot, reported: false });
     });
     note(format!("RECOVERY reuse armed id={} slot={slot:?} motion={:#x}", source.owner.id, source.motion));
 }
@@ -444,15 +450,14 @@ unsafe fn slot_for_term(term: i32) -> Option<Special> {
 }
 
 unsafe fn refresh_reuse(boma: *mut BattleObjectModuleAccessor, check: Option<Special>) -> bool {
-    if boma.is_null() || REUSE_LOCKS.with(|state| state.borrow().is_empty()) { return false; }
+    if boma.is_null() || REUSE_LOCKS.with(|state| state.is_empty()) { return false; }
     let id = (*boma).battle_object_id;
-    if !REUSE_LOCKS.with(|state| state.borrow().iter().any(|entry| entry.owner.id == id)) {
+    if !REUSE_LOCKS.with(|state| state.iter().any(|entry| entry.owner.id == id)) {
         return false;
     }
     let current = Snapshot::read(boma);
     let reset = current.is_none_or(|s| resets_reuse(s.status, s.situation));
-    let removed = REUSE_LOCKS.with(|state| {
-        let mut locks = state.borrow_mut();
+    let removed = REUSE_LOCKS.with(|locks| {
         let before = locks.len();
         locks.retain(|entry| entry.owner.id != id || (!reset
             && current.is_some_and(|s| s.owner == entry.owner)));
@@ -465,8 +470,7 @@ unsafe fn refresh_reuse(boma: *mut BattleObjectModuleAccessor, check: Option<Spe
 
     let (Some(slot), Some(s)) = (check, current) else { return false; };
     if reset || s.situation != *SITUATION_KIND_AIR { return false; }
-    let (blocked, first) = REUSE_LOCKS.with(|state| {
-        let mut locks = state.borrow_mut();
+    let (blocked, first) = REUSE_LOCKS.with(|locks| {
         if let Some(entry) = locks.iter_mut().find(|entry| entry.owner == s.owner && entry.slot == slot) {
             let first = !entry.reported;
             entry.reported = true;
@@ -480,12 +484,23 @@ unsafe fn refresh_reuse(boma: *mut BattleObjectModuleAccessor, check: Option<Spe
 }
 
 pub(super) unsafe fn reuse_blocked(boma: *mut BattleObjectModuleAccessor, term: i32) -> bool {
-    sync_generation();
-    if REUSE_LOCKS.with(|state| state.borrow().is_empty()) { return false; }
+    sync_session();
+    if REUSE_LOCKS.with(|state| state.is_empty()) { return false; }
     match slot_for_term(term) {
         Some(slot) => refresh_reuse(boma, Some(slot)),
         None => false,
     }
+}
+
+#[cfg(feature = "shared-live")]
+pub(crate) fn measure_recovery(id: u32, address: usize) -> (bool, Option<u16>) {
+    let same = |o: Owner| o.id == id && o.address == address;
+    let locked = REUSE_LOCKS.with(|v| v.iter().any(|r| same(r.owner) && r.slot == Special::Up));
+    let remaining = TIMERS.with(|v| v.iter().find(|t| same(t.owner)).and_then(|t| match t.timer {
+        Timer::Running(n) => Some(n),
+        Timer::Waiting(_) => None,
+    }));
+    (locked, remaining)
 }
 
 fn arm_timer(source: Snapshot, frames: u16) {
@@ -493,8 +508,7 @@ fn arm_timer(source: Snapshot, frames: u16) {
 }
 
 fn arm_fall_timer(source: Snapshot, frames: u16, after_cancel: bool) {
-    TIMERS.with(|state| {
-        let mut timers = state.borrow_mut();
+    TIMERS.with(|timers| {
         timers.retain(|entry| entry.owner.id != source.owner.id);
         if timers.len() >= 16 { timers.remove(0); }
         timers.push(TimedFall {
@@ -528,12 +542,11 @@ unsafe fn timer_observation(timer: &TimedFall, s: Snapshot) -> Observation {
 enum TimerEvent { None, Started, Cancelled, Expired }
 
 unsafe fn advance_timer(boma: *mut BattleObjectModuleAccessor, current: Option<Snapshot>, after_cancel: bool) {
-    if boma.is_null() || TIMERS.with(|state| state.borrow().is_empty()) { return; }
+    if boma.is_null() || TIMERS.with(|state| state.is_empty()) { return; }
     let id = (*boma).battle_object_id;
     let now = crate::slight::frame_context::match_ticks();
     let after_win = crate::slight::frame_context::is_after_win();
-    let event = TIMERS.with(|state| {
-        let mut timers = state.borrow_mut();
+    let event = TIMERS.with(|timers| {
         let Some(i) = timers.iter().position(|entry| entry.owner.id == id && entry.after_cancel == after_cancel) else {
             return TimerEvent::None;
         };
@@ -591,14 +604,14 @@ unsafe fn advance_timer(boma: *mut BattleObjectModuleAccessor, current: Option<S
 // Keep this state independent of the diagnostic line budget.
 pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
     if boma.is_null() { return; }
-    sync_generation();
+    sync_session();
     let id = (*boma).battle_object_id;
     if !crate::slight::jab_cancel::recovery_can_request() {
-        EARLY_PREVIOUS.with(|state| state.borrow_mut().retain(|p| p.owner.id != id));
+        EARLY_PREVIOUS.with(|state| state.retain(|p| p.owner.id != id));
         return;
     }
     let current = Snapshot::read(boma);
-    let current = if TIMERS.with(|state| state.borrow().iter().any(|entry| entry.owner.id == id && entry.after_cancel)) {
+    let current = if TIMERS.with(|state| state.iter().any(|entry| entry.owner.id == id && entry.after_cancel)) {
         advance_timer(boma, current, true);
         Snapshot::read(boma)
     } else { current };
@@ -610,8 +623,7 @@ pub(super) unsafe fn early_tick(boma: *mut BattleObjectModuleAccessor) {
             && rule.motions.contains(&s.motion))
     });
     let after_win = crate::slight::frame_context::is_after_win();
-    let (Some(s), Some(previous)) = EARLY_PREVIOUS.with(|state| {
-        let mut entries = state.borrow_mut();
+    let (Some(s), Some(previous)) = EARLY_PREVIOUS.with(|entries| {
         let old = entries.iter().position(|p| p.owner.id == id).map(|i| entries.remove(i));
         let Some(s) = current else { return (None, None); };
         if after_win || s.situation != *SITUATION_KIND_AIR
@@ -653,9 +665,7 @@ struct ManualPhase {
     clock: Option<policy::ManualClock>,
 }
 
-thread_local! {
-    static MANUAL_PHASES: RefCell<Vec<ManualPhase>> = const { RefCell::new(Vec::new()) };
-}
+static MANUAL_PHASES: Entries<ManualPhase> = Entries::new();
 
 // Match the selected motion to its live status. Only a witnessed phase entry
 // arms the clock; frame zero in a loop or enabling a rule mid-move does not.
@@ -664,7 +674,7 @@ unsafe fn manual_tick(boma: *mut BattleObjectModuleAccessor, current: Option<Sna
     let scoped = current.filter(|s| RULES.read().iter().any(|r| r.requires_manual()
         && r.rule().owns(s.owner.kind, s.owner.costume)));
     let Some(s) = scoped.filter(|_| !crate::slight::frame_context::is_after_win()) else {
-        MANUAL_PHASES.with(|state| state.borrow_mut().retain(|p| p.sample.owner.id != id));
+        MANUAL_PHASES.with(|state| state.retain(|p| p.sample.owner.id != id));
         return false;
     };
     let now = crate::slight::frame_context::match_ticks();
@@ -674,8 +684,7 @@ unsafe fn manual_tick(boma: *mut BattleObjectModuleAccessor, current: Option<Sna
         policy::manual_plan(RULES.read().iter().map(RuleWire::rule),
             s.owner.kind, s.owner.costume, s.status, s.motion)
     } else { None };
-    let (started, exit) = MANUAL_PHASES.with(|state| {
-        let mut entries = state.borrow_mut();
+    let (started, exit) = MANUAL_PHASES.with(|entries| {
         let old = entries.iter().position(|p| p.sample.owner.id == id).map(|i| entries.remove(i));
         let old = old.filter(|p| p.sample.owner == s.owner && now >= p.tick && now - p.tick <= 4);
         let same = old.as_ref().is_some_and(|p| p.sample.status == s.status
@@ -721,13 +730,12 @@ unsafe fn manual_tick(boma: *mut BattleObjectModuleAccessor, current: Option<Sna
 }
 
 struct ActiveDescent {
+    source: RecoveryScope,
     owner: Owner,
     clock: policy::DescentClock,
 }
 
-thread_local! {
-    static DESCENTS: RefCell<Vec<ActiveDescent>> = const { RefCell::new(Vec::new()) };
-}
+static DESCENTS: Entries<ActiveDescent> = Entries::new();
 
 // Called after the custom cancel callback. No new hooks, no direct flag writes.
 // Arm only on a witnessed status entry, not on frame zero of a repeated loop.
@@ -741,20 +749,19 @@ unsafe fn descent_tick(boma: *mut BattleObjectModuleAccessor, current: Option<Sn
         Some((s, duration))
     });
     let Some((s, duration)) = active else {
-        DESCENTS.with(|state| state.borrow_mut().retain(|entry| entry.owner.id != id));
+        DESCENTS.with(|state| state.retain(|entry| entry.owner.id != id));
         return false;
     };
     let now = crate::slight::frame_context::match_ticks();
     let queued = s.queue != *FIGHTER_STATUS_KIND_NONE;
-    let (started, exit) = DESCENTS.with(|state| {
-        let mut entries = state.borrow_mut();
+    let (started, exit) = DESCENTS.with(|entries| {
         entries.retain(|entry| entry.owner.id != id || entry.owner == s.owner);
         if let Some(entry) = entries.iter_mut().find(|entry| entry.owner == s.owner) {
             return (false, entry.clock.step(now, s.stop || s.changing, queued));
         }
         if !s.changing || s.frame != 0.0 || queued { return (false, false); }
         if entries.len() >= 16 { entries.remove(0); }
-        entries.push(ActiveDescent { owner: s.owner, clock: policy::DescentClock::new(duration, now) });
+        entries.push(ActiveDescent { owner: s.owner, source: s.scope(), clock: policy::DescentClock::new(duration, now) });
         (true, false)
     });
     if started { note(format!("RECOVERY descent started id={id} duration={duration} tick={now}")); }
@@ -773,14 +780,14 @@ unsafe fn descent_tick(boma: *mut BattleObjectModuleAccessor, current: Option<Sn
 }
 
 pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
-    sync_generation();
+    sync_session();
     observe_native_entry(boma);
     refresh_reuse(boma, None);
     let current = Snapshot::read(boma);
     let now = crate::slight::frame_context::match_ticks();
     if !boma.is_null() {
         let id = (*boma).battle_object_id;
-        REWRITES.with(|state| state.borrow_mut().retain(|(owner, receipt)| {
+        REWRITES.with(|state| state.retain(|(owner, receipt)| {
             receipt.tick == now && (owner.id != id || current.is_some_and(|s|
                 s.owner == *owner && s.status == receipt.source.status
                 && s.motion == receipt.source.motion && s.frame.to_bits() == receipt.frame_bits
@@ -792,8 +799,7 @@ pub(super) unsafe fn tick(boma: *mut BattleObjectModuleAccessor) {
     advance_timer(boma, current, false);
     if LINES.load(Ordering::Relaxed) >= MAX_LINES { return; }
     let Some(current) = current else { return; };
-    let previous = PREVIOUS.with(|state| {
-        let mut entries = state.borrow_mut();
+    let previous = PREVIOUS.with(|entries| {
         if let Some(i) = entries.iter().position(|p| p.owner.id == current.owner.id) {
             let previous = std::mem::replace(&mut entries[i], current);
             (previous.owner == current.owner).then_some(previous)

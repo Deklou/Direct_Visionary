@@ -64,6 +64,10 @@ impl<T> Delivery<T> {
         }
     }
 
+    pub fn pending(&self) -> Option<&T> {
+        self.pending.as_ref().map(|(value, _)| value)
+    }
+
     pub fn restoring(&self) -> bool {
         self.status.restoring
     }

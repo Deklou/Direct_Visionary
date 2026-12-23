@@ -1,5 +1,5 @@
 //! Opt-in per-motion cancels through the native transition helpers.
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use serde::Deserialize;
 use smash::app::lua_bind::{AttackModule, ControlModule, FighterControlModuleImpl, GroundModule, ItemModule, LinkModule, MotionModule, StatusModule, StopModule, WorkModule};
@@ -250,7 +250,6 @@ impl CancelRule {
 pub(crate) const MAX_RULES: usize = 512;
 static RULES: parking_lot::RwLock<Vec<CancelRule>> = parking_lot::RwLock::new(Vec::new());
 static HAS_RULES: AtomicBool = AtomicBool::new(false);
-static RULES_EPOCH: AtomicU64 = AtomicU64::new(0);
 static HAS_WHIFF_RULES: AtomicBool = AtomicBool::new(false);
 // Bounded prototype diagnostics: one result of each kind per action and rules snapshot.
 static PROBE_SUCCESS: AtomicU64 = AtomicU64::new(0);
@@ -267,8 +266,13 @@ pub fn set_rules(rules: Vec<CancelRule>) {
     {
         let mut current = RULES.write();
         HAS_WHIFF_RULES.store(accepted.iter().any(|rule| rule.condition == CancelCondition::OnWhiff), Ordering::Release);
+        WHIFF_HISTORY.lock().retain(|entry| {
+            let fighter = crate::slight::slight_consts::fighters::game_kind_name(entry.kind);
+            accepted.iter().any(|r| r.condition == CancelCondition::OnWhiff
+                && Some(r.fighter.as_str()) == fighter && r.motion == entry.motion
+                && r.matches_costume(entry.costume))
+        });
         *current = accepted;
-        RULES_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
     PROBE_SUCCESS.store(0, Ordering::Relaxed);
     PROBE_FAILURE.store(0, Ordering::Relaxed);
@@ -277,7 +281,6 @@ pub fn set_rules(rules: Vec<CancelRule>) {
     PROBE_AIR_WINDOW.store(0, Ordering::Relaxed);
     PROBE_RAPID_JAB.store(0, Ordering::Relaxed);
     HAS_RULES.store(count != 0, Ordering::Release);
-    RAPID_REQUEST.with(|request| request.set(None));
     crate::slight::diag::note(format!("cancel rules applied: {count}"));
 }
 
@@ -328,13 +331,8 @@ impl Context {
             && WorkModule::is_flag(self.boma, *FIGHTER_STATUS_ATTACK_FLAG_ENABLE_COMBO);
         let mut masks = [0u64; 5];
         let mut observe_whiff = false;
-        let epoch;
         {
-            let Some(rules) = RULES.try_read() else {
-                forget_whiff(self);
-                return 0;
-            };
-            epoch = RULES_EPOCH.load(Ordering::Acquire);
+            let Some(rules) = RULES.try_read() else { return 0; };
             for rule in rules.iter().filter(|r| r.motion == self.motion && r.fighter == fighter
                 && r.matches_costume(costume)) {
                 observe_whiff |= rule.condition == CancelCondition::OnWhiff;
@@ -354,7 +352,7 @@ impl Context {
         }
         let mut result = masks[0];
         if observe_whiff {
-            if observe_whiff_history(self, costume, frame, epoch) {
+            if observe_whiff_history(self, costume, frame) {
                 result |= masks[4];
             }
         } else {
@@ -419,7 +417,7 @@ impl Context {
 }
 
 // Store only observations, never a borrowed native object. Reset on rule
-// publication, object identity, status, motion or animation restart.
+// removal, object identity, status, motion or animation restart.
 struct WhiffEntry {
     id: u32,
     address: usize,
@@ -430,44 +428,42 @@ struct WhiffEntry {
     history: whiff::WhiffHistory,
 }
 
-thread_local! {
-    static WHIFF_HISTORY: RefCell<(u64, Vec<WhiffEntry>)> =
-        const { RefCell::new((0, Vec::new())) };
+static WHIFF_HISTORY: parking_lot::Mutex<Vec<WhiffEntry>> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(feature = "shared-live")]
+pub(crate) fn measure_whiff(id: u32, address: usize, motion: u64, status: i32) -> Option<(bool, bool, bool)> {
+    WHIFF_HISTORY.try_lock()?.iter().find(|e| e.id == id && e.address == address
+        && e.motion == motion && e.status == status).map(|e| e.history.observations())
 }
 
 unsafe fn forget_whiff(ctx: Context) {
     if !HAS_WHIFF_RULES.load(Ordering::Acquire) { return; }
     let id = (*ctx.boma).battle_object_id;
-    WHIFF_HISTORY.with(|history| history.borrow_mut().1.retain(|entry| entry.id != id));
+    WHIFF_HISTORY.lock().retain(|entry| entry.id != id);
 }
 
-unsafe fn observe_whiff_history(ctx: Context, costume: i32, frame: f32, epoch: u64) -> bool {
+unsafe fn observe_whiff_history(ctx: Context, costume: i32, frame: f32) -> bool {
     let id = (*ctx.boma).battle_object_id;
     let address = ctx.boma as usize;
     // Same direct-hitbox ID range as the existing live hitbox viewer.
     let active = (0..8).any(|id| AttackModule::is_attack(ctx.boma, id, false));
     let contact = AttackModule::is_infliction_status(ctx.boma, *COLLISION_KIND_MASK_HIT)
         || AttackModule::is_infliction_status(ctx.boma, *COLLISION_KIND_MASK_SHIELD);
-    WHIFF_HISTORY.with(|history| {
-        let mut state = history.borrow_mut();
-        if state.0 != epoch {
-            state.0 = epoch;
-            state.1.clear();
-        }
-        let entries = &mut state.1;
+    {
+        let mut entries = WHIFF_HISTORY.lock();
         entries.retain(|entry| entry.id != id || (entry.address == address
             && entry.kind == ctx.kind && entry.costume == costume
             && entry.status == ctx.status && entry.motion == ctx.motion));
         if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
             return entry.history.observe(frame, active, contact);
         }
-        if entries.len() >= 32 { entries.clear(); }
+        if entries.len() >= 32 { entries.remove(0); }
         let mut history = whiff::WhiffHistory::new(frame);
         let result = history.observe(frame, active, contact);
         entries.push(WhiffEntry { id, address, kind: ctx.kind, costume, status: ctx.status,
             motion: ctx.motion, history });
         result
-    })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -482,16 +478,22 @@ struct TransitionScope {
 // before we know that the chosen action can actually be attempted.
 #[derive(Clone, Copy)]
 struct RapidRequest {
-    context: Context,
+    id: u32,
+    address: usize,
+    kind: i32,
+    costume: i32,
+    motion: u64,
+    tick: u64,
     frame_bits: u32,
     clear_buffer: bool,
 }
 
 impl RapidRequest {
     unsafe fn matches(self, ctx: Context) -> bool {
-        self.context.boma == ctx.boma && self.context.kind == ctx.kind
-            && self.context.status == ctx.status && self.context.motion == ctx.motion
-            && self.context.air == ctx.air && ctx.same_source()
+        self.id == (*ctx.boma).battle_object_id && self.address == ctx.boma as usize
+            && self.kind == ctx.kind && self.motion == ctx.motion
+            && self.costume == WorkModule::get_int(ctx.boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR)
+            && ctx.status == *FIGHTER_STATUS_KIND_ATTACK && !ctx.air && ctx.same_source()
             && self.frame_bits == MotionModule::frame(ctx.boma).to_bits()
             && ctx.queued() == *FIGHTER_STATUS_KIND_ATTACK_100
     }
@@ -499,7 +501,14 @@ impl RapidRequest {
 
 thread_local! {
     static ACTIVE: Cell<Option<TransitionScope>> = const { Cell::new(None) };
-    static RAPID_REQUEST: Cell<Option<RapidRequest>> = const { Cell::new(None) };
+}
+
+static RAPID_REQUESTS: parking_lot::Mutex<Vec<RapidRequest>> = parking_lot::Mutex::new(Vec::new());
+
+fn take_rapid(id: u32) -> Option<RapidRequest> {
+    let mut pending = RAPID_REQUESTS.lock();
+    let i = pending.iter().position(|p| p.id == id)?;
+    Some(pending.swap_remove(i))
 }
 
 struct ScopeGuard;
@@ -576,9 +585,13 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
     }
     // Arm before invoking a custom transition helper, even on the first frame.
     crate::slight::recovery_trace::observe_special_reuse(boma);
-    let rapid = RAPID_REQUEST.with(|request| request.take());
+    if boma.is_null() { return; }
+    let rapid = take_rapid((*boma).battle_object_id);
     let Some(ctx) = Context::read(boma) else { return; };
-    let rapid = rapid.filter(|request| request.matches(ctx));
+    let rapid = rapid.filter(|request| {
+        let now = crate::slight::frame_context::match_ticks();
+        now >= request.tick && now - request.tick <= 1 && request.matches(ctx)
+    });
     let allowed = ctx.eligible();
     if ctx.air && PROBE_AIR_WINDOW.load(Ordering::Relaxed) != 3 && ctx.aerial_configured() {
         let bit = if allowed & aerial_mask() != 0 { 1 } else { 2 };
@@ -684,7 +697,7 @@ pub unsafe fn tick(agent: &mut L2CFighterBase, boma: *mut BattleObjectModuleAcce
             if restored {
                 StatusModule::change_status_request_from_script(
                     boma, *FIGHTER_STATUS_KIND_ATTACK_100, request.clear_buffer);
-                RAPID_REQUEST.with(|pending| pending.set(None));
+                take_rapid((*boma).battle_object_id);
             }
             let bit = if restored { 2 } else { 1 };
             if PROBE_RAPID_JAB.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
@@ -746,9 +759,12 @@ unsafe fn visionary_cancel_observe_status_request(boma: *mut BattleObjectModuleA
     let candidate = if status == *FIGHTER_STATUS_KIND_ATTACK_100
         && ACTIVE.with(|active| active.get().is_none()) {
         Context::read(boma).filter(|ctx| !ctx.air && ctx.status == *FIGHTER_STATUS_KIND_ATTACK
-            && ctx.still_current()).map(|context| RapidRequest {
-                context, frame_bits: MotionModule::frame(boma).to_bits(), clear_buffer,
-            })
+            && ctx.still_current()).map(|ctx| (ctx, RapidRequest {
+                id: (*boma).battle_object_id, address: boma as usize,
+                kind: ctx.kind, motion: ctx.motion, tick: crate::slight::frame_context::match_ticks(),
+                costume: WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR),
+                frame_bits: MotionModule::frame(boma).to_bits(), clear_buffer,
+            }))
     } else {
         None
     };
@@ -763,9 +779,11 @@ unsafe fn visionary_cancel_observe_status_request(boma: *mut BattleObjectModuleA
     if plan.is_none() {
         crate::slight::recovery_trace::after_native_observation(boma, native_observation);
     }
-    if let Some(request) = candidate {
-        if request.matches(request.context) {
-            RAPID_REQUEST.with(|pending| pending.set(Some(request)));
+    if let Some((ctx, request)) = candidate {
+        if request.matches(ctx) {
+            let mut pending = RAPID_REQUESTS.lock();
+            pending.retain(|p| p.id != request.id && p.tick <= request.tick && request.tick - p.tick <= 1);
+            pending.push(request);
         }
     }
     result
