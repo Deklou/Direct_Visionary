@@ -414,7 +414,19 @@ fn t04_export_preserves_native_write_boundaries() {
                 assert!(verify_native_writes(&order).unwrap_err().to_string().contains(reason));
             }
         }
-        for (field, value) in [("motion", json!(124)), ("fighter_kind", json!(2)), ("costume_slots", json!([2,3]))] {
+        // The custom edit owns c01 and c02. Exercise every nonempty selection.
+        for mask in 1..=255u8 {
+            let slots: Vec<_> = (0..8u8).filter(|i| mask & (1 << i) != 0).collect();
+            let mut selected = point.clone();
+            selected["costume_slots"] = json!(slots);
+            let result = verify_native_writes(&[selected, edit.clone()]);
+            if mask & 0b0000_0110 == 0 {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains(reason), "mask {mask}");
+            }
+        }
+        for (field, value) in [("motion", json!(124)), ("fighter_kind", json!(2))] {
             let mut independent = point.clone();
             independent[field] = value;
             verify_native_writes(&[independent, edit.clone()]).unwrap();
