@@ -5,6 +5,8 @@ use super::*;
 mod measurement_window;
 #[path = "../../plugins/slight_replica/src/slight/hitbox_viewer/native_state.rs"]
 mod native_state;
+#[path = "../../plugins/slight_replica/src/slight/walk_speed.rs"]
+mod walk_speed;
 #[path = "session.rs"]
 mod session;
 

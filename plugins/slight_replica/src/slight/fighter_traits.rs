@@ -3,6 +3,8 @@
 
 #[path = "fighter_trait_fields.rs"]
 mod fields;
+#[path = "walk_speed.rs"]
+mod walk_speed;
 
 use fields::{lookup, ValueKind};
 use parking_lot::{Mutex, RwLock};
@@ -44,6 +46,7 @@ struct LiveState {
     table: Option<(usize, usize)>,
     applied: Vec<AppliedValue>,
     air_motion: BTreeMap<String, AirMotion>,
+    walk: walk_speed::WalkSpeeds,
     dirty: bool,
     frames: u64,
 }
@@ -53,6 +56,28 @@ pub(super) struct AirMotion {
     pub gravity: Option<f32>,
     pub fall_speed: Option<f32>,
     pub brake: Option<f32>,
+}
+
+/// Keep the native value for unrelated parameters, statuses and fighters.
+/// A fighter already in play can still read the old maximum after a table edit.
+pub(super) unsafe fn walk_param(
+    boma: *mut smash::app::BattleObjectModuleAccessor, parent: u64, child: u64, native: f32,
+) -> f32 {
+    use smash::app::{lua_bind::StatusModule, utility};
+    use smash::lib::lua_const::{BATTLE_OBJECT_CATEGORY_FIGHTER, FIGHTER_STATUS_KIND_WALK};
+    if parent != walk_speed::WALK_SPEED_MAX || child != 0 || !ENABLED.load(Ordering::Acquire)
+        || boma.is_null() || utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER
+        || StatusModule::status_kind(boma) != *FIGHTER_STATUS_KIND_WALK
+    {
+        return native;
+    }
+    let kind = utility::get_kind(&mut *boma);
+    let Some(fighter) = crate::slight::slight_consts::fighters::game_kind_name(kind) else {
+        return native;
+    };
+    let Some(state) = STATE.try_lock() else { return native; };
+    if state.dirty { return native; }
+    state.walk.resolve(fighter, native)
 }
 
 /// Only successful writes count. A saved field equal to its base value is inert.
@@ -266,6 +291,10 @@ pub fn tick() {
         return;
     }
     let Some(table) = (unsafe { read_table() }) else {
+        if !state.walk.is_empty() {
+            state.walk.clear();
+            state.dirty = true;
+        }
         if state.dirty && state.frames % 240 == 0 {
             crate::slight::diag::note("TRAITS table not ready; no memory written");
         }
@@ -279,7 +308,7 @@ pub fn tick() {
         state.dirty = true;
     }
     if !state.dirty && !state.applied.is_empty() {
-        // A maximum of eight volatile reads per frame prevents costly full-table scans
+        // Sample up to eight fields in addition to the active WALK overrides
         // while still detecting a simultaneous reset of all edited fields immediately.
         let len = state.applied.len();
         let start = (state.frames as usize).wrapping_mul(8) % len;
@@ -294,9 +323,15 @@ pub fn tick() {
         }
     }
     if !state.dirty {
+        // Keep volatile reads on the game driver, outside the WorkModule hook.
+        state.walk.verify(|address| match unsafe { read_bits(table, address, ValueKind::Float) } {
+            Some(Bits::Float(bits)) => Some(bits),
+            _ => None,
+        });
         return;
     }
     state.dirty = false;
+    state.walk.clear();
 
     state.air_motion.clear();
     let mut restored = 0;
@@ -365,6 +400,13 @@ pub fn tick() {
             if let Bits::Float(bits) = wanted {
                 let value = Some(f32::from_bits(bits));
                 match spec.name {
+                    "walk_speed_max" => {
+                        if let Bits::Float(base) = original {
+                            if unsafe { read_bits(table, offset, spec.kind) } == Some(wanted) {
+                                state.walk.register(&rule.fighter, offset, base, bits);
+                            }
+                        }
+                    }
                     "air_accel_y" => state.air_motion.entry(rule.fighter.clone()).or_default().gravity = value,
                     "air_speed_y_stable" => state.air_motion.entry(rule.fighter.clone()).or_default().fall_speed = value,
                     "air_brake_x" => state.air_motion.entry(rule.fighter.clone()).or_default().brake = value,

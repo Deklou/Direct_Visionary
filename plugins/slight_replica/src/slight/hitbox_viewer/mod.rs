@@ -4403,7 +4403,7 @@ pub unsafe fn inject_tick(lua_state: u64) {
         || !OWNED_RANGES.lock().is_empty() {
         tick_native_hurtbox_endpoints(boma, target, motion, frame, &injections);
     }
-    {
+    let previous = {
         let mut states = PLAYBACK.lock();
         if injections.is_empty() {
             if let Some(p) = states.get_mut(&boid) {
@@ -4412,15 +4412,18 @@ pub unsafe fn inject_tick(lua_state: u64) {
             }
             return;
         }
-        states.entry(boid).or_default().observe(visit, frame);
-    }
-    for (fingerprint, category, inj) in injections {
-        if category == CAT_HURT && is_native_hurtbox_rule(&inj) {
+        states.entry(boid).or_default().observe(visit, frame)
+    };
+    for &(fingerprint, category, ref inj) in &injections {
+        if category == CAT_HURT && is_native_hurtbox_rule(inj) {
             continue; // native ranges and endpoints have their own frame path
         }
         let due = frame >= inj.frame;
         let already = PLAYBACK.lock().get(&boid).is_some_and(|p| p.fired.contains(&fingerprint));
         if due && !already {
+            if rule_match::elapsed_phase(&injections, category, inj, previous) {
+                continue;
+            }
             #[cfg(feature = "standalone-runtime")]
             if category == CAT_HURT && inj.command.as_deref() == Some("HIT_NO") {
                 let [LuaArg::Int(index), LuaArg::Int(_)] = inj.args.as_slice() else { continue; };

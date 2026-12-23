@@ -157,12 +157,15 @@ pub struct Playback {
 }
 
 impl Playback {
-    pub fn observe(&mut self, visit: Visit, frame: f32) {
-        if self.visit != Some(visit) || frame < self.frame {
+    /// Only a continuous visit has a previous frame. A repeated frame is still observed.
+    pub fn observe(&mut self, visit: Visit, frame: f32) -> Option<f32> {
+        let previous = (self.visit == Some(visit) && frame >= self.frame).then_some(self.frame);
+        if previous.is_none() {
             self.fired.clear();
         }
         self.visit = Some(visit);
         self.frame = frame;
+        previous
     }
 }
 
@@ -177,10 +180,10 @@ fn t05_frame_zero_rearms_after_idle_restart_or_replacement_only() {
         motion: 900,
     };
     let mut p = Playback::default();
-    p.observe(a, 0.);
+    assert_eq!(p.observe(a, 0.), None);
     p.fired.insert(42);
-    p.observe(a, 0.);
-    p.observe(a, 3.);
+    assert_eq!(p.observe(a, 0.), Some(0.));
+    assert_eq!(p.observe(a, 3.), Some(0.));
     assert!(p.fired.contains(&42));
     for (visit, frame) in [
         (a, 0.),
@@ -190,7 +193,7 @@ fn t05_frame_zero_rearms_after_idle_restart_or_replacement_only() {
     ] {
         p.observe(a, 3.);
         p.fired.insert(42);
-        p.observe(visit, frame);
+        assert_eq!(p.observe(visit, frame), None);
         assert!(p.fired.is_empty());
     }
 }
