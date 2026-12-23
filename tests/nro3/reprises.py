@@ -110,7 +110,9 @@ class Live:
         self.buffer = b""
         self.last = now()
         self.seq = self.phase = None
-        self.connection = {"publications": [], "confirmations": []}
+        self.started = now()
+        self.stage = "identifiant de connexion"
+        self.connection = {"publications": [], "confirmations": [], "trames": {}}
         report["sessions"].append(self.connection)
 
     def send(self, **args):
@@ -151,12 +153,15 @@ class Live:
                 check(not self.client and caps["client_id"] > 0, "Session invalide.")
                 check(all(caps.get(k) is True for k in ("training_frames_v1", "nro2_live_v1", "nro3_status_v1", "nro3_partial_attacks_v1")), "Plugin sans mesure compatible.")
                 self.client = self.connection["client"] = caps["client_id"]
+                self.stage = "etat initial du plugin"
                 self.send(status_v1=True)
                 continue
             if not self.client or b["client"] != self.client:
                 continue
             if h == "TrainingFrame":
                 self.seq = b["seq"]
+                frames = self.connection["trames"].setdefault(str(b["generation"]), {"n": 0, "debut": self.seq})
+                frames.update(n=frames["n"] + 1, fin=self.seq, statut=b.get("status"), mouvement=b["motion"])
                 return b
             s = b["state"]
             if s["revision"] < self.revision:
@@ -164,6 +169,7 @@ class Live:
             if s["revision"] != self.revision:
                 self.connection["confirmations"].append({k:b[k] for k in ("state", "generation", "installed", "error", "attack_conflicts", "base_installed")})
             self.revision = s["revision"]
+            self.connection["dernier_etat_s"] = round(now() - self.started, 2)
             check(b["base_installed"] and sorted(b["installed"]) == self.installed, "Paire de mods active differente de la reference.")
             check(s["requested"] <= self.sent and s["active"] <= s["requested"], "Generation inconnue.")
             if s["requested"] == self.sent:
@@ -174,10 +180,14 @@ class Live:
             if self.active == self.sent:
                 check(not b["attack_conflicts"], "Conflit de frappe inattendu.")
             return None
-        raise TimeoutError("Delai depasse. Le jeu doit rester actif en entrainement.")
+        if not self.phase or self.phase["generation"] != 0:
+            self.connection.setdefault("delais", []).append(dict(
+                etape=self.stage, secondes=round(now()-self.started, 2), actif=self.active,
+                prepare=self.prepared, demande=self.sent, sequence=self.seq))
+        raise TimeoutError("Delai depasse - " + self.stage)
 
     def handshake(self):
-        deadline = now() + 12
+        deadline = now() + 18
         while self.read(deadline) is not None:
             pass
         check(self.active == 0 and not self.prepared, "Une autre session Live est active.")
@@ -190,14 +200,16 @@ class Live:
         if trigger is not None:
             check(self.active == self.sent - 1 and self.active, "Source non confirmee.")
             msg["measure_v1"]["after"] = dict(generation=self.active, frame=trigger)
-        self.connection["publications"].append(dict(generation=self.sent, projet=case, apres=trigger))
+        self.stage = "confirmation du projet " + str(case)
+        self.connection["publications"].append(dict(generation=self.sent, projet=case, apres=trigger,
+                                                   envoi_s=round(now()-self.started, 2)))
         self.send(**msg)
         if trigger is None:
             self.confirm()
         return self.sent
 
     def confirm(self):
-        deadline = now() + 8
+        deadline = now() + 25
         while self.active != self.sent:
             self.read(deadline)
 
@@ -231,19 +243,25 @@ def finish(live):
 def mario(live, report):
     watch = report["cible"] = dict(kind=0, motion=49267883474)
     live.publish(0, watch)
-    deadline = now() + 30
-    while True:
-        row = next_row(live, deadline, watch)
-        if not row["air"] and row["motion"] != watch["motion"]:
-            break
+    live.stage = "premiere trame de Mario en entrainement"
+    next_row(live, now() + 40, watch)
     steps = [(11, 10), (10, None)]
     if report["seance"] == "mario":
         steps.insert(0, (10, 11))
     source = live.publish(steps[0][0], watch)
-    print("Preparation du changement de projet...", flush=True)
+    # Le joueur peut déjà être en train de frapper lors de la connexion.
+    # Attendre la fin de la fenêtre de bascule avant d’armer le coup suivant.
+    live.stage = "debut du projet source hors smash"
+    deadline = now() + 40
+    while True:
+        row = next_row(live, deadline, watch)
+        if row["generation"] == source and not row["air"] and (
+            row["motion"] != watch["motion"] or row["status"] != 47 or row["frame"] >= 35
+        ):
+            break
     # F34 dans l'éditeur correspond à la mesure 33 du moteur. La nouvelle
     # génération doit être visible après le retrait, sur la même attaque.
-    for index, (a, b) in enumerate(steps):
+    for a, b in steps:
         target = live.publish(b, watch, 34) if b else source
         if b:
             live.send(status_v1=True)
@@ -253,15 +271,15 @@ def mario(live, report):
         # Une sortie peut arriver avant que le jeu ait préparé le changement.
         # Lire aussi les trames en attente, sans renvoyer la règle.
         ready = not b
-        deadline = now() + (70 if ready else 15)
+        live.stage = "preparation du changement" if b else "smash suivant"
+        deadline = now() + (70 if ready else 30)
         while True:
             r = live.read(deadline)
             if not ready and target in (live.prepared, live.active):
                 case["confirmation_apres_seq"] = live.seq
                 ready = True
                 deadline = now() + 70
-                if index == 0:
-                    print("GO - Repete les smashs lateraux sans charge jusqu'a FIN.", flush=True)
+                live.stage = "smash avec changement de projet"
             if r is None:
                 continue
             check(r["kind"] == watch["kind"], "Mauvais combattant en joueur 1.")
@@ -345,6 +363,7 @@ def record_trace(live, trace):
 def observe(live,name,generation):
     group = dict(phase=name,client=live.client,generation=generation,fin_seq=None,lectures=[],marches=[],etats=[],trous=[],ticks=0,marche=0)
     live.report["cas"].append(group)
+    live.stage = "mesure de marche " + name
     live.phase = group
     try:
         # Sans publication après reconnexion, seules les traces natives sont
@@ -388,15 +407,26 @@ def connect(port):
 
 
 def measure(report, rules, port, installed):
+    if report["seance"] in ("mario", "mario-retour"):
+        print("Retourne dans Smash et repete les smashs lateraux de Mario jusqu'a la fenetre de fin.", flush=True)
+        for attempt in range(2):
+            with connect(port) as sock:
+                live = Live(sock, rules, report, installed)
+                try:
+                    live.handshake()
+                except TimeoutError:
+                    # Une seule reconnexion, avant tout envoi de projet.
+                    if attempt or live.sent or live.connection["confirmations"]:
+                        raise
+                    continue
+                try:
+                    mario(live, report)
+                finally:
+                    finish(live)
+                return
     with connect(port) as sock:
         live = Live(sock, rules, report, installed)
         live.handshake()
-        if report["seance"] in ("mario", "mario-retour"):
-            try:
-                mario(live, report)
-            finally:
-                finish(live)
-            return
         report["cible"] = WATCH
         report["colonnes"] = ["frame", "x", "pos_x", "lr", "situation"]
         print("Ganondorf - Marche de gauche a droite. Incline le stick progressivement jusqu'au bout.", flush=True)
@@ -428,13 +458,12 @@ def diagnostics(report, start, sd):
     if start is None or not report["sessions"]:
         return
     session = report["sessions"][-1]
-    if not session.get("publications"):
-        return
-    prefix = "NRO2 Live applied %s/" % session["client"]
-    last = prefix+str(session["publications"][-1]["generation"])
+    prefix = "NRO2 Live applied %s/" % session.get("client")
+    last = prefix+str(session["publications"][-1]["generation"]) if session["publications"] else None
     pattern = (r"NRO2 Live (?:applied [0-9]+/[0-9]+|restored base)"
                r"|TRAITS (?:ganon walk_speed_max |table |fighter not found in table: )[^\r\n]{1,200}"
-               r"|NRO2 restore failed[^\r\n]{0,150}|client disconnected"
+               r"|SRV (?:accepted|handshake failed) fd=[0-9]+|NRO2 Live timeout or oversized frame"
+               r"|NRO3 ignored frame[^\r\n]{0,100}|NRO2 restore failed[^\r\n]{0,150}|client disconnected"
                r"|(?:injected|ended) collision cat [0-9]+ \(motion 0x[a-f0-9]+ frame [0-9.]+\)")
     deadline = now()+5
     while True:
@@ -446,12 +475,12 @@ def diagnostics(report, start, sd):
         report["journal_tronque"] = len(lines)>300 or len(buf)>=4194304
         restored = "NRO2 Live restored base"
         report["journal_final_confirme"] = last in lines and restored in lines[lines.index(last):]
-        if len(report["sessions"]) == 2:
+        if report["seance"] == "marche" and len(report["sessions"]) == 2:
             previous = report["sessions"][0]
             before = "NRO2 Live applied %s/%s" % (previous["client"], previous["publications"][-1]["generation"])
             after = prefix + "1"
             report["restauration_intermediaire"] = before in lines and after in lines and restored in lines[lines.index(before):lines.index(after)]
-        if report["journal_final_confirme"] or now()>=deadline:
+        if not last or report["journal_final_confirme"] or now()>=deadline:
             break
         time.sleep(0.15)
 
