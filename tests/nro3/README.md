@@ -75,6 +75,8 @@ Le remplacement Live est bloqué si l’identité du projet change ou devient il
 
 ## Rejouer
 
+Voir la [matrice de couverture et les campagnes de mutations](coverage.md).
+
 Depuis la racine du dépôt, utiliser `cargo +stable test --locked nro3` pour les cas numérotés et `cargo +stable test --locked --test shared_runtime` pour inclure la restauration et les contrôles historiques du moteur. Les tests de prévisualisation et de restauration des valeurs natives font partie de la suite complète, à lancer avec `cargo +stable test --locked --no-fail-fast`.
 
 Le rejeu privé facultatif lit un répertoire extérieur au dépôt désigné par `VISIONARY_NRO3_REPLAY`. Y placer deux manifestes autonomes complets sous les noms `a.json` (paquet en conflit) et `b.json` (paquet indépendant), puis les objets `nro2_live.rules` sous les noms `conflict.json` et `control.json`. Le témoin doit contenir au moins un autre combattant absent des deux paquets. Lancer `cargo +stable test --locked --test shared_runtime t01_replay_local -- --ignored`. Ce test compare les plans sans connexion au jeu.

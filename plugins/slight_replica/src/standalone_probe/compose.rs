@@ -19,10 +19,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(not(test))]
-use crate::slight::wavedash_edge::config;
+pub(super) use crate::slight::wavedash_edge::config;
 #[cfg(test)]
 #[path = "../slight/wavedash_config.rs"]
-mod config;
+pub(super) mod config;
 
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOTAL: usize = 8 * 1024 * 1024;

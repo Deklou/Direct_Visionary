@@ -1,5 +1,7 @@
 #[path = "nro3/planner.rs"]
 mod nro3;
+#[path = "nro3/regressions.rs"]
+mod regressions;
 #[path = "../plugins/slight_replica/src/standalone_probe/compose.rs"]
 mod compose;
 #[path = "../plugins/slight_replica/src/standalone_probe/live/state.rs"]

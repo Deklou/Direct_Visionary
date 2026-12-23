@@ -18,7 +18,7 @@ mod delivery;
 use delivery::{Delivery, Details};
 use status::Status;
 mod state;
-use state::Families;
+use state::{families, Families, KEYS};
 
 struct Base {
     packages: Vec<String>,
@@ -42,35 +42,6 @@ struct Update {
     snapshot: Snapshot,
     extras: Extras,
     families: Families,
-}
-
-const KEYS: [&str; 8] = [
-    "mechanics",
-    "hitbox_rules_scoped",
-    "cancel_rules_scoped",
-    "recovery_rules_scoped",
-    "spawn_rules_scoped",
-    "effect_control_rules_scoped",
-    "hurtbox_geometry_rules_scoped",
-    "trait_rules",
-];
-
-fn families(rules: &Value, extras: &Value) -> Families {
-    std::array::from_fn(|i| {
-        let v = if i < 5 || i == 7 {
-            &rules[KEYS[i]]
-        } else {
-            &extras[KEYS[i]]
-        };
-        if v.is_null()
-            || v.as_array().is_some_and(Vec::is_empty)
-            || (i == 0 && *v == json!(wavedash_edge::config::Snapshot::default()))
-        {
-            Vec::new()
-        } else {
-            v.to_string().into_bytes()
-        }
-    })
 }
 
 static BASE: OnceLock<Base> = OnceLock::new();
