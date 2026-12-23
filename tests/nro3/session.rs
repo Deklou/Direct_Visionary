@@ -80,3 +80,37 @@ fn t06_reconnection_cannot_claim_the_old_installation_or_skip_restoration() {
     assert_eq!(q.receipt().0.active, 1);
     assert!(q.publish(|_| panic!()).is_none());
 }
+
+#[test]
+fn t06_t09_queries_are_read_only_and_oversized_submissions_are_addressed() {
+    use crate::compose::{Request, Session, MAX_BYTES};
+    let mut session = Session::default();
+    let query = r#"{"nro2_live":{"client":7,"status_v1":true}}"#;
+    assert!(matches!(session.read(7, query), Ok(Request::Query)));
+    assert!(session.read(8, query).is_err());
+    assert!(session
+        .read(
+            7,
+            r#"{"nro2_live":{"client":7,"generation":1,"status_v1":true}}"#
+        )
+        .is_err());
+    assert!(session.read(7, "{").is_err());
+    for (generation, bytes) in [
+        (1, MAX_BYTES - 1),
+        (2, MAX_BYTES),
+        (3, MAX_BYTES + 1),
+        (4, MAX_BYTES - 1),
+    ] {
+        let header =
+            format!(r#"{{"nro2_live":{{"client":7,"generation":{generation},"rules":{{}}}}}}"#);
+        let frame = header.replace("{}", &format!("{{{}}}", " ".repeat(bytes - header.len())));
+        assert_eq!(frame.len(),bytes);
+        let Ok(Request::Submit(update)) = session.read(7, &frame) else {
+            panic!()
+        };
+        assert_eq!((update.client, update.generation), (7, generation));
+        assert_eq!(update.message.is_ok(), bytes <= MAX_BYTES);
+        assert!(session.read(7, &frame).is_err());
+        assert!(matches!(session.read(7, query), Ok(Request::Query)));
+    }
+}

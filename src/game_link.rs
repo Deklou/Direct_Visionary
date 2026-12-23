@@ -1825,8 +1825,12 @@ impl GameLink {
     }
 
     pub fn send_wavedash_mechanics(&self, snapshot: &crate::mod_project::wavedash_config::Snapshot) -> bool {
-        if self.sends_suppressed() || !snapshot.valid() { return false; }
+        if self.sends_suppressed() { return false; }
         let Ok(mut shared) = self.shared.lock() else { return false; };
+        if !snapshot.valid() {
+            shared.live.block_family("wavedash_mechanics");
+            return false;
+        }
         let Some(client) = shared.client_id else { return false; };
         if shared.status != LinkStatus::Connected
             || !(shared.live.enabled || shared.wavedash_mechanics_supported || shared.ledge_hogging_supported) {
@@ -1876,13 +1880,9 @@ impl GameLink {
         &self,
         rules: &[crate::cancel_rules::CancelRuleWire],
     ) -> bool {
-        if self.sends_suppressed()
-            || rules.iter().any(|rule| {
-                rule.costume_slots
-                    .as_ref()
-                    .is_none_or(|slots| slots.is_empty())
-            })
-        {
+        if self.sends_suppressed() { return false; }
+        if rules.iter().any(|rule| rule.costume_slots.as_ref().is_none_or(|slots| slots.is_empty())) {
+            if let Ok(mut shared) = self.shared.lock() { shared.live.block_family("cancel_rules_scoped"); }
             return false;
         }
         let Ok(payload) = serde_json::to_string(&serde_json::json!({
@@ -1953,6 +1953,7 @@ impl GameLink {
             return false;
         }
         let valid = crate::recovery_policy::valid_snapshot(rules);
+        if !valid && shared.live.block_family("recovery_rules_scoped") { return false; }
         let rules: Vec<_> = if valid {
             rules.iter().filter(|rule| (shared.observed_recovery_supported || rule.audited() || rule.requires_manual() || rule.requires_reuse())
                 && (shared.observed_early_recovery_supported || !rule.requires_observed_early())

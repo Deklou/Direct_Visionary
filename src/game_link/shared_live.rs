@@ -61,6 +61,7 @@ pub(super) struct Live {
     latency_ms: std::collections::VecDeque<u64>,
     pub pending: Option<String>,
     installed: Vec<String>,
+    base_installed: Option<bool>,
     packages: Vec<String>,
     warnings: Vec<String>,
     reported: bool,
@@ -96,7 +97,7 @@ impl Live {
     pub(super) fn block_family(&mut self, key:&str) -> bool {
         if !self.enabled || !KEYS.contains(&key) { return false; }
         self.blocked.insert(key.to_owned());
-        self.pending = None;
+        if self.pending.take().is_some() { self.submitted = None; }
         self.dirty = true;
         true
     }
@@ -281,6 +282,7 @@ impl Live {
     }
 
     fn read_base(&mut self, body: &Value) {
+        self.base_installed = body["base_installed"].as_bool();
         self.mechanics = body["mechanics"].clone();
         self.installed = serde_json::from_value(body["installed"].clone()).unwrap_or_default();
     }
@@ -402,9 +404,12 @@ impl GameLink {
         }
         if !live.blocked.is_empty() {
             for key in &live.blocked {
-                let reason = if key == "hurtbox_geometry_rules_scoped" {
-                    "Invalid or overlapping hurtbox owners. Check fighter, costume and capsule index."
-                } else { "Invalid fighter or costume scope." };
+                let reason = match key.as_str() {
+                    "hurtbox_geometry_rules_scoped" => "Invalid or overlapping hurtbox owners. Check fighter, costume and capsule index.",
+                    "recovery_rules_scoped" => "Invalid, overlapping or excessive recovery rules.",
+                    "wavedash_mechanics" => "Invalid mechanics settings.",
+                    _ => "Invalid fighter or costume scope.",
+                };
                 ui.colored_label(ui.visuals().error_fg_color,format!("Project not sent · {key} · {reason}"));
             }
         } else if live.incomplete.is_some() && live.delayed() {
@@ -434,6 +439,9 @@ impl GameLink {
         }
         if live.reported {
             ui.label(format!("{} registered mods", live.packages.len()));
+            if live.base_installed == Some(false) && !live.packages.is_empty() {
+                ui.colored_label(ui.visuals().warn_fg_color, "No autonomous rules loaded. Live runs without the registered mods.");
+            }
             ui.weak("The base lists installed rules. Actual hits depend on the fighter, costume and action. Live cannot replace files or compiled scripts.");
             live.priorities.show(ui);
             egui::ScrollArea::vertical().id_salt("installed_mods").max_height(172.).show(ui, |ui| {

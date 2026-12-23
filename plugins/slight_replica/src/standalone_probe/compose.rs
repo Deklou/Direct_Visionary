@@ -970,3 +970,64 @@ impl Session {
         Ok(generation)
     }
 }
+
+pub enum Request {
+    Query,
+    Submit(Submission),
+}
+
+pub struct Submission {
+    pub client: u64,
+    pub generation: u64,
+    pub message: Result<Value, &'static str>,
+}
+
+impl Session {
+    pub fn read(&mut self, current: u64, raw: &str) -> Result<Request, String> {
+        // For an oversized frame serde skips the rule tree. Only a valid
+        // address can receive a refusal, and only in its original session.
+        let oversized = raw.len() > MAX_BYTES;
+        let msg = if oversized {
+            #[derive(serde::Deserialize)]
+            struct Envelope {
+                nro2_live: Address,
+            }
+            #[derive(serde::Deserialize)]
+            struct Address {
+                client: u64,
+                generation: u64,
+            }
+            let a = serde_json::from_str::<Envelope>(raw)
+                .map_err(|_| "invalid oversized frame")?
+                .nro2_live;
+            json!({"client":a.client,"generation":a.generation})
+        } else {
+            let mut value =
+                serde_json::from_str::<Value>(raw).map_err(|_| "malformed Live frame")?;
+            value
+                .get_mut("nro2_live")
+                .ok_or("missing Live envelope")?
+                .take()
+        };
+        if msg["status_v1"] == true {
+            if current == 0
+                || msg["client"].as_u64() != Some(current)
+                || msg.get("generation").is_some()
+                || msg.get("rules").is_some()
+            {
+                return Err("invalid Live status request".into());
+            }
+            return Ok(Request::Query);
+        }
+        let generation = self.accept(current, &msg)?;
+        Ok(Request::Submit(Submission {
+            client: current,
+            generation,
+            message: if oversized {
+                Err("Live snapshot exceeds 2 MiB")
+            } else {
+                Ok(msg)
+            },
+        }))
+    }
+}

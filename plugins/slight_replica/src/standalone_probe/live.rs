@@ -19,6 +19,7 @@ use state::Families;
 
 struct Base {
     packages: Vec<String>,
+    base_installed: bool,
     warnings: Vec<String>,
     choices: Vec<compose::priorities::Choice>,
     registry: compose::Registry,
@@ -85,6 +86,7 @@ fn worker_queue() -> parking_lot::MutexGuard<'static, Delivery<Update>> {
 
 pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: Option<Snapshot>,
     packages: Vec<String>, warnings: Vec<String>, choices: Vec<compose::priorities::Choice>) {
+    let base_installed = pending.is_some();
     let rules = rules
         .filter(|_| pending.is_some())
         .unwrap_or_else(compose::empty);
@@ -101,6 +103,7 @@ pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: O
     });
     let _ = BASE.set(Base {
         packages,
+        base_installed,
         warnings,
         choices,
         registry,
@@ -123,6 +126,7 @@ fn report(client: u64, generation: u64, error: Option<String>, receipt: (Status,
     tcp::queue(
         json!({"header":"Nro2Live","body":{"client":client,"generation":generation,
         "error":error,"installed":ids,"mechanics":mechanics,"state":state,
+        "base_installed":BASE.get().is_some_and(|b| b.base_installed),
         "overrides":details.overrides,"attack_conflicts":details.conflicts}})
         .to_string(),
     );
@@ -244,28 +248,17 @@ fn prepare(base: &Base, msg: &Value) -> Result<(Update, Details), String> {
 #[derive(Default)]
 pub(crate) struct Receiver {
     session: compose::Session,
-    waiting: Option<(u64, Value)>,
+    waiting: Option<compose::Submission>,
     query: Option<u64>,
 }
 
 impl Receiver {
     pub fn receive(&mut self, raw: &str) {
         let client = tcp::client_id();
-        if raw.len() > compose::MAX_BYTES {
-            return;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(raw) else {
-            return;
-        };
-        let msg = &value["nro2_live"];
-        if msg["status_v1"] == true {
-            if client != 0 && msg["client"].as_u64() == Some(client) {
-                self.query = Some(client);
-            }
-            return;
-        }
-        if let Ok(generation) = self.session.accept(client, msg) {
-            self.waiting = Some((generation, msg.clone()));
+        match self.session.read(client,raw) {
+            Ok(compose::Request::Query) => self.query = Some(client),
+            Ok(compose::Request::Submit(update)) => self.waiting = Some(update),
+            Err(reason) => diag::note(format!("NRO3 ignored frame: {reason}")),
         }
     }
 
@@ -273,15 +266,17 @@ impl Receiver {
         let Some(base) = BASE.get() else { return };
         let client = tcp::client_id();
         let query = self.query.take() == Some(client);
-        let waiting = self.waiting.take().filter(|(_, msg)| msg["client"].as_u64() == Some(client));
+        let waiting = self.waiting.take().filter(|update| update.client == client);
         if client == 0 || (!query && waiting.is_none()) { return; }
         let mut reply = None;
-        if let Some((generation, msg)) = waiting {
-            if msg["report"] == true {
+        if let Some(update) = waiting {
+            let generation = update.generation;
+            if update.message.as_ref().is_ok_and(|msg| msg["report"] == true) {
                 tcp::queue(json!({"header":"ModReport","body":{"client":client,
                     "packages":base.packages,"warnings":base.warnings,"choices":base.choices,"planner":2}}).to_string());
             }
-            let next = prepare(base,&msg);
+            let next = update.message.map_err(str::to_owned).and_then(|msg| prepare(base,&msg))
+                .map_err(|reason| reason.chars().take(512).collect::<String>());
             if tcp::client_id() != client { return; }
             if let Err(reason) = &next { reply = Some((generation, Some(reason.clone()))); }
             let mut queue = worker_queue();

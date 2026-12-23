@@ -70,10 +70,16 @@ impl Boot {
         Ok(install)
     }
 
-    fn rebuild(&mut self) -> Result<(), String> {
+    fn discard_candidate(&mut self) {
         self.pending = None;
+        #[cfg(feature = "shared-live")]
+        { self.rules = None; }
         self.notes.clear();
         self.choices.clear();
+    }
+
+    fn rebuild(&mut self) -> Result<(), String> {
+        self.discard_candidate();
         let (rules, notes, choices) = self.registry.plan_report()?;
         self.choices = choices;
         self.notes = notes;
@@ -113,7 +119,10 @@ pub unsafe extern "C" fn visionary_register_v1(data: *const u8, len: usize, cb: 
         Ok(true) => 2,
         Ok(false) => 1,
         Err(error) => {
-            if boot.registry.overflowed() { boot.pending = None; }
+            if boot.registry.overflowed() {
+                boot.discard_candidate();
+                boot.failure = Some(error.clone());
+            }
             if boot.warnings.len() < 64 { boot.warnings.push(format!("Package refused: {error}")); }
             diag::note(format!("NRO2 refused: {error}"));
             0
