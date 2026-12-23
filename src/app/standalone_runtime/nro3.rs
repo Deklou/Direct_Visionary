@@ -1,5 +1,4 @@
-//! Feed editor-generated rows to the same planner as the NRO. Characterization
-//! assertions describe the current failure, not the eventual conflict policy.
+//! Feed editor-generated rows to the same planner as the NRO.
 use super::*;
 use crate::data::{HitTransition, Hitbox};
 
@@ -70,7 +69,13 @@ fn t01_reusing_a_native_id_changes_the_live_window() {
         let result = compose::preview(&base, &live, &defaults);
         if added == Some(0) {
             assert_eq!(live[H][0]["frame_start"], 10.5);
-            // A1: the unrelated fighter is rejected with the ambiguous row.
+            let (accepted, masks, report) =
+                compose::preview_live(&base, &live, &defaults, true).unwrap();
+            assert_eq!(accepted[H], json!([base[H][0], other]));
+            assert!(masks.is_empty());
+            assert_eq!(report.len(), 1);
+            assert_eq!(report[0]["reason"], "ambiguous");
+            // A client that cannot display a partial result still gets a refusal.
             assert_eq!(
                 result.unwrap_err(),
                 "ambiguous Live ATTACK 1:123:attack:0 slot=0"
@@ -92,7 +97,7 @@ fn t01_reusing_a_native_id_changes_the_live_window() {
 }
 
 #[test]
-fn t03_conflict_on_one_id_can_split_a_continuing_part() {
+fn t03_conflict_on_one_id_suspends_the_continuing_part() {
     use HitTransition::*;
     let original = [
         hit(0, 8, 10, Legacy),
@@ -115,6 +120,17 @@ fn t03_conflict_on_one_id_can_split_a_continuing_part() {
     let other = witness();
     let mut second = compose::empty();
     second[H] = json!([competitor, other]);
+    let defaults = json!({"global":{},"fighters":{}});
+    second["wavedash_mechanics"] = defaults.clone();
+    let (preview, masks, conflicts) =
+        compose::preview_live(&phases, &second, &defaults, true).unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["ids"], json!([0, 1, 2, 3]));
+    assert!(masks.is_empty());
+    let mut expected = phases[H].clone();
+    expected.as_array_mut().unwrap().push(other.clone());
+    assert_eq!(preview[H], expected);
+    second.as_object_mut().unwrap().remove("wavedash_mechanics");
     let mut registry = compose::Registry::default();
     for (id, source) in [phases, second].into_iter().enumerate() {
         let package =
@@ -126,11 +142,7 @@ fn t03_conflict_on_one_id_can_split_a_continuing_part() {
     assert!(!notes.is_empty());
     let rows = out[H].as_array().unwrap();
     assert!(rows.contains(&other));
-    // A3: the other IDs in the same Part remain active without ID 0.
-    assert_eq!(rows.iter().filter(|r| r["fighter_kind"] == 1).count(), 12);
-    assert!(!rows
-        .iter()
-        .any(|r| r["fighter_kind"] == 1 && r["hitbox_id"] == 0));
+    assert_eq!(rows, &[other]);
 }
 
 #[test]

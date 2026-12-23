@@ -39,6 +39,7 @@ struct Update {
     extras: Extras,
     families: Families,
     overrides: Vec<String>,
+    conflicts: Vec<Value>,
 }
 
 const KEYS: [&str; 8] = [
@@ -101,7 +102,7 @@ pub(super) fn seal(registry: compose::Registry, rules: Option<Value>, pending: O
     });
 }
 
-fn report(client: u64, generation: u64, error: Option<String>, overrides: &[String]) {
+fn report(client: u64, generation: u64, error: Option<String>, overrides: &[String], conflicts: &[Value]) {
     if let Some(reason) = &error {
         diag::note(format!("NRO2 Live refused {client}/{generation}: {reason}"));
     }
@@ -112,9 +113,58 @@ fn report(client: u64, generation: u64, error: Option<String>, overrides: &[Stri
     let mechanics = BASE.get().map(|base| &base.rules["mechanics"]);
     tcp::queue(
         json!({"header":"Nro2Live","body":{"client":client,"generation":generation,
-        "error":error,"installed":ids,"mechanics":mechanics,"overrides":overrides}})
+        "error":error,"installed":ids,"mechanics":mechanics,"overrides":overrides,"attack_conflicts":conflicts}})
         .to_string(),
     );
+}
+
+// Live can schedule multiple legacy ATTACKs on distinct frames for
+// the same ID. Reuse the wire validators without imposing the standalone
+// restriction of one legacy spawn per ID. Check both sides of a partial
+// composition so a rejected group cannot conceal malformed input.
+fn validate_attacks(rules: &Value) -> Result<(), String> {
+    let mut subset = compose::empty();
+    let hits = rules["hitbox_rules_scoped"].as_array().ok_or("missing Live hitboxes")?;
+    let rows: Vec<_> = hits.iter().filter(|row|
+        matches!(row["category"].as_u64().unwrap_or(0), 0 | 37)
+            || row["func"] == "ATTACK_INJECTED").collect();
+    subset["hitbox_rules_scoped"] = json!(rows);
+    let checked: Snapshot = serde_json::from_value(subset).map_err(|e| e.to_string())?;
+    let mut spawns = std::collections::BTreeSet::new();
+    let mut native = std::collections::BTreeMap::<_,Vec<_>>::new();
+    for (r, raw) in checked.hitbox_rules_scoped.iter().zip(rows) {
+        let valid = match r.category {
+            0 => super::valid_attack_rule(r,raw),
+            37 => super::valid_lifetime_rule(r),
+            43 | 44 => super::validate_combat_rule(r,raw),
+            _ => false,
+        };
+        if !valid || !super::valid_motion(r.motion) || !super::valid_scope(r.costume_slots.as_deref()) {
+            return Err("invalid Live ATTACK sequence".into());
+        }
+        if r.category != 0 { continue; }
+        for slot in r.costume_slots.iter().flatten() {
+            let key = (r.fighter_kind,r.motion,*slot);
+            if let Some(inj) = &r.inject {
+                if !spawns.insert((key,raw["inject"]["args"][0]["v"].as_u64(),inj.frame.max(0.).to_bits())) {
+                    return Err("duplicate Live ATTACK spawn".into());
+                }
+            } else {
+                native.entry((key,r.hitbox_id)).or_default().push((
+                    r.frame_start.unwrap_or(f32::NEG_INFINITY), r.frame_end.unwrap_or(f32::INFINITY)));
+            }
+        }
+    }
+    for windows in native.values_mut() {
+        windows.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        if windows.windows(2).any(|p| p[0].1 >= p[1].0) {
+            return Err("overlapping native Live ATTACK rules".into());
+        }
+    }
+    if !hitbox_viewer::verified_runtime_hooks(&checked.hitbox_rules_scoped) {
+        return Err("unavailable Live ATTACK hooks".into());
+    }
+    super::validate_dependencies(&checked)
 }
 
 fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Update, String> {
@@ -138,7 +188,14 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
         _ => return Err("invalid replacement ID".into()),
     };
     let defaults = json!(wavedash_edge::config::Snapshot::default());
-    let (mut combined, mut overrides) = compose::preview_report(original, rules, &defaults)?;
+    // A project replacement changes the base itself. Never remove the
+    // old project and then silently omit a disputed part of its replacement.
+    let partial = msg["partial_attacks_v1"] == true && msg["replace"].is_null();
+    let (mut combined, mut overrides, conflicts) = compose::preview_live(original, rules, &defaults, partial)?;
+    if !conflicts.is_empty() {
+        validate_attacks(rules)?;
+        validate_attacks(&combined)?;
+    }
     if let Some(id) = msg["replace"].as_str() {
         overrides.insert(0, format!("Replaced project {}", &id[..8]));
     }
@@ -174,6 +231,7 @@ fn prepare(base: &Base, msg: &Value, client: u64, generation: u64) -> Result<Upd
         extras,
         families,
         overrides,
+        conflicts,
     })
 }
 
@@ -221,7 +279,7 @@ impl Receiver {
                     std::thread::yield_now();
                 }
             }
-            Err(error) => report(client, generation, Some(error), &[]),
+            Err(error) => report(client, generation, Some(error), &[], &[]),
         }
     }
 }
@@ -286,10 +344,17 @@ pub(crate) fn tick() {
     let error = match install(base, next.snapshot, next.extras, Some(next.families)) {
         Ok(()) => {
             ACTIVE.store(current, Ordering::Release);
-            diag::note(format!("NRO2 Live applied {current}/{}", next.generation));
+            if next.conflicts.is_empty() {
+                diag::note(format!("NRO2 Live applied {current}/{}", next.generation));
+            } else {
+                diag::note(format!("NRO3 Live partial {current}/{} · first conflict {}", next.generation, next.conflicts[0]));
+            }
             None
         }
         Err(reason) => Some(reason.to_owned()),
     };
-    report(current, next.generation, error, &next.overrides);
+    match error {
+        Some(reason) => report(current, next.generation, Some(reason), &[], &[]),
+        None => report(current, next.generation, None, &next.overrides, &next.conflicts),
+    }
 }
