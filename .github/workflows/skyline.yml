@@ -7,6 +7,7 @@ on:
       - plugins/slight_replica/**
       - src/shared_scripts.rs
       - tests/shared_runtime.rs
+      - tests/nro3/**
       - src/app/standalone_runtime*
       - src/app/standalone_runtime/**
       - .github/workflows/skyline.yml

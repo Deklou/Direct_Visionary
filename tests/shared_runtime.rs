@@ -1,3 +1,5 @@
+#[path = "nro3/planner.rs"]
+mod nro3;
 #[path = "../plugins/slight_replica/src/standalone_probe/compose.rs"]
 mod compose;
 #[path = "../plugins/slight_replica/src/standalone_probe/live/state.rs"]
@@ -739,6 +741,13 @@ fn disconnect_restores_traits_and_hits_across_frame_threads() {
     });
     let mut both = hits;
     both[7] = true;
+    // T05: a failed restoration must not advance the installed snapshot.
+    let failed = live_state::install(&base, None, |changed| {
+        assert_eq!(changed, both);
+        Err("restore failed")
+    });
+    assert_eq!(failed, Err("restore failed"));
+    assert_eq!(install(Some(rules(20, 2))), [false; 8]);
     assert_eq!(install(None), both);
     assert_eq!(install(Some(base.clone())), [false; 8]);
     assert_eq!(install(None), [false; 8]);
