@@ -331,8 +331,6 @@ fn non_status_timeline(
     Ok(out)
 }
 
-// Structural support is deliberately limited to one bounded target per move:
-// either a new group range, or a verified edit of one native range.
 fn structural_hurtbox_rules(
     base: &crate::data::AcmdScript,
     edited: &crate::data::AcmdScript,
@@ -347,6 +345,15 @@ fn structural_hurtbox_rules(
     let new_conditions = edited.to_hurtbox_conditions();
     if new.is_empty() || old_pris != new_pris || old_conditions != new_conditions {
         bail!("unsupported structural hurtbox or armor edit");
+    }
+    if old.iter().any(|s| s.target != old[0].target) {
+        if fighter == "kirby" {
+            bail!("HIT_NODE ranges unavailable for kirby");
+        }
+        if non_status_timeline(base, false)? != non_status_timeline(edited, false)? {
+            bail!("HIT_NODE ranges change unrelated ACMD timing");
+        }
+        return super::node_ranges::plan(motion, &old, &new);
     }
     let target_owned = new[0].target.clone();
     let target = &target_owned;
@@ -682,7 +689,7 @@ fn native_point_rules(
                 $(let opposite_events = &$opposite; let _ = native_point_layout(opposite, !expression)?; let _ = opposite_events;)?
                 let (planned, missing) = $planner(motion, &captures, &old, &new $(, &$opposite)?);
                 if missing != 0 || planned.len() != changes {
-                    bail!("native point planner omitted {}", $func);
+                    bail!("{}: {missing} unsupported point(s), check the captured argument types and values", $func);
                 }
                 rules.extend(planned);
             }
@@ -760,19 +767,6 @@ fn native_point_rules(
             _ => v.is_boolean() || v.as_f64().is_some_and(|x| x.is_finite() && x.abs() <= 100000.0),
         }) {
             bail!("invalid native point value");
-        }
-        if raw["category"].as_u64() == Some(crate::game_link::CAT_ADD_SPEED_NO_LIMIT as u64) {
-            // This live hook preserves the original integer tag, which would truncate
-            // a fractional replacement. Refuse rather than silently round.
-            let donor = captures.iter().find(|line| line.func == "ADD_SPEED_NO_LIMIT"
-                && rule.frame_start.zip(rule.frame_end).is_some_and(|(a,b)| line.frame >= a && line.frame <= b))
-                .context("missing native velocity capture")?;
-            for (index, field) in ["speed_x", "speed_y"].iter().enumerate() {
-                if matches!(donor.args.get(index), Some(crate::game_link::LuaArgWire::Int(_)))
-                    && fields.get(*field).and_then(Value::as_f64).is_some_and(|v| v.fract() != 0.0) {
-                    bail!("fractional unrestricted velocity would be truncated by native hook");
-                }
-            }
         }
     }
     Ok(rules)
@@ -947,6 +941,17 @@ fn structural_point_edits(
     Ok((rules, changed))
 }
 
+#[derive(Debug)]
+struct AmbiguousAttack(u32);
+
+impl std::fmt::Display for AmbiguousAttack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ATTACK id {}: ambiguous structural change or overlapping phases", self.0)
+    }
+}
+
+impl std::error::Error for AmbiguousAttack {}
+
 fn collision_rules(
     record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
     captures: &[crate::game_link::CaptureLine],
@@ -1103,7 +1108,7 @@ fn collision_rules(
             || old.windows(2).any(|p| p[0].active_end >= p[1].active_start)
             || (!final_replacement && new.windows(2).any(|p| p[0].active_end >= p[1].active_start))
         {
-            bail!("ATTACK id {id}: ambiguous structural change or overlapping phases");
+            bail!(AmbiguousAttack(id));
         }
         for h in &new {
             if old.iter().any(|p| p == h) { continue; }
@@ -1914,7 +1919,7 @@ fn hybrid_acmd_source(
                             // ATTACK timeline. A complete source replacement can preserve it.
                             if let Err(error) = collision_rules(record, source, motion, &captures) {
                                 use_game = !record.hitboxes.iter().any(|h| h.transition.explicit())
-                                    && format!("{error:#}").contains("ambiguous structural change or overlapping phases");
+                                    && error.is::<AmbiguousAttack>();
                             }
                             if use_game && data.animation_speed.iter().any(|edit| edit.motion == motion
                                 && edit.binding.scope.slots.iter().any(|slot| slots.contains(slot))) {
@@ -2274,7 +2279,8 @@ fn build_snapshot_inner(
             && rule["costume_slots"].as_array().is_some_and(|slots|
                 other["costume_slots"].as_array().is_some_and(|scope| slots.iter().any(|slot| scope.contains(slot)))))
         {
-            bail!("native playback rate conflicts with Animation Speed on the same move");
+            bail!("native playback rate conflicts with Animation Speed: fighter {} motion {} costumes {}",
+                rule["fighter_kind"], rule["motion"], rule["costume_slots"]);
         }
     }
     // Shieldstun takes priority over the two-argument setoff macro in the live hook.
@@ -2284,7 +2290,8 @@ fn build_snapshot_inner(
             && rule["costume_slots"].as_array().is_some_and(|slots|
                 other["costume_slots"].as_array().is_some_and(|scope| slots.iter().any(|slot| scope.contains(slot)))))
         {
-            bail!("native shield setoff conflicts with Shieldstun on the same move");
+            bail!("native shield setoff conflicts with Shieldstun: fighter {} motion {} costumes {}",
+                rule["fighter_kind"], rule["motion"], rule["costume_slots"]);
         }
     }
     if spawns.len() > 4096 { bail!("effect rule limit exceeded (4096)"); }

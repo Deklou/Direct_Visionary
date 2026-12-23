@@ -12,6 +12,7 @@ mod additional_hitstun;
 mod cancels;
 mod acmd_banks;
 mod standalone_runtime;
+mod node_ranges;
 mod hitbox_lifetime;
 mod hitbox_transitions;
 #[cfg(test)]
@@ -26271,6 +26272,14 @@ If you step every basis for a                          type and NONE of them mat
             })
         };
 
+        if was_pris == pris && was_conditions == conditions
+            && was_states.iter().any(|s| s.target != was_states[0].target)
+        {
+            if let Ok(plans) = node_ranges::plan(motion, &was_states, &states) {
+                return (plans, None);
+            }
+        }
+
         // A range authored by the capsule editor keeps the vanilla frame as an
         // anchor even when its status changes. Handle that entire target atomically.
         let mut planned_targets = std::collections::HashSet::new();
@@ -26336,7 +26345,9 @@ If you step every basis for a                          type and NONE of them mat
                 continue;
             };
             let was = &was_states[source_index];
-            if was == now {
+            if was.target == now.target && was.active_start == now.active_start
+                && was.status == now.status
+            {
                 continue;
             }
             // The rule has to match the call the GAME makes, which is still the pristine
@@ -26781,7 +26792,16 @@ If you step every basis for a                          type and NONE of them mat
                 unrepresentable += 1;
                 continue;
             }
-            if donor.args.len() != 2 {
+            // The hook preserves integer tags. Never publish a fractional
+            // replacement that would silently truncate on either axis.
+            let axes = [(was.call.speed_x, now.call.speed_x), (was.call.speed_y, now.call.speed_y)];
+            if donor.args.iter().zip(axes).any(|(arg, (old, value))| {
+                old != value && (!value.is_finite() || value.abs() > 100000. || match arg {
+                    crate::game_link::LuaArgWire::Num(_) => false,
+                    crate::game_link::LuaArgWire::Int(_) => value.fract() != 0.,
+                    _ => true,
+                })
+            }) {
                 unrepresentable += 1;
                 continue;
             }
@@ -26819,6 +26839,13 @@ If you step every basis for a                          type and NONE of them mat
             &self.state.add_speed_no_limit_pristine,
             &self.state.script.to_add_speed_no_limit_events(),
         );
+        if unrepresentable > 0 {
+            self.note_live_replay_capture_limit("ADD_SPEED_NO_LIMIT");
+            self.state.status = format!(
+                "{mv_key} · ADD_SPEED_NO_LIMIT: {unrepresentable} unsupported point(s). Live update skipped for this command. Check the captured frame and use whole numbers for integer arguments."
+            );
+            return;
+        }
         let key = format!("{mv_key}#add_speed_no_limit");
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&key);
@@ -26826,12 +26853,6 @@ If you step every basis for a                          type and NONE of them mat
             self.hitbox_rules_store.insert(key, rules);
         }
         self.send_live_hitbox_rules();
-        if unrepresentable > 0 {
-            self.note_live_replay_capture_limit("ADD_SPEED_NO_LIMIT");
-            self.state.status = format!(
-                "ADD_SPEED_NO_LIMIT edit staged, but {unrepresentable} point(s) need a live capture and an unambiguous frame"
-            );
-        }
     }
 
     fn correct_capture_for<'a>(
@@ -46902,6 +46923,18 @@ unsafe extern "C" fn game_attackhi4(agent: &mut L2CAgentBase) {
         assert_eq!(rules[0].hitbox_id, None);
         assert_eq!(rules[0].func.as_deref(), Some("ADD_SPEED_NO_LIMIT"));
         assert_eq!(rules[0].overrides.as_ref().unwrap().speed_x, Some(1.5));
+
+        let mut integers = captures.clone();
+        integers[0].args[0] = A::Int(0);
+        for (x, y, rejected) in [(0.75, -3.8, 1), (-0.75, 0.5, 1), (2., 0.5, 0)] {
+            edited_add[0].call.speed_x = x;
+            edited_add[0].call.speed_y = y;
+            let (rows, missing) = VisionaryApp::add_speed_no_limit_rules_for(
+                motion, &integers, &pristine_add, &edited_add,
+            );
+            assert_eq!(missing, rejected);
+            assert_eq!(rows.len(), 1 - rejected);
+        }
 
         let pristine_correct = script.to_correct_events();
         let mut edited_correct = pristine_correct.clone();
