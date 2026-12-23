@@ -483,3 +483,89 @@ fn t03_an_ambiguous_live_member_cannot_publish_its_linked_peer() {
     assert!(report.is_empty());
     assert_eq!(out[H], live[H]);
 }
+
+#[test]
+fn t09_cardinality_at_every_live_boundary() {
+    // Only the cardinality gate is being tested here. Decoding the payload
+    // and expansion after composition are covered separately.
+    for (family, max) in [
+        (H, 16384),
+        (C, 512),
+        ("recovery_rules_scoped", 512),
+        ("spawn_rules_scoped", 4096),
+        ("effect_control_rules_scoped", 4096),
+        ("hurtbox_geometry_rules_scoped", 128),
+        ("trait_rules", 94),
+    ] {
+        for count in [max - 1, max, max + 1] {
+            let mut rules = live_rules();
+            rules[family] = Value::Array(vec![Value::Null; count]);
+            let result = compose::check_limits(&rules, "Live");
+            if count > max {
+                assert_eq!(
+                    result.unwrap_err(),
+                    format!("Live limit exceeded: {family}")
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn t09_movement_split_after_union_cannot_drop_the_last_rule() {
+    // The two events on c00/c01 and c01 expand to three scoped rows.
+    let mut group = compose::empty();
+    group[H] = json!([
+        {"category":45,"fighter_kind":1,"motion":123,"hitbox_id":1,"costume_slots":[0,1]},
+        {"category":45,"fighter_kind":1,"motion":123,"hitbox_id":2,"costume_slots":[1]}
+    ]);
+    let mut live = live_rules();
+    live[H] = group[H].clone();
+    let mut base = compose::empty();
+    let row = json!({"category":9,"fighter_kind":2,"motion":456,"costume_slots":[0]});
+    for expected in [16383, 16384, 16385] {
+        base[H] = Value::Array(vec![row.clone(); expected - 3]);
+        let a = package(1, base.clone());
+        let b = package(2, group.clone());
+        let forward = plan(&[a.clone(), b.clone()]);
+        assert_eq!(forward, plan(&[b, a]));
+        let overlay = preview(&base, &live);
+        for result in [forward.map(|v| v.0), overlay] {
+            if expected > 16384 {
+                assert_eq!(result.unwrap_err(), "combined movement limit exceeded");
+            } else {
+                let out = result.unwrap();
+                let rows = out[H].as_array().unwrap();
+                assert_eq!(rows.len(), expected);
+                assert_eq!(rows.iter().filter(|r| **r == row).count(), expected - 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn t09_traits_are_checked_again_after_union() {
+    let source = |start, end| {
+        let mut v = live_rules();
+        v["trait_rules"] = Value::Array(
+            (start..end)
+                .map(|i| json!({"fighter":format!("fighter{i}"),"fields":{"weight":100}}))
+                .collect(),
+        );
+        v
+    };
+    let a = source(0, 47);
+    assert_eq!(
+        preview(&a, &source(47, 94)).unwrap()["trait_rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        94
+    );
+    assert_eq!(
+        preview(&a, &source(47, 95)).unwrap_err(),
+        "combined limit exceeded: trait_rules"
+    );
+}

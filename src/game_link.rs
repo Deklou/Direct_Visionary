@@ -1735,10 +1735,11 @@ impl GameLink {
 
     /// Scoped, session-only hurtbox preview. Legacy plugins only receive an empty clear.
     pub fn send_hurtbox_geometry_rules(&self, rules: &[HurtboxGeometryWire]) -> bool {
+        let mut claimed = std::collections::HashSet::new();
         let valid = rules.iter().all(|rule| {
             rule.fighter_kind >= 0 && !rule.costume_slots.is_empty()
-                && rule.costume_slots.iter().copied().collect::<std::collections::HashSet<_>>().len()
-                    == rule.costume_slots.len()
+                && rule.costume_slots.iter().all(|slot|
+                    claimed.insert((rule.fighter_kind, *slot, rule.index)))
         });
         self.send_scoped_acmd_payload("hurtbox_geometry_rules", rules, valid)
     }
@@ -1995,9 +1996,10 @@ impl GameLink {
         let scoped_key = format!("{family}_scoped");
         let scoped = serde_json::to_string(&serde_json::json!({ (scoped_key.clone()): rules })).ok();
         let fallback_payload = fallback.and_then(|rules|
-            serde_json::to_string(&serde_json::json!({ (scoped_key): rules })).ok());
+            serde_json::to_string(&serde_json::json!({ (scoped_key.clone()): rules })).ok());
         let clear = format!("<TCP_MESSAGE>{{\"{family}\":[]}}</TCP_MESSAGE>");
         let Ok(mut shared) = self.shared.lock() else { return false; };
+        if !valid && shared.live.block_family(&scoped_key) { return false; }
         let supported = valid && shared.status == LinkStatus::Connected
             && shared.client_id.is_some() && if family == "effect_aliases" {
                 shared.scoped_aliases_supported

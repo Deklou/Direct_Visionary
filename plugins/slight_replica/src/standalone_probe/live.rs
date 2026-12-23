@@ -130,7 +130,7 @@ fn report(client: u64, generation: u64, error: Option<String>, receipt: (Status,
 
 // Live can schedule multiple legacy ATTACKs on distinct frames for
 // the same ID. Reuse the wire validators without imposing the standalone
-// restriction of one legacy spawn per ID. Check both sides of a partial
+// restriction of one legacy spawn per ID. Check both sides of each
 // composition so a rejected group cannot conceal malformed input.
 fn validate_attacks(rules: &Value) -> Result<(), String> {
     let mut subset = compose::empty();
@@ -144,13 +144,14 @@ fn validate_attacks(rules: &Value) -> Result<(), String> {
     let mut native = std::collections::BTreeMap::<_,Vec<_>>::new();
     for (r, raw) in checked.hitbox_rules_scoped.iter().zip(rows) {
         let valid = match r.category {
-            0 => super::valid_attack_rule(r,raw),
+            0 => super::valid_attack_rule(r,raw,true),
             37 => super::valid_lifetime_rule(r),
             43 | 44 => super::validate_combat_rule(r,raw),
             _ => false,
         };
-        if !valid || !super::valid_motion(r.motion) || !super::valid_scope(r.costume_slots.as_deref()) {
-            return Err("invalid Live ATTACK sequence".into());
+        if !valid || r.fighter_kind.is_none_or(|k| k < 0)
+            || !super::valid_motion(r.motion) || !super::valid_scope(r.costume_slots.as_deref()) {
+            return Err(format!("invalid Live ATTACK · fighter {:?} motion {} ID {:?}",r.fighter_kind,r.motion,r.hitbox_id));
         }
         if r.category != 0 { continue; }
         for slot in r.costume_slots.iter().flatten() {
@@ -188,6 +189,10 @@ fn prepare(base: &Base, msg: &Value) -> Result<(Update, Details), String> {
     if !settings.valid() {
         return Err("invalid Live mechanics".into());
     }
+    // Validate before composition too. Empty/unknown overrides or a
+    // suspended group must not be able to hide an invalid operation.
+    compose::check_limits(rules, "Live")?;
+    validate_attacks(rules)?;
     let replacement;
     let original = match &msg["replace"] {
         Value::String(id) => {
@@ -202,10 +207,7 @@ fn prepare(base: &Base, msg: &Value) -> Result<(Update, Details), String> {
     // old project and then silently omit a disputed part of its replacement.
     let partial = msg["partial_attacks_v1"] == true && msg["replace"].is_null();
     let (mut combined, mut overrides, conflicts) = compose::preview_live(original, rules, &defaults, partial)?;
-    if !conflicts.is_empty() {
-        validate_attacks(rules)?;
-        validate_attacks(&combined)?;
-    }
+    validate_attacks(&combined)?;
     if let Some(id) = msg["replace"].as_str() {
         overrides.insert(0, format!("Replaced project {}", &id[..8]));
     }
@@ -216,13 +218,14 @@ fn prepare(base: &Base, msg: &Value) -> Result<(Update, Details), String> {
     let families = families(&combined, rules);
     let snapshot: Snapshot = serde_json::from_value(combined).map_err(|e| e.to_string())?;
     let extras: Extras = serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?;
+    if !hurtbox_geometry::valid_snapshot(&extras.hurtbox_geometry_rules_scoped) {
+        return Err("invalid or overlapping hurtbox geometry".into());
+    }
     let hits = &snapshot.hitbox_rules_scoped;
     if hits
         .iter()
         .any(|r| r.category > 46 || !super::valid_motion(r.motion))
         || !hitbox_viewer::verified_runtime_hooks(hits)
-        || !hurtbox_geometry::valid_snapshot(&extras.hurtbox_geometry_rules_scoped)
-        || extras.effect_control_rules_scoped.len() > 4096
         || extras.effect_control_rules_scoped.iter().any(|r| {
             r.fighter_kind.is_none_or(|k| k < 0) || !super::valid_scope(r.costume_slots.as_deref())
         })

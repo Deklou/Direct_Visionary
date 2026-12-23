@@ -19656,7 +19656,6 @@ If you step every basis for a                          type and NONE of them mat
         if self.game_link.sends_suppressed() {
             return;
         }
-        let mut claimed = HashSet::new();
         let mut rules = Vec::new();
         for (binding, rule) in &self.hurtbox_geometry_rules {
             if !self.verified_acmd_binding(binding)
@@ -19664,12 +19663,6 @@ If you step every basis for a                          type and NONE of them mat
                 || rule.costume_slots != binding.scope.slots
             {
                 continue;
-            }
-            if binding.scope.slots.iter().any(|slot| {
-                !claimed.insert((rule.fighter_kind, *slot, rule.index))
-            }) {
-                self.game_link.send_hurtbox_geometry_rules(&[]);
-                return;
             }
             rules.push(rule.clone());
         }
@@ -29854,7 +29847,8 @@ If you step every basis for a                          type and NONE of them mat
                 ..Default::default()
             }),
             inject: None,
-            func: unique_native.then(|| original.func.clone()),
+            func: (unique_native || (original.category == 0 && original.func == "ATTACK_IGNORE_THROW"))
+                .then(|| original.func.clone()),
         }
     }
 

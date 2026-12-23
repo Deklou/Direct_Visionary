@@ -50,6 +50,7 @@ pub(super) struct Live {
     refresh: bool,
     project_after: u64,
     conflicts: Vec<String>,
+    blocked: std::collections::BTreeSet<String>,
     rules: Value,
     dirty: bool,
     generation: u64,
@@ -81,6 +82,7 @@ impl Live {
         self.incomplete = self.enabled.then(std::time::Instant::now);
         self.error = None;
         self.latency_ms.clear();
+        self.blocked.clear();
         self.rules = Value::Null;
         self.pending = None;
         self.replace = false;
@@ -88,6 +90,15 @@ impl Live {
         self.native.clear();
         self.native_mechanics.clear();
         self.dirty = false;
+    }
+
+    // A failed owner check must not turn a whole family into a clear.
+    pub(super) fn block_family(&mut self, key:&str) -> bool {
+        if !self.enabled || !KEYS.contains(&key) { return false; }
+        self.blocked.insert(key.to_owned());
+        self.pending = None;
+        self.dirty = true;
+        true
     }
 
     fn stage(&mut self, frame: &str) -> bool {
@@ -118,6 +129,7 @@ impl Live {
             } else {
                 continue;
             }
+            self.blocked.remove(key);
             self.dirty = true;
             return true;
         }
@@ -144,7 +156,7 @@ impl Live {
     }
 
     fn flush(&mut self, client: u64, project: Option<&Path>) {
-        if !self.enabled || !self.dirty {
+        if !self.enabled || !self.dirty || !self.blocked.is_empty() {
             return;
         }
         if self.project.as_deref() != project {
@@ -388,7 +400,14 @@ impl GameLink {
                 });
             }
         }
-        if live.incomplete.is_some() && live.delayed() {
+        if !live.blocked.is_empty() {
+            for key in &live.blocked {
+                let reason = if key == "hurtbox_geometry_rules_scoped" {
+                    "Invalid or overlapping hurtbox owners. Check fighter, costume and capsule index."
+                } else { "Invalid fighter or costume scope." };
+                ui.colored_label(ui.visuals().error_fg_color,format!("Project not sent · {key} · {reason}"));
+            }
+        } else if live.incomplete.is_some() && live.delayed() {
             let missing = KEYS.iter().copied().filter(|k| live.rules.get(*k).is_none()).collect::<Vec<_>>();
             ui.colored_label(ui.visuals().warn_fg_color,format!(
                 "Project not sent. Missing {}. Check plugin capabilities and reconnect.",missing.join(", ")));
@@ -518,7 +537,7 @@ impl GameLink {
     }
 
     pub fn live_rejected(&self) -> bool {
-        self.shared.lock().is_ok_and(|s| s.live.error.is_some())
+        self.shared.lock().is_ok_and(|s| s.live.error.is_some() || !s.live.blocked.is_empty())
     }
 
     pub fn live_partial(&self) -> bool {
@@ -812,6 +831,46 @@ mod tests {
         assert!(replace.contains(r#""replace":"one""#) && !replace.contains("partial_attacks_v1"));
         handshake(8,false);
         assert!(!submit(8).contains("partial_attacks_v1"));
+    }
+
+    #[test]
+    fn nro3_t09_invalid_geometry_never_becomes_an_empty_family() {
+        let link = GameLink::default();
+        {
+            let mut s = link.shared.lock().unwrap();
+            s.status = LinkStatus::Connected;
+            s.client_id = Some(7);
+            s.scoped_acmd_supported = true;
+            s.live.enabled = true;
+            for key in KEYS { s.live.rules[key] = json!([]); }
+        }
+        let row=super::super::HurtboxGeometryWire {
+            fighter_kind:1, costume_slots:vec![0,1], index:1, bone:12, endpoint1:[0.;3], endpoint2:[1.;3],
+            radius:3.,status:0,disabled:false,apply_geometry:true,
+        };
+        assert!(link.send_hurtbox_geometry_rules(std::slice::from_ref(&row)));
+        link.flush_shared_live(None);
+        assert!(link.shared.lock().unwrap().live.pending.is_some());
+        let mut conflict = row.clone();
+        conflict.costume_slots=vec![1,2];
+        assert!(!link.send_hurtbox_geometry_rules(&[row.clone(),conflict.clone()]));
+        link.send_scoped_hitbox_rules(&[]);
+        link.flush_shared_live(None);
+        assert!(link.live_rejected());
+        {
+            let s=link.shared.lock().unwrap();
+            assert!(s.live.pending.is_none());
+            assert_eq!(s.live.rules["hurtbox_geometry_rules_scoped"].as_array().unwrap().len(),1);
+        }
+        conflict.costume_slots=vec![2];
+        assert!(link.send_hurtbox_geometry_rules(&[row,conflict]));
+        link.flush_shared_live(None);
+        assert!(!link.live_rejected());
+        assert!(link.shared.lock().unwrap().live.pending.is_some());
+        assert!(link.send_hurtbox_geometry_rules(&[]));
+        link.flush_shared_live(None);
+        assert!(link.shared.lock().unwrap().live.pending.as_ref().unwrap()
+            .contains(r#""hurtbox_geometry_rules_scoped":[]"#));
     }
 
     #[test]
