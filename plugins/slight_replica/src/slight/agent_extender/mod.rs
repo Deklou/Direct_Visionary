@@ -180,7 +180,8 @@ unsafe fn handle_frame(lua_state: u64) {
     let Some(boma) = boma_from_lua(lua_state) else {
         return;
     };
-    if agents::is_frame_driver((*boma).battle_object_id) {
+    let boid = (*boma).battle_object_id;
+    if agents::is_frame_driver(boid) {
         #[cfg(feature = "shared-live")]
         crate::standalone_probe::live::observe(boma);
         run_one_frame();
