@@ -9,9 +9,6 @@ use std::sync::LazyLock;
 
 use super::effect_viewer::effect_data::EffectData;
 
-pub const MAX_BOID: u32 = 512;
-pub const BOID_MASK: u32 = 0x1FF;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentRecord {
     pub boid: u32,
@@ -36,7 +33,7 @@ impl Default for AgentRegistry {
 }
 
 impl AgentRegistry {
-    /// Battle object ids are FULL ids (e.g. 0x2000000x for fighters) — they cannot be
+    /// Fighters can share the same low bits (e.g. 0 and 0x10000). They cannot be
     /// enumerated by scanning 0..512, so refresh only PRUNES dead entries and re-probes the
     /// live ones (status changes each frame). New agents enter via `upsert_module` (per-agent
     /// smashline callbacks + effect-spawn hooks).
@@ -50,6 +47,7 @@ impl AgentRegistry {
                 None => {
                     if self.by_boid.remove(&boid).is_some_and(|rec| rec.category == 0) {
                         super::hitbox_viewer::forget_playback(boid);
+                        super::fighter_traits::forget_walk(boid);
                     }
                 }
             }
@@ -156,6 +154,7 @@ pub fn all_records() -> Vec<AgentRecord> {
 
 pub fn clear_all() {
     AGENTS.lock().clear();
+    super::fighter_traits::forget_walks();
 }
 
 pub fn live_accessors() -> Vec<(u64, *mut smash::app::BattleObjectModuleAccessor)> {
@@ -170,7 +169,7 @@ pub fn boid_from_module(
     }
     unsafe {
         // FULL battle object id — sv_battle_object::* take the full id, NOT a 9-bit index.
-        // (Masking with BOID_MASK here made the identity check below fail for all but one
+        // (Keeping just the low nine bits here made the identity check below fail for all but one
         // fighter, so the registry only ever saw 1 agent and everyone else's effects were
         // treated as owned by dead accessors.)
         let boid = (*module_accessor).battle_object_id;

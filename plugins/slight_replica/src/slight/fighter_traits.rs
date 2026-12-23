@@ -91,6 +91,10 @@ pub(crate) unsafe fn walk_ratios(boma: *mut smash::app::BattleObjectModuleAccess
     ].map(|id| WorkModule::get_float(boma, id))
 }
 
+pub(super) fn forget_walk(object: u32) {
+    STATE.lock().walking.leave(object);
+}
+
 pub(super) fn forget_walks() {
     STATE.lock().walking = walk_speed::Walking::default();
 }
@@ -113,12 +117,11 @@ pub(super) unsafe fn refresh_walk(
         smash::hash40("walk_fast"), smash::hash40("walk_middle"), smash::hash40("walk_slow"),
     ];
     let object = (*boma).battle_object_id;
-    let slot = object & super::agents::BOID_MASK;
     if StatusModule::status_kind(boma) != *FIGHTER_STATUS_KIND_WALK
         || StatusModule::situation_kind(boma) != *SITUATION_KIND_GROUND
         || !MOTIONS.contains(&MotionModule::motion_kind(boma))
     {
-        STATE.lock().walking.leave(slot);
+        forget_walk(object);
         return;
     }
     let kind = utility::get_kind(&mut *boma);
@@ -131,29 +134,39 @@ pub(super) unsafe fn refresh_walk(
         let mut state = STATE.lock();
         if state.dirty { return; }
         let LiveState { walk, walking, .. } = &mut *state;
-        if entering { walking.leave(slot); }
-        let Some(change) = walking.observe(slot, current, name, walk) else { return; };
+        if entering { walking.leave(object); }
+        let Some(change) = walking.observe(current, name, walk) else { return; };
         change
     };
     // A restore may have lost ownership. Never use a saved address without
     // checking the current table and the effective getter, which re-enters us.
-    let Some(table) = read_table() else { return; };
-    if read_bits(table, address, ValueKind::Float) != Some(Bits::Float(target))
-        || WorkModule::get_param_float(boma, walk_speed::WALK_SPEED_MAX, 0).to_bits() != target
-    {
-        return;
+    let speed = f32::from_bits(target);
+    let skipped = |reason: &str| {
+        super::diag::note(format!("TRAITS {name} walk_speed_max refresh skipped: {reason} (target={speed})"));
+    };
+    let Some(table) = read_table() else { return skipped("table unavailable"); };
+    if read_bits(table, address, ValueKind::Float) != Some(Bits::Float(target)) {
+        return skipped("field changed");
+    }
+    let effective = WorkModule::get_param_float(boma, walk_speed::WALK_SPEED_MAX, 0);
+    if effective.to_bits() != target {
+        return skipped(&format!("getter={effective}"));
     }
     // init_move_speed limits the input. The separate ratio reset does not.
     let limit = WorkModule::get_param_float(boma, smash::hash40("common"), smash::hash40("ground_speed_x_limit"));
-    let speed = f32::from_bits(target);
-    if !(speed > 0.0 && limit.is_finite() && speed <= limit) { return; }
+    if !(speed > 0.0 && limit.is_finite() && speed <= limit) {
+        return skipped(&format!("ground limit={limit}"));
+    }
 
     // 13.0.5 FighterStatusUniqProcessWalk_calc_param only re-evaluates
     // walk_fast, walk_middle and walk_slow. It does not restart the status.
     let fighter = &mut *(agent as *mut L2CFighterBase as *mut L2CFighterCommon);
     fighter.FighterStatusUniqProcessWalk_calc_param();
     let updated = walk_ratios(boma).map(f32::to_bits);
-    STATE.lock().walking.refreshed(slot, updated);
+    if updated == current.ratios {
+        super::diag::note(format!("TRAITS {name} walk_speed_max ratios unchanged after refresh (target={speed})"));
+    }
+    STATE.lock().walking.refreshed(object, updated);
 }
 
 /// Only successful writes count. A saved field equal to its base value is inert.

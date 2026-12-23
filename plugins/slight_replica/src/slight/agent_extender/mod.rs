@@ -273,7 +273,6 @@ pub fn driver_has_ticked() -> bool {
 }
 
 fn teardown_match() {
-    crate::slight::fighter_traits::forget_walks();
     crate::slight::hurtbox_geometry::forget_match();
     crate::slight::collision_view::forget_match();
     FIGHT_STARTED.store(false, Ordering::Relaxed);
