@@ -206,7 +206,7 @@ FALL = 51563581894
 SPECIAL = {43636585621, 63764110849}
 SESSIONS = {
     6: (0, FALL, "Mario - Saute et tapote Haut + B en continu, meme apres avoir atterri. Reste loin du CPU."),
-    7: (0, 49267883474, "Mario - Repete le smash lateral sans charge a cote du CPU immobile."),
+    7: (0, 49267883474, "Mario - Colle-toi au CPU immobile et fais des smashs lateraux vers lui."),
     8: (62, 56908587346, "Cloud - Saute au-dessus du CPU immobile et repete le Down Air."),
     9: (17, 44385752901, "Zelda - Repete le smash haut sans charge a cote du CPU immobile."),
 }
@@ -298,6 +298,58 @@ def recovery(live, report, watch):
                 raise ValueError("Pas de retour au sol entre les deux essais.")
 
 
+def mario_smash(live, report, watch):
+    # La charge peut couper l'animation et deux smashs peuvent se suivre sans repos.
+    # Démarrer à l'attaque effective, puis suivre chaque coup jusqu'au retrait prévu.
+    for project in (10, 11):
+        generation = live.publish(project, watch)
+        case = dict(projet=project, generation=generation, essais=[], contacts_precoces=0)
+        report["cas"].append(case)
+        deadline = now() + 90
+        previous = None
+        trial = None
+        while case["contacts_precoces"] < 2:
+            row = next_row(live, deadline, watch)
+            if row["generation"] != generation:
+                continue
+            if previous is not None:
+                check(row["seq"] == previous["seq"] + 1, "Sequence discontinue, conserver le bilan.")
+            same = row["motion"] == watch["motion"] and row["status"] == 47
+            if trial is not None and (not same or row["frame"] + 0.5 < previous["frame"]):
+                trial["interruption"] = row
+                trial = None
+            if trial is None and same and previous is not None and row["frame"] < 14:
+                if len(case["essais"]) >= 6:
+                    break
+                trial = dict(mesures=[], premier_contact=None, complete=False)
+                case["essais"].append(trial)
+            previous = row
+            if trial is None:
+                continue
+            rows = trial["mesures"]
+            add_row(rows, row)
+            check(len(rows) < 360, "Animation trop longue.")
+            if row["contact"] and trial["premier_contact"] is None:
+                trial["premier_contact"] = row["frame"]
+            if row["frame"] < 30:
+                continue
+            trial["complete"] = True
+            first = trial["premier_contact"]
+            # Ne jamais sélectionner les essais d'après l'effet de la seconde phase.
+            if first is not None and 14 <= first < 21 and any(
+                    14 <= r["frame"] < 21 and r["attacks"] & 3 for r in rows):
+                case["contacts_precoces"] += 1
+            else:
+                print("Rapproche Mario du CPU avant le prochain smash.", flush=True)
+            trial = None
+            if len(case["essais"]) >= 6:
+                break
+        print("Projet", project, "-", case["contacts_precoces"], "contacts en premiere phase.")
+        if case["contacts_precoces"] < 2:
+            report["incomplet"] = "Contacts en premiere phase insuffisants."
+            return
+
+
 def impacts(live, report, watch):
     for project in (10, 11):
         generation = live.publish(project, watch)
@@ -344,9 +396,11 @@ def measure(live, report):
     print(action, "Continue jusqu'au message FIN.", flush=True)
     if number == 6:
         recovery(live, report, watch)
+    elif number == 7:
+        mario_smash(live, report, watch)
     else:
         impacts(live, report, watch)
-    report["conclusion"] = "Mesures terminees, bilan a analyser."
+    report["conclusion"] = report.get("incomplet", "Mesures terminees, bilan a analyser.")
 
 
 def diagnostics(report, start, sd):
@@ -403,7 +457,7 @@ def main():
                             live.connection["fin"] = "retour 00 non confirme"
                             live.publish(0)
                             live.connection["fin"] = "00 confirme, mesure desactivee"
-                report["serie_terminee"] = True
+                report["serie_terminee"] = "incomplet" not in report
             finally:
                 diagnostics(report, pos, sd)
         except (KeyboardInterrupt,Exception) as exc:
