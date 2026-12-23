@@ -528,6 +528,44 @@ pub(super) fn phase_spawn(inj: &InjectRule) -> bool {
     matches!(inj.command.as_deref(), Some("ATTACK_PHASE" | "ATTACK_NEW"))
 }
 
+/// A Live edit can change the fingerprint of a phase after its final clear fired.
+/// Skip the elapsed spawn and its paired reset, never a standalone end or a frame
+/// just crossed by the animation. The caller has already scoped events to one move.
+pub(super) fn elapsed_phase(
+    events: &[(u64, u8, InjectRule)], category: u8, inj: &InjectRule, previous: Option<f32>,
+) -> bool {
+    if !previous.is_some_and(|frame| frame >= inj.frame) { return false; }
+    if category == CAT_ATTACK { return phase_spawn(inj); }
+    if category != CAT_ATTACK_LIFETIME || inj.command.as_deref() != Some("ATTACK_CLEAR_ID") {
+        return false;
+    }
+    events.iter().any(|(_, cat, spawn)| *cat == CAT_ATTACK
+        && spawn.frame == inj.frame && spawn.command.as_deref() == Some("ATTACK_NEW")
+        && spawn.args.first() == inj.args.first())
+}
+
+#[test]
+fn live_phase_change_after_clear_waits_for_next_attack() {
+    let event = |cat, id, frame, name: &str| (0, cat, InjectRule {
+        frame, args: vec![LuaArg::Int(id)], command: Some(name.into()),
+    });
+    let reset = event(CAT_ATTACK_LIFETIME, 0, 21., "ATTACK_CLEAR_ID");
+    let new_hit = event(CAT_ATTACK, 0, 21., "ATTACK_NEW");
+    let end = event(CAT_ATTACK_LIFETIME, 0, 30., "ATTACK_CLEAR_ID");
+    let other = event(CAT_ATTACK_LIFETIME, 1, 21., "ATTACK_CLEAR_ID");
+    let linked = event(CAT_ATTACK, 0, 21., "ATTACK_PHASE");
+    let events = [reset, new_hit, end, other];
+    for (_, cat, inj) in [&events[0], &events[1], &linked] {
+        assert!(elapsed_phase(&events, *cat, inj, Some(33.)));
+        assert!(elapsed_phase(&events, *cat, inj, Some(21.)));
+        assert!(!elapsed_phase(&events, *cat, inj, Some(20.)));
+        assert!(!elapsed_phase(&events, *cat, inj, None));
+    }
+    for (_, cat, inj) in &events[2..] {
+        assert!(!elapsed_phase(&events, *cat, inj, Some(33.)));
+    }
+}
+
 /// Composition groups rules by slot. Restore chronological order across slots
 /// without changing the order or positions of unrelated commands.
 pub(super) fn order_attack_phases(events: &mut [(u64, u8, InjectRule)]) {

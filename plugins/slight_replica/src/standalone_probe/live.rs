@@ -11,6 +11,9 @@ use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
 
 mod status;
+mod window;
+mod measure;
+pub(crate) use measure::observe;
 mod delivery;
 use delivery::{Delivery, Details};
 use status::Status;
@@ -35,6 +38,7 @@ struct Extras {
 }
 
 struct Update {
+    watch: Option<window::Watch>,
     snapshot: Snapshot,
     extras: Extras,
     families: Families,
@@ -241,7 +245,7 @@ fn prepare(base: &Base, msg: &Value) -> Result<(Update, Details), String> {
     }
     super::validate_dependencies(&snapshot)?;
     super::validate_subsystems(&snapshot)?;
-    Ok((Update { snapshot, extras, families }, Details { overrides, conflicts }))
+    Ok((Update { watch: window::Watch::parse(msg)?, snapshot, extras, families }, Details { overrides, conflicts }))
 }
 
 // A connection may finish its handshake before the first fighter seals the registry.
@@ -342,12 +346,26 @@ pub(crate) fn tick() {
             diag::note(format!("NRO2 restore failed: {reason}"));
             return;
         }
+        measure::set(0, 0, None);
         queue.restored();
         diag::note("NRO2 Live restored base");
     }
     if current == 0 || !tcp::has_client() || tcp::client_id() != current { return; }
-    let Some((generation,error)) = queue.publish(|next|
-        install(base, next.snapshot, next.extras, Some(next.families))) else { return; };
+    let Some(next) = queue.pending() else { return; };
+    let gate = match &next.watch {
+        Some(watch) => measure::ready(watch, current, queue.receipt().0.active),
+        None => Ok(true),
+    };
+    if gate == Ok(false) { return; }
+    let mut watch = None;
+    let Some((generation,error)) = queue.publish(|next| {
+        gate?;
+        watch = next.watch;
+        install(base, next.snapshot, next.extras, Some(next.families))
+    }) else { return; };
+    if error.is_none() {
+        measure::set(current, generation, watch);
+    }
     let receipt = queue.receipt();
     drop(queue);
     if error.is_none() {

@@ -88,7 +88,9 @@ unsafe fn hook_param_float(boma:*mut BattleObjectModuleAccessor,parent:u64,child
         super::movement_native::Value::Float(v) => v,
         _ => old,
     };
-    super::movement_trial::gravity_param(boma,parent,child,base)
+    let base = super::movement_trial::gravity_param(boma,parent,child,base);
+    if base.to_bits() != old.to_bits() { return base; }
+    crate::slight::fighter_traits::walk_param(boma, parent, child, old)
 }
 #[skyline::hook(replace = WorkModule::get_param_int)]
 unsafe fn hook_param_int(boma:*mut BattleObjectModuleAccessor,parent:u64,child:u64)->i32 {

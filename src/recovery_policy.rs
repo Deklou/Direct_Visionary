@@ -345,6 +345,38 @@ impl RuleWire {
     }
 }
 
+/// Effective source for an in-flight recovery. A merged costume list or an
+/// independent reuse rule does not change the clock of the current fighter.
+#[derive(Clone, Copy)]
+pub struct RecoveryScope {
+    pub kind: i32,
+    pub costume: u8,
+    pub status: i32,
+    pub motion: u64,
+}
+
+impl RecoveryScope {
+    fn matches(self, rule: &RuleWire) -> bool {
+        rule.rule().owns(self.kind, self.costume) && rule.motions.contains(&self.motion)
+            && (rule.status == self.status || rule.requires_manual() || rule.requires_reuse())
+    }
+
+    fn fall(self, rules: &[RuleWire]) -> Option<(i32, Fall, Freefall, Trigger)> {
+        rules.iter().find(|r| self.matches(r) && !r.requires_reuse())
+            .map(|r| (r.status, r.expected, r.freefall, r.trigger))
+    }
+
+    pub fn unchanged(self, old: &[RuleWire], new: &[RuleWire]) -> bool {
+        self.fall(old) == self.fall(new)
+    }
+
+    pub fn locks(self, rules: &[RuleWire], slot: Special) -> bool {
+        rules.iter().any(|r| self.matches(r) && r.reuse == Some(slot))
+    }
+
+    pub fn unmodified(self, rules: &[RuleWire]) -> bool { self.fall(rules).is_none() }
+}
+
 /// Reject the complete snapshot on malformed or overlapping ownership.
 pub fn valid_snapshot(rules: &[RuleWire]) -> bool {
     rules.len() <= 512 && rules.iter().all(RuleWire::valid)
@@ -594,6 +626,28 @@ impl Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nro3_t05_timer_and_locks_follow_only_their_source() {
+        let scope = RecoveryScope { kind: 0x47, costume: 0, motion: 0x123456789, status: 30 };
+        let other = RecoveryScope { costume: 1, ..scope };
+        let fall = |slots, n| Source::Manual(ManualSource { fighter_kind: scope.kind, motion: scope.motion })
+            .wire(slots, Freefall::AddLimited(n), Trigger::ManualFrame(12), None);
+        let lock = |slots, target| Source::Reuse(ReuseSource {
+            fighter_kind: scope.kind, motion: scope.motion, target,
+        }).wire(slots, Freefall::Native, Trigger::ReuseOnAir, Some(target));
+        let old = [fall(vec![0, 1], 30), lock(vec![0, 1], Special::Up)];
+        let new = [lock(vec![0], Special::Up), fall(vec![1], 10), fall(vec![0], 30)];
+        assert!(valid_snapshot(&old) && valid_snapshot(&new));
+        assert!(scope.unchanged(&old, &new) && scope.locks(&new, Special::Up));
+        assert!(!other.unchanged(&old, &new) && !other.locks(&new, Special::Up));
+        assert!(!scope.locks(&new, Special::Side));
+        assert!(!scope.unchanged(&old, &[]) && !scope.locks(&[], Special::Up));
+        assert!(!scope.unchanged(&[], &old));
+        assert!(scope.unmodified(&new[..1]));
+        assert!(!RecoveryScope { motion: 23, ..scope }.locks(&old, Special::Up));
+        assert!(!RecoveryScope { kind: 2, ..scope }.locks(&old, Special::Up));
+    }
 
     #[test]
     fn independent_reuse_rules_can_coexist_with_manual_fall_and_other_slots() {

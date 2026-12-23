@@ -107,6 +107,7 @@ unsafe extern "C" fn fighter_line_main(agent: &mut L2CFighterBase) {
     crate::slight::hitbox_viewer::capture_tick(lua_state);
     handle_frame(lua_state);
     if let Some(boma) = boma_from_lua(lua_state) {
+        crate::slight::fighter_traits::refresh_walk(agent, boma);
         crate::slight::recovery_trace::tick(boma);
         crate::slight::wavedash_edge::tick(boma);
         crate::slight::jab_cancel::tick(agent, boma);
@@ -150,13 +151,6 @@ unsafe fn boma_from_lua(lua_state: u64) -> Option<*mut smash::app::BattleObjectM
     }
 }
 
-/// Resolve the battle object id (boid) for a smashline agent.
-unsafe fn boid_from_lua(lua_state: u64) -> Option<u32> {
-    let boma = boma_from_lua(lua_state)?;
-    // Full battle object id — see agents::boid_from_module.
-    Some((*boma).battle_object_id)
-}
-
 /// Track a fighter/weapon agent (original add_fighter_init_callback / add_agent_init_callback).
 /// Called lazily from the per-frame line-system hooks the first time an agent is seen;
 /// idempotent via `has_initialized`.
@@ -184,10 +178,13 @@ unsafe fn handle_init(lua_state: u64) {
 /// Once-per-frame SLight dispatch. `StatusLine::Main` fires for every live agent, so only the
 /// deterministic primary fighter selected by `agents::is_frame_driver` may drive global work.
 unsafe fn handle_frame(lua_state: u64) {
-    let Some(boid) = boid_from_lua(lua_state) else {
+    let Some(boma) = boma_from_lua(lua_state) else {
         return;
     };
+    let boid = (*boma).battle_object_id;
     if agents::is_frame_driver(boid) {
+        #[cfg(feature = "shared-live")]
+        crate::standalone_probe::live::observe(boma);
         run_one_frame();
     }
 }
