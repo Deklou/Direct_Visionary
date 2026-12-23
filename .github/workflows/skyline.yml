@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - plugins/slight_replica/**
+      - src/mod_priorities.rs
       - src/shared_scripts.rs
       - src/rule_identity.rs
       - src/app/motion_rate.rs
