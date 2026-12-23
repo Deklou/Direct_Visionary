@@ -87,13 +87,13 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // RADV can fail silently during wgpu's Linux auto-detection. Keep the working Vulkan
-    // default there, while respecting an explicit user choice and leaving Windows to select
-    // DirectX/Vulkan normally.
+    let instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    // Select Vulkan explicitly on Linux (RADV), keeping WGPU_BACKEND available for diagnostics.
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WGPU_BACKEND").is_none() {
-        std::env::set_var("WGPU_BACKEND", "vulkan");
-    }
+    let instance_descriptor = wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN),
+        ..instance_descriptor
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(app_icon::APP_ID)
@@ -104,7 +104,7 @@ fn main() -> anyhow::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: egui_wgpu::WgpuConfiguration {
             wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
-                instance_descriptor: wgpu::InstanceDescriptor::new_without_display_handle(),
+                instance_descriptor,
                 display_handle: None,
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 native_adapter_selector: None,
