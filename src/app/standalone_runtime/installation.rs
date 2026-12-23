@@ -238,6 +238,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_single_hybrid_export_gets_the_same_script_checks_as_the_engine() {
+        use super::super::nro3::compose;
+        let group = json!({"agent":91,"slots":[0],"scripts":[1]});
+        let mut package = json!({"abi":1,"id":"a".repeat(32),"rules":compose::empty(),
+            "requires":["runtime-v1"],"scripts":"compiled"});
+        let check = |p: &Value, valid: bool| {
+            let mut notes = Vec::new();
+            packages::check_scripts(&[("A".into(), p.clone())], &mut notes);
+            assert_eq!(compose::Registry::default().insert(p.clone(), 500).is_ok(), valid);
+            assert_eq!(notes.is_empty(), valid, "{notes:?}");
+        };
+        check(&package, true);
+        for invalid in [json!([]), json!({}), json!([group, group]),
+            json!([{"agent":91,"slots":[1,0],"scripts":[1]}])] {
+            package["script_groups"] = invalid;
+            check(&package, false);
+        }
+        package["script_groups"] = json!([group]);
+        for (owners, valid) in [
+            (json!({}), true), (json!({"91":[0,"mario"]}), true),
+            (Value::Null, false), (json!({"91":[-1,"mario"]}), false),
+            (json!({"91":[0,""]}), false), (json!({"92":[0,"mario"]}), false),
+            (json!({"91":[0,"mario"],"92":[1,"link"]}), false),
+        ] {
+            package["script_fighters"] = owners;
+            check(&package, valid);
+        }
+        package["script_groups"] = Value::Null;
+        check(&package, true);
+    }
+
+    #[test]
     fn config_is_checked_per_mod_without_modifying_it() {
         let sd = tempfile::tempdir().unwrap();
         let mut notes = Vec::new();

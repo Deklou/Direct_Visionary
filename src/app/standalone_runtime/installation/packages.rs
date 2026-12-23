@@ -2,6 +2,7 @@
 //! names and revision strings alone cannot establish what the game loaded.
 use crate::mod_export::shared_scripts::ScriptGroup;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 pub(super) fn supported(package: &Value) -> bool {
     let rules = &package["rules"];
@@ -19,34 +20,53 @@ pub(super) fn supported(package: &Value) -> bool {
         })
 }
 
-fn groups(package: &Value) -> Option<Vec<ScriptGroup>> {
-    let rows = package["script_groups"].as_array()?;
-    if rows.is_empty() || rows.len() > 4096 { return None; }
+fn groups(package: &Value) -> Result<Vec<ScriptGroup>, &'static str> {
+    // Older v1 exports omit this field. An explicit empty list is invalid.
+    let rows = match &package["script_groups"] {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(rows) if (1..=4096).contains(&rows.len()) => rows,
+        _ => return Err("invalid script scope"),
+    };
     let mut groups = Vec::new();
     for row in rows {
-        let group: ScriptGroup = serde_json::from_value(row.clone()).ok()?;
+        let group: ScriptGroup = serde_json::from_value(row.clone()).map_err(|_| "invalid script group")?;
         if !group.valid() || groups.iter().any(|other| !group.compatible(other)) {
-            return None;
+            return Err("invalid or overlapping script groups");
         }
         groups.push(group);
     }
-    Some(groups)
+    if let Some(map) = package.get("script_fighters") {
+        let owners: BTreeMap<u64, (i32, String)> =
+            serde_json::from_value(map.clone()).map_err(|_| "invalid script fighter map")?;
+        if !owners.is_empty() && (groups.iter().any(|g| !owners.contains_key(&g.agent))
+            || owners.iter().any(|(agent, (kind, name))| *kind < 0 || name.is_empty()
+                || !groups.iter().any(|g| g.agent == *agent))) {
+            return Err("incomplete script fighter map");
+        }
+    }
+    Ok(groups)
 }
 
 pub(super) fn check_scripts(folders: &[(String, Value)], notes: &mut Vec<String>) {
     let scripted: Vec<_> = folders.iter()
         .filter(|(_, p)| p["scripts"].as_str().is_some_and(|s| !s.is_empty()))
-        .map(|(name, p)| (name, &p["id"], groups(p)))
+        .filter_map(|(name, p)| match groups(p) {
+            Ok(groups) => Some((name, &p["id"], groups)),
+            Err(reason) => {
+                notes.push(format!("{name}: {reason}. The shared engine rejects this mod. Re-export it."));
+                None
+            }
+        })
         .collect();
     for (i, (name, id, first)) in scripted.iter().enumerate() {
         for (other, second_id, second) in &scripted[..i] {
             if id == second_id { continue; } // Reported as duplicate or disputed revision.
-            let (Some(a), Some(b)) = (first, second) else {
+            if first.is_empty() || second.is_empty() {
                 notes.push(format!("{other} / {name}: unknown ACMD scope. The shared engine suspends competing scripts. Re-export older mods."));
                 continue;
-            };
-            for group in a {
-                if let Some(clash) = b.iter().find(|g| !group.compatible(g)) {
+            }
+            for group in first {
+                if let Some(clash) = second.iter().find(|g| !group.compatible(g)) {
                     notes.push(format!(
                         "{other} / {name}: ACMD conflict on agent {:#x}, costumes {:?} / {:?}. If both register, all compiled scripts of both mods are suspended, including unrelated scripts.",
                         group.agent, clash.slots, group.slots
