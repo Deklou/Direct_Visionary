@@ -1,0 +1,205 @@
+//! Cross-package observations. Keep known failures explicit until each fix
+//! replaces its characterization with the intended invariant.
+use super::*;
+
+#[test]
+fn t04_disjoint_windows_depend_on_packaging() {
+    for (category, func, first) in [
+        (8, "PLAY_SE", 101),
+        (3, "HIT_NODE", 101),
+        (32, "WorkModule::on_flag", 1),
+    ] {
+        let row = |id: u64, start: f64| {
+            let fields = match category {
+                8 => json!({"sound_hashes":[1234+id]}),
+                3 => json!({"hit_status":2}),
+                _ => json!({"work_flag":id}),
+            };
+            json!({"category":category,"fighter_kind":1,"motion":123,"hitbox_id":id,
+                "costume_slots":[0],"frame_start":start,"frame_end":start+0.5,
+                "suppress":false,"func":func,"overrides":fields})
+        };
+        let a = row(first, 1.);
+        let b = row(first + 1, 15.);
+        let mut both = compose::empty();
+        both[H] = json!([a, b]);
+        let one = plan(&[package(1, both.clone())]).unwrap();
+        assert_eq!(one.0[H], both[H]);
+        let mut base = compose::empty();
+        base[H] = json!([a]);
+        let mut second = compose::empty();
+        second[H] = json!([b]);
+        let other = fixture(3, 2, 123, 1, 7.);
+        let (split, notes) =
+            permutations([package(1, base.clone()), package(2, second), other.clone()]);
+        assert!(!notes.is_empty());
+        assert_eq!(split[H], other["rules"][H], "{func}");
+        let mut live = live_rules();
+        live[H] = json!([b, other["rules"][H][0]]);
+        assert_eq!(preview(&base, &live).unwrap()[H], live[H], "{func}");
+        assert_eq!(preview(&base, &live_rules()).unwrap()[H], base[H]);
+    }
+}
+
+#[test]
+fn t08_independent_rows_reversed_under_the_same_id() {
+    let mut a = fixture(1, 1, 123, 1, 5.);
+    let template = a["rules"][H][0].clone();
+    a["rules"][H] = Value::Array(
+        (100..132)
+            .map(|motion| {
+                let mut row = template.clone();
+                row["motion"] = json!(motion);
+                row
+            })
+            .collect(),
+    );
+    let mut b = a.clone();
+    b["rules"][H].as_array_mut().unwrap().reverse();
+    assert_eq!(
+        plan(&[a.clone(), a.clone()]).unwrap().0[H]
+            .as_array()
+            .unwrap()
+            .len(),
+        32
+    );
+    let other = fixture(3, 2, 123, 1, 7.);
+    assert_eq!(permutations([a, b, other.clone()]).0[H], other["rules"][H]);
+}
+
+#[test]
+fn t08_equivalent_f32_hitlag_is_disputed_on_all_slots() {
+    let mut a = fixture(1, 1, 123, 1, 5.);
+    let mut b = fixture(2, 1, 123, 1, 5.);
+    a["rules"][H][0]["overrides"] = json!({"hitlag":0.7});
+    b["rules"][H][0]["overrides"] = json!({"hitlag":0.7f32});
+    let value = |p: &Value| p["rules"][H][0]["overrides"]["hitlag"].as_f64().unwrap();
+    assert_ne!(value(&a), value(&b));
+    assert_eq!(value(&a) as f32, value(&b) as f32);
+    let other = fixture(3, 2, 123, 1, 7.);
+    let (merged, notes) = permutations([a, b, other.clone()]);
+    assert_eq!(merged[H], other["rules"][H]);
+    assert_eq!(notes.len(), 8);
+}
+
+#[test]
+fn t09_combined_cancel_limit_is_atomic_and_recoverable() {
+    let cancel = |motion: u64| {
+        json!({"fighter":"mario","motion":motion,"costume_slots":[0],
+        "enabled":true,"condition":"anytime","target":"jump","start_frame":4,"end_frame":10,"sync_combo":false})
+    };
+    let mut base = fixture(1, 2, 123, 1, 7.);
+    base["rules"][C] = json!([cancel(1)]);
+    let mut live = live_rules();
+    for count in [510, 511, 512, 513, 511] {
+        let mut extra = compose::empty();
+        extra[C] = Value::Array((2..count + 2).map(cancel).collect());
+        live[C] = extra[C].clone();
+        let other = package(2, extra);
+        let forward = plan(&[base.clone(), other.clone()]);
+        let reverse = plan(&[other, base.clone()]);
+        assert_eq!(forward, reverse);
+        let overlay = preview(&base["rules"], &live);
+        if count <= 511 {
+            for out in [forward.unwrap().0, overlay.unwrap()] {
+                assert_eq!(out[C].as_array().unwrap().len(), count as usize + 1);
+                assert_eq!(out[H], base["rules"][H]);
+                assert!(out[C].as_array().unwrap().contains(&cancel(1)));
+            }
+        } else {
+            let standalone = if count == 512 { "combined" } else { "project" };
+            let shared = if count == 512 { "combined" } else { "Live" };
+            assert_eq!(
+                forward.unwrap_err(),
+                format!("{standalone} limit exceeded: {C}")
+            );
+            assert_eq!(
+                overlay.unwrap_err(),
+                format!("{shared} limit exceeded: {C}")
+            );
+        }
+    }
+}
+
+#[test]
+fn t08_overlapping_costumes_only_dispute_the_shared_field() {
+    // All nonempty subsets of four slots, with equal or independent field names.
+    let slots = |mask: u8| (0..4).filter(|i| mask & (1 << i) != 0).collect::<Vec<_>>();
+    let other = fixture(3, 2, 123, 1, 7.)["rules"][H][0].clone();
+    for left in 1..16 {
+        for right in 1..16 {
+            for field in ["damage", "size"] {
+                let mut a = fixture(1, 1, 123, 1, 7.);
+                let mut b = fixture(2, 1, 123, 1, 30.);
+                a["rules"][H][0]["costume_slots"] = json!(slots(left));
+                b["rules"][H][0]["costume_slots"] = json!(slots(right));
+                b["rules"][H][0]["overrides"] = json!({field:30.});
+                let mut live = live_rules();
+                live[H] = json!([b["rules"][H][0], other]);
+                let overlay = preview(&a["rules"], &live).unwrap();
+                assert!(overlay[H].as_array().unwrap().contains(&other));
+                let (merged, _) = plan(&[a.clone(), b.clone()]).unwrap();
+                assert_eq!(merged, plan(&[b, a]).unwrap().0);
+                for slot in 0..4 {
+                    let has_left = left & (1 << slot) != 0;
+                    let has_right = right & (1 << slot) != 0;
+                    for (data, is_live) in [(&merged, false), (&overlay, true)] {
+                        let mut matches = data[H].as_array().unwrap().iter().filter(|r| {
+                            r["fighter_kind"] == 1
+                                && r["costume_slots"]
+                                    .as_array()
+                                    .unwrap()
+                                    .contains(&json!(slot))
+                        });
+                        let fields = matches.next().map_or(&Value::Null, |r| &r["overrides"]);
+                        assert!(matches.next().is_none());
+                        let damage = match (has_left, has_right && field == "damage", is_live) {
+                            (true, true, false) => None,
+                            (_, true, _) => Some(30.),
+                            (true, false, _) => Some(7.),
+                            _ => None,
+                        };
+                        assert_eq!(fields["damage"].as_f64(), damage);
+                        assert_eq!(
+                            fields["size"].as_f64(),
+                            (has_right && field == "size").then_some(30.)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires two local manifests and the corresponding Live rule captures"]
+fn t01_replay_local_conflict_and_control() {
+    let dir = std::path::PathBuf::from(std::env::var_os("VISIONARY_NRO3_REPLAY").unwrap());
+    let read = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+    };
+    let (a, b) = (read("a.json"), read("b.json"));
+    let (conflict, control) = (read("conflict.json"), read("control.json"));
+    assert_ne!(a["id"], b["id"]);
+    let (base, _) = plan(&[a.clone(), b.clone()]).unwrap();
+    assert!(base == plan(&[b.clone(), a.clone()]).unwrap().0);
+    let error = preview(&base, &conflict).unwrap_err();
+    assert!(error.starts_with("ambiguous Live ATTACK "));
+    assert_eq!(
+        preview(&plan(&[a]).unwrap().0, &conflict).unwrap_err(),
+        error
+    );
+    assert!(preview(&plan(&[b]).unwrap().0, &conflict).is_ok());
+    let output = preview(&base, &control).unwrap();
+    let independent = control[H].as_array().unwrap().iter().filter(|row| {
+        !base[H]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["fighter_kind"] == row["fighter_kind"])
+    });
+    assert!(independent.clone().count() > 0);
+    assert!(independent
+        .into_iter()
+        .all(|row| output[H].as_array().unwrap().contains(row)));
+}

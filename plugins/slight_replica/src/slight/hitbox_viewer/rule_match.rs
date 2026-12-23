@@ -369,6 +369,25 @@ mod attack_speed_tests {
     use super::*;
 
     #[test]
+    fn nro3_t07_native_match_without_signature_ignores_the_function() {
+        let target = RuntimeTarget { fighter_kind: 1, costume: 0 };
+        let rule: HitboxRule = serde_json::from_str(
+            r#"{"fighter_kind":1,"motion":123,"costume_slots":[0],"hitbox_id":0,"func":"ATTACK_IGNORE_THROW","overrides":{"damage":19}}"#
+        ).unwrap();
+        let rules = [rule];
+        let selected = |id, func| select_attack_rule(&rules, target, 123, id, 11., &[], func, false).is_some();
+        assert!(selected(0, "ATTACK_IGNORE_THROW"));
+        assert!(!selected(1, "ATTACK_IGNORE_THROW"));
+        assert!(selected(0, "ATTACK")); // current overmatch
+
+        let unknown: HitboxRule = serde_json::from_str(
+            r#"{"fighter_kind":1,"motion":123,"costume_slots":[0],"hitbox_id":0,"overrides":{"future_field":1}}"#
+        ).unwrap();
+        let fields = unknown.overrides.unwrap();
+        assert!(fields.damage.is_none() && fields.size.is_none());
+    }
+
+    #[test]
     fn distinct_original_phase_matches_even_after_speed_shift() {
         let rule: HitboxRule = serde_json::from_str(
             r#"{"fighter_kind":24,"costume_slots":[0],"motion":123,"hitbox_id":3,"func":"ATTACK","frame_start":58.5,"frame_end":59.5,"overrides":{"source_attack":[24,45,80,0,30],"damage":5}}"#

@@ -1480,6 +1480,7 @@ pub fn set_rules(rules: Vec<HitboxRule>) {
                     CAT_SEARCH => "search",
                     CAT_ATTACK_FP => "attack_fp",
                     CAT_SOUND => "sound",
+                    CAT_MOTION_RATE => "motion_rate",
                     CAT_EXPRESSION => "expression",
                     CAT_REVERSE_LR => "reverse_lr",
                     CAT_SPEED_EX => "speed_ex",

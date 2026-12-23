@@ -1,0 +1,231 @@
+//! Feed editor-generated rows to the same planner as the NRO. Characterization
+//! assertions describe the current failure, not the eventual conflict policy.
+use super::*;
+use crate::data::{HitTransition, Hitbox};
+
+#[allow(dead_code)]
+#[path = "../../../plugins/slight_replica/src/standalone_probe/compose.rs"]
+mod compose;
+
+const H: &str = "hitbox_rules_scoped";
+
+fn hit(id: u32, start: u32, end: u32, transition: HitTransition) -> Hitbox {
+    Hitbox {
+        id,
+        active_start: start,
+        active_end: end,
+        transition,
+        ..Default::default()
+    }
+}
+
+fn rules(kind: i32, original: &[Hitbox], edited: &[Hitbox]) -> Value {
+    let (rows, missing, error, refused) =
+        VisionaryApp::collision_rules_for(123, original, edited, &[]);
+    assert_eq!((missing, error, refused), (false, None, false));
+    let mut result = compose::empty();
+    result[H] = Value::Array(
+        rows.iter()
+            .map(|r| scoped_wire(kind, &[0], r).unwrap())
+            .collect(),
+    );
+    result
+}
+
+fn witness() -> Value {
+    let original = hit(0, 12, 13, HitTransition::Legacy);
+    let mut edited = original.clone();
+    edited.damage = 22.;
+    rules(2, &[original], &[edited])[H][0].clone()
+}
+
+#[test]
+fn t01_reusing_a_native_id_changes_the_live_window() {
+    use HitTransition::Legacy;
+    let original = [hit(0, 12, 13, Legacy)];
+    let mut installed = original.clone();
+    installed[0].hitlag_mult = 0.7;
+    let base = rules(1, &original, &installed);
+    assert_eq!(base[H].as_array().unwrap().len(), 1);
+    assert!(base[H][0]["frame_start"].is_null());
+    assert!(base[H][0]["overrides"]["hitlag"].is_number());
+    let defaults = json!({"global":{},"fighters":{}});
+    let other = witness();
+    for added in [None, Some(1), Some(0)] {
+        let mut edited = original.to_vec();
+        edited[0].damage = 19.;
+        if let Some(id) = added {
+            edited.push(hit(id, 14, 16, Legacy));
+        }
+        let mut live = rules(1, &original, &edited);
+        live["wavedash_mechanics"] = defaults.clone();
+        let rows = live[H].as_array_mut().unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r["inject"]["command"] == "ATTACK")
+                .count(),
+            usize::from(added.is_some())
+        );
+        rows.push(other.clone());
+        let result = compose::preview(&base, &live, &defaults);
+        if added == Some(0) {
+            assert_eq!(live[H][0]["frame_start"], 10.5);
+            // A1: the unrelated fighter is rejected with the ambiguous row.
+            assert_eq!(
+                result.unwrap_err(),
+                "ambiguous Live ATTACK 1:123:attack:0 slot=0"
+            );
+            live[H].as_array_mut().unwrap().remove(0);
+            assert!(compose::preview(&base, &live, &defaults).unwrap()[H]
+                .as_array()
+                .unwrap()
+                .contains(&other));
+        } else {
+            assert!(live[H][0]["frame_start"].is_null());
+            let output = result.unwrap();
+            let rows = output[H].as_array().unwrap();
+            assert!(rows.contains(&other));
+            assert!(rows.iter().any(|r| r["overrides"]["damage"] == 19.
+                && r["overrides"]["hitlag"] == base[H][0]["overrides"]["hitlag"]));
+        }
+    }
+}
+
+#[test]
+fn t03_conflict_on_one_id_can_split_a_continuing_part() {
+    use HitTransition::*;
+    let original = [
+        hit(0, 8, 10, Legacy),
+        hit(1, 8, 10, Legacy),
+        hit(0, 11, 13, Legacy),
+        hit(1, 11, 13, Legacy),
+        hit(0, 14, 17, Legacy),
+        hit(1, 14, 17, Legacy),
+    ];
+    let mut edited = vec![hit(2, 7, 10, NewHit), hit(3, 7, 10, NewHit)];
+    for mut h in original[2..].iter().cloned() {
+        h.damage = 6.;
+        h.transition = Continue;
+        edited.push(h);
+    }
+    let phases = rules(1, &original, &edited);
+    assert_eq!(phases[H].as_array().unwrap().len(), 18);
+    let mut competitor = witness();
+    competitor["fighter_kind"] = json!(1);
+    let other = witness();
+    let mut second = compose::empty();
+    second[H] = json!([competitor, other]);
+    let mut registry = compose::Registry::default();
+    for (id, source) in [phases, second].into_iter().enumerate() {
+        let package =
+            json!({"abi":1,"id":format!("{:032x}",id+1),"requires":["runtime-v1"],"rules":source});
+        let len = package.to_string().len();
+        registry.insert(package, len).unwrap();
+    }
+    let (out, notes) = registry.plan().unwrap();
+    assert!(!notes.is_empty());
+    let rows = out[H].as_array().unwrap();
+    assert!(rows.contains(&other));
+    // A3: the other IDs in the same Part remain active without ID 0.
+    assert_eq!(rows.iter().filter(|r| r["fighter_kind"] == 1).count(), 12);
+    assert!(!rows
+        .iter()
+        .any(|r| r["fighter_kind"] == 1 && r["hitbox_id"] == 0));
+}
+
+#[test]
+fn t02_t10_source_only_rates_follow_an_unrelated_saved_edit() {
+    use super::super::edit_consistency_tests::{editor, editor_with_native_rate};
+    let mut app = editor_with_native_rate();
+    app.move_source_cache.insert(
+        "mario/attack_11".into(),
+        MoveSourceSnapshot {
+            body: app.state.loaded_body.clone(),
+            ..Default::default()
+        },
+    );
+    let site = app.state.script.motion_rate_sites()[0].0;
+    *app.state.script.motion_rate_mut(site).unwrap() = 0.5;
+    app.push_motion_rate_rules();
+    let mut project = app.build_project();
+    let bank = &mut project.fighters.get_mut("mario").unwrap().scoped_acmd[0];
+    let body = r#"unsafe extern "C" fn game_attack12(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 2.0);
+    macros::FT_MOTION_RATE(agent, 0.75);
+    frame(agent.lua_state_agent, 6.0);
+    macros::FT_MOTION_RATE(agent, 1.0);
+}"#;
+    let native = crate::acmd::parse_acmd_script(body);
+    bank.edits.move_sources.insert(
+        "attack_12".into(),
+        MoveSourceSnapshot {
+            body: body.into(),
+            ..Default::default()
+        },
+    );
+    let motion = VisionaryApp::motion_hash_from_name("attack_12");
+    let mut faster = native.clone();
+    let first = native.motion_rate_sites()[0].0;
+    *faster.motion_rate_mut(first).unwrap() = 1.5;
+    let mut base = compose::empty();
+    let standalone = motion_rate_edits(&native, &mut faster, motion).unwrap();
+    assert_eq!(standalone.len(), 1);
+    base[H] = json!([scoped_wire(0, &[0], &standalone[0]).unwrap()]);
+
+    let reload = |project: &ModProjectFile| {
+        let bytes = serde_json::to_vec(project).unwrap();
+        let mut decoded: ModProjectFile = serde_json::from_slice(&bytes).unwrap();
+        decoded.migrate().unwrap();
+        let mut reopened = editor();
+        reopened.active_acmd_binding = None;
+        reopened.scoped_acmd_banks.insert(
+            "mario".into(),
+            decoded.fighters.remove("mario").unwrap().scoped_acmd,
+        );
+        let report = reopened.rebuild_all_saved_live_rules();
+        assert!(
+            report.missing_source.is_empty(),
+            "{:?}",
+            report.missing_source
+        );
+        let mut rows: Vec<_> = reopened
+            .parked_live_acmd
+            .iter()
+            .flat_map(|b| b.hitboxes.values().flatten())
+            .filter(|r| r.category == crate::game_link::CAT_MOTION_RATE)
+            .map(|r| scoped_wire(0, &[0], r).unwrap())
+            .collect();
+        rows.sort_by_key(|r| r["motion"].as_u64());
+        (rows, reopened.build_project())
+    };
+    let defaults = json!({"global":{},"fighters":{}});
+    let overlay = |rows: Vec<Value>| {
+        let mut live = compose::empty();
+        live[H] = Value::Array(rows);
+        live["wavedash_mechanics"] = defaults.clone();
+        let (output, notes) = compose::preview_report(&base, &live, &defaults).unwrap();
+        let rates = output[H]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["motion"] == motion)
+            .map(|r| r["overrides"]["motion_rate"].as_f64().unwrap())
+            .collect::<Vec<_>>();
+        (rates, notes)
+    };
+    let (rows, saved) = reload(&project);
+    assert_eq!(rows, reload(&saved).0);
+    assert!(rows.iter().any(
+        |r| r["motion"] == VisionaryApp::motion_hash_from_name("attack_11")
+            && r["overrides"]["motion_rate"] == 0.5
+    ));
+    // A2: a second move with no edit masks the installed rate.
+    let (rates, notes) = overlay(rows);
+    assert_eq!(rates, [0.75, 1.0]);
+    assert!(!notes.is_empty());
+    project.fighters.get_mut("mario").unwrap().scoped_acmd[0]
+        .edits
+        .acmd
+        .clear();
+    assert_eq!(overlay(reload(&project).0), (vec![1.5], vec![]));
+}
