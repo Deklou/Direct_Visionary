@@ -2,6 +2,7 @@ use crate::data::{fighter_display_name, AppState, Hitbox, MoveEntry};
 use crate::renderer::{HitboxRenderState, ViewportCallback};
 use egui::{Color32, RichText, ScrollArea, Ui};
 mod recovery_rate;
+mod motion_rate;
 mod recovery;
 mod self_damage;
 mod movement_trial;
@@ -3187,7 +3188,8 @@ struct SyncReportWindow {
 
 #[derive(Default)]
 struct LiveApplyReport {
-    restored_moves: usize,
+    replayed_moves: usize,
+    rejected_rates: Vec<String>,
     /// The first fully materialized project move, used to give Resume one real editor target
     /// after the live-rule replay has finished.
     resume_target: Option<(String, u8, String)>,
@@ -3201,8 +3203,11 @@ struct LiveApplyReport {
 impl LiveApplyReport {
     fn status_suffix(&self) -> String {
         let mut notes = Vec::new();
-        if self.restored_moves > 0 {
-            notes.push(format!("{} move(s) restored live", self.restored_moves));
+        if self.replayed_moves > 0 {
+            notes.push(format!("{} move source(s) processed for Live", self.replayed_moves));
+        }
+        if let Some(first) = self.rejected_rates.first() {
+            notes.push(format!("{} playback-rate edit(s) skipped, first on {first}", self.rejected_rates.len()));
         }
         if self.inactive_acmd_banks > 0 {
             notes.push(format!("{} character bank(s) have no verified current owner", self.inactive_acmd_banks));
@@ -19746,7 +19751,9 @@ If you step every basis for a                          type and NONE of them mat
                 clear_move_state(&mut self.state);
                 self.apply_move_replay_context(context);
                 self.refresh_current_live_rules();
-                self.push_motion_rate_rules();
+                if !self.push_motion_rate_rules() {
+                    report.rejected_rates.push(format!("{key} ({})", self.state.status));
+                }
                 let effect_limits = self.push_effect_rules();
                 if effect_limits.missing_capture_donor {
                     report.missing_capture_donor.insert(format!("{} / {key} effect", binding.scope.key));
@@ -19755,7 +19762,7 @@ If you step every basis for a                          type and NONE of them mat
                     report.missing_runtime_constant.insert(format!("{} / {key} effect", binding.scope.key));
                 }
                 report.resume_target.get_or_insert_with(|| (fighter.clone(), slot, move_name.to_string()));
-                report.restored_moves += 1;
+                report.replayed_moves += 1;
             }
             for key in self.push_all_saved_hitbox_rules() {
                 report.missing_capture_donor.insert(format!("{} / {key} collision", binding.scope.key));
@@ -20030,7 +20037,7 @@ If you step every basis for a                          type and NONE of them mat
         self.hitbox_dirty_at = None;
         self.refresh_current_live_rules();
         if previous_rates != self.state.script.motion_rate_sites() {
-            self.push_motion_rate_rules();
+            if !self.publish_rates(Some(&previous_rates)) { return; }
         }
         self.state.status = "Restored this move to its loaded source or capture baseline.".into();
     }
@@ -22345,6 +22352,10 @@ If you step every basis for a                          type and NONE of them mat
                 self.legacy_acmd_costumes.insert(fighter.clone(), fm.costume_slots.clone());
             }
             if !fm.scoped_acmd.is_empty() {
+                for bank in &fm.scoped_acmd {
+                    n_acmd += bank.edits.acmd.len();
+                    n_calls += bank.edits.effect_calls.values().map(Vec::len).sum::<usize>();
+                }
                 self.scoped_acmd_banks.insert(fighter.clone(), std::mem::take(&mut fm.scoped_acmd));
             }
             if !fm.cancel_rules.is_empty() {
@@ -22555,7 +22566,7 @@ If you step every basis for a                          type and NONE of them mat
             }
         }
         self.state.status = format!(
-            "Project '{}' loaded: {n_acmd} move edit(s), {n_calls} effect-call edit(s), {n_eff} eff edit(s)",
+            "Project '{}' loaded: {n_acmd} saved move edit(s), {n_calls} effect-call edit(s), {n_eff} eff edit(s)",
             self.project_name
         );
         self.state.status.push_str(&live_report.status_suffix());
@@ -26498,77 +26509,6 @@ If you step every basis for a                          type and NONE of them mat
             self.hitbox_rules_store.insert(key, rules);
         }
         self.send_live_hitbox_rules();
-    }
-
-    /// Send this move's `FT_MOTION_RATE` values to the running game.
-    ///
-    /// **Deliberately not diffed against a pristine copy**, unlike every other family here. Those
-    /// diff because their rule has to *match* the call the game makes, and an edit changes the
-    /// very field the match keys on — so the rule keys on the pristine value. A rate rule keys on
-    /// the motion and the frame only, and editing a rate changes neither: a rate scales how fast
-    /// motion frames become game frames, and the frames a script names are motion frames. So the
-    /// current value is already the right thing to send, and carrying a `motion_rates_pristine`
-    /// would add a second copy to keep in step for no matching benefit.
-    ///
-    /// The cost is that unedited sites are sent too, which is a no-op write of the value the
-    /// script already has. That is the cheaper mistake.
-    /// **Both early returns below say so in the status bar.** They were silent in the first
-    /// version, and the cost was a full game boot spent establishing only that no rule had
-    /// arrived — the plugin's log can say "nothing was sent" but never *why*, because the reason
-    /// lives on this side of the wire. The editor's own status line is the one feedback channel
-    /// that does not need the game running at all.
-    fn push_motion_rate_rules(&mut self) {
-        let Some(mv_key) = self.current_move_key() else {
-            self.state.status =
-                "Rate edit not sent live: no move is selected as the live target".into();
-            return;
-        };
-        let Some(motion) = self.current_motion_hash() else {
-            self.state.status =
-                "Rate edit not sent live: this move has no motion name to key a rule on".into();
-            return;
-        };
-        let rules: Vec<crate::game_link::HitboxRuleWire> = self
-            .state
-            .script
-            .motion_rate_sites()
-            .iter()
-            .map(|(_, frame, rate)| {
-                let (frame_start, frame_end) = Self::rule_frame_window(*frame as u32);
-                crate::game_link::HitboxRuleWire {
-                    motion,
-                    category: crate::game_link::CAT_MOTION_RATE,
-                    // A rate call has nothing to key on but its motion and its frame.
-                    hitbox_id: None,
-                    suppress: false,
-                    frame_start,
-                    frame_end,
-                    overrides: Some(crate::game_link::HbOverridesWire {
-                        motion_rate: Some(*rate),
-                        ..Default::default()
-                    }),
-                    inject: None,
-                    func: None,
-                }
-            })
-            .collect();
-
-        let key = format!("{mv_key}#rate");
-        let sent = rules.len();
-        if rules.is_empty() {
-            self.hitbox_rules_store.remove(&key);
-        } else {
-            self.hitbox_rules_store.insert(key, rules);
-        }
-        self.send_live_hitbox_rules();
-        // Says whether the game is even listening. "Sent" and "the plugin is not connected" are
-        // the two outcomes a user cannot tell apart from the game side, and confusing them is
-        // what makes a live feature feel broken when it is merely unplugged.
-        self.state.status = if self.game_link.status() == crate::game_link::LinkStatus::Connected {
-            format!("Sent {sent} playback-rate rule(s) live")
-        } else {
-            format!("{sent} playback-rate rule(s) ready — not connected to the game yet")
-        };
     }
 
     fn speed_capture_for<'a>(

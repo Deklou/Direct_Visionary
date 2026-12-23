@@ -605,6 +605,21 @@ fn distinct_windows(a: &Value, b: &Value) -> bool {
     (source.is_null() || source != &b["overrides"]["source_attack"]) && (before(a,b) || before(b,a))
 }
 
+// A native FT_MOTION_RATE edit writes one existing call. Only recognize
+// complete rounding buckets from the editor, never a partial range, a
+// suppression, or a MotionModule injection with a coupled restoration.
+fn rate_site(row: &Value) -> bool {
+    if category(row) != 9 || !row["inject"].is_null() || row["suppress"] != false
+        || !row["func"].is_null() || !row["hitbox_id"].is_null()
+        || !row["overrides"].as_object().is_some_and(|o| o.len() == 1)
+        || !row["overrides"]["motion_rate"].as_f64().is_some_and(|v| v > 0. && v <= 100000.)
+    { return false; }
+    let Some((lo, hi)) = row["frame_start"].as_f64().zip(row["frame_end"].as_f64()) else { return false };
+    let frame = lo as f32 + 0.5;
+    (0.0..=99999.0).contains(&frame) && frame.fract() == 0. && lo as f32 == frame - 0.5
+        && hi as f32 == (frame + 0.5).next_down()
+}
+
 fn independent(family: &str, a: &Value, b: &Value) -> bool {
     match family {
         CANCELS => {
@@ -612,6 +627,8 @@ fn independent(family: &str, a: &Value, b: &Value) -> bool {
                 .is_some_and(|(end, start)| end < start);
             a["sync_combo"] != true && b["sync_combo"] != true && (before(a,b) || before(b,a))
         }
+        HITS if category(a) == 9 && category(b) == 9 =>
+            rate_site(a) && rate_site(b) && distinct_windows(a, b),
         HITS if matches!(category(a), 5 | 43 | 44) && a["func"] != "ATTACK_INJECTED"
             && b["func"] != "ATTACK_INJECTED" => distinct_windows(a,b),
         // Movement events share an ID space. Keep independent axes together

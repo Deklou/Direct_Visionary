@@ -203,3 +203,57 @@ fn t01_replay_local_conflict_and_control() {
         .into_iter()
         .all(|row| output[H].as_array().unwrap().contains(row)));
 }
+
+#[test]
+fn t02_only_distinct_native_rate_sites_are_independent() {
+    let rate = |frame: f32, value: f32| {
+        json!({
+            "fighter_kind":1,"motion":123,"costume_slots":[0,1],"category":9,
+            "frame_start":frame-0.5,"frame_end":(frame+0.5).next_down(),
+            "suppress":false,"overrides":{"motion_rate":value}
+        })
+    };
+    let first = rate(3., 1.5);
+    let late = rate(13., 0.75);
+    let mut a = compose::empty();
+    a[H] = json!([first]);
+    let mut b = compose::empty();
+    b[H] = json!([late]);
+    let witness = fixture(3, 2, 123, 1, 7.);
+    let (merged, notes) = permutations([
+        package(1, a.clone()),
+        package(2, b.clone()),
+        witness.clone(),
+    ]);
+    assert!(notes.is_empty());
+    assert_eq!(merged[H], json!([first, late, witness["rules"][H][0]]));
+    let mut live = live_rules();
+    live[H] = json!([late]);
+    assert_eq!(preview(&a, &live).unwrap()[H], json!([first, late]));
+
+    // A real override masks just the first site on c00. Removing it restores both.
+    let mut base = a.clone();
+    base[H] = json!([first, late]);
+    live[H] = json!([rate(3., 2.)]);
+    live[H][0]["costume_slots"] = json!([0]);
+    let out = preview(&base, &live).unwrap();
+    let mut untouched = first.clone();
+    untouched["costume_slots"] = json!([1]);
+    assert_eq!(out[H], json!([untouched, late, live[H][0]]));
+    assert_eq!(preview(&base, &live_rules()).unwrap()[H], base[H]);
+
+    let mut wide = late.clone();
+    wide["frame_end"] = json!(14.);
+    let mut other_family = late.clone();
+    other_family["category"] = json!(29);
+    for disputed in [rate(3., 2.), wide, other_family] {
+        b[H] = json!([disputed]);
+        let (merged, notes) = permutations([
+            package(1, a.clone()),
+            package(2, b.clone()),
+            witness.clone(),
+        ]);
+        assert_eq!(merged[H], witness["rules"][H]);
+        assert!(!notes.is_empty());
+    }
+}
