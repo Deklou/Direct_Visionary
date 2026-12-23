@@ -1735,10 +1735,11 @@ impl GameLink {
 
     /// Scoped, session-only hurtbox preview. Legacy plugins only receive an empty clear.
     pub fn send_hurtbox_geometry_rules(&self, rules: &[HurtboxGeometryWire]) -> bool {
+        let mut claimed = std::collections::HashSet::new();
         let valid = rules.iter().all(|rule| {
             rule.fighter_kind >= 0 && !rule.costume_slots.is_empty()
-                && rule.costume_slots.iter().copied().collect::<std::collections::HashSet<_>>().len()
-                    == rule.costume_slots.len()
+                && rule.costume_slots.iter().all(|slot|
+                    claimed.insert((rule.fighter_kind, *slot, rule.index)))
         });
         self.send_scoped_acmd_payload("hurtbox_geometry_rules", rules, valid)
     }
@@ -1824,8 +1825,12 @@ impl GameLink {
     }
 
     pub fn send_wavedash_mechanics(&self, snapshot: &crate::mod_project::wavedash_config::Snapshot) -> bool {
-        if self.sends_suppressed() || !snapshot.valid() { return false; }
+        if self.sends_suppressed() { return false; }
         let Ok(mut shared) = self.shared.lock() else { return false; };
+        if !snapshot.valid() {
+            shared.live.block_family("wavedash_mechanics");
+            return false;
+        }
         let Some(client) = shared.client_id else { return false; };
         if shared.status != LinkStatus::Connected
             || !(shared.live.enabled || shared.wavedash_mechanics_supported || shared.ledge_hogging_supported) {
@@ -1875,13 +1880,9 @@ impl GameLink {
         &self,
         rules: &[crate::cancel_rules::CancelRuleWire],
     ) -> bool {
-        if self.sends_suppressed()
-            || rules.iter().any(|rule| {
-                rule.costume_slots
-                    .as_ref()
-                    .is_none_or(|slots| slots.is_empty())
-            })
-        {
+        if self.sends_suppressed() { return false; }
+        if rules.iter().any(|rule| rule.costume_slots.as_ref().is_none_or(|slots| slots.is_empty())) {
+            if let Ok(mut shared) = self.shared.lock() { shared.live.block_family("cancel_rules_scoped"); }
             return false;
         }
         let Ok(payload) = serde_json::to_string(&serde_json::json!({
@@ -1952,6 +1953,7 @@ impl GameLink {
             return false;
         }
         let valid = crate::recovery_policy::valid_snapshot(rules);
+        if !valid && shared.live.block_family("recovery_rules_scoped") { return false; }
         let rules: Vec<_> = if valid {
             rules.iter().filter(|rule| (shared.observed_recovery_supported || rule.audited() || rule.requires_manual() || rule.requires_reuse())
                 && (shared.observed_early_recovery_supported || !rule.requires_observed_early())
@@ -1995,9 +1997,10 @@ impl GameLink {
         let scoped_key = format!("{family}_scoped");
         let scoped = serde_json::to_string(&serde_json::json!({ (scoped_key.clone()): rules })).ok();
         let fallback_payload = fallback.and_then(|rules|
-            serde_json::to_string(&serde_json::json!({ (scoped_key): rules })).ok());
+            serde_json::to_string(&serde_json::json!({ (scoped_key.clone()): rules })).ok());
         let clear = format!("<TCP_MESSAGE>{{\"{family}\":[]}}</TCP_MESSAGE>");
         let Ok(mut shared) = self.shared.lock() else { return false; };
+        if !valid && shared.live.block_family(&scoped_key) { return false; }
         let supported = valid && shared.status == LinkStatus::Connected
             && shared.client_id.is_some() && if family == "effect_aliases" {
                 shared.scoped_aliases_supported
@@ -2759,8 +2762,12 @@ fn serve_connection(shared: &Arc<Mutex<Shared>>, mut stream: TcpStream) -> Optio
         let mut pending = pending;
         retain_latest_full_replace(&mut pending);
         prioritize_collision_messages(&mut pending);
-        if let Some(full) = shared.lock().unwrap().live.pending.take() {
-            pending.push(full);
+        {
+            let mut s = shared.lock().unwrap();
+            let client = s.client_id;
+            if let Some(frame) = s.live.outgoing(client) {
+                pending.push(frame);
+            }
         }
         let mut failed_at: Option<(usize, String)> = None;
         for (index, msg) in pending.iter().enumerate() {
@@ -3251,6 +3258,7 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             s.live = Default::default();
             s.live.enabled = body["GiveClientId"]["nro2_live_v1"] == true;
             s.live.partial_attacks = body["GiveClientId"]["nro3_partial_attacks_v1"] == true;
+            s.live.status_supported = body["GiveClientId"]["nro3_status_v1"] == true;
             s.collision_requests.clear();
             s.movement_native.clear();
             s.movement_native_settings.clear();

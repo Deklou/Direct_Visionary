@@ -190,11 +190,13 @@ fn valid_window(rule: &HitboxRule) -> bool {
     }
 }
 
-fn valid_attack_rule(rule: &HitboxRule, raw: &serde_json::Value) -> bool {
+fn valid_attack_rule(rule: &HitboxRule, raw: &serde_json::Value, live: bool) -> bool {
     if let Some(inj) = &rule.inject {
         return !rule.suppress && rule.hitbox_id.is_none() && rule.overrides.is_none()
             && rule.frame_start.is_none() && rule.frame_end.is_none() && rule.func.is_none()
-            && matches!(inj.command.as_deref(), Some("ATTACK" | "ATTACK_PHASE" | "ATTACK_NEW")) && inj.args.len() == 36
+            && (matches!(inj.command.as_deref(), Some("ATTACK" | "ATTACK_PHASE" | "ATTACK_NEW"))
+                || (live && inj.command.as_deref() == Some("ATTACK_IGNORE_THROW")))
+            && inj.args.len() == 36
             && matches!(inj.args.first(), Some(LuaArg::Int(id)) if (0..=7).contains(id))
             && inj.frame.is_finite() && (0.0..=9998.0).contains(&inj.frame)
             && matches!(inj.args.get(1), Some(LuaArg::Int(_)))
@@ -478,7 +480,7 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
             return Err("invalid or duplicate scoped rule".into());
         }
         match rule.category {
-            hitbox_viewer::CAT_ATTACK if valid_attack_rule(rule, raw_rule) => {
+            hitbox_viewer::CAT_ATTACK if valid_attack_rule(rule, raw_rule, false) => {
                 for &slot in rule.costume_slots.as_deref().unwrap() {
                     if let Some(inj) = &rule.inject {
                         let LuaArg::Int(id) = &inj.args[0] else { unreachable!() };

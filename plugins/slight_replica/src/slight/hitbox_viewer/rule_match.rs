@@ -23,7 +23,7 @@ pub enum LuaArg {
 
 /// Sparse per-slot overrides for an existing ATTACK (arg indices in the header comment).
 #[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HbOverrides {
     pub source_attack: Option<[f32; 5]>,
     /// Complete typed AREA_WIND payload. Wind areas do not use ATTACK's slot layout.
@@ -151,6 +151,7 @@ pub struct HbOverrides {
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InjectRule {
     /// Motion frame at which to fire (once per motion playback).
     pub frame: f32,
@@ -162,6 +163,7 @@ pub struct InjectRule {
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HitboxRule {
     /// Runtime fighter kind. Missing in older TCP messages: safe no-op, never a wildcard.
     #[serde(default)]
@@ -348,7 +350,9 @@ fn attack_rule_matches(
     rule: &HitboxRule, target: RuntimeTarget, motion: u64, id: u64, frame: f32,
     args: &[LuaArg], func: &str, use_signature: bool,
 ) -> bool {
-    if rule.inject.is_some() {
+    // The editor omits the function for ordinary ATTACKs without a
+    // signature. A throw-piercing native call must be named explicitly.
+    if rule.inject.is_some() || rule.func.as_deref().unwrap_or("ATTACK") != func {
         return false;
     }
     if use_signature {
@@ -356,7 +360,6 @@ fn attack_rule_matches(
             return target.matches(rule.fighter_kind, rule.costume_slots.as_deref())
                 && rule.category == CAT_ATTACK && rule.motion == motion
                 && rule.hitbox_id == Some(id)
-                && rule.func.as_deref() == Some(func)
                 && signature.iter().enumerate().all(|(index, expected)|
                     args.get(index + 3).and_then(numeric_arg_f32) == Some(*expected));
         }
@@ -369,7 +372,7 @@ mod attack_speed_tests {
     use super::*;
 
     #[test]
-    fn nro3_t07_native_match_without_signature_ignores_the_function() {
+    fn nro3_t07_native_match_always_checks_the_function() {
         let target = RuntimeTarget { fighter_kind: 1, costume: 0 };
         let rule: HitboxRule = serde_json::from_str(
             r#"{"fighter_kind":1,"motion":123,"costume_slots":[0],"hitbox_id":0,"func":"ATTACK_IGNORE_THROW","overrides":{"damage":19}}"#
@@ -378,13 +381,22 @@ mod attack_speed_tests {
         let selected = |id, func| select_attack_rule(&rules, target, 123, id, 11., &[], func, false).is_some();
         assert!(selected(0, "ATTACK_IGNORE_THROW"));
         assert!(!selected(1, "ATTACK_IGNORE_THROW"));
-        assert!(selected(0, "ATTACK")); // current overmatch
+        assert!(!selected(0, "ATTACK"));
+        let mut ordinary = rules[0].clone();
+        ordinary.func = None;
+        assert!(attack_rule_matches(&ordinary,target,123,0,11.,&[],"ATTACK",false));
+        assert!(!attack_rule_matches(&ordinary,target,123,0,11.,&[],"ATTACK_IGNORE_THROW",false));
+        ordinary.func = Some("ATTACK".into());
+        assert!(!attack_rule_matches(&ordinary,target,123,0,11.,&[],"ATTACK_IGNORE_THROW",true));
+    }
 
-        let unknown: HitboxRule = serde_json::from_str(
-            r#"{"fighter_kind":1,"motion":123,"costume_slots":[0],"hitbox_id":0,"overrides":{"future_field":1}}"#
-        ).unwrap();
-        let fields = unknown.overrides.unwrap();
-        assert!(fields.damage.is_none() && fields.size.is_none());
+    #[test]
+    fn nro3_t07_unknown_data_cannot_become_a_successful_empty_edit() {
+        for fields in [r#""overrides":{"future_field":1}"#, r#""overrides":{"damage":5,"future_field":1}"#,
+            r#""future_field":true"#,r#""inject":{"frame":4,"args":[],"future_field":1}"#] {
+            let raw = format!(r#"{{"fighter_kind":1,"motion":123,"costume_slots":[0],"hitbox_id":0,{fields}}}"#);
+            assert!(serde_json::from_str::<HitboxRule>(&raw).is_err(),"{raw}");
+        }
     }
 
     #[test]

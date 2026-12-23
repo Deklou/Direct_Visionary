@@ -1,3 +1,5 @@
+#[path = "../../plugins/slight_replica/src/standalone_probe/live/status.rs"]
+mod status;
 #[path = "../mod_priorities.rs"]
 mod priorities;
 #[path = "priority_menu.rs"]
@@ -42,7 +44,13 @@ fn unique_attack_sites(rules: &Value) -> (Vec<(usize, String)>, bool) {
 pub(super) struct Live {
     pub enabled: bool,
     pub(super) partial_attacks: bool,
+    pub(super) status_supported: bool,
+    status: Option<status::Status>,
+    last_query: Option<std::time::Instant>,
+    refresh: bool,
+    project_after: u64,
     conflicts: Vec<String>,
+    blocked: std::collections::BTreeSet<String>,
     rules: Value,
     dirty: bool,
     generation: u64,
@@ -53,6 +61,7 @@ pub(super) struct Live {
     latency_ms: std::collections::VecDeque<u64>,
     pub pending: Option<String>,
     installed: Vec<String>,
+    base_installed: Option<bool>,
     packages: Vec<String>,
     warnings: Vec<String>,
     reported: bool,
@@ -68,10 +77,13 @@ pub(super) struct Live {
 
 impl Live {
     pub(super) fn begin_project(&mut self) {
+        self.project_after = self.generation;
+        self.refresh = self.submitted.is_some();
         self.submitted = None;
         self.incomplete = self.enabled.then(std::time::Instant::now);
         self.error = None;
         self.latency_ms.clear();
+        self.blocked.clear();
         self.rules = Value::Null;
         self.pending = None;
         self.replace = false;
@@ -79,6 +91,15 @@ impl Live {
         self.native.clear();
         self.native_mechanics.clear();
         self.dirty = false;
+    }
+
+    // A failed owner check must not turn a whole family into a clear.
+    pub(super) fn block_family(&mut self, key:&str) -> bool {
+        if !self.enabled || !KEYS.contains(&key) { return false; }
+        self.blocked.insert(key.to_owned());
+        if self.pending.take().is_some() { self.submitted = None; }
+        self.dirty = true;
+        true
     }
 
     fn stage(&mut self, frame: &str) -> bool {
@@ -109,6 +130,7 @@ impl Live {
             } else {
                 continue;
             }
+            self.blocked.remove(key);
             self.dirty = true;
             return true;
         }
@@ -119,8 +141,23 @@ impl Live {
         self.submitted.or(self.incomplete).is_some_and(|t| t.elapsed().as_secs() >= 5)
     }
 
+    pub(super) fn outgoing(&mut self, client: Option<u64>) -> Option<String> {
+        let client = client?;
+        if let Some(frame) = self.pending.take() { return Some(frame); }
+        if !self.enabled || !self.status_supported { return None; }
+        let unsettled = self.status.as_ref().is_some_and(|s| s.prepared.is_some() || s.restoring);
+        let due = self.last_query.is_none_or(|t| t.elapsed().as_secs() >= 5);
+        if !self.refresh && !(due && (unsettled || (self.submitted.is_some() && self.delayed()))) {
+            return None;
+        }
+        self.refresh = false;
+        self.last_query = Some(std::time::Instant::now());
+        let message = json!({"nro2_live":{"client":client,"status_v1":true}});
+        Some(format!("<TCP_MESSAGE>{message}</TCP_MESSAGE>"))
+    }
+
     fn flush(&mut self, client: u64, project: Option<&Path>) {
-        if !self.enabled || !self.dirty {
+        if !self.enabled || !self.dirty || !self.blocked.is_empty() {
             return;
         }
         if self.project.as_deref() != project {
@@ -196,23 +233,56 @@ impl Live {
     }
 
     pub fn acknowledge(&mut self, client: Option<u64>, body: &Value) {
-        if !self.enabled
-            || client.is_none()
-            || body["client"].as_u64() != client
-            || self.submitted.is_none()
-            || body["generation"].as_u64() != Some(self.generation)
-        {
-            return;
+        if !self.enabled || client.is_none() || body["client"].as_u64() != client { return; }
+        let Some(event) = body["generation"].as_u64() else { return };
+        let active;
+        let mut timed = false;
+        if self.status_supported {
+            let Ok(state) = serde_json::from_value::<status::Status>(body["state"].clone()) else { return };
+            if !state.valid(self.generation) || event > state.requested
+                || self.status.as_ref().is_some_and(|old| state.revision <= old.revision
+                    || state.requested < old.requested || state.active < old.active) { return; }
+            active = (state.active != 0).then_some(state.active);
+            // A query can settle a lost acknowledgement. It is not a latency sample.
+            if state.requested == self.generation && state.requested > self.project_after
+                && state.prepared != Some(state.requested) && self.submitted.is_some() {
+                self.error = state.rejection.clone();
+                timed = self.error.is_none() && event == state.requested;
+                if !timed { self.submitted = None; }
+            }
+            self.status = Some(state);
+        } else {
+            // Legacy receipts cannot establish the latest requested state. A
+            // late success can still advance the last confirmed generation.
+            if event == 0 || event > self.generation || event <= self.confirmed.unwrap_or(0) { return; }
+            let error = body["error"].as_str().map(str::to_owned);
+            if event == self.generation {
+                if self.submitted.is_none() { return; }
+                self.error = error.clone();
+                timed = error.is_none();
+                if !timed { self.submitted = None; }
+            }
+            if error.is_some() {
+                if event == self.generation { self.read_base(body); }
+                return;
+            }
+            active = Some(event);
         }
-        self.error = body["error"].as_str().map(str::to_owned);
-        if let Some(sent) = self.submitted.take().filter(|_| self.error.is_none()) {
-            self.confirmed = Some(self.generation);
-            self.conflicts = body["attack_conflicts"].as_array().into_iter().flatten()
-                .map(attack_conflict).collect();
-            self.overrides = serde_json::from_value(body["overrides"].clone()).unwrap_or_default();
-            if self.latency_ms.len() == 128 { self.latency_ms.pop_front(); }
-            self.latency_ms.push_back(sent.elapsed().as_millis() as u64);
+        if timed {
+            if let Some(sent) = self.submitted.take() {
+                if self.latency_ms.len() == 128 { self.latency_ms.pop_front(); }
+                self.latency_ms.push_back(sent.elapsed().as_millis() as u64);
+            }
         }
+        self.confirmed = active;
+        self.conflicts = body["attack_conflicts"].as_array().into_iter().flatten()
+            .map(attack_conflict).collect();
+        self.overrides = serde_json::from_value(body["overrides"].clone()).unwrap_or_default();
+        self.read_base(body);
+    }
+
+    fn read_base(&mut self, body: &Value) {
+        self.base_installed = body["base_installed"].as_bool();
         self.mechanics = body["mechanics"].clone();
         self.installed = serde_json::from_value(body["installed"].clone()).unwrap_or_default();
     }
@@ -292,7 +362,29 @@ impl GameLink {
             return;
         }
         let live = &mut s.live;
+        if live.status_supported {
+            if ui.small_button("Refresh Live status").on_hover_text("Read the game state without sending the project again.").clicked() {
+                live.refresh = true;
+            }
+            if let Some(state) = &live.status {
+                if state.restoring {
+                    ui.weak("Waiting for the previous connection to release its rules.");
+                } else if state.active == 0 {
+                    ui.weak("No Live update installed.");
+                }
+                if let Some(n) = state.prepared {
+                    ui.weak(format!("Update #{n} prepared, waiting for the game."));
+                }
+            } else {
+                ui.weak("Active Live update unknown.");
+            }
+        } else {
+            ui.weak("This plugin cannot query the active Live update.");
+        }
         if let Some(generation) = live.confirmed {
+            if generation <= live.project_after {
+                ui.colored_label(ui.visuals().warn_fg_color,format!("Update #{generation} belongs to the previous project."));
+            }
             if live.conflicts.is_empty() {
                 ui.label(format!("Last confirmed Live update #{generation}"));
             } else {
@@ -310,7 +402,17 @@ impl GameLink {
                 });
             }
         }
-        if live.incomplete.is_some() && live.delayed() {
+        if !live.blocked.is_empty() {
+            for key in &live.blocked {
+                let reason = match key.as_str() {
+                    "hurtbox_geometry_rules_scoped" => "Invalid or overlapping hurtbox owners. Check fighter, costume and capsule index.",
+                    "recovery_rules_scoped" => "Invalid, overlapping or excessive recovery rules.",
+                    "wavedash_mechanics" => "Invalid mechanics settings.",
+                    _ => "Invalid fighter or costume scope.",
+                };
+                ui.colored_label(ui.visuals().error_fg_color,format!("Project not sent · {key} · {reason}"));
+            }
+        } else if live.incomplete.is_some() && live.delayed() {
             let missing = KEYS.iter().copied().filter(|k| live.rules.get(*k).is_none()).collect::<Vec<_>>();
             ui.colored_label(ui.visuals().warn_fg_color,format!(
                 "Project not sent. Missing {}. Check plugin capabilities and reconnect.",missing.join(", ")));
@@ -337,6 +439,9 @@ impl GameLink {
         }
         if live.reported {
             ui.label(format!("{} registered mods", live.packages.len()));
+            if live.base_installed == Some(false) && !live.packages.is_empty() {
+                ui.colored_label(ui.visuals().warn_fg_color, "No autonomous rules loaded. Live runs without the registered mods.");
+            }
             ui.weak("The base lists installed rules. Actual hits depend on the fighter, costume and action. Live cannot replace files or compiled scripts.");
             live.priorities.show(ui);
             egui::ScrollArea::vertical().id_salt("installed_mods").max_height(172.).show(ui, |ui| {
@@ -357,7 +462,7 @@ impl GameLink {
         if let Some(reason) = &live.error {
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                format!("Live rejected · {reason}"),
+                format!("Live update #{} rejected · {reason}",live.generation),
             );
         }
         if !live.mechanics.is_null() && !live.replace {
@@ -440,7 +545,7 @@ impl GameLink {
     }
 
     pub fn live_rejected(&self) -> bool {
-        self.shared.lock().is_ok_and(|s| s.live.error.is_some())
+        self.shared.lock().is_ok_and(|s| s.live.error.is_some() || !s.live.blocked.is_empty())
     }
 
     pub fn live_partial(&self) -> bool {
@@ -510,13 +615,67 @@ mod tests {
         live.acknowledge(Some(7), &json!({"client":7,"generation":3,"error":"refused"}));
         live.acknowledge(Some(7), &json!({"client":7,"generation":2,"overrides":["damage"]}));
         assert_eq!(live.error.as_deref(), Some("refused"));
-        assert_eq!(live.confirmed, Some(1)); // currently behind the game
-        assert_eq!(live.overrides, ["weight"]);
+        assert_eq!(live.confirmed, Some(2));
+        assert_eq!(live.overrides, ["damage"]);
         submit(&mut live, 4);
         live.acknowledge(Some(7), &json!({"client":7,"generation":4,"overrides":["size"]}));
         assert_eq!(live.confirmed, Some(4));
         assert_eq!(live.overrides, ["size"]);
         assert!(live.error.is_none());
+    }
+
+    #[test]
+    fn nro3_t06_lost_ack_query_reconciles_a_late_partial_without_resending() {
+        let mut live = Live { enabled:true, status_supported:true, generation:3, ..Default::default() };
+        let receipt = |revision,active,prepared:Option<u64>| json!({"client":7,"generation":0,
+            "state":{"revision":revision,"active":active,"requested":3,"prepared":prepared,
+                "rejection":"invalid","restoring":false},
+            "attack_conflicts":[{"reason":"linked","ids":[1,2],"slots":[0]}],
+            "overrides":["kept"]});
+        live.submitted = Some(std::time::Instant::now() - std::time::Duration::from_secs(6));
+        let query = live.outgoing(Some(7)).unwrap();
+        assert!(query.contains("status_v1") && !query.contains("rules") && !query.contains("generation"));
+        assert!(live.outgoing(Some(7)).is_none());
+        live.acknowledge(Some(7),&receipt(4,1,Some(2)));
+        assert!(live.submitted.is_none() && live.confirmed == Some(1));
+        assert_eq!(live.error.as_deref(),Some("invalid"));
+        live.last_query = None;
+        assert!(live.outgoing(Some(7)).is_some());
+        live.acknowledge(Some(7),&receipt(5,2,None));
+        live.acknowledge(Some(7),&receipt(4,1,Some(2)));
+        live.acknowledge(Some(7),&receipt(6,4,None));
+        live.acknowledge(Some(8),&receipt(7,3,None));
+        assert_eq!(live.confirmed,Some(2));
+        assert_eq!(live.error.as_deref(),Some("invalid"));
+        assert!(live.conflicts.len()==1 && live.latency_ms.is_empty());
+        assert_eq!(live.overrides,["kept"]);
+        live.last_query = None;
+        assert!(live.outgoing(Some(7)).is_none());
+        live.begin_project();
+        assert_eq!(live.project_after,3);
+        assert!(live.confirmed.unwrap() <= live.project_after && live.error.is_none());
+        live.generation=4;
+        live.submitted=Some(std::time::Instant::now());
+        live.acknowledge(Some(7), &json!({"client":7,"generation":0,
+            "state":{"revision":7,"active":4,"requested":4,"prepared":null,"rejection":null,"restoring":false}}));
+        assert_eq!(live.confirmed,Some(4));
+        assert!(live.submitted.is_none() && live.conflicts.is_empty() && live.latency_ms.is_empty());
+    }
+
+    #[test]
+    fn nro3_t06_late_installation_never_confirms_the_new_project() {
+        let mut live = Live { enabled:true, status_supported:true, generation:1, ..Default::default() };
+        live.begin_project();
+        live.generation=2;
+        live.submitted=Some(std::time::Instant::now());
+        let success=|n| json!({"client":7,"generation":n,
+            "state":{"revision":n*2,"active":n,"requested":n,"prepared":null,"rejection":null,"restoring":false}});
+        live.acknowledge(Some(7), &success(1));
+        assert!(live.submitted.is_some() && live.confirmed.unwrap()<=live.project_after);
+        live.acknowledge(Some(7), &success(2));
+        live.acknowledge(Some(7), &success(1));
+        assert_eq!(live.confirmed,Some(2));
+        assert_eq!(live.latency_ms.len(),1);
     }
 
     #[test]
@@ -680,6 +839,46 @@ mod tests {
         assert!(replace.contains(r#""replace":"one""#) && !replace.contains("partial_attacks_v1"));
         handshake(8,false);
         assert!(!submit(8).contains("partial_attacks_v1"));
+    }
+
+    #[test]
+    fn nro3_t09_invalid_geometry_never_becomes_an_empty_family() {
+        let link = GameLink::default();
+        {
+            let mut s = link.shared.lock().unwrap();
+            s.status = LinkStatus::Connected;
+            s.client_id = Some(7);
+            s.scoped_acmd_supported = true;
+            s.live.enabled = true;
+            for key in KEYS { s.live.rules[key] = json!([]); }
+        }
+        let row=super::super::HurtboxGeometryWire {
+            fighter_kind:1, costume_slots:vec![0,1], index:1, bone:12, endpoint1:[0.;3], endpoint2:[1.;3],
+            radius:3.,status:0,disabled:false,apply_geometry:true,
+        };
+        assert!(link.send_hurtbox_geometry_rules(std::slice::from_ref(&row)));
+        link.flush_shared_live(None);
+        assert!(link.shared.lock().unwrap().live.pending.is_some());
+        let mut conflict = row.clone();
+        conflict.costume_slots=vec![1,2];
+        assert!(!link.send_hurtbox_geometry_rules(&[row.clone(),conflict.clone()]));
+        link.send_scoped_hitbox_rules(&[]);
+        link.flush_shared_live(None);
+        assert!(link.live_rejected());
+        {
+            let s=link.shared.lock().unwrap();
+            assert!(s.live.pending.is_none());
+            assert_eq!(s.live.rules["hurtbox_geometry_rules_scoped"].as_array().unwrap().len(),1);
+        }
+        conflict.costume_slots=vec![2];
+        assert!(link.send_hurtbox_geometry_rules(&[row,conflict]));
+        link.flush_shared_live(None);
+        assert!(!link.live_rejected());
+        assert!(link.shared.lock().unwrap().live.pending.is_some());
+        assert!(link.send_hurtbox_geometry_rules(&[]));
+        link.flush_shared_live(None);
+        assert!(link.shared.lock().unwrap().live.pending.as_ref().unwrap()
+            .contains(r#""hurtbox_geometry_rules_scoped":[]"#));
     }
 
     #[test]

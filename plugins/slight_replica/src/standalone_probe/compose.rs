@@ -57,11 +57,7 @@ impl Registry {
             return Err("unsupported project, protocol, game, schema, capability or size".into());
         }
         trait_fields(&rules)?;
-        for family in FAMILIES {
-            if rules[family].as_array().is_some_and(|v| v.len() > limit(family)) {
-                return Err(format!("project limit exceeded: {family}"));
-            }
-        }
+        check_limits(&rules, "project")?;
         let script = package["scripts"].as_str().unwrap_or("");
         let hybrid = if script.is_empty() { None } else {
             // Previous v1 packages did not describe their agents. Treat them as
@@ -333,6 +329,7 @@ impl Registry {
         }
         let settings: config::Snapshot = serde_json::from_value(merged.clone()).map_err(|e| e.to_string())?;
         if settings.active() || settings.ledge_hogging { out["mechanics"] = merged; }
+        check_limits(&out, "combined")?;
         notes.extend(decisions.notes);
         Ok((out, notes, decisions.choices))
     }
@@ -580,7 +577,22 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
 pub const FAMILIES: [&str; 4] = [HITS, CANCELS, RECOVERY, SPAWNS];
 
 fn limit(family: &str) -> usize {
-    match family { CANCELS | RECOVERY => 512, SPAWNS => 4096, _ => 16384 }
+    match family {
+        CANCELS | RECOVERY => 512,
+        SPAWNS | "effect_control_rules_scoped" => 4096,
+        "hurtbox_geometry_rules_scoped" => 128,
+        "trait_rules" => 94,
+        _ => 16384,
+    }
+}
+
+pub fn check_limits(rules: &Value, stage: &str) -> Result<(), String> {
+    for family in FAMILIES.into_iter().chain(["effect_control_rules_scoped", "hurtbox_geometry_rules_scoped", "trait_rules"]) {
+        if rules[family].as_array().is_some_and(|rows| rows.len() > limit(family)) {
+            return Err(format!("{stage} limit exceeded: {family}"));
+        }
+    }
+    Ok(())
 }
 
 pub fn empty() -> Value {
@@ -878,6 +890,7 @@ pub fn preview_report(base: &Value, live: &Value, defaults: &Value) -> Result<(V
 
 pub fn preview_live(base: &Value, live: &Value, defaults: &Value, partial: bool)
     -> Result<(Value, Vec<String>, Vec<Value>), String> {
+    check_limits(live,"Live")?;
     let mut masks = Masks::default();
     let mut conflicts = Vec::new();
     let mut out = empty();
@@ -892,7 +905,6 @@ pub fn preview_live(base: &Value, live: &Value, defaults: &Value, partial: bool)
     for family in FAMILIES {
         let rows = live[family].as_array().ok_or_else(|| format!("missing {family}"))?;
         let limit = limit(family);
-        if rows.len() > limit { return Err(format!("Live limit exceeded: {family}")); }
         let original: &[Value] = base[family].as_array().map_or(&[],Vec::as_slice);
         let combined = if family == HITS {
             // The first pass is provisional. If any group is suspended, rebuild
@@ -936,6 +948,7 @@ pub fn preview_live(base: &Value, live: &Value, defaults: &Value, partial: bool)
         settings["fighters"][kind] = value.clone();
     }
     out["mechanics"] = settings;
+    check_limits(&out, "combined")?;
     Ok((out,masks.finish(),conflicts))
 }
 
@@ -955,5 +968,66 @@ impl Session {
         self.client = current;
         self.generation = generation;
         Ok(generation)
+    }
+}
+
+pub enum Request {
+    Query,
+    Submit(Submission),
+}
+
+pub struct Submission {
+    pub client: u64,
+    pub generation: u64,
+    pub message: Result<Value, &'static str>,
+}
+
+impl Session {
+    pub fn read(&mut self, current: u64, raw: &str) -> Result<Request, String> {
+        // For an oversized frame serde skips the rule tree. Only a valid
+        // address can receive a refusal, and only in its original session.
+        let oversized = raw.len() > MAX_BYTES;
+        let msg = if oversized {
+            #[derive(serde::Deserialize)]
+            struct Envelope {
+                nro2_live: Address,
+            }
+            #[derive(serde::Deserialize)]
+            struct Address {
+                client: u64,
+                generation: u64,
+            }
+            let a = serde_json::from_str::<Envelope>(raw)
+                .map_err(|_| "invalid oversized frame")?
+                .nro2_live;
+            json!({"client":a.client,"generation":a.generation})
+        } else {
+            let mut value =
+                serde_json::from_str::<Value>(raw).map_err(|_| "malformed Live frame")?;
+            value
+                .get_mut("nro2_live")
+                .ok_or("missing Live envelope")?
+                .take()
+        };
+        if msg["status_v1"] == true {
+            if current == 0
+                || msg["client"].as_u64() != Some(current)
+                || msg.get("generation").is_some()
+                || msg.get("rules").is_some()
+            {
+                return Err("invalid Live status request".into());
+            }
+            return Ok(Request::Query);
+        }
+        let generation = self.accept(current, &msg)?;
+        Ok(Request::Submit(Submission {
+            client: current,
+            generation,
+            message: if oversized {
+                Err("Live snapshot exceeds 2 MiB")
+            } else {
+                Ok(msg)
+            },
+        }))
     }
 }
