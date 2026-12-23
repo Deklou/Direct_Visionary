@@ -6,6 +6,8 @@ on:
     paths:
       - plugins/slight_replica/**
       - src/shared_scripts.rs
+      - src/rule_identity.rs
+      - src/app/motion_rate.rs
       - tests/shared_runtime.rs
       - tests/nro3/**
       - src/app/standalone_runtime*

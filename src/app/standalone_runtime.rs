@@ -2264,6 +2264,7 @@ fn build_snapshot_inner(
         bail!("Recovery: invalid rule or overlapping saved owners");
     }
     hitboxes.extend(combat_rules);
+    crate::rule_identity::order_hits(&mut hitboxes);
     validate_injected_combat_pairs(&hitboxes)?;
     // A custom animation speed range takes priority over direct native rate setters.
     for rule in hitboxes.iter().filter(|r| r["category"].as_u64() == Some(crate::game_link::CAT_MOTION_MODULE_SET_RATE as u64) && r.get("overrides").is_some_and(|v| !v.is_null())) {

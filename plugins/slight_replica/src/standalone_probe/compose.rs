@@ -1,6 +1,9 @@
 //! Host-testable startup planner. Only the owner holds parsed data.
 #[path = "../../../../src/shared_scripts.rs"]
 mod shared_scripts;
+#[path = "../../../../src/rule_identity.rs"]
+mod rule_identity;
+use rule_identity::{attack_site, order_hits};
 #[path = "../../../../src/mod_priorities.rs"]
 pub mod priorities;
 #[path = "decisions.rs"]
@@ -36,21 +39,21 @@ pub struct Registry {
 
 impl Registry {
     // The caller validates each complete snapshot with the runtime decoder first.
-    pub fn insert(&mut self, package: Value, bytes: usize) -> Result<String, String> {
+    pub fn insert(&mut self, mut package: Value, bytes: usize) -> Result<String, String> {
+        let mut rules = package.get_mut("rules").ok_or("missing rules")?.take();
         let id = package["id"].as_str().ok_or("missing project ID")?;
-        let required = if package["rules"].get("trait_rules").is_some() {
+        let required = if rules.get("trait_rules").is_some() {
             json!(["runtime-v1", "traits-v1"])
         } else {
             json!(["runtime-v1"])
         };
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             || package["abi"] != 1 || package["requires"] != required
-            || package["rules"]["format_version"] != 1 || package["rules"]["game_version"] != "13.0.5"
+            || rules["format_version"] != 1 || rules["game_version"] != "13.0.5"
             || bytes == 0 || bytes > MAX_BYTES {
             return Err("unsupported project, protocol, game, schema, capability or size".into());
         }
-        let rules = &package["rules"];
-        trait_fields(rules)?;
+        trait_fields(&rules)?;
         for family in FAMILIES {
             if rules[family].as_array().is_some_and(|v| v.len() > limit(family)) {
                 return Err(format!("project limit exceeded: {family}"));
@@ -91,7 +94,13 @@ impl Registry {
             _ => None,
         };
         if let Some(old) = self.sources.get_mut(id) {
-            if old.as_ref() == Some(rules) && self.files.get(id) == Some(&package["files"])
+            if let Some(previous) = old.as_mut().filter(|v| **v != rules) {
+                // Only compare revisions after normalizing independent groups.
+                // Keep the accepted form deterministic in either load order.
+                normalize_revision(previous);
+                normalize_revision(&mut rules);
+            }
+            if old.as_ref() == Some(&rules) && self.files.get(id) == Some(&package["files"])
                 && self.hybrids.get(id) == hybrid.as_ref() && self.owners.get(id) == owners.as_ref() {
                 return Ok(format!("duplicate {id}"));
             }
@@ -118,7 +127,7 @@ impl Registry {
         if let Some(spec) = hybrid { self.hybrids.insert(id.to_owned(), spec); }
         self.files.insert(id.to_owned(), package["files"].clone());
         self.bytes += bytes;
-        self.sources.insert(id.to_owned(), Some(rules.clone()));
+        self.sources.insert(id.to_owned(), Some(rules));
         Ok(format!("registered {id}"))
     }
 
@@ -414,6 +423,30 @@ fn simple(r: &Value) -> bool {
         && r["overrides"].is_object() && r["hitbox_id"].is_u64()
 }
 
+// Match the scalar fields decoded as f32 by HitboxRule. In particular,
+// hashes, angles, flags, unknown fields and explicit nulls stay exact.
+fn attack_float(field: &str, value: &Value) -> Option<f32> {
+    if !matches!(field, "damage" | "size" | "hitlag" | "sdi" | "hitbox_attr"
+        | "x" | "y" | "z" | "x2" | "y2" | "z2") { return None; }
+    let n = value.as_f64()? as f32;
+    n.is_finite().then_some(n)
+}
+
+fn same_field(field: &str, a: &Value, b: &Value) -> bool {
+    a == b || attack_float(field, a).zip(attack_float(field, b))
+        .is_some_and(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+fn normalize_revision(rules: &mut Value) {
+    let Some(rows) = rules.get_mut(HITS).and_then(Value::as_array_mut) else { return };
+    order_hits(rows);
+    for row in rows.iter_mut().filter(|row| simple(row)) {
+        for (field, value) in row["overrides"].as_object_mut().unwrap() {
+            if let Some(n) = attack_float(field, value) { *value = json!(n); }
+        }
+    }
+}
+
 // These families describe settings, not repeated events. Compare the
 // actual owners of each operation before dropping duplicates. A shared
 // permission must not conflict with its siblings in the same project.
@@ -486,17 +519,13 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
         }
         let windows: Vec<_> = by_source.iter().flat_map(|(&owner, rows)|
             rows.iter().map(move |&row| (owner, row))).collect();
-        let same_site = |a: &Value, b: &Value| {
-            ["func", "frame_start", "frame_end"].iter().all(|k| a[*k] == b[*k])
-                && a["overrides"]["source_attack"] == b["overrides"]["source_attack"]
-        };
         let mut handled = BTreeSet::new();
         for (i, &(owner, row)) in windows.iter().enumerate() {
             if !handled.insert(i) { continue; }
             let mut matching = Vec::new();
             let mut ambiguous = false;
             for (j, &(other, candidate)) in windows.iter().enumerate() {
-                if same_site(row, candidate) {
+                if attack_site(row) == attack_site(candidate) {
                     handled.insert(j);
                     matching.push((other, candidate));
                 } else if other != owner && !distinct_windows(row,candidate) {
@@ -517,7 +546,10 @@ fn attacks(sources: &BTreeMap<&str, Vec<&Value>>, context: &str,
             }
             let mut overrides = json!({});
             for (field, values) in fields {
-                let value = if values.len() == 1 { values.values().next().copied().cloned() } else {
+                let first = *values.values().next().unwrap();
+                let value = if values.values().all(|v| same_field(field, first, v)) {
+                    Some(first.clone())
+                } else {
                     let key = scope(HITS,row);
                     let site = json!([key, slot, row["func"], row["frame_start"], row["frame_end"],
                         row["overrides"]["source_attack"], field]);
@@ -747,8 +779,7 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value], masks: &mut Masks)
                 }
                 if family == HITS && simple(row) && simple(change) {
                     if row["hitbox_id"] != change["hitbox_id"] || distinct_windows(row, change) { continue; }
-                    if ["func","frame_start","frame_end"].iter().any(|k| row[*k] != change[*k])
-                        || row["overrides"]["source_attack"] != change["overrides"]["source_attack"] {
+                    if attack_site(row) != attack_site(change) {
                         return Err(format!("ambiguous Live ATTACK {key} slot={slot}"));
                     }
                     let originals = inherit.entry((key.clone(),slot.as_u64().unwrap(),row["hitbox_id"].as_u64().unwrap())).or_default();
@@ -757,7 +788,7 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value], masks: &mut Masks)
                     }
                     originals.push(row);
                     for (field, value) in change["overrides"].as_object().unwrap() {
-                        if row["overrides"].get(field).is_some_and(|old| old != value) {
+                        if row["overrides"].get(field).is_some_and(|old| !same_field(field, old, value)) {
                             let next = if value.is_null() { "native".to_owned() } else { value.to_string() };
                             masks.record(format!("ATTACK {key} {field} · {} → {next}",row["overrides"][field]),slot.as_u64());
                         }

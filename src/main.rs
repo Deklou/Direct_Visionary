@@ -12,6 +12,7 @@ mod cancel_rules;
 mod recovery_policy;
 mod recovery_catalog;
 mod recovery_rules;
+mod rule_identity;
 mod credits;
 mod data;
 mod eff_attrs;

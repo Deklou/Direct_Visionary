@@ -74,6 +74,11 @@ impl Live {
         };
         for key in KEYS {
             if let Some(rows) = value.get_mut(key) {
+                if key == "hitbox_rules_scoped" {
+                    if let Some(hits) = rows.as_array_mut() {
+                        crate::rule_identity::order_hits(hits);
+                    }
+                }
                 self.rules[key] = rows.take();
             } else if key.ends_with("_scoped")
                 && value.get(key.trim_end_matches("_scoped")).is_some()
