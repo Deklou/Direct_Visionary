@@ -5,17 +5,19 @@ use super::*;
 mod session;
 
 #[test]
-fn t04_disjoint_windows_depend_on_packaging() {
+fn t04_disjoint_sites_survive_all_three_paths() {
     for (category, func, first) in [
         (8, "PLAY_SE", 101),
         (3, "HIT_NODE", 101),
         (32, "WorkModule::on_flag", 1),
+        (29, "MotionModule::set_rate", 33),
     ] {
         let row = |id: u64, start: f64| {
             let fields = match category {
                 8 => json!({"sound_hashes":[1234+id]}),
                 3 => json!({"hit_status":2}),
-                _ => json!({"work_flag":id}),
+                29 => json!({"motion_module_rate":1.5}),
+                _ => json!({"work_flag":id+10}),
             };
             json!({"category":category,"fighter_kind":1,"motion":123,"hitbox_id":id,
                 "costume_slots":[0],"frame_start":start,"frame_end":start+0.5,
@@ -34,12 +36,65 @@ fn t04_disjoint_windows_depend_on_packaging() {
         let other = fixture(3, 2, 123, 1, 7.);
         let (split, notes) =
             permutations([package(1, base.clone()), package(2, second), other.clone()]);
-        assert!(!notes.is_empty());
-        assert_eq!(split[H], other["rules"][H], "{func}");
+        let expected = json!([a, b, other["rules"][H][0]]);
+        assert!(notes.is_empty(), "{func}: {notes:?}");
+        assert_eq!(split[H], expected, "{func}");
         let mut live = live_rules();
         live[H] = json!([b, other["rules"][H][0]]);
-        assert_eq!(preview(&base, &live).unwrap()[H], live[H], "{func}");
+        let (out, masks) =
+            compose::preview_report(&base, &live, &live["wavedash_mechanics"]).unwrap();
+        assert_eq!(out[H], expected, "{func}");
+        assert!(masks.is_empty());
         assert_eq!(preview(&base, &live_rules()).unwrap()[H], base[H]);
+
+        // Touching closed windows, unknown payloads and coupled operations remain linked.
+        let mut touching = b.clone();
+        touching["frame_start"] = json!(1.5);
+        touching["frame_end"] = json!(2.);
+        let mut unknown = b.clone();
+        unknown["overrides"]["unknown"] = json!(0);
+        let mut linked = b.clone();
+        match category {
+            8 => {
+                linked["func"] = json!("STOP_SE");
+                linked["suppress"] = json!(true);
+                linked.as_object_mut().unwrap().remove("overrides");
+            }
+            3 => {
+                linked["func"] = json!("WHOLE_HIT");
+                linked["hitbox_id"] = json!(u64::MAX - 1);
+            }
+            32 => linked["func"] = json!("WorkModule::off_flag"),
+            _ => linked["inject"] = json!({"frame":15.}),
+        }
+        for conflict in [touching, unknown, linked.clone()] {
+            let mut other_rules = compose::empty();
+            other_rules[H] = json!([conflict]);
+            let (out, notes) = permutations([
+                package(1, base.clone()),
+                package(2, other_rules),
+                other.clone(),
+            ]);
+            assert_eq!(out[H], other["rules"][H]);
+            assert!(!notes.is_empty());
+            live[H] = json!([conflict]);
+            assert_eq!(preview(&base, &live).unwrap()[H], live[H]);
+        }
+        // Coupling on c00 must not consume c01 or leave the partner on c00.
+        let mut a = a.clone();
+        a["costume_slots"] = json!([0, 1]);
+        base[H] = json!([a, linked]);
+        let mut b = b.clone();
+        b["costume_slots"] = json!([0, 1]);
+        live[H] = json!([b]);
+        let mut c01 = a;
+        c01["costume_slots"] = json!([1]);
+        assert_eq!(preview(&base, &live).unwrap()[H], json!([c01, b]));
+        let mut second = compose::empty();
+        second[H] = json!([b]);
+        b["costume_slots"] = json!([1]);
+        let (out, _) = permutations([package(1, base), package(2, second), other.clone()]);
+        assert_eq!(out[H], json!([c01, b, other["rules"][H][0]]));
     }
 }
 
@@ -568,4 +623,89 @@ fn t09_traits_are_checked_again_after_union() {
         preview(&a, &source(47, 95)).unwrap_err(),
         "combined limit exceeded: trait_rules"
     );
+}
+
+#[test]
+fn t04_a_contested_start_never_leaves_a_lone_reset() {
+    let node = |id, frame: f32, status| {
+        json!({"category":3,"fighter_kind":1,
+        "motion":123,"costume_slots":[0],"hitbox_id":id,"func":"HIT_NODE",
+        "frame_start":frame,"frame_end":frame+0.5,"suppress":false,
+        "overrides":{"hit_status":status}})
+    };
+    let mut base = compose::empty();
+    base[H] = json!([node(101, 1., 2), node(101, 15., 0)]);
+    let mut other = compose::empty();
+    other[H] = json!([node(102, 1., 1)]);
+    let witness = fixture(3, 2, 123, 1, 7.);
+    let (out, notes) = permutations([
+        package(1, base.clone()),
+        package(2, other.clone()),
+        witness.clone(),
+    ]);
+    assert_eq!(out[H], witness["rules"][H]);
+    assert_eq!(notes.len(), 2);
+    let mut live = live_rules();
+    live[H] = other[H].clone();
+    assert_eq!(preview(&base, &live).unwrap()[H], live[H]);
+}
+
+#[test]
+fn t04_effect_lifetime_control_is_not_a_second_spawn() {
+    let key = "spawn_rules_scoped";
+    let mut base = compose::empty();
+    base[key] = json!([{"fighter_kind":1,"motion":123,"eff_hash":100,"costume_slots":[0],
+        "suppress":false,"frame_start":1.0,"frame_end":1.5,"rate":1.5}]);
+    let mut live = live_rules();
+    live[key] = json!([{"fighter_kind":1,"motion":123,"eff_hash":100,"costume_slots":[0],
+        "suppress":true,"frame_start":10.0,"frame_end":10.5,"stop_func":"EFFECT_OFF_KIND"}]);
+    assert_eq!(preview(&base, &live).unwrap()[key], live[key]);
+    assert_eq!(preview(&base, &live_rules()).unwrap()[key], base[key]);
+}
+
+#[test]
+fn t04_destination_aliases_do_not_prove_independence() {
+    #[allow(dead_code)]
+    #[path = "../../src/rule_identity.rs"]
+    mod identity;
+    let key = |n: f32| identity::numeric_point_key("WorkModule::on_flag", &[n]);
+    for (category, func, x, y, first, second) in [
+        (
+            32,
+            "WorkModule::on_flag",
+            key(1.),
+            key(2.),
+            json!({"work_flag":2}),
+            json!({"work_flag":3}),
+        ),
+        (
+            8,
+            "PLAY_SE",
+            11,
+            12,
+            json!({"sound_hashes":[12]}),
+            json!({"sound_hashes":[13]}),
+        ),
+    ] {
+        let row = |id: u64, fields: Value, frame: f32| {
+            json!({"category":category,"func":func,
+            "hitbox_id":id,"fighter_kind":1,"motion":123,"costume_slots":[0],"suppress":false,
+            "overrides":fields,"frame_start":frame,"frame_end":frame+0.5})
+        };
+        let mut a = compose::empty();
+        a[H] = json!([row(x, first, 1.)]);
+        let mut b = compose::empty();
+        b[H] = json!([row(y, second, 15.)]);
+        let witness = fixture(3, 2, 123, 1, 7.);
+        let (out, notes) = permutations([
+            package(1, a.clone()),
+            package(2, b.clone()),
+            witness.clone(),
+        ]);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(out[H], witness["rules"][H]);
+        let mut live = live_rules();
+        live[H] = b[H].clone();
+        assert_eq!(preview(&a, &live).unwrap()[H], live[H]);
+    }
 }

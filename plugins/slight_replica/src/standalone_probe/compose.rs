@@ -12,6 +12,8 @@ use decisions::Decisions;
 use conflicts::Reason;
 #[path = "conflicts.rs"]
 mod conflicts;
+#[path = "sites.rs"]
+mod sites;
 use shared_scripts::ScriptGroup;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -260,6 +262,9 @@ impl Registry {
                     merge_settings(family, &sources, &context, &mut rows, &mut notes)?;
                     continue;
                 }
+                let linked = sites::linked_slots(family, sources.values().enumerate()
+                    .flat_map(|(i, rows)| rows.iter().map(move |&row| (i, row))))?;
+                let linked = linked.get(&key);
                 let selected = if family == HITS { decisions.stalls(&key,&sources)? } else { None };
                 // Do not reorder or splice dependent events inside an author's sequence.
                 for (id, group) in &sources {
@@ -271,11 +276,15 @@ impl Registry {
                         for (other, rules) in &sources {
                             if other == id { continue; }
                             for r in rules {
-                                if independent(family, row, r) { continue; }
+                                let separate = independent(family, row, r);
+                                if separate && linked.is_none() { continue; }
                                 if vertical_stall(row) && vertical_stall(r)
                                     && selected.as_ref().is_some_and(|(winner,_)| winner == *id) { continue; }
                                 for slot in r["costume_slots"].as_array().ok_or("missing slots")? {
-                                    occupied[slot.as_u64().filter(|n| *n <= 255).ok_or("slot")? as usize] = true;
+                                    let slot = slot.as_u64().filter(|n| *n <= 255).ok_or("slot")?;
+                                    if !separate || linked.is_some_and(|s| s.contains(&slot)) {
+                                        occupied[slot as usize] = true;
+                                    }
                                 }
                             }
                         }
@@ -680,6 +689,7 @@ fn independent(family: &str, a: &Value, b: &Value) -> bool {
                 .is_some_and(|(end, start)| end < start);
             a["sync_combo"] != true && b["sync_combo"] != true && (before(a,b) || before(b,a))
         }
+        HITS if matches!(category(a), 3 | 8 | 29 | 32) => sites::separate(a,b),
         HITS if category(a) == 9 && category(b) == 9 =>
             rate_site(a) && rate_site(b) && distinct_windows(a, b),
         HITS if matches!(category(a), 5 | 43 | 44) && a["func"] != "ATTACK_INJECTED"
@@ -693,9 +703,7 @@ fn independent(family: &str, a: &Value, b: &Value) -> bool {
         RECOVERY => (a["status"] != b["status"] && a["status"] != -1 && b["status"] != -1)
             || a["motions"].as_array().zip(b["motions"].as_array())
                 .is_some_and(|(x,y)| !x.iter().any(|m| y.contains(m))),
-        SPAWNS => a["inject"].is_null() && b["inject"].is_null()
-            && a["color_inject"].is_null() && b["color_inject"].is_null()
-            && distinct_windows(a, b),
+        SPAWNS => sites::effect(a) && sites::effect(b) && distinct_windows(a, b),
         _ => false,
     }
 }
@@ -768,6 +776,8 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value], masks: &mut Masks,
         groups.entry(scope(family,row)).or_default().push(row);
     }
     let mut result = Vec::new();
+    let linked = sites::linked_slots(family, base.iter().map(|r| (0, r))
+        .chain(live.iter().map(|r| (1, r))))?;
     let mut inherit = BTreeMap::<(String,u64,u64),Vec<&Value>>::new();
     let mut comparisons = 0usize;
     for row in base {
@@ -785,7 +795,8 @@ fn overlay_rows(family: &str, base: &[Value], live: &[Value], masks: &mut Masks,
                 comparisons += 1;
                 if comparisons > 1_000_000 { return Err("Live overlap limit exceeded".into()); }
                 if !change["costume_slots"].as_array().unwrap().contains(slot) { continue; }
-                if independent(family, row, change) { continue; }
+                if independent(family, row, change)
+                    && !linked.get(&key).is_some_and(|s| s.contains(&slot.as_u64().unwrap())) { continue; }
                 if phased && simple(change) { continue; }
                 if family == HITS && simple(change) && category(row) == 0 && row["suppress"] == true {
                     if distinct_windows(row, change) { continue; }

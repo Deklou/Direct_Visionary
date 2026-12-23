@@ -488,24 +488,7 @@ pub fn expression_key(func: &str, args: &[LuaArgWire]) -> u64 {
     hash
 }
 
-/// Stable key for a point call whose payload is a fixed list of numeric `ToF32` arguments.
-///
-/// The plugin derives the same key from the Lua stack before applying an override. Keeping the
-/// function name in the hash prevents two numeric point families from sharing a rule by accident.
-pub fn numeric_point_key(func: &str, args: &[f32]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in func.bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x1000_0000_01b3);
-    }
-    for arg in args {
-        for byte in arg.to_bits().to_le_bytes() {
-            hash ^= byte as u64;
-            hash = hash.wrapping_mul(0x1000_0000_01b3);
-        }
-    }
-    hash
-}
+pub use crate::rule_identity::numeric_point_key;
 
 /// Stable key for a point call whose payload is a fixed list of exact integer arguments.
 ///

@@ -1,4 +1,4 @@
-# NRO 3 — suivi des scénarios, lots 1 à 4
+# NRO 3 — suivi des scénarios, lots 1 à 5
 
 Les tests de caractérisation reproduisent un défaut connu. Quand une correction arrive, remplacer l’attente correspondante par la garantie visée et garder les témoins positifs. Une suite verte ne signifie donc pas que tous les problèmes sont corrigés.
 
@@ -7,7 +7,7 @@ Les tests de caractérisation reproduisent un défaut connu. Quand une correctio
 | T01 | Une édition native ambiguë laisse le groupe installé intact. Le Live négocié conserve le combattant témoin, les autres ID et les costumes indépendants. | Vérifier le résultat en jeu et la génération réellement active après perte de confirmation. |
 | T02 | Le mouvement seulement consulté conserve la vitesse installée de 1,5, avec ou sans édition ailleurs. Une vraie modification ne publie que son site. Deux appels natifs disjoints coexistent, y compris sur une partie des costumes. | Vérifier les vitesses observées en jeu et les interactions avec les autres commandes de temps. |
 | T03 | Les phases générées enchaînent 2 et 3 vers 0 et 1 dans le même Part. Un conflit sur 0 suspend les 18 lignes autonomes sur la portée commune. En Live, les 18 lignes installées restent ensemble. Le témoin est conservé. | Vérifier l’historique des contacts et l’ordre des événements en jeu. |
-| T04 | Deux fenêtres disjointes de son, de statut d’os ou de flag donnent 2 règles dans un paquet, 0 dans deux paquets et 1 en Live. | Distinguer les sites indépendants des opérations globales ou liées. |
+| T04 | Deux sites indépendants de son, de statut d’os, de flag ou de vitesse donnent 2 règles dans un paquet, 2 dans deux paquets et 2 en Live. Les plages natives de plusieurs os ont chacune une restauration. | Comparer les appels et le retour au statut normal en jeu, y compris si le mouvement est interrompu. |
 | T05 | Le test de déconnexion du moteur vérifie quelles familles changent, l’échec du rappel de restauration et sa reprise. | Contrôler en jeu les verrous, temporisateurs et restaurations par objet. Le test ne simule aucun moteur natif. |
 | T06 | Après G1, G3 peut être refusée avant la publication de G2. L’éditeur conserve le refus de G3 et affiche G2. Une lecture retrouve l’état et les conflits si la confirmation manque. | Vérifier les délais sur le transport réel et la reprise en jeu. |
 | T07 | Le décodeur refuse les champs inconnus de la règle de hitbox, des propriétés et de l’injection. La sélection native vérifie ATTACK et ATTACK_IGNORE_THROW même sans signature. | Vérifier les appels du jeu et les anciens paquets sans fonction. Les autres familles ont leur propre contrat. |
@@ -42,6 +42,16 @@ Le moteur annonce `nro3_status_v1` à la connexion. Les réponses `Nro2Live` gar
 - En cas d’échec global au démarrage, aucun candidat autonome incomplet n’est publié. Le menu signale les mods enregistrés sans base installée. Le Live peut alors fonctionner seul.
 
 L’état confirme l’installation du plan par le pilote. Un effet peut encore attendre son prochain appel ACMD. Le protocole ne constitue ni un historique durable de toutes les demandes ni une observation des collisions. Les essais de déconnexion physique, de saturation réseau et de restauration des objets restent à mener en jeu.
+
+## Portée du lot 5
+
+- Sur la Plante, chaque os modifié doit avoir une plage native bornée, son propre retour à la normale et les appels d’origine aux frames prévues. Le plan conserve l’ordre des os de la source. Permuter des appels simultanés sur des os distincts ne suffit plus à produire une règle vide. L’export refuse toujours les cibles mixtes, les restaurations globales pour plusieurs os et les plages par os de Kirby.
+- Le moteur distingue les os par combattant, costume, mouvement et cible. Il refuse deux plages sur le même os ou un mélange avec un index de groupe. Chaque plage conserve la commande atomique `HURT_RANGE_NATIVE`. La résolution de l’os vers une capsule unique et la restauration effective restent à observer sur BSD. Un ancien moteur peut refuser un paquet multi-os.
+- Deux modifications natives de `HIT_NODE`, `PLAY_SE` ou `WorkModule::on_flag` doivent avoir des fenêtres disjointes et des clés distinctes. Les destinations communes ou croisées du son et des flags restent liées. Une séquence avec arrêt, restauration, injection ou même cible répétée chez un auteur reste groupée sur les costumes concernés. Un arrêt d’effet ne constitue pas un second spawn.
+- Deux appels natifs de `MotionModule::set_rate` à des instants distincts peuvent coexister. Les restaurations d’Animation Speed restent liées. L’export refuse encore un conflit avec un réglage natif sur le même mouvement et les mêmes costumes, comme pour le multiplicateur natif de bouclier et Shieldstun.
+- Le planificateur commun refuse une fraction sur un axe entier de `ADD_SPEED_NO_LIMIT`. Le Live signale la commande et conserve son dernier envoi. Le repli vers un script complet pour les phases ATTACK ambiguës dépend désormais du type de l’erreur. Les transitions explicites restent exclues de ce repli.
+
+Les trois variantes isolées de la Plante donnent respectivement 9, 1 et 4 règles de collision en Live et à l’export. La première comprend cinq plages d’os. Le témoin Donkey Kong en donne 12. Rejeu local hors dépôt, sans compilation des scripts hybrides ni exécution des appels natifs. Les projets et les formats de transport sont inchangés.
 
 ## Rejouer
 
