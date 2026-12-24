@@ -233,9 +233,9 @@ impl Receiver {
         match self.session.read(client,raw) {
             Ok(compose::Request::Query) => self.query = Some(client),
             Ok(compose::Request::Submit(update)) => {
-                super::validation::update("received", client, update.generation, false);
+                super::validation::worker("received", client, update.generation);
                 if let Some(old) = self.waiting.replace(update) {
-                    super::validation::update("superseded", old.client, old.generation, false);
+                    super::validation::worker("superseded", old.client, old.generation);
                 }
             }
             Err(reason) => diag::note(format!("NRO3 ignored frame: {reason}")),
@@ -261,8 +261,8 @@ impl Receiver {
             if let Err(reason) = &next { reply = Some((generation, Some(reason.clone()))); }
             let mut queue = worker_queue();
             queue.connect(client);
-            super::validation::update(if next.is_ok() { "prepared" } else { "refused" },
-                client, generation, false);
+            super::validation::worker(if next.is_ok() { "prepared" } else { "refused" },
+                client, generation);
             queue.submit(generation, next);
         }
         if query || reply.is_some() {

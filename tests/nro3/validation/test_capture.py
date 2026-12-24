@@ -68,6 +68,36 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"F2"):
             compare((PLAN,a), (other,b))
 
+    def test_worker_notices_are_ordered_and_bound_to_the_right_events(self):
+        rows = trace()
+        rows[0]["data"]["worker_clock"] = True
+        rows[1]["data"]["worker_time"] = 2
+        rows[2]["data"]["worker_time"] = 2
+        parse(raw(rows), CONFIG, True)
+        for index, value in [(1,None), (2,1), (2,4), (3,3), (-2,1)]:
+            other = deepcopy(rows)
+            if value is None:
+                del other[index]["data"]["worker_time"]
+            else:
+                other[index]["data"]["worker_time"] = value
+            with self.subTest(index=index, value=value), self.assertRaisesRegex(ValueError,"réseau"):
+                parse(raw(other), CONFIG, True)
+
+    def test_first_bad_counter_is_identified_even_if_the_end_is_clean(self):
+        cfg = dict(CONFIG, ticks=1200)
+        rows = trace(dict(PLAN, config=cfg))
+        i = next(i for i, r in enumerate(rows) if r["tick"] == 600)
+        rows.insert(i, dict(rows[i], event="checkpoint", data=dict(lost=0,samples=1200,cost_ticks=1)))
+        for seq, row in enumerate(rows,1):
+            row["seq"] = seq
+        parse(raw(rows), cfg, True)
+        for key, value, message in [("lost",3,"pertes cumulées 3"), ("samples",1199,"1199 annoncés"),
+                                    ("cost_ticks",16,"Temps cumulé")]:
+            other = deepcopy(rows)
+            other[i]["data"][key] = value
+            with self.assertRaisesRegex(ValueError,message):
+                parse(raw(other), cfg, True)
+
     def test_incomplete_or_foreign_session(self):
         for index, field, value in [(0,"run","b"*32),(1,"seq",80), (2,"time",0), (3,"generation",2),
                                     (2,"event","refused"), (-2,"event","installed"), (-1,"tick",59)]:

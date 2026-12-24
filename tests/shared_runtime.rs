@@ -886,3 +886,7 @@ mod coexistence;
 #[allow(dead_code)]
 #[path = "../plugins/slight_replica/src/standalone_probe/validation/ledger.rs"]
 mod validation_ledger;
+
+#[allow(dead_code)]
+#[path = "../plugins/slight_replica/src/standalone_probe/validation/inbox.rs"]
+mod validation_inbox;

@@ -88,6 +88,7 @@ def parse(raw, config, live):
     active = (0, 0)
     states, actors, latest = {}, {}, {}
     samples, seq, tick, clock, cost = 0, 0, 0, 0, 0
+    worker_clock, worker_time = False, 0
     events, checkpoints = [], []
     for line in lines:
         if not line.startswith("V75 "):
@@ -101,6 +102,8 @@ def parse(raw, config, live):
                 and all(map(natural, pair(row))), f"Capture mélangée, désordonnée ou trouée à {seq}")
         tick, clock = row["tick"], row["time"]
         if seq == 1:
+            worker_clock, worker_time = d.get("worker_clock", False), clock
+            require(type(worker_clock) is bool and (not worker_clock or live), "Format réseau incompatible")
             require(name == "start" and tick == 0 and d["game"] == "13.0.5"
                     and d["disabled"] == "acmd" and d["live"] is live and d["config"] == config,
                     "Profil, jeu, mode ou session incompatible")
@@ -108,6 +111,15 @@ def parse(raw, config, live):
             key = pair(d)
             require(live and all(map(natural, key)) and type(d["partial"]) is bool
                     and (not d["partial"] or name == "installed"), "Événement Live invalide")
+            # Earlier captures stamped the socket events directly. In the new
+            # format the game stamps consumption and retains the producer time.
+            from_worker = name in ("received", "prepared", "superseded") or (
+                name == "refused" and states.get(key) == "received")
+            require(("worker_time" in d) == (worker_clock and from_worker), "Horodatage réseau absent ou inattendu")
+            if "worker_time" in d:
+                require(natural(d["worker_time"]) and worker_time <= d["worker_time"] <= clock,
+                        "Horodatage réseau incohérent")
+                worker_time = d["worker_time"]
             if name == "restored":
                 require(key == (0, 0) and active != key, "Base non restaurée")
                 active = key
@@ -135,9 +147,12 @@ def parse(raw, config, live):
                     and natural(d["category"]) and natural(d["costume"])
                     and type(d["frame"]) in (int, float), "Commande hors filtre")
         elif name in ("checkpoint", "end"):
-            require(natural(d["lost"]) and d["lost"] == 0 and natural(d["samples"])
-                    and d["samples"] == samples and natural(d["cost_ticks"]) and d["cost_ticks"] >= cost,
-                    "Échantillons perdus ou compteurs incohérents")
+            require(natural(d["lost"]) and d["lost"] == 0,
+                    f"Capture incomplète au tick {tick}, pertes cumulées {d['lost']}")
+            require(natural(d["samples"]) and d["samples"] == samples,
+                    f"Compteur au tick {tick}, {d['samples']} annoncés pour {samples} relevés")
+            require(natural(d["cost_ticks"]) and d["cost_ticks"] >= cost,
+                    f"Temps cumulé incohérent au tick {tick}")
             cost = d["cost_ticks"]
             checkpoints.append((tick, name))
         else:

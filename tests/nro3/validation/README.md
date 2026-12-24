@@ -22,6 +22,8 @@ Le bilan distingue les identifiants d’objet des segments de suivi. Un même id
 
 Un NRO tiers ou une demande de capture étrangère ne sont jamais écrasés. Cette reprise concerne seulement le pilote. Pour les autres séances, utiliser des **copies isolées**, préparées et autorisées séparément. La commande `arm` ne déplace aucun mod.
 
+En Live, le fil réseau dépose ses événements dans un journal borné, uniquement si la capture est activée. Le jeu les relève avant ses propres observations, sans attendre le réseau. `data.worker_time` indique l’instant de production. `time` et `tick` indiquent la lecture côté jeu. Une réservation inachevée à la fermeture ou un dépassement de capacité compte comme une perte. Toute perte invalide la séance, même en dehors d’un coup.
+
 ## Séances ciblées
 
 | Groupe | Observations à établir |

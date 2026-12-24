@@ -1,6 +1,8 @@
 //! Optional training evidence for both runtime owners. Separate from the Live
 //! connection so a disconnect or a standalone run can still be observed.
 mod ledger;
+#[cfg(feature="shared-live")]
+mod inbox;
 
 use crate::slight::{agents, diag, hitbox_viewer, hurtbox_geometry, jab_cancel, recovery_trace, smash_utils, ver};
 use ledger::{Config, Ledger};
@@ -13,12 +15,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOST: AtomicU64 = AtomicU64::new(0);
 static SESSION: Mutex<Option<Capture>> = Mutex::new(None);
+const MAX_EVENTS: usize = 16384;
+#[cfg(feature="shared-live")]
+static WORKER: std::sync::OnceLock<inbox::Inbox> = std::sync::OnceLock::new();
 
 struct Capture {
     config: Config,
     log: Ledger,
     samples: u64,
     cost: u64,
+    #[cfg(feature="shared-live")]
+    cursor: usize,
 }
 
 fn clock() -> u64 { unsafe { skyline::nn::os::GetSystemTick() } }
@@ -44,9 +51,15 @@ pub(super) fn start() {
         diag::note("Validation disabled: check build, game and measurement bounds");
         return;
     }
-    let mut c = Capture {config, log: Ledger::default(), samples: 0, cost: 0};
+    #[cfg(feature="shared-live")]
+    if WORKER.set(inbox::Inbox::new(MAX_EVENTS)).is_err() { return; }
+    let mut c = Capture {
+        config, log: Ledger::default(), samples: 0, cost: 0,
+        #[cfg(feature="shared-live")]
+        cursor: 0,
+    };
     c.emit("start", json!({"config":c.config, "live":cfg!(feature="shared-live"),
-        "game":"13.0.5","disabled":smash_utils::disabled_subsystems()}));
+        "worker_clock":cfg!(feature="shared-live"), "game":"13.0.5","disabled":smash_utils::disabled_subsystems()}));
     *SESSION.lock() = Some(c);
     ACTIVE.store(true, Ordering::Release);
 }
@@ -59,18 +72,42 @@ fn record(f: impl FnOnce(&mut Capture)) {
     };
     if let Some(c) = slot.as_mut().filter(|c| c.log.tick < c.config.ticks) {
         let start = clock();
+        #[cfg(feature="shared-live")]
+        drain(c, false);
         f(c);
         c.cost += clock().wrapping_sub(start);
     }
 }
 
 fn event(c: &mut Capture, name: &str, data: Value) {
-    if c.log.events >= 16384 {
+    if c.log.events >= MAX_EVENTS {
         LOST.fetch_add(1, Ordering::Relaxed);
         return;
     }
     c.log.events += 1;
     c.emit(name, data);
+}
+
+// Do not take SESSION on the socket thread. In particular, a slow first
+// publication must not make fighter(), tick() and the next fighter all fail.
+#[cfg(feature="shared-live")]
+pub(super) fn worker(name: &'static str, client: u64, generation: u64) {
+    if !ACTIVE.load(Ordering::Acquire) { return; }
+    if let Some(inbox) = WORKER.get() {
+        inbox.push(inbox::Notice { name, client, generation, time: clock() });
+    }
+}
+
+#[cfg(feature="shared-live")]
+fn drain(c: &mut Capture, close: bool) {
+    let Some(inbox) = WORKER.get() else { return };
+    let mut cursor = c.cursor;
+    let lost = inbox.drain(&mut cursor, close, |n| {
+        event(c, n.name, json!({"client":n.client, "generation":n.generation,
+            "partial":false, "worker_time":n.time}));
+    });
+    c.cursor = cursor;
+    if lost != 0 { LOST.fetch_add(lost as u64, Ordering::Relaxed); }
 }
 
 #[cfg(feature="shared-live")]
@@ -144,6 +181,8 @@ pub(crate) unsafe fn fighter(boma: *mut BattleObjectModuleAccessor) {
 pub(crate) fn tick() {
     if !ACTIVE.load(Ordering::Acquire) || !unsafe { app::smashball::is_training_mode() } { return; }
     record(|c| {
+        #[cfg(feature="shared-live")]
+        if c.log.tick + 1 == c.config.ticks { drain(c, true); }
         c.log.tick += 1;
         let end = c.log.tick == c.config.ticks;
         if end || c.log.tick % 600 == 0 {
