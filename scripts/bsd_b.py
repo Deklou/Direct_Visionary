@@ -29,6 +29,7 @@ H = 'hitbox_rules_scoped'
 # Le premier lanceur B produit les mêmes fichiers. Les preuves de jeu restent liées au lecteur exact.
 FIRST_B = ['e214439c6018086ccb133eb96f45b55ea03ead17b84f74966c726950dd7aebe5',
            '08c62a270e1a8e1a282777ff227e975d94c77e022a7109c0d83e41ea16d5c330']
+MARIO_CHECKER = [FIRST_B[0], '64104ca8caba64a909cec69ae9a09ebf534293690b26e22ef2cecc6243c432df']
 
 
 def check(ok, message):
@@ -285,14 +286,14 @@ def plan_files(a,c,repo):
 def check_projects(a,c,repo):
     saved = c.read(c.plain(repo.parent/'projets.json'))
     current = plan_files(a,c,repo)
-    check(saved['checker'] in (current['checker'],FIRST_B) and
+    check(saved['checker'] in (current['checker'],FIRST_B,MARIO_CHECKER) and
           saved==dict(current,checker=saved['checker']), 'Projets B modifiés sur disque')
 
 
 def fixtures(a,c,folder):
     for stamp in sorted(a.STORE.glob('A75_B_*/projets.json'),reverse=True):
         cached = c.read(c.plain(stamp))
-        if cached['build']==a.REV and cached['checker'] in (engine(a,c),FIRST_B):
+        if cached['build']==a.REV and cached['checker'] in (engine(a,c),FIRST_B,MARIO_CHECKER):
             repo = c.plain(stamp.parent/'projets')
             check_projects(a,c,repo)
             a.record('Quatre projets B vérifiés, compilation conservée.')
@@ -697,10 +698,40 @@ def observation(rows,case,key,trial,guard):
     return dict(trial=trial, onset=onset, source=list(src), commands=commands, targets=info, signature=signature, travel=travel),None
 
 
+def travel_delta(a,b):
+    check(a['signature']==b['signature'] and a['commands']==b['commands'],
+          'Contacts ou commandes différents en Live et en autonome.')
+    check(len(a['travel'])==len(b['travel'])>0,'Repères de déplacement incomplets')
+    return [abs(x-y) for x,y in zip(a['travel'],b['travel'])]
+
+
 def matches(a,b):
-    check(a['signature']==b['signature'] and a['commands']==b['commands'] and
-          len(a['travel'])==len(b['travel']) and all(abs(x-y)<=.5 for x,y in zip(a['travel'],b['travel'])),
-          'Écart Live/autonome sur les contacts, les phases ou le déplacement. Conserve les deux dossiers.')
+    check(max(travel_delta(a,b))<=.5,
+          f"Déplacement différent • Live {a['travel']} • autonome {b['travel']}. Conserve les deux dossiers.")
+
+
+def guard_gap(rows,report):
+    # F14 précède le premier contact. Le déplacement après la frappe ne sert
+    # jamais à sélectionner le geste à retenir.
+    start,stop = report['trial']
+    first = rows[start-1]
+    target, = [r['data'] for r in rows[start:stop] if r['event']=='fighter' and
+               r['tick']==first['tick'] and list(actor(r['data']))==report['defender']]
+    check(frame(first['data'])==14 and not first['data']['attacks'], 'Départ du smash absent')
+    return abs(first['data']['x']-target['x'])
+
+
+def placement_control(sessions,reports):
+    matches(reports[0][0],reports[1][0])
+    shields = [r[1] for r in reports]
+    delta = travel_delta(*shields)
+    if max(delta)<=.5:
+        return None
+    gaps = [guard_gap(s[1],r) for s,r in zip(sessions,shields)]
+    check(abs(gaps[0]-gaps[1])>.5 and 0<gaps[1]<=10,
+          f'Écart de déplacement à examiner. Distances de départ {gaps}.')
+    return dict(runs=[s[0]['config']['run'] for s in sessions],distances=gaps,
+                travel=[s['travel'] for s in shields],delta=delta,tolerance=.5)
 
 
 def trace_type(a):
@@ -790,10 +821,11 @@ def guard_pair(ticks):
 
 ONE_CPU = ('Bouclier 1/3 • Un seul adversaire', 'Dans le menu, mets 1 CPU. Laisse-le immobile et reprends le jeu.', '#a6cbff')
 CPU_ACTION = ('Bouclier 3/3 • Ouvre le menu', 'Mets le CPU sur « Smash latéral ». Reprends le jeu avec le bouclier levé. Toi, ne frappe pas.', '#8bf5bb')
-HOLD_GUARD = ('Bouclier 3/3 • Bloque un smash', 'Le coup doit toucher ta bulle. Maintiens le bouclier jusqu’à la fin du smash, puis relâche avant le suivant.', '#8bf5bb')
+HOLD_GUARD = ('Bouclier 3/3 • Garde la bulle levée', 'Garde le bouclier même après le premier contact. Relâche au signal du panneau.', '#8bf5bb')
+RETRY_GUARD = ('Bouclier • Relâche', 'Reviens contre Mario. Bloque son prochain smash en gardant la bulle levée.', '#ffc891')
 
 
-def placement(ticks,kind,guard,motion,attacking_cpu):
+def placement(ticks,kind,guard,motion,attacking_cpu,reference=None):
     if not ticks:
         return 'Attends', 'Je vérifie le placement. Ne frappe pas.', '#a6cbff'
     end = max(ticks)+1
@@ -825,7 +857,11 @@ def placement(ticks,kind,guard,motion,attacking_cpu):
                 return 'Placement des CPU','Réinitialise les positions en entraînement. Ne frappe pas encore.','#ffc891'
         else:
             target = x
-    elif gap<=(10 if guard and attacking_cpu is None else 12):
+    elif guard and attacking_cpu is None:
+        # Aide au placement avant de régler le CPU. Seul l'écart à F14 fait foi.
+        if gap <= (reference+1 if reference is not None else 10):
+            target = x
+    elif gap<=12:
         target = x
     if target!=x:
         side = 'à droite' if target>x else 'à gauche'
@@ -849,7 +885,7 @@ def placement(ticks,kind,guard,motion,attacking_cpu):
     return 'À toi • Smash '+side, 'Donne un coup sec '+side+' avec le stick et appuie sur A en même temps. Relâche aussitôt.','#8bf5bb'
 
 
-def wait_move(a,trace,client,case,key,guard):
+def wait_move(a,trace,client,case,key,guard,reference=None):
     who,move,kind = details(case)
     mario = who=='mario'
     lo,hi = (14,31) if mario else (8,35)
@@ -887,6 +923,11 @@ def wait_move(a,trace,client,case,key,guard):
             elif f>hi and ident in active:
                 trial = [active.pop(ident),row['seq']]
                 report, reason = observation(trace.rows,case,key,trial,guard)
+                if guard and report and reference is not None:
+                    gap = guard_gap(trace.rows,report)
+                    if abs(gap-reference)>.5:
+                        reason = f'Distance de départ {gap:.2f} • témoin {reference:.2f}'
+                        report = None
                 if report:
                     a.record(f"{title} • relevés {trial} • {report['signature']}")
                     return trial
@@ -907,8 +948,14 @@ def wait_move(a,trace,client,case,key,guard):
                                 (r['client'],r['generation'])==key and
                                 r['data']['motion'] in side_smash for r in batch):
                     attacking_cpu = pair[1][0]
-            hint = placement(ticks,kind,guard,motion,attacking_cpu)
-            if not ticks and last_hint and (guard or last_hint[0] in ('Coup en cours','Arrête-toi ici','Remise à zéro')):
+            hint = placement(ticks,kind,guard,motion,attacking_cpu,reference)
+            if guard and retry and pair:
+                hint = RETRY_GUARD
+                retry = None
+            elif (guard and pair and ticks and last_hint==RETRY_GUARD and
+                  ticks[max(ticks)][pair[1]]['motion']==motion and frame(ticks[max(ticks)][pair[1]])>=32):
+                hint = RETRY_GUARD
+            elif not ticks and last_hint and (guard or last_hint[0] in ('Coup en cours','Arrête-toi ici','Remise à zéro')):
                 hint = last_hint
             elif (guard and ticks and pair and last_hint in (CPU_ACTION,HOLD_GUARD) and not retry
                   and ticks[max(ticks)][pair[1]]['motion'] in side_smash):
@@ -929,7 +976,7 @@ def wait_move(a,trace,client,case,key,guard):
     raise TimeoutError('Geste incomplet • '+title)
 
 
-def guide(a,case):
+def guide(a,case,reference=None):
     def play(c,p,out,trace,sd):
         plan = trace.plan
         live = plan['mode']=='live'
@@ -955,7 +1002,7 @@ def guide(a,case):
                 poll_game(trace,client)
             attempts = [wait_move(a,trace,client,case,key,False)]
             if case in CASES[:2]:
-                attempts.append(wait_move(a,trace,client,case,key,True))
+                attempts.append(wait_move(a,trace,client,case,key,True,reference))
             c.write_new(out.parent/'gestes.json',dict(run=log['run'],key=key,attempts=attempts))
             log['complete']=True
             a.show('Mesures prises', 'Relâche tout. Remets le CPU immobile puis garde le jeu en marche.'
@@ -1037,7 +1084,7 @@ def instructions(case,tag):
     return tag+'. Zelda J1 et Bowser CPU immobile à 0 %, premiers costumes. Terrain d’entraînement, usure désactivée. Active le son. Attends le vert.'
 
 
-def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous):
+def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archive=None,reference=None):
     sd = Path(info['sd'])
     trial = repo/case
     identity = c.read(trial/'package/runtime_rules.json')['id']
@@ -1047,7 +1094,17 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous):
     label = case+'_'+mode
     key = dict(version=engine(a,c),info=info,case=case,mode=mode,project=c.digest(trial/'modproject.json'),
                package=c.digest(trial/'package/plugin.nro'), previous=previous)
-    for ok in sorted(a.STORE.glob('A75_B_*/'+label+'/conforme.json'),reverse=True):
+    if reference is not None:
+        check(case=='B2' and mode=='live' and archive is None,'Contrôle B2 incompatible')
+        tag = 'B2 • Reprise Live'
+        key['reference'] = reference
+    if archive is not None:
+        check(case in CASES[:2] and key['version'][0]==MARIO_CHECKER[0], 'Lanceur Mario différent')
+        key['version'] = MARIO_CHECKER
+        candidates = [archive/label/'conforme.json']
+    else:
+        candidates = sorted(a.STORE.glob('A75_B_*/'+label+'/conforme.json'),reverse=True)
+    for ok in candidates:
         stamp = c.read(c.plain(ok))
         if stamp['key']!=key:
             continue
@@ -1058,6 +1115,7 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous):
         check(c.read(work/'mesures.json')['reports']==json.loads(json.dumps(reports)), 'Bilan de reprise différent')
         a.record(tag+' • dossier relu, séance conservée')
         return work,verified,reports
+    check(archive is None,tag+' • archive incompatible. Aucune séance relancée.')
     a.show(tag,'Laisse Visionary fermé. La copie démarre automatiquement.')
     c.closed()
     a.load_code()
@@ -1076,7 +1134,7 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous):
         inventory = install(a,c,work,sd,info,mode,current,trial,built)
         plan = c.prepare(sd,work/'pilot',a.REV,mode,work/'scenario.json',trial/'modproject.json')
         check(plan['before']==inventory and plan['project']==key['project'],'Déploiement ou projet modifié')
-        status = a.capture_live(c,p,work,sd,exe,plan,guide(a,case),instructions(case,tag),reader=trace_type(a))
+        status = a.capture_live(c,p,work,sd,exe,plan,guide(a,case,reference),instructions(case,tag),reader=trace_type(a))
     finally:
         if (work/'intent.json').exists():
             restore(a,c,work,sd,info['before'])
@@ -1116,17 +1174,28 @@ def run(a,folder,c,p):
     a.show('B • Vérifications','Relecture des neuf captures et du plugin. Garde les applications fermées.')
     built = c.plain(a.REPO/'plugins/slight_replica/target/aarch64-skyline-switch/release'/c.LIVE.name)
     info = audit_a(a,c,before,sd,built)
+    archive = None
+    name = os.environ.get('VISIONARY_B_REPRISE')
+    if name:
+        check(re.fullmatch(r'A75_B_\d{8}_\d{6}_\d{6}',name),'Nom de séance B invalide')
+        archive = c.plain(a.STORE/name)
+        check(all(c.plain(archive/(case+'_'+mode)/'conforme.json').is_file()
+                  for case in CASES[:2] for mode in MODES),'Quatre dossiers Mario complets requis pour la reprise.')
     check(min(shutil.disk_usage(d).free for d in (folder,a.REPO,sd))>=3*2**30,
           'Espace insuffisant pour les compilations et les captures')
     empty = a.a6_spec(c,first)['script']['sessions'][0][0]['message']['rules']
     repo = fixtures(a,c,folder)
     used, paths, warnings, results = [],[],[],{}
+    control = None
+    seen = set(info['runs'])
     for case in CASES:
         sessions, reports = [],[]
         for mode in MODES:
-            work, pair, measures = run_one(a,c,p,folder,repo,info,case,mode,built,remaining,empty,used.copy())
+            work, pair, measures = run_one(a,c,p,folder,repo,info,case,mode,built,remaining,empty,
+                                           used.copy(),archive if case in CASES[:2] else None)
             run_id = pair[0]['config']['run']
-            check(run_id not in used and run_id not in info['runs'],'Séance réutilisée')
+            check(run_id not in seen,'Séance réutilisée')
+            seen.add(run_id)
             paths.append(str(work))
             used.append(run_id)
             if c.read(work/'mesures.json')['exit_code']:
@@ -1134,6 +1203,31 @@ def run(a,folder,c,p):
             sessions.append(pair)
             reports.append(measures)
         c.compare(*sessions)
+        if case=='B2' and archive is not None:
+            control = placement_control(sessions,reports)
+            if control:
+                # La première paire reste archivée. Un seul contrôle indépendant,
+                # choisi d'après la distance avant contact, sans changer le seuil.
+                control['paths'] = paths[-2:]
+                ref = control['distances'][1]
+                a.record(f"B2 • distances initiales {control['distances'][0]:.3f} et {ref:.3f}. "
+                         "Les quatre captures sont conservées. Reprise du Live seul.")
+                c.write_new(folder/'controle-placement.json',control)
+                work, pair, measures = run_one(a,c,p,folder,repo,info,case,'live',built,remaining,empty,
+                                               used.copy(),reference=ref)
+                run_id = pair[0]['config']['run']
+                check(run_id not in seen,'Contrôle B2 réutilisé')
+                seen.add(run_id)
+                gap = guard_gap(pair[1],measures[1])
+                check(abs(gap-ref)<=.5,'Distance de départ du contrôle B2 incompatible')
+                if c.read(work/'mesures.json')['exit_code']:
+                    warnings.append('B2 reprise Live')
+                sessions[0],reports[0] = pair,measures
+                used[-2],paths[-2] = run_id,str(work)
+                control.update(run=run_id,distance=gap,travel_live=measures[1]['travel'])
+                a.record(f"B2 • contrôle à {gap:.3f}, témoin à {ref:.3f}. "
+                         f"Déplacements {measures[1]['travel']} et {reports[1][1]['travel']}.")
+                c.compare(*sessions)
         for live,solo in zip(*reports):
             matches(live,solo)
         results[case] = [r['signature'] for r in reports[0]]
@@ -1144,7 +1238,7 @@ def run(a,folder,c,p):
     reactions = [results[name][1]['reactions'] for name in CASES[:2]]
     contrast = reactions==[[1],[1,2]]
     a.record(f'Bouclier • phases avec réaction mesurée en continuation et en nouvelle frappe {reactions}')
-    c.write_new(folder/'bilan.json',dict(info=info,runs=used,paths=paths,results=results,
+    c.write_new(folder/'bilan.json',dict(info=info,runs=used,paths=paths,results=results,control=control,
                 shield_contrast=contrast,unexpected_exit=warnings))
     detail = 'Copie restaurée. Inventaire de la source inchangé. Envoie le bilan.'
     if warnings:
