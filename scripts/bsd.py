@@ -264,7 +264,7 @@ class Trace:
             rows.append(row)
         return rows
 
-    def start(self,c,sd):
+    def start(self,c,sd,select=None):
         deadline=time.monotonic()+600
         while time.monotonic()<deadline:
             batch=self.poll()
@@ -272,6 +272,9 @@ class Trace:
                 if row["event"]=="fighter":
                     raw=self.path.read_text("utf-8-sig")
                     ids=re.findall(r"^NRO2 registered ([0-9a-f]{32})$",raw,re.M)
+                    if select is not None:
+                        self.plan = select(raw)
+                        check(self.plan["config"] == self.config, "Capture étrangère à ce démarrage")
                     check(ids==self.plan["registered"] and "NRO2 published " in raw,"Mods ou ordre différents")
                     check(row["data"]["kind"]==self.config["kind"] and row["data"]["costume"]==0,
                           TARGETS[self.config["kind"]] + " en J1, premier costume requis")
@@ -521,7 +524,7 @@ class SkylineLog:
             record(f"Skyline | {self.count} octets lus puis écartés.")
 
 
-def capture_live(c, p, work, sd, exe, plan, guide, instructions):
+def capture_live(c, p, work, sd, exe, plan, guide, instructions, *, select=None):
     out = work / "pilot"
     logger = SkylineLog()
     c.closed()
@@ -533,8 +536,8 @@ def capture_live(c, p, work, sd, exe, plan, guide, instructions):
     try:
         show("Ouvre Smash en entraînement", instructions)
         trace = Trace(sd / c.DIAG, plan, process)
-        trace.start(c, sd)
-        if guide is a5_play or STAGE == "GroupeA":
+        trace.start(c, sd, select)
+        if guide is a5_play or STAGE in ("GroupeA","A6"):
             show("Connexion à Skyline", "Attends le vert. Reste loin du CPU.")
             logger.start(process, port_of(sd))
             trace.logger = logger
@@ -967,12 +970,14 @@ def compile_package(c, work, package):
     cmd = (f"cd {linux(root)} && CARGO_TERM_COLOR=never VISIONARY_RUNTIME_RULES={linux(manifest)} "
            "CARGO_TARGET_DIR=target-runtime-sound RUSTFLAGS='-C link-arg=-Wl,--gc-sections' "
            "cargo skyline build --release --features shared-runtime,effect-transform-test")
-    show("A5   •   Compilation", "Laisse Ryujinx et Visionary fermés. La copie démarrera automatiquement.")
-    with (work / "compilation.log").open("xb") as log:
+    if STAGE != "A6":
+        show("A5   •   Compilation", "Laisse Ryujinx et Visionary fermés. La copie démarrera automatiquement.")
+    filename = f"compilation-{package.name}.log" if STAGE == "A6" else "compilation.log"
+    with (work / filename).open("xb") as log:
         proc = subprocess.run(["wsl.exe", "--", "bash", "-lc", cmd], cwd=root,
                               stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     if proc.returncode:
-        tail = (work / "compilation.log").read_text("utf-8", errors="replace").splitlines()
+        tail = (work / filename).read_text("utf-8", errors="replace").splitlines()
         raise ValueError("Échec de compilation avant déploiement. " + "\n".join(tail[-10:]))
     image = c.plain(output).read_bytes()
     verify_package(image, manifest.read_bytes())
@@ -1091,14 +1096,17 @@ def a5_install(c, work, sd, info):
     return expected
 
 
-def a5_move(trace, client, n, entry, step):
-    near = n > 3
+def a5_move(trace, client, n, entry, step, *, a6=None):
+    near = a6 is not None or n > 3
+    label = f"A6 {a6['index']}/5" if a6 else f"{n}/6"
     where = "Place-toi contre Mario au sol." if near else "Reste loin de Mario."
     gesture = "Fais un grand saut sur place, puis A en montant."
     if n == 6 and trace.hit_jump == "jump_f_mini":
         gesture = "Petit saut comme au passage 5. Appuie sur saut et A en même temps."
+    if a6 and a6["jump"] == "jump_f_mini":
+        gesture = "Petit saut comme au premier essai. Appuie sur saut et A en même temps."
     action = where + " Relâche le stick. " + gesture
-    show(f"{n}/6   •   À toi", action, "#8bf5bb")
+    show(f"{label}   •   À toi", action, "#8bf5bb")
     deadline = time.monotonic() + step["hold"]
     reminder = time.monotonic() + 10
     current = []
@@ -1106,7 +1114,7 @@ def a5_move(trace, client, n, entry, step):
     while time.monotonic() < deadline:
         batch = trace.poll()
         for i, row in enumerate(batch):
-            check(row["event"] not in ("restored", "end"), "Fin de séance avant les six passages")
+            check(row["event"] not in ("restored", "end"), "Fin de séance avant le coup attendu")
             if row["event"] != "fighter" or (row["client"], row["generation"]) != (client.client, n):
                 continue
             d = row["data"]
@@ -1129,6 +1137,10 @@ def a5_move(trace, client, n, entry, step):
                 jump = trace.jumps.get(start)
                 if not reason and near and jump is None:
                     reason = "Saut non identifié"
+                if not reason and a6 and a6["jump"] and jump != a6["jump"]:
+                    reason = "Reprends la hauteur du premier saut"
+                if a6 and damage[0] != 0:
+                    reason = "Mario doit repartir à 0 %"
                 if not reason and n == 6 and jump != trace.hit_jump:
                     reason = "Même hauteur de saut qu’au passage 5 requise"
                 if not reason:
@@ -1139,14 +1151,15 @@ def a5_move(trace, client, n, entry, step):
                     return
                 entry["retries"].append([start, stop, reason])
                 current = []
-                show(f"{n}/6   •   {reason}, recommence", action, "#8bf5bb")
+                retry = "Remets Mario à 0 %. " + action if a6 and (touched or damage[0]) else action
+                show(f"{label}   •   {reason}, recommence", retry, "#8bf5bb")
                 reminder = time.monotonic() + 10
             elif current or d["kind"] == KIRBY:
                 if not current:
-                    show(f"{n}/6   •   Coup détecté", "Attends le prochain signal. Laisse le jeu tourner.")
+                    show(f"{label}   •   Coup détecté", "Attends le prochain signal. Laisse le jeu tourner.")
                 current.append(row)
         if not current and time.monotonic() > reminder:
-            show(f"{n}/6   •   Aérien neutre attendu", action, "#8bf5bb")
+            show(f"{label}   •   Aérien neutre attendu", action, "#8bf5bb")
             reminder = time.monotonic() + 15
         try:
             h, body = client.status(min(deadline, time.monotonic()+.28))
@@ -1220,7 +1233,7 @@ def a5_play(c, p, out, trace, sd):
         c.write_new(out / "client.json", log)
 
 
-def a5_observe(rows, entry, n, report):
+def a5_observe(rows, entry, n, report, *, a6=None):
     from capture import target_changes
     first, stop = entry["first"], entry["stop"]
     check(1 <= first < stop <= len(rows) and rows[stop-1]["event"] == "fighter" and
@@ -1252,16 +1265,18 @@ def a5_observe(rows, entry, n, report):
           all(d["air"] and d["motion"] == NAIR and not d["shield"] for d in samples) and
           all(b["tick"] == a["tick"]+1 and b["data"]["frame"] >= a["data"]["frame"]
               for a,b in zip(span,span[1:])), "Action incomplète ou interrompue dans la fenêtre")
-    early, late = A5_RATES[n-1]
+    early, late = a6["rate"] if a6 else A5_RATES[n-1]
     expected = 0
-    if n > 3:
+    if a6 or n > 3:
         previous = next((rows[i] for i in range(first-2, -1, -1)
                          if rows[i]["event"] == "fighter" and rows[i]["data"]["kind"] == KIRBY), None)
         jump = previous and jump_before(previous, span[0])
         check(jump in DAMAGE and entry.get("jump", jump) == jump, "Saut précédent absent ou incohérent")
-        expected = DAMAGE[jump][n-4]
+        expected = a6["damage"][jump] if a6 else DAMAGE[jump][n-4]
         report.update(jump=jump, expected=expected)
     target = [r["data"] for src in span for r in following[src["seq"]]]
+    if a6:
+        check(target and target[0]["damage"] == 0, "Mario ne part pas de 0 %")
     # Plusieurs observations de Mario au même tick comptent pour un seul tick d'arrêt.
     frozen = [i for i,src in enumerate(span) if any(r["data"]["stopped"] for r in following[src["seq"]])]
     held = [i for i,d in enumerate(samples) if 8.99 <= d["frame"] < 9.99]
@@ -1864,6 +1879,8 @@ def completed(c, stage, info):
     checkers = {c.digest(Path(__file__))}
     if stage in ("A5", "A1", "A2"):
         checkers.add(FIRST_GROUP_CHECKER)
+    if stage == "A3" and STAGE == "A6":
+        checkers.add("d0c2fe2b516aa82e53f89491799b7ae4bc35088431bae443144f0ce6838523a1")
     for ok in sorted(STORE.glob(f"A75_GroupeA_*/{stage}/conforme.json"), reverse=True):
         work = c.plain(ok).parent
         stamp = c.read(ok)
@@ -2110,12 +2127,369 @@ def play_air(c, p, out, trace, sd):
         c.write_new(out/"client.json",log)
 
 
+# Deux dégâts incompatibles, une vitesse indépendante et un troisième apport de hitlag.
+A6_IDS = {name: "75a6" + name.lower() + "0"*27 for name in "ABC"}
+A6_STEPS = ("deux mods", "ordre inverse", "priorité à A", "priorité retirée", "trois mods")
+A6_BINS = ("Visionary75Test1", "Visionary75Test2", "Visionary75Test3")
+
+
+def a6_inputs():
+    base, _ = a5_scenario(A6_IDS["A"], {})
+    rate, hit = base["hitbox_rules_scoped"]
+    def strike(**fields):
+        return dict(hit, overrides=dict(source_attack=hit["overrides"]["source_attack"], **fields))
+    edits = {"A": [strike(damage=3.)], "B": [rate, strike(damage=6., size=35.)], "C": [strike(hitlag=2.)]}
+    rules = {name:dict(base, hitbox_rules_scoped=rows) for name, rows in edits.items()}
+    site = [f"{KIRBY}:{NAIR}:attack:0", 0, "ATTACK", hit["frame_start"], hit["frame_end"],
+            hit["overrides"]["source_attack"], "damage"]
+    values = {A6_IDS["A"]:3., A6_IDS["B"]:6.}
+    key = json.dumps([site,values], separators=(",", ":"), sort_keys=True)
+    return rules, {key:A6_IDS["A"]}
+
+
+def a6_manifest(name, rules):
+    import hashlib
+    revision = hashlib.sha256(json.dumps([rules, "", {}], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return dict(abi=1, engine="0.1.0", revision=revision, id=A6_IDS[name],
+                name="Visionary75" + name, scripts="", script_groups=[], script_fighters={}, files={},
+                requires=["runtime-v1"], targets={f"{KIRBY}:{NAIR}":"Kirby / attack_air_n"}, rules=rules)
+
+
+def a6_packages(c, folder, info):
+    rules, _ = a6_inputs()
+    for ok in sorted(STORE.glob("A75_A6_*/paquets.json"), reverse=True):
+        saved = c.read(c.plain(ok))
+        if saved["info"] != info:
+            continue
+        root = ok.parent / "paquets"
+        check(saved["files"] == contents(c, root), "Paquets de test modifiés")
+        for letter in A6_IDS:
+            manifest = root / letter / "runtime_rules.json"
+            check(c.read(manifest) == a6_manifest(letter, rules[letter]), "Autre scénario de test")
+            verify_package((root / letter / "plugin.nro").read_bytes(), manifest.read_bytes())
+        record("Trois paquets existants vérifiés.")
+        return root
+    root = folder / "paquets"
+    root.mkdir()
+    for i, letter in enumerate(A6_IDS, 1):
+        show(f"A6   •   Compilation {i}/3", "Laisse les applications fermées. La copie démarrera automatiquement.")
+        package = root / letter
+        package.mkdir()
+        c.write_new(package / "runtime_rules.json", a6_manifest(letter, rules[letter]))
+        (package / "info.toml").write_text(f'display_name = "Visionary75{letter}"\nauthors = "Visionary"\n'
+                'version = "1.0.0"\ndescription = "Validation A6"\ncategory = "Misc"\n', "utf-8")
+        compile_package(c, folder, package)
+        check(c.read(package / "runtime_rules.json") == a6_manifest(letter, rules[letter]), "Règles de test modifiées")
+        check(set(contents(c, package)) == {".","info.toml","plugin.nro","runtime_rules.json"}, "Paquet incomplet")
+        record(f"Mod {letter} vérifié " + c.digest(package / "plugin.nro"))
+    c.write_new(folder / "paquets.json", dict(info=info,files=contents(c, root)))
+    return root
+
+
+def a6_items(c, index):
+    items = [("live.nro", c.LIVE)]
+    for slot in A6_BINS[:3 if index == 5 else 2]:
+        items.append((slot, c.MODS / slot))
+    if index == 3:
+        items.append(("priorite.json", c.PRIORITIES))
+    return items
+
+
+def a6_install(c, work, sd, info, stock, built, expected):
+    index = expected["index"]
+    items = a6_items(c, index)
+    before = info["before"]
+    check(not c.plain(sd / c.ARM).exists() and c.inventory(sd) == before and
+          not any(os.path.lexists(c.plain(sd / rel)) for _,rel in items[1:]) and
+          not os.path.lexists(c.plain(sd / c.PRIORITIES)), "Inventaire ou priorité non conforme")
+    shutil.copyfile(built, work / "live.nro")
+    check(c.digest(work / "live.nro") == info["candidate"], "NRO différent")
+    for slot, letter in zip(A6_BINS, expected["slots"]):
+        shutil.copytree(stock / letter, work / slot)
+        check(contents(c, work / slot) == expected["packages"][letter], "Copie de paquet différente")
+    if index == 3:
+        c.write_new(work / "priorite.json", a6_inputs()[1])
+    staged = {name:contents(c, work / name) for name,_ in items}
+    c.write_new(work / "installation.json", dict(index=index, files=staged, live=info["candidate"], sd=str(sd)))
+    originals = save_originals(c, work, sd, before, expected="Voir attendu.json et scenario.json")
+    c.closed()
+    for rel in targets(c):
+        dst = c.plain(work / "ecartes" / rel.name)
+        check(not os.path.lexists(dst) and contents(c, sd / rel) == originals[rel.name], "Déplacement refusé")
+        (sd / rel).rename(dst)
+    inventory = {k:v for k,v in before.items() if not any(Path(k).is_relative_to(rel) for rel in targets(c))}
+    for name, rel in items:
+        check(not os.path.lexists(c.plain(sd / rel)), "Nouvelle destination déjà utilisée")
+        (work / name).rename(sd / rel)
+        inventory.update({(rel / k).as_posix():v for k,v in staged[name].items() if v is not None})
+    check(c.inventory(sd) == inventory, "Inventaire A6 différent")
+    record("Sauvegardes et installation temporaire vérifiées sur la copie.")
+    return inventory
+
+
+def a6_restore(c, work, sd, info):
+    c.closed()
+    journal = c.read(c.plain(work / "intent.json"))
+    setup = c.read(c.plain(work / "installation.json"))
+    index = setup["index"]
+    check(index in range(1,6) and work.name == f"E{index}" and journal["build"] == REV and
+          journal["sd"] == setup["sd"] == str(sd) and journal["before"] == info["before"] and
+          setup["live"] == info["candidate"] and setup["files"]["live.nro"] == {".":info["candidate"]},
+          "Journal de reprise étranger à la copie")
+    problems = []
+    if c.plain(sd / c.ARM).exists():
+        try:
+            plan = c.load_plan(c.plain(work / "arm"))
+            check(plan["config"]["build"] == REV and plan["sd"] == str(sd), "Séance étrangère")
+            c.cleanup(sd,plan)
+        except Exception as error:
+            problems.append(str(error))
+    for name, rel in reversed(a6_items(c,index)):
+        try:
+            src, dst = c.plain(sd / rel), c.plain(work / name)
+            if not os.path.lexists(dst) and src.exists():
+                check(contents(c,src) == setup["files"][name], "Contenu modifié, conservé sur la copie")
+                src.rename(dst)
+            check(contents(c,dst) == setup["files"][name], "Fichier de test manquant ou différent")
+        except Exception as error:
+            problems.append(f"{name} — {error}")
+    restore_originals(c, work, sd, info["before"], problems)
+
+
+def a6_expected(c, index, stock, results):
+    from itertools import permutations
+    slots = "AB" if index == 1 else "BAC" if index == 5 else "BA"
+    orders = ["".join(order) for order in permutations(slots)]
+    if 2 <= index <= 4:
+        orders = [results[0]["order"][::-1]]
+    return dict(build=REV, index=index, slots=slots, orders=orders, priority="A" if index==3 else None,
+                rate=[1.,1.], damage={jump:values[0 if index==3 else 1] for jump,values in DAMAGE.items()},
+                jump=results[0]["jump"] if results else None, longer_stop=index==5,
+                packages={name:contents(c,stock/name) for name in slots})
+
+
+def a6_boot(raw, expected):
+    registered = re.findall(r"^NRO2 registered (\w+)$", raw, re.M)
+    letters = {v:k for k,v in A6_IDS.items()}
+    order = "".join(letters.get(mid,"?") for mid in registered)
+    check(order in expected["orders"], "Ordre réel " + order + " hors des ordres attendus " + ", ".join(expected["orders"]))
+    choices = re.findall(r"^NRO2 choice (.+)$",raw,re.M)
+    selected = f'Some("{A6_IDS["A"]}")' if expected["priority"] else "None"
+    check(len(choices)==1 and "ID 0 · c00 · 8.5 · damage " in choices[0]
+          and choices[0].endswith(" selected="+selected) and
+          all(A6_IDS[k] in choices[0] for k in "AB") and A6_IDS["C"] not in choices[0],
+          "Choix de dégâts inattendu " + str(choices)[:370])
+    check("Ignoring unreadable priorities" not in raw and "NRO2 refused" not in raw and
+          "NRO2 generation refused" not in raw and "NRO2 late package refused" not in raw and
+          raw.count("NRO2 published hits/cancels/recovery/spawns=(2, 0, 0, 0)")==1 and
+          "Visionary shared planner v2 + attack-phases-v1" in raw, "Publication des paquets non confirmée")
+    return order
+
+
+def a6_prepare(c, work, sd, expected, inventory):
+    # Le filtre et toutes les variantes d’ordre admissibles sont figés avant le démarrage.
+    # Seul l’ordre effectivement publié choisit l’archive, avant le premier mouvement.
+    plan = c.prepare(sd,work/"arm",REV,"live",work/"scenario.json",work/"modproject.json")
+    check(plan["before"]==inventory, "Inventaire de la capture différent")
+    seals = {}
+    for order in expected["orders"]:
+        alt = work / order
+        alt.mkdir()
+        shutil.copyfile(work/"modproject.json",alt/"modproject.json")
+        c.write_new(alt/"plan.json",dict(plan,registered=[A6_IDS[k] for k in order]))
+        seals[order] = c.digest(alt/"plan.json")
+        c.write_new(alt/"start.json",dict(plan=seals[order]))
+    c.write_new(work/"ordres.json",seals)
+
+    def select(raw):
+        order = a6_boot(raw,expected)
+        active = work / order
+        check(c.digest(c.plain(active/"plan.json"))==seals[order], "Plan de séance modifié")
+        active.rename(work/"pilot")
+        record("Ordre inscrit " + " → ".join(order) + " | priorité " + (expected["priority"] or "absente"))
+        return c.load_plan(work/"pilot")
+    return plan, select
+
+
+def a6_play(c, p, out, trace, sd):
+    expected = c.read(out.parent/"attendu.json")
+    plan = trace.plan
+    log = dict(run=plan["config"]["run"], sent=[], complete=False)
+    start = time.monotonic()
+    try:
+        step, = next(p.steps(plan))
+        with socket.create_connection(("127.0.0.1",port_of(sd)), timeout=5) as conn:
+            client = p.Client(conn, plan["registered"])
+            client.confirm(0,"installed",0)
+            sent = time.monotonic()
+            entry = dict(client=client.client,generation=1,message=p.fingerprint(step["message"]),
+                         sent_ms=round(1000*(sent-start),3))
+            log["sent"].append(entry)
+            client.send(generation=1, **step["message"])
+            active = client.confirm(1,"installed",0)
+            entry.update(active=active,result="installed",ms=round(1000*(time.monotonic()-sent),3))
+            trace.first_control(client,active)
+            check(trace.logger.thread.is_alive(), "Journal Skyline déconnecté")
+            a5_move(trace, client, 1, entry, step, a6=expected)
+        log["complete"] = True
+        show("Attaque détectée", "Ne fais plus de coups. Reste en entraînement sans pause.")
+    finally:
+        c.write_new(out/"client.json",log)
+
+
+def a6_spec(c, first):
+    empty = c.load_plan(first/"pilot")["script"]["sessions"][0][0]["message"]["rules"]
+    check(all(not v for k,v in empty.items() if k != "wavedash_mechanics") and
+          not empty["wavedash_mechanics"]["fighters"], "Référence Live non vide")
+    step = dict(message=dict(rules=empty,partial_attacks_v1=True),expect="installed",hold=35)
+    return dict(filter=dict(kind=KIRBY,motion=NAIR,bones=[],ticks=3600,stride=1),
+                script=dict(repeat=1,sessions=[[step]]))
+
+
+def a6_review(c, work, expected, spec, info, results):
+    out = work/"pilot"
+    plan, rows = c.verify(out, REV)
+    check_recording(plan, rows)
+    restored = c.read(c.plain(work/"restored.json"))
+    check(restored["before"] == restored["after"] == info["before"] and
+          restored["intent"] == c.digest(c.plain(work/"intent.json")) and
+          plan["sd"] == info["sd"] and plan["before"][c.LIVE.as_posix()] == info["candidate"] and
+          c.read(c.plain(work/"attendu.json")) == expected and c.read(c.plain(work/"scenario.json")) == spec and
+          plan["script"] == spec["script"] and all(plan["config"][k]==v for k,v in spec["filter"].items()),
+          "Scénario ou inventaire A6 différent")
+    raw = (out/"diag.txt").read_text("utf-8-sig")
+    order = a6_boot(raw, expected)
+    check(c.read(c.plain(work/"ordres.json"))[order] == c.digest(out/"plan.json") and
+          plan["registered"] == [A6_IDS[letter] for letter in order], "Ordre de capture différent")
+    for slot, letter in zip(A6_BINS,expected["slots"]):
+        check(contents(c,work/slot) == expected["packages"][letter] and
+              all(plan["before"][(c.MODS/slot/k).as_posix()]==v for k,v in expected["packages"][letter].items()
+                  if v is not None), "Paquet A6 différent")
+    priority = c.PRIORITIES.as_posix()
+    if expected["priority"]:
+        check(c.read(c.plain(work/"priorite.json")) == a6_inputs()[1] and
+              plan["before"][priority] == c.digest(work/"priorite.json"), "Priorité non vérifiée")
+    else:
+        check(priority not in plan["before"], "Priorité résiduelle")
+    entry, = c.read(out/"client.json")["sent"]
+    report = dict(order=order,run=plan["config"]["run"],index=expected["index"])
+    a5_observe(rows, entry, 1, report, a6=expected)
+    a5_check_sites(1, a5_sites(raw,rows,[entry])[0])
+    check(not expected["jump"] or report["jump"] == expected["jump"], "Hauteurs de saut différentes")
+    check(report["rates"] == [[1.],[1.]] and report["masks"] == [[1],[1]], "Vitesse ou activation différente")
+    if expected["index"] in (2,4,5):
+        for key in ("stopped","impact_ticks"):
+            if expected["longer_stop"]:
+                check(report[key] > max(results[i][key] for i in (0,1,3))+1, "Arrêt prolongé du troisième mod absent")
+            else:
+                check(abs(report[key]-results[0][key])<=1, "Arrêt différent à dégâts identiques")
+    record(f"A6 {expected['index']}/5 | ordre {order} | saut {report['jump']} | dégâts {report['deltas']} "
+           f"| progression {report['rates']} | arrêt Mario {report['stopped']}.")
+    return report
+
+
+def a6_one(c, p, folder, info, stock, built, spec, results):
+    index = len(results)+1
+    expected = a6_expected(c, index, stock, results)
+    for ok in sorted(STORE.glob(f"A75_A6_*/E{index}/conforme.json"),reverse=True):
+        work = c.plain(ok).parent
+        stamp = c.read(ok)
+        if stamp["info"] != info:
+            continue
+        check(stamp["previous"]==[x["run"] for x in results] and
+              stamp["files"] == proof_files(c,work), "Dossier de reprise A6 modifié")
+        report = a6_review(c,work,expected,spec,info,results)
+        check(report == c.read(work/"mesures.json")["report"], "Résultat A6 modifié")
+        record(f"A6 {index}/5 déjà vérifiée.")
+        return work,report
+    c.closed()
+    load_code()
+    sd = c.plain(Path(info["sd"]))
+    source, base, copy = isolated(c,sd)
+    exe,_ = check_pair(c,STORE/"A75_Premier",source,base,copy,sd,info["before"])
+    work = c.plain(folder/f"E{index}")
+    work.mkdir()
+    show(f"A6 {index}/5   •   " + A6_STEPS[index-1], "Laisse les applications fermées. La copie démarre automatiquement.")
+    project = c.plain(REPO/"tests/validation_projects/vanilla/modproject.json")
+    check(c.read(project)["fighters"] == {}, "Projet de référence non vide")
+    shutil.copyfile(project,work/"modproject.json")
+    diag = c.plain(sd/c.DIAG)
+    shutil.copyfile(diag,work/"diag-precedent.txt")
+    check(c.digest(diag)==c.digest(work/"diag-precedent.txt"),"Diagnostic mal sauvegardé")
+    c.write_new(work/"scenario.json",spec)
+    c.write_new(work/"attendu.json",expected)
+    try:
+        inventory = a6_install(c,work,sd,info,stock,built,expected)
+        plan, select = a6_prepare(c,work,sd,expected,inventory)
+        status = capture_live(c,p,work,sd,exe,plan,a6_play,
+                  f"A6 {index}/5. Kirby J1, Mario CPU immobile à 0 %, premiers costumes. "
+                  "Terrain d’entraînement, usure désactivée. Attends le vert.", select=select)
+    finally:
+        if (work/"intent.json").exists():
+            a6_restore(c,work,sd,info)
+        check(c.inventory(source)==info["before"], "Inventaire d’origine modifié")
+        record("Inventaire de la source inchangé.")
+    report = a6_review(c,work,expected,spec,info,results)
+    c.write_new(work/"mesures.json",dict(report=report,exit_code=status))
+    check(status & 0xFFFFFFFF in (0,0xC0000374),"Nouvelle erreur de fermeture de Ryujinx")
+    c.write_new(work/"conforme.json",dict(info=info,files=proof_files(c,work),previous=[x["run"] for x in results]))
+    return work,report
+
+
+def run_a6(folder, c, p):
+    c.closed()
+    first = c.plain(STORE/"A75_Premier")
+    old = c.read(c.plain(first/"backup.json"))
+    sd = c.plain(Path(old["sd"]))
+    source, base, copy = isolated(c,sd)
+    check(old["build"]==PREVIOUS and folder.parent==STORE and copy not in folder.parents and
+          base not in folder.parents and c.PRIORITIES.as_posix() not in old["before"] and
+          not unfinished(c,"A4") and not unfinished(c,"A5"), "Copie, priorité ou reprise précédente à vérifier")
+    pending = [c.plain(x.parent) for x in STORE.glob("A75_A6_*/E[1-5]/intent.json")
+               if not c.plain(x.parent/"restored.json").exists()]
+    if pending:
+        check(len(pending)==1,"Plusieurs restaurations en attente")
+        saved = c.read(c.plain(pending[0].parent/"candidat.json"))
+        check(saved == dict(old,build=REV,candidate=saved["candidate"],checker=c.digest(Path(__file__))),
+              "Sauvegarde étrangère à ce lanceur")
+        a6_restore(c,pending[0],sd,saved)
+        check(c.inventory(source)==old["before"], "Inventaire d’origine différent")
+        show("Copie rétablie", "La restauration est vérifiée. Relance la même commande pour reprendre.")
+        return
+    check_pair(c,first,source,base,copy,sd,old["before"])
+    check(min(shutil.disk_usage(path).free for path in (REPO,sd,folder))>=2*2**30, "Espace libre insuffisant")
+    built = c.plain(REPO/"plugins/slight_replica/target/aarch64-skyline-switch/release"/c.LIVE.name)
+    check(("nro3-"+REV).encode() in built.read_bytes(), "Autre version du NRO de test")
+    group = dict(old,build=REV,candidate=c.digest(built))
+    show("A6   •   Vérifications", "Relecture des quatre séances et du NRO. Laisse les applications fermées.")
+    for stage in ORDER:
+        check(completed(c,stage,group), stage+" non vérifiée sur ce NRO")
+    info = dict(group,checker=c.digest(Path(__file__)))
+    c.write_new(folder/"candidat.json",info)
+    spec = a6_spec(c,first)
+    stock = a6_packages(c,folder,info)
+    results, paths, warnings = [], [], []
+    while len(results)<5:
+        work, report = a6_one(c,p,folder,info,stock,built,spec,results)
+        check(report["run"] not in [r["run"] for r in results], "Séance réutilisée")
+        results.append(report)
+        paths.append(str(work))
+        if c.read(work/"mesures.json")["exit_code"]:
+            warnings.append(len(results))
+    check(c.inventory(source)==c.inventory(sd)==info["before"], "Inventaire final différent")
+    c.write_new(folder/"bilan.json",dict(info=info,sessions=paths,results=results,unexpected_exit=warnings))
+    detail = "Ordres inversés, priorité, retrait et troisième mod vérifiés. Copie restaurée."
+    if warnings:
+        detail += " Sortie anormale après capture " + str(warnings) + "."
+    show("A6   •   Cinq séances conformes",detail+" Envoie le bilan.","#ffc891" if warnings else "#8bf5bb")
+
+
 def worker():
     global logfile, REV
     try:
-        if STAGE == "GroupeA":
+        if STAGE in ("GroupeA","A6"):
             REV = CANDIDATE
-            if len(sys.argv) == 2:
+            if STAGE == "GroupeA" and len(sys.argv) == 2:
                 advance_repo()
         if STAGE in ("Bilan", "BilanA5"):
             os.environ["GIT_OPTIONAL_LOCKS"] = "0"
@@ -2136,6 +2510,9 @@ def worker():
             logfile=work/"suivi.txt"
             record("Résultats locaux "+str(work))
             show("Vérification de la copie","Laisse Visionary et Ryujinx fermés. Le test ouvre lui-même la copie.")
+            if STAGE == "A6":
+                run_a6(work, c, p)
+                return
             if STAGE == "GroupeA":
                 group_a(work, c, pi, p, only_marth=sys.argv[2:] == ["A3"])
                 return
@@ -2156,8 +2533,8 @@ def worker():
 def main():
     global STAGE
     check(os.name=="nt" and sys.version_info>=(3,10),"Windows et Python 3.10+ requis")
-    check(sys.argv[1:] in (["A3"], ["A4"], ["A5"], ["GroupeA"], ["GroupeA", "A3"], ["Bilan"]) or
-          (len(sys.argv) == 3 and sys.argv[1] in ("BilanA5", "A5")), "Indique GroupeA, A3, A4, A5, Bilan ou BilanA5 et la séance")
+    check(sys.argv[1:] in (["A3"], ["A4"], ["A5"], ["A6"], ["GroupeA"], ["GroupeA", "A3"], ["Bilan"]) or
+          (len(sys.argv) == 3 and sys.argv[1] in ("BilanA5", "A5")), "Indique A6, GroupeA, A3, A4, A5, Bilan ou BilanA5 et la séance")
     STAGE = sys.argv[1]
     import tkinter as tk
     from tkinter import font,ttk
