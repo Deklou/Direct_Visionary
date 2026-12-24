@@ -1,0 +1,155 @@
+{
+  "D01": [
+    "app::standalone_runtime::tests::combined_attack_lifetime_and_native_hurtbox_range",
+    "app::edit_consistency_tests::edit_consistency_speed_and_shieldstun_undo_independently",
+    "app::edit_consistency_tests::edit_consistency_self_damage_history"
+  ],
+  "D02": [
+    "app::edit_consistency_tests::edit_consistency_native_rate_undo_rebuilds_wire_alongside_custom_speed",
+    "movement_trial_model::tests::nro3_t05_other_impulse_does_not_restart_or_cancel_gravity"
+  ],
+  "D03": [
+    "shared_cancel_does_not_remove_siblings_or_disjoint_windows",
+    "recovery_policy::tests::nro3_t05_timer_and_locks_follow_only_their_source",
+    "app::standalone_runtime::tests::mechanics_export_matches_live_and_rejects_invalid_settings"
+  ],
+  "D04": [
+    "nro3::t04_effect_lifetime_control_is_not_a_second_spawn",
+    "app::standalone_runtime::tests::sound_runtime_export_reuses_live_rules"
+  ],
+  "D05": [
+    "roster::edit_scope::tests::stale_or_legacy_saved_binding_never_expands_automatically",
+    "shared_traits_compose_by_field_and_restore_after_live"
+  ],
+  "D06": [
+    "mod_project::acmd_bank_tests::scoped_acmd_banks_keep_same_move_separate_after_roundtrip",
+    "mod_export::tests::portable_project_copies_and_resolves_texture_assets",
+    "game_link::shared_live::tests::replacement_never_follows_a_changed_or_missing_identity"
+  ],
+  "D07": [
+    "game_link::shared_live::tests::switching_project_never_reuses_a_missing_or_blocked_family",
+    "regressions::every_family_restores_after_failed_and_repeated_updates",
+    "nro3::session::repeated_sessions_never_publish_a_rejected_or_stale_generation",
+    "validation_ledger::tests::only_bounded_runs_for_the_loaded_build",
+    "validation_ledger::tests::mirror_rebirth_and_recycled_objects_do_not_share_samples"
+  ],
+  "D08": [
+    "app::standalone_runtime::installation::tests::config_is_checked_per_mod_without_modifying_it",
+    "disputed_script_revisions_reserve_all_their_costumes_in_any_order",
+    "regressions::export_and_live_agree_for_independent_changes"
+  ],
+  "T01": [
+    "regressions::local_conflict_preserves_independent_changes",
+    "app::standalone_runtime::nro3::t01_reusing_a_native_id_changes_the_live_window"
+  ],
+  "T02": [
+    "nro3::t02_only_distinct_native_rate_sites_are_independent"
+  ],
+  "T03": [
+    "nro3::t03_transitive_handoffs_only_suspend_the_shared_costumes",
+    "nro3::t03_an_ambiguous_live_member_cannot_publish_its_linked_peer"
+  ],
+  "T04": [
+    "nro3::t04_disjoint_sites_survive_all_three_paths"
+  ],
+  "T05": [
+    "disconnect_restores_traits_and_hits_across_frame_threads",
+    "nro3::native_state::tests::t05_no_delayed_restore_across_identity_or_phase"
+  ],
+  "T06": [
+    "game_link::shared_live::tests::nro3_t06_lost_ack_query_reconciles_a_late_partial_without_resending"
+  ],
+  "T07": [
+    "game_link::plugin_hitbox_rules::attack_speed_tests::nro3_t07_unknown_data_cannot_become_a_successful_empty_edit",
+    "game_link::plugin_hitbox_rules::attack_speed_tests::nro3_t07_native_match_always_checks_the_function"
+  ],
+  "T08": [
+    "nro3::t08_overlapping_costumes_only_dispute_the_shared_field",
+    "nro3::t08_equivalent_f32_hitlag_survives_on_all_slots"
+  ],
+  "T09": [
+    "nro3::t09_combined_cancel_limit_is_atomic_and_recoverable",
+    "nro3::t09_cardinality_at_every_live_boundary"
+  ],
+  "T10": [
+    "app::standalone_runtime::nro3::t02_t10_source_only_rates_never_mask_installed_edits"
+  ],
+  "A01": [
+    "nro3::t01_only_the_disputed_slots_keep_the_complete_installed_attack"
+  ],
+  "A02": [
+    "app::standalone_runtime::nro3::t02_t10_source_only_rates_never_mask_installed_edits"
+  ],
+  "A03": [
+    "app::standalone_runtime::nro3::t03_conflict_on_one_id_suspends_the_continuing_part"
+  ],
+  "A04": [
+    "nro3::t04_disjoint_sites_survive_all_three_paths",
+    "nro3::t04_a_contested_start_never_leaves_a_lone_reset"
+  ],
+  "A05": [
+    "app::standalone_runtime::nro3::t04_native_nodes_restore_independently_and_reordering_is_not_an_edit"
+  ],
+  "A06": [
+    "game_link::shared_live::tests::nro3_t06_refusal_can_precede_the_previous_success"
+  ],
+  "A07": [
+    "game_link::plugin_hitbox_rules::attack_speed_tests::nro3_t07_unknown_data_cannot_become_a_successful_empty_edit"
+  ],
+  "A08": [
+    "game_link::plugin_hitbox_rules::attack_speed_tests::nro3_t07_native_match_always_checks_the_function"
+  ],
+  "A09": [
+    "recovery_policy::tests::nro3_t05_timer_and_locks_follow_only_their_source"
+  ],
+  "A10": [
+    "nro3::native_state::tests::t05_no_delayed_restore_across_identity_or_phase",
+    "regressions::every_family_restores_after_failed_and_repeated_updates"
+  ],
+  "A11": [
+    "game_link::shared_live::tests::nro3_t09_invalid_geometry_never_becomes_an_empty_family"
+  ],
+  "A12": [
+    "nro3::t08_independent_rows_reversed_under_the_same_id",
+    "nro3::t08_dependent_order_integer_keys_and_adjacent_floats_stay_distinct"
+  ],
+  "A13": [
+    "registry_refuses_overflow_without_picking_the_first_packages",
+    "nro3::t09_combined_cancel_limit_is_atomic_and_recoverable"
+  ],
+  "A14": [
+    "game_link::shared_live::tests::nro3_t06_lost_ack_query_reconciles_a_late_partial_without_resending",
+    "nro3::session::t06_t09_queries_are_read_only_and_oversized_submissions_are_addressed"
+  ],
+  "A15": [
+    "game_link::shared_live::tests::native_field_survives_sibling_edits_but_not_a_new_value_or_site"
+  ],
+  "A16": [
+    "coexistence::hybrid_report_identifies_the_actual_clash_and_the_collateral_suspension",
+    "coexistence::config_still_distinguishes_revisions_and_legacy_scope_is_unknown"
+  ],
+  "A17": [
+    "app::standalone_runtime::shared_export::binary_tests::export_declares_only_used_attack_phases",
+    "app::standalone_runtime::installation::tests::phase_warning_depends_on_actual_commands_and_possible_owners",
+    "coexistence::phase_requirements_follow_the_rules_even_with_legacy_packages"
+  ],
+  "A18": [
+    "game_link::shared_live::tests::nro3_partial_requires_negotiation_and_follows_the_confirmed_generation"
+  ],
+  "A19": [
+    "app::standalone_runtime::nro3::t04_script_fallback_uses_type_and_preserves_explicit_transitions"
+  ],
+  "A20": [
+    "coexistence::config_is_local_but_shared_resources_still_conflict",
+    "app::standalone_runtime::installation::tests::config_is_checked_per_mod_without_modifying_it"
+  ],
+  "A21": [
+    "mod_project::acmd_bank_tests::scoped_acmd_banks_keep_same_move_separate_after_roundtrip"
+  ],
+  "A22": [
+    "app::live_effect_capture_tests::speed_addition_and_correction_live_rules_keep_their_pristine_keys"
+  ],
+  "A23": [
+    "app::standalone_runtime::nro3::t04_export_preserves_native_write_boundaries"
+  ]
+}

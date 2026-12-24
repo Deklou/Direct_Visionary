@@ -1,0 +1,102 @@
+# Validation sur Ryujinx BSD
+
+Le pilote vérifie le circuit de mesure. Le bilan de clôture examine séparément les constats et les preuves de jeu. Tout le dossier de résultats reste privé, hors dépôt et hors installation. Ne publier ni journaux, ni projets locaux, ni binaires.
+
+## Premier essai
+
+Sur la branche de test vérifiée, après accord pour le remplacement temporaire, fermer Ryujinx et Visionary. Utiliser Python 3.10 ou plus récent depuis la racine du dépôt. Remplacer la variable par l’empreinte SHA-256 connue du NRO installé.
+
+```powershell
+python -B tests/nro3/validation/pilot.py --install $empreinteOrigine
+```
+
+Le pilote lit la cible BSD de `dev.ps1`, contrôle le profil `acmd`, compile en mode Build, sauvegarde le NRO avec vérification et remplace uniquement `lib_effect_viewer.nro`. Il crée `slight/validation-v1.json` sans écrasement. Les plugins, les mods, les priorités et le profil sont inventoriés. Les sauvegardes de jeu ne sont jamais manipulées.
+
+Entrer en **entraînement** avec un adversaire. Visionary démarre à la première observation avec le déploiement automatique désactivé. Jouer normalement pendant 3 600 passages du pilote, environ une minute à 60 Hz. Fermer les deux applications quand la console le demande. L’outil archive le diagnostic, retire sa propre demande, rétablit le NRO initial et compare les empreintes. Garder le dossier imprimé dans la console, y compris en cas d’échec. Après une interruption, fermer les applications et utiliser ce même dossier.
+
+```powershell
+python -B tests/nro3/validation/pilot.py --restore $dossier
+```
+
+Un NRO tiers ou une demande de capture étrangère ne sont jamais écrasés. Cette reprise concerne seulement le pilote. Pour les autres séances, utiliser des **copies isolées**, préparées et autorisées séparément. La commande `arm` ne déplace aucun mod.
+
+## Séances ciblées
+
+| Groupe | Observations à établir |
+| --- | --- |
+| A | Témoin natif, variante mixte et vide, Plante F4–11 et XLU F6–9, cape ID 0, vitesse indépendante, priorités et ordre inverse |
+| B | Même projet en Live et autonome, continuation, nouvelle frappe, Rehit, bouclier, deux cibles, son, effet, déplacements et dégâts |
+| C | Changements et coupures pendant un état, retour natif, reconnexion, miroir, réapparition et absence de verrou hérité |
+| D | Conflits de fichiers, hybride, costume, transformation ou article, menu et redémarrage sans provoquer de crash connu |
+
+Avant le démarrage, fournir une copie de `modproject.json` et un scénario local avec les résultats attendus. Conserver les liens du projet avec ses ressources et le manifeste exporté dans le dossier de preuve. Pour un témoin natif sans plugin, conserver une observation externe identifiée.
+
+```powershell
+python -B tests/nro3/validation/campaign.py arm $session --sd $sd --mode live --scenario $scenario --project $projet
+```
+
+Exemple **synthétique** de format, sans valeur de référence pour le jeu.
+
+```json
+{
+  "filter": {"kind": 81, "motion": 37, "bones": [22], "ticks": 3600, "stride": 1},
+  "registered": [],
+  "checks": [{
+    "install": 1, "costume": 0, "control": [1, 3],
+    "frames": {"1": {"attacks": 0}, "2": {"attacks": 1, "bone:22": 2}, "3": {"attacks": 0}},
+    "commands": [[0, "ATTACK"]],
+    "targets": [{"kind": 81, "costume": 1, "deltas": [3]}]
+  }]
+}
+```
+
+- `registered` suit l’ordre réel des identifiants complets du journal. Un dossier présent sur disque ne garantit aucune inscription. `install` désigne la publication installée par rang, 0 pour la base. `restored: true` sélectionne le retour à la base après cette installation. En autonome, utiliser `--mode standalone`, le même projet et les mêmes contrôles, avec les inscriptions propres à cette voie.
+- Les fenêtres utilisent F1 pour la frame moteur [0,1[. Chaque tentative doit contenir la plage complète dans la même vie et la même génération, avec un témoin contrasté. `attacks` est le masque des ID 0 à 7. Les commandes sont ordonnées par catégorie et nom. Une cible ambiguë exige une autre configuration. Un trou ou un saut de frame empêche de conclure.
+- Le compteur d’observation suit les callbacks du pilote, pas le rendu. Le relevé par combattant précède la mise à jour des compteurs de récupération. Les variations de pourcentage par cible, les indicateurs de contact et de bouclier et les commandes exécutées sont distincts. Aucune attribution certaine de l’auteur ni aucun décompte d’impacts ne découlent de ces seuls signaux. Garder une preuve externe pour le bouclier, les effets visibles ou audibles et toute ambiguïté.
+- Dans une séance automatisée, ajouter `script` avec `repeat` et `sessions` (liste de listes d’étapes). Chaque étape définit `message` (contenu de `nro2_live` sans client ni génération), `expect` (`installed`, `partial`, `refused`) et `hold` en secondes. `until` peut déclencher l’étape suivante sur des champs de TrainingFrame du pilote si `measure_v1` est fourni. Une fin de session coupe la connexion. Les changements à la frame utilisent le mécanisme existant `measure_v1.after`. Indiquer `script.replaceable` pour les hybrides et `partial: true` pour les conflits partiels attendus.
+
+Une fois en entraînement, avec l’éditeur fermé, lancer le client local pour les scripts préparés. Il ne communique qu’avec la boucle locale.
+
+```powershell
+python -B tests/nro3/validation/playback.py $session
+```
+
+Après la fin des mesures et l’arrêt des applications, archiver et vérifier. En cas d’abandon, remplacer `collect` par `cancel`. Un essai annulé ne fournit aucune validation. La commande `report` relit une archive.
+
+```powershell
+python -B tests/nro3/validation/campaign.py collect $session
+```
+
+```powershell
+python -B tests/nro3/validation/campaign.py pair $live $autonome
+```
+
+L’égalité du projet source et les attentes communes sont vérifiées dans chaque voie. Rapprocher séparément les fichiers réellement exportés, les règles envoyées et l’intention du projet. Deux sorties identiques erronées doivent échouer.
+
+## Charge
+
+Trois paires comparables de 60 s minimum, modes `off` puis `live`, et une séance Live de 3 600 s minimum avec alternances et reconnexions. Utiliser `stride` 60 et prévoir des ticks supplémentaires pour le démarrage et le retour à la base. Lancer le relevé Windows en parallèle du client dès l’entrée en entraînement, avec une marge de fin pour les derniers messages.
+
+```powershell
+python -B tests/nro3/validation/endurance.py $session $secondes
+```
+
+Déclarer avant les essais les plafonds `limits.max` et les écarts médians ON moins OFF `limits.overhead` pour `ack_ms` (p95 des confirmations), `driver_ms` et `gap_ms` (pires p95 par fenêtres de 600 callbacks), `rss_peak_mib`, `private_peak_mib`, `rss_growth_mib` et `private_growth_mib`. La mémoire concerne le processus Ryujinx entier. Les écarts de callbacks incluent les pauses. Documenter séparément les observations de fluidité.
+
+## Décision de clôture
+
+```powershell
+python -B tests/nro3/validation/closure.py $dossier --init
+```
+
+Le fichier `closure.json` part avec 23 constats, 11 garanties, 24 configurations, les quatre groupes, la charge et la restauration en attente. La matrice D/T/A est un prérequis commun. Ajouter les deux fichiers de l’artefact Windows `editor-evidence` et `workflows.json` avec les objets GitHub des trois exécutions indexés par leur nom. Vérifier leurs liens et leur SHA sur GitHub.
+
+Chaque ligne conservée en `remaining` indique sa limite. Pour `verified`, renseigner l’attendu, l’observation, la limite, les sous-dossiers de séance dans `runs` et les preuves `{"file":"note.json","sha256":"…"}`. Chaque note locale comporte `build`, `id`, `outcome` égal à `confirmed`, `expected`, `observed`, `witness`, `source` et `source_sha256`. Pour RESTORE ajouter les inventaires `before` et `after` et `backups_kept`. Les notes et les empreintes assurent la traçabilité. La pertinence des témoins, l’origine des fichiers et l’identité de l’auteur restent à contrôler humainement.
+
+Une ligne `excluded` exige une décision utilisateur explicite et distincte passée via `--decisions`, indexée par ID avec `id`, `build`, `approved_by` égal à `utilisateur`, `approved` vrai, `reason`, `reference` et `quote` identifiant l’engagement. Aucune exclusion implicite. La CI et la restauration restent obligatoires.
+
+```powershell
+python -B tests/nro3/validation/closure.py $dossier
+```
+
+Un résultat incomplet renvoie un code non nul. Après fusion manuelle, depuis la révision testée et avec `origin/main` actualisé, ajouter `--merged` suivi du SHA de fusion pour vérifier l’arbre.

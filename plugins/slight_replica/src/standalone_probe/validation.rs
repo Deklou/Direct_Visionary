@@ -2,7 +2,7 @@
 //! connection so a disconnect or a standalone run can still be observed.
 mod ledger;
 
-use crate::slight::{agents, diag, hitbox_viewer, hurtbox_geometry, recovery_trace, smash_utils, ver};
+use crate::slight::{agents, diag, hitbox_viewer, hurtbox_geometry, jab_cancel, recovery_trace, smash_utils, ver};
 use ledger::{Config, Ledger};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -129,6 +129,10 @@ pub(crate) unsafe fn fighter(boma: *mut BattleObjectModuleAccessor) {
             "object":id,"serial":serial,"kind":kind,"costume":costume,"status":status,
             "motion":motion,"frame":frame,"attacks":attacks,"damage":damage,"parts":parts,
             "locked":locked,"timer":timer,"stopped":StopModule::is_stop(boma),
+            "air":StatusModule::situation_kind(boma)==*SITUATION_KIND_AIR,
+            "rate":MotionModule::rate(boma),"whole":HitModule::get_whole(boma,0),
+            "stall":hitbox_viewer::measure_stall(boma),
+            "whiff":jab_cancel::measure_whiff(id,boma as usize,motion,status),
             "hit":AttackModule::is_infliction_status(boma,*COLLISION_KIND_MASK_HIT),
             "shield":AttackModule::is_infliction_status(boma,*COLLISION_KIND_MASK_SHIELD),
             "x":PostureModule::pos_x(boma),

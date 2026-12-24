@@ -23,6 +23,8 @@ QUICK = [
      CONFLICT, "lost cancel_rules_scoped"),
 ]
 EXTENDED = [
+    ("cancel lost in both paths", "live/state.rs", "if v.is_null()", "if i == 2 || v.is_null()",
+     CONFLICT, "missing cancel_rules_scoped"),
     ("per-mod config treated as shared", "compose.rs", 'if path == "config.json" { continue; }', "",
      "coexistence::config_is_local_but_shared_resources_still_conflict", "false resource conflict:"),
     ("ignored phase declaration", "compose.rs", "if !shared_scripts::valid_phase_declaration(&package, &rules)",
