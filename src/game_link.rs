@@ -6288,8 +6288,8 @@ mod tests {
         assert!(module.contains("KineticModule::unable_energy,"));
         assert!(module.contains("replace = smash::app::lua_bind::KineticModule::clear_speed_all"));
         assert!(module.contains("hook_kinetic_clear_speed_all"));
-        assert!(module.contains("smash::app::lua_bind::WorkModule::on_flag,"));
-        assert!(module.contains("smash::app::lua_bind::WorkModule::off_flag,"));
+        assert!(module.contains("replace = smash::app::lua_bind::WorkModule::on_flag)"));
+        assert!(module.contains("replace = smash::app::lua_bind::WorkModule::off_flag)"));
         assert!(module.contains("hook_work_module_on_flag"));
         assert!(module.contains("hook_work_module_off_flag"));
         assert!(module.contains("smash::app::lua_bind::WorkModule::enable_transition_term,"));

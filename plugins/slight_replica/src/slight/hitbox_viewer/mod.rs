@@ -33,6 +33,7 @@ use parking_lot::Mutex;
 use smash::lib::{L2CValue, L2CValueType};
 
 mod capture_archive;
+mod work_flags;
 mod rate_hooks;
 pub(crate) mod sound_hooks;
 mod self_damage;
@@ -2061,49 +2062,57 @@ unsafe fn hook_kinetic_add_speed(
     original!()(boma, speed)
 }
 
-/// Capture and sparsely override the verified direct WorkModule flag operations.
-///
-/// `on_flag` and `off_flag` share one wire category but keep their exact function name in the
-/// rule. The numeric flag is the runtime identity; the editor retains named source tokens for
-/// export and source sync.
-macro_rules! work_flag_hook {
-    ($hook_name:ident, $target:path, $func:literal) => {
-        #[skyline::hook(replace = $target)]
-        unsafe fn $hook_name(boma: *mut smash::app::BattleObjectModuleAccessor, flag: i32) {
-            record_for_boma(boma, $func, &[LuaArg::Int(flag as i64)]);
-            if any_direct_rules(boma) {
-                let motion = smash::app::lua_bind::MotionModule::motion_kind(boma);
-                let frame = smash::app::lua_bind::MotionModule::frame(boma);
-                let key = numeric_point_key($func, &[flag as f32]);
-                if let Some((suppress, overrides)) =
-                    action_for_func(boma, CAT_WORK_FLAG, motion, key, frame, $func)
-                {
-                    if suppress {
-                        return;
-                    }
-                    if let Some(replacement) = overrides.and_then(|item| item.work_flag) {
-                        if replacement as i32 != flag {
-                            original!()(boma, replacement as i32);
-                            return;
-                        }
-                    }
-                }
+// Capture the original command, even when the project later suppresses or replaces it.
+unsafe fn edited_work_flag(
+    boma: *mut smash::app::BattleObjectModuleAccessor,
+    flag: i32,
+    func: &'static str,
+) -> Option<i32> {
+    record_for_boma(boma, func, &[LuaArg::Int(flag as i64)]);
+    if any_direct_rules(boma) {
+        let motion = smash::app::lua_bind::MotionModule::motion_kind(boma);
+        let frame = smash::app::lua_bind::MotionModule::frame(boma);
+        let key = numeric_point_key(func, &[flag as f32]);
+        if let Some((suppress, overrides)) = action_for_func(boma, CAT_WORK_FLAG, motion, key, frame, func) {
+            if suppress {
+                return None;
             }
-            original!()(boma, flag)
+            if let Some(replacement) = overrides.and_then(|item| item.work_flag) {
+                return Some(replacement as i32);
+            }
         }
-    };
+    }
+    Some(flag)
 }
 
-work_flag_hook!(
-    hook_work_module_on_flag,
-    smash::app::lua_bind::WorkModule::on_flag,
-    "WorkModule::on_flag"
-);
-work_flag_hook!(
-    hook_work_module_off_flag,
-    smash::app::lua_bind::WorkModule::off_flag,
-    "WorkModule::off_flag"
-);
+static ON_FLAG: LazyLock<work_flags::OnFlag> = LazyLock::new(|| work_flags::OnFlag {
+    edits: !crate::slight::smash_utils::subsystem_disabled("hitbox"),
+    landing: crate::slight::wavedash_edge::supported(),
+});
+
+pub(crate) fn install_on_flag() {
+    if ON_FLAG.enabled() {
+        skyline::install_hooks!(hook_work_module_on_flag);
+    }
+}
+
+#[skyline::hook(replace = smash::app::lua_bind::WorkModule::on_flag)]
+unsafe fn hook_work_module_on_flag(boma: *mut smash::app::BattleObjectModuleAccessor, flag: i32) {
+    let native = original!();
+    ON_FLAG.apply(
+        flag,
+        |requested| edited_work_flag(boma, requested, "WorkModule::on_flag"),
+        |actual| native(boma, actual),
+        |actual| crate::slight::wavedash_edge::after_on_flag(boma, actual),
+    );
+}
+
+#[skyline::hook(replace = smash::app::lua_bind::WorkModule::off_flag)]
+unsafe fn hook_work_module_off_flag(boma: *mut smash::app::BattleObjectModuleAccessor, flag: i32) {
+    if let Some(actual) = edited_work_flag(boma, flag, "WorkModule::off_flag") {
+        original!()(boma, actual);
+    }
+}
 
 /// Capture and sparsely override the verified direct WorkModule transition-term operations.
 ///
@@ -4933,7 +4942,6 @@ pub fn install() {
         hook_kinetic_enable_energy,
         hook_kinetic_unable_energy,
         hook_kinetic_add_speed,
-        hook_work_module_on_flag,
         hook_work_module_off_flag,
         hook_work_module_enable_transition_term,
         hook_work_module_unable_transition_term,
