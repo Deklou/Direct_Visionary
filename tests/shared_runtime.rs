@@ -882,3 +882,7 @@ fn scripted_fighters_are_isolated_only_with_complete_ownership() {
 
 #[path = "nro3/coexistence.rs"]
 mod coexistence;
+
+#[allow(dead_code)]
+#[path = "../plugins/slight_replica/src/standalone_probe/validation/ledger.rs"]
+mod validation_ledger;

@@ -788,6 +788,8 @@ fn validate_dependencies(snapshot: &Snapshot) -> Result<(), String> {
 mod compose;
 #[cfg(feature = "shared-runtime")]
 pub(crate) mod shared;
+#[cfg(feature = "shared-runtime")]
+pub(crate) mod validation;
 #[cfg(feature = "shared-live")]
 pub(crate) mod live;
 

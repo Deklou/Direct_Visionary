@@ -4462,6 +4462,9 @@ pub unsafe fn inject_tick(lua_state: u64) {
                 _ => false,
             };
             if lifecycle_command {
+                #[cfg(feature = "shared-runtime")]
+                crate::standalone_probe::validation::dispatch(boid, visit.kind, visit.costume,
+                    motion, frame, category, inj.command.as_deref(), fingerprint);
                 record_injection(visit, fingerprint);
                 crate::slight::diag::note(format!(
                     "ended collision cat {category} (motion {motion:#x} frame {frame:.1})"
@@ -4489,6 +4492,9 @@ pub unsafe fn inject_tick(lua_state: u64) {
                     let _g = InjectGuard::new();
                     smash::app::lua_bind::MotionModule::set_rate(boma, rate);
                 }
+                #[cfg(feature = "shared-runtime")]
+                crate::standalone_probe::validation::dispatch(boid, visit.kind, visit.costume,
+                    motion, frame, category, inj.command.as_deref(), fingerprint);
                 record_injection(visit, fingerprint);
                 crate::slight::diag::note(format!(
                     "set native recovery rate {rate:.2} (motion {motion:#x} frame {frame:.1})"
@@ -4821,6 +4827,9 @@ pub unsafe fn inject_tick(lua_state: u64) {
             }
             agent.clear_lua_stack();
             if matches!(category, CAT_SOUND | CAT_EXPRESSION) {
+                #[cfg(feature = "shared-runtime")]
+                crate::standalone_probe::validation::dispatch(boid, visit.kind, visit.costume,
+                    motion, frame, category, inj.command.as_deref(), fingerprint);
                 record_injection(visit, fingerprint);
                 crate::slight::diag::note(format!(
                     "{} injected {} motion={motion:#x} frame={frame:.1}",
@@ -4828,6 +4837,9 @@ pub unsafe fn inject_tick(lua_state: u64) {
                     inj.command.as_deref().unwrap_or_default()
                 ));
             } else {
+                #[cfg(feature = "shared-runtime")]
+                crate::standalone_probe::validation::dispatch(boid, visit.kind, visit.costume,
+                    motion, frame, category, inj.command.as_deref(), fingerprint);
                 record_injection(visit, fingerprint);
                 crate::slight::diag::note(format!(
                     "injected collision cat {category} (motion {motion:#x} frame {frame:.1})"

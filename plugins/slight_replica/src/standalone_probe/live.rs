@@ -232,7 +232,12 @@ impl Receiver {
         let client = tcp::client_id();
         match self.session.read(client,raw) {
             Ok(compose::Request::Query) => self.query = Some(client),
-            Ok(compose::Request::Submit(update)) => self.waiting = Some(update),
+            Ok(compose::Request::Submit(update)) => {
+                super::validation::update("received", client, update.generation, false);
+                if let Some(old) = self.waiting.replace(update) {
+                    super::validation::update("superseded", old.client, old.generation, false);
+                }
+            }
             Err(reason) => diag::note(format!("NRO3 ignored frame: {reason}")),
         }
     }
@@ -256,6 +261,8 @@ impl Receiver {
             if let Err(reason) = &next { reply = Some((generation, Some(reason.clone()))); }
             let mut queue = worker_queue();
             queue.connect(client);
+            super::validation::update(if next.is_ok() { "prepared" } else { "refused" },
+                client, generation, false);
             queue.submit(generation, next);
         }
         if query || reply.is_some() {
@@ -319,6 +326,7 @@ pub(crate) fn tick() {
         }
         measure::set(0, 0, None);
         queue.restored();
+        super::validation::update("restored", 0, 0, false);
         diag::note("NRO2 Live restored base");
     }
     if current == 0 || !tcp::has_client() || tcp::client_id() != current { return; }
@@ -338,6 +346,8 @@ pub(crate) fn tick() {
         measure::set(current, generation, watch);
     }
     let receipt = queue.receipt();
+    super::validation::update(if error.is_none() { "installed" } else { "refused" },
+        current, generation, error.is_none() && !receipt.1.conflicts.is_empty());
     drop(queue);
     if error.is_none() {
         if let Some(first) = receipt.1.conflicts.first() {
