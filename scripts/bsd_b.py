@@ -30,6 +30,7 @@ H = 'hitbox_rules_scoped'
 FIRST_B = ['e214439c6018086ccb133eb96f45b55ea03ead17b84f74966c726950dd7aebe5',
            '08c62a270e1a8e1a282777ff227e975d94c77e022a7109c0d83e41ea16d5c330']
 MARIO_CHECKER = [FIRST_B[0], '64104ca8caba64a909cec69ae9a09ebf534293690b26e22ef2cecc6243c432df']
+PLACEMENT_CHECKER = [FIRST_B[0], '7e0142d44c04aecc97552be82d50af51b5af591b98faa928c82c0082e4e313f7']
 
 
 def check(ok, message):
@@ -286,14 +287,14 @@ def plan_files(a,c,repo):
 def check_projects(a,c,repo):
     saved = c.read(c.plain(repo.parent/'projets.json'))
     current = plan_files(a,c,repo)
-    check(saved['checker'] in (current['checker'],FIRST_B,MARIO_CHECKER) and
+    check(saved['checker'] in (current['checker'],FIRST_B,MARIO_CHECKER,PLACEMENT_CHECKER) and
           saved==dict(current,checker=saved['checker']), 'Projets B modifiés sur disque')
 
 
 def fixtures(a,c,folder):
     for stamp in sorted(a.STORE.glob('A75_B_*/projets.json'),reverse=True):
         cached = c.read(c.plain(stamp))
-        if cached['build']==a.REV and cached['checker'] in (engine(a,c),FIRST_B,MARIO_CHECKER):
+        if cached['build']==a.REV and cached['checker'] in (engine(a,c),FIRST_B,MARIO_CHECKER,PLACEMENT_CHECKER):
             repo = c.plain(stamp.parent/'projets')
             check_projects(a,c,repo)
             a.record('Quatre projets B vérifiés, compilation conservée.')
@@ -420,9 +421,9 @@ def actor(d):
     return (d['object'],d['serial'],d['kind'],d['costume'])
 
 
-def smash_start(rows,start,key,src,motion,mario):
+def mario_start(rows,start,key,src,motion):
     """Remonter le même geste jusqu'au démarrage, avant la fenêtre active."""
-    hold = hash40('attack_s4_hold' if mario else 'attack_hi4_hold')
+    hold = hash40('attack_s4_hold')
     tick = rows[start-1]['tick']
     for i in range(start-2,-1,-1):
         r = rows[i]
@@ -441,6 +442,60 @@ def smash_start(rows,start,key,src,motion,mario):
         if d['frame']<=1:
             return r['seq'],None
     return None,'Début du smash manquant'
+
+
+def zelda_start(rows,start,key,src,motion):
+    """Mesurer la charge de Zelda avant de lire les dégâts de Bowser."""
+    hold = hash40('attack_hi4_hold')
+    first = rows[start-1]
+    tick = first['tick']
+    frames = []
+    for i in range(start-2,-1,-1):
+        r = rows[i]
+        d = r['data']
+        if (r['client'],r['generation'])!=key or r['run']!=first['run'] or r['seq']!=i+1:
+            break
+        if r['event']!='fighter' or d['object']!=src[0]:
+            continue
+        if (actor(d)!=src or r['tick']!=tick-1 or d['motion'] not in (motion,hold)
+                or d['attacks'] or d['air'] or d['stopped'] or d['rate']!=1):
+            break
+        tick -= 1
+        frames.append((d['motion'],d['frame']))
+        if d['motion']==motion and d['frame']==0:
+            frames.reverse()
+            n = sum(m==hold for m,_ in frames)
+            if n>12:
+                return None,None,'Charge longue • relâche plus tôt'
+            normal = [(motion,f) for f in range(7)]
+            charged = normal[:4]+[(hold,f) for f in range(n)]+normal[3:]
+            if frames==charged or (n==0 and frames==normal):
+                # La première observation de la charge est à zéro.
+                return r['seq'],max(0,n-1),None
+            break
+    return None,None,'Début ou charge de Zelda incomplet'
+
+
+def bowser_samples(lines,source):
+    # Au dernier contact, Bowser peut être rappelé avant ET après le
+    # changement d'état. Conserver les deux valeurs dans leur ordre réel.
+    cursor = 0
+    repeated = False
+    for q in source:
+        if cursor>=len(lines) or lines[cursor][1] is not q:
+            return False
+        before = lines[cursor][0]
+        cursor += 1
+        if cursor<len(lines) and lines[cursor][1] is q:
+            after = lines[cursor][0]
+            x,y = before['data'],after['data']
+            if (repeated or frame(q['data'])!=34 or before['tick']!=after['tick']
+                    or x['status']==y['status'] or x['stopped'] or not y['stopped']
+                    or y['damage']<=x['damage']):
+                return False
+            repeated = True
+            cursor += 1
+    return cursor==len(lines)
 
 
 def contact_slowdowns(samples,field):
@@ -607,7 +662,8 @@ def observation(rows,case,key,trial,guard):
           rows[stop-1]['event']=='fighter' and actor(rows[stop-1]['data'])==src and
           frame(first['data'])==lo and frame(rows[stop-1]['data'])>hi and
           rows[stop-1]['data']['motion']==motion and
-          all((r['client'],r['generation'])==key for r in rows[start-1:stop]),'Source ou génération ambiguë')
+          all(r['seq']==i and r['run']==first['run'] and (r['client'],r['generation'])==key
+              for i,r in enumerate(rows[start-1:stop],start)),'Source ou génération ambiguë')
     source, targets, commands = [],defaultdict(list),[]
     for row in window:
         d = row['data']
@@ -633,7 +689,10 @@ def observation(rows,case,key,trial,guard):
         check(commands==mario_commands(case), 'Ordre des phases différent '+str(commands))
     else:
         check(not commands, 'Injection inattendue chez Zelda')
-    onset,reason = smash_start(rows,start,key,src,motion,mario)
+    if mario:
+        onset,reason = mario_start(rows,start,key,src,motion)
+    else:
+        onset,charge,reason = zelda_start(rows,start,key,src,motion)
     if reason:
         return None,reason
     count = 2 if mario else 1
@@ -646,11 +705,13 @@ def observation(rows,case,key,trial,guard):
         check(ident[2]==(0 if mario else 15) and (ident[3]!=0)==mario,
               'Couleurs ou personnages inattendus')
         offsets = {r['tick']-q['tick'] for r,q in lines}
-        check(offsets in ({0},{1}) and [q['seq'] for r,q in lines]==[r['seq'] for r in source],
+        complete = ([q['seq'] for r,q in lines]==[r['seq'] for r in source] if mario
+                    else bowser_samples(lines,source))
+        check(offsets in ({0},{1}) and complete,
               'Cible absente ou décalage instable pendant la frappe')
         ds = [r['data'] for r,q in lines]
         check(not any(d['attacks'] for d in ds),'La cible attaque pendant le test')
-        changes = [(frame(q['data']),round(r['data']['damage']-old['data']['damage'],3))
+        changes = [(frame(q['data']),round(r['data']['damage']-old['data']['damage'],3 if mario else 6))
                    for (old,_),(r,q) in zip(lines,lines[1:]) if r['data']['damage']!=old['data']['damage']]
         if abs(ds[0]['damage'])>.0001:
             return None,'Remets les dégâts à zéro'
@@ -687,11 +748,15 @@ def observation(rows,case,key,trial,guard):
             return None,'Place Zelda contre Bowser'
         step = 4 if case=='B3' else 8
         dates = list(range(9,24,step))+list(range(25,33,step))+[34]
-        expected = [round(1.2*(2 if f<25 else .8 if f<34 else 5),3) for f in dates]
-        check(hit and not shield and damage==[expected] and all(abs(f-g)<=1 for f,g in zip(ticks[0],dates))
+        base = [1.2*(2 if f<25 else .8 if f<34 else 5) for f in dates]
+        factor = 1 + .4*charge/60
+        check(hit and not shield and len(damage[0])==len(base)
+              and all(abs(actual-want*factor)<=.0001 for actual,want in zip(damage[0],base))
+              and all(abs(f-g)<=1 for f,g in zip(ticks[0],dates))
               and all(abs((b-a)-(y-x))<=1 for a,b,x,y in zip(ticks[0],ticks[0][1:],dates,dates[1:])),
               'Cadence ou dégâts de Zelda à vérifier '+str(info))
-        signature = dict(damage=damage, rehit=step)
+        info[0].update(charge=charge,expected=[round(x*factor,6) for x in base])
+        signature = dict(damage=[[round(x/factor,3) for x in damage[0]]], rehit=step, frames=ticks[0])
     # Déplacement relatif. Le départ absolu et le côté choisi par le joueur sont libres.
     anchors = [14,21,30] if mario else [8,23,32,34]
     travel = [round(abs(next(d['x'] for d in samples if frame(d)==f)-samples[0]['x']),3) for f in anchors]
@@ -857,6 +922,9 @@ def placement(ticks,kind,guard,motion,attacking_cpu,reference=None):
                 return 'Placement des CPU','Réinitialise les positions en entraînement. Ne frappe pas encore.','#ffc891'
         else:
             target = x
+    elif kind and gap<10:
+        side = 'à gauche' if target>x else 'à droite'
+        return 'Un pas en arrière', 'Recule un peu '+side+', puis relâche le stick.', '#a6cbff'
     elif guard and attacking_cpu is None:
         # Aide au placement avant de régler le CPU. Seul l'écart à F14 fait foi.
         if gap <= (reference+1 if reference is not None else 10):
@@ -880,7 +948,7 @@ def placement(ticks,kind,guard,motion,attacking_cpu,reference=None):
            for wave in ticks.values() for ident,d in wave.items()):
         return 'Arrête-toi ici','Relâche le stick et attends le vert.','#a6cbff'
     if kind:
-        return 'À toi • Smash haut','Un seul smash haut, sans charge. Regarde et écoute le dernier impact (feu).','#8bf5bb'
+        return 'À toi • Smash haut','Fais un smash haut bref. Regarde le feu sur Bowser et écoute le dernier impact.','#8bf5bb'
     side = 'à droite' if near['x']>x else 'à gauche'
     return 'À toi • Smash '+side, 'Donne un coup sec '+side+' avec le stick et appuie sur A en même temps. Relâche aussitôt.','#8bf5bb'
 
@@ -897,6 +965,7 @@ def wait_move(a,trace,client,case,key,guard,reference=None):
     pair = None
     attacking_cpu = None
     retry = None
+    missed = 0
     last_data = time.monotonic()
     active = {}
     deadline = time.monotonic()+390
@@ -930,8 +999,14 @@ def wait_move(a,trace,client,case,key,guard,reference=None):
                         report = None
                 if report:
                     a.record(f"{title} • relevés {trial} • {report['signature']}")
+                    if not mario:
+                        target = report['targets'][0]
+                        a.record(f"Charge {target['charge']} • variations mesurées {target['changes']}")
                     return trial
                 a.record('Essai écarté • '+reason)
+                if not mario:
+                    missed += 1
+                    check(missed<2,'Deux essais de Zelda écartés. Garde le journal. Dernier motif • '+reason)
                 retry = reason
         if batch:
             last_data = time.monotonic()
@@ -962,7 +1037,8 @@ def wait_move(a,trace,client,case,key,guard,reference=None):
                 # Mario se décale pendant la charge. Ne pas faire lâcher le bouclier.
                 hint = HOLD_GUARD
             elif not guard and retry and hint[0]=='Remise à zéro':
-                hint = (retry, 'Remets les CPU à 0 %. Au prochain vert, relâche immédiatement le smash.', '#ffc891')
+                hint = (retry, 'Remets les CPU à 0 %. Au prochain vert, relâche immédiatement le smash.'
+                        if mario else 'Remets Bowser à 0 %. Attends le vert pour un dernier essai.', '#ffc891')
             elif hint[2]=='#8bf5bb':
                 retry = None
             if hint!=last_hint:
@@ -1095,12 +1171,12 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archiv
     key = dict(version=engine(a,c),info=info,case=case,mode=mode,project=c.digest(trial/'modproject.json'),
                package=c.digest(trial/'package/plugin.nro'), previous=previous)
     if reference is not None:
-        check(case=='B2' and mode=='live' and archive is None,'Contrôle B2 incompatible')
+        check(case=='B2' and mode=='live','Contrôle B2 incompatible')
         tag = 'B2 • Reprise Live'
         key['reference'] = reference
     if archive is not None:
         check(case in CASES[:2] and key['version'][0]==MARIO_CHECKER[0], 'Lanceur Mario différent')
-        key['version'] = MARIO_CHECKER
+        key['version'] = MARIO_CHECKER if reference is None else PLACEMENT_CHECKER
         candidates = [archive/label/'conforme.json']
     else:
         candidates = sorted(a.STORE.glob('A75_B_*/'+label+'/conforme.json'),reverse=True)
@@ -1176,11 +1252,19 @@ def run(a,folder,c,p):
     info = audit_a(a,c,before,sd,built)
     archive = None
     name = os.environ.get('VISIONARY_B_REPRISE')
+    control_archive = None
+    control_name = os.environ.get('VISIONARY_B_CONTROLE')
     if name:
         check(re.fullmatch(r'A75_B_\d{8}_\d{6}_\d{6}',name),'Nom de séance B invalide')
         archive = c.plain(a.STORE/name)
         check(all(c.plain(archive/(case+'_'+mode)/'conforme.json').is_file()
                   for case in CASES[:2] for mode in MODES),'Quatre dossiers Mario complets requis pour la reprise.')
+    if control_name:
+        check(archive and re.fullmatch(r'A75_B_\d{8}_\d{6}_\d{6}',control_name),
+              'Dossier de contrôle B2 invalide')
+        control_archive = c.plain(a.STORE/control_name)
+        check(c.plain(control_archive/'B2_live/conforme.json').is_file(),
+              'Contrôle B2 absent. Aucune séance relancée.')
     check(min(shutil.disk_usage(d).free for d in (folder,a.REPO,sd))>=3*2**30,
           'Espace insuffisant pour les compilations et les captures')
     empty = a.a6_spec(c,first)['script']['sessions'][0][0]['message']['rules']
@@ -1205,16 +1289,22 @@ def run(a,folder,c,p):
         c.compare(*sessions)
         if case=='B2' and archive is not None:
             control = placement_control(sessions,reports)
+            check(control or not control_archive,'Contrôle B2 sans écart initial')
             if control:
                 # La première paire reste archivée. Un seul contrôle indépendant,
                 # choisi d'après la distance avant contact, sans changer le seuil.
                 control['paths'] = paths[-2:]
                 ref = control['distances'][1]
-                a.record(f"B2 • distances initiales {control['distances'][0]:.3f} et {ref:.3f}. "
-                         "Les quatre captures sont conservées. Reprise du Live seul.")
+                if control_archive:
+                    check(c.read(c.plain(control_archive/'controle-placement.json'))==control,
+                          'Le contrôle B2 concerne une autre paire')
+                    a.record('B2 • Relecture du contrôle de placement, sans rejeu.')
+                else:
+                    a.record(f"B2 • distances initiales {control['distances'][0]:.3f} et {ref:.3f}. "
+                             "Les quatre captures sont conservées. Reprise du Live seul.")
                 c.write_new(folder/'controle-placement.json',control)
                 work, pair, measures = run_one(a,c,p,folder,repo,info,case,'live',built,remaining,empty,
-                                               used.copy(),reference=ref)
+                                               used.copy(),archive=control_archive,reference=ref)
                 run_id = pair[0]['config']['run']
                 check(run_id not in seen,'Contrôle B2 réutilisé')
                 seen.add(run_id)
