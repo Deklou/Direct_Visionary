@@ -469,6 +469,13 @@ def observation(rows,case,key,trial,guard):
           frame(first['data'])==lo and frame(rows[stop-1]['data'])>hi and
           rows[stop-1]['data']['motion']==motion and
           all((r['client'],r['generation'])==key for r in rows[start-1:stop]),'Source ou génération ambiguë')
+    if guard:
+        # Même condition en direct et à la relecture. Le menu peut laisser
+        # les deux CPU attaquer avant que le changement d'effectif soit visible.
+        pair = guard_pair(stable_ticks(rows[max(0,start-96):start],key))
+        if not pair or pair[1]!=src or any(r['event']=='fighter' and actor(r['data']) not in pair
+                                          for r in window):
+            return None,'Attente d’un seul CPU Mario'
     source, targets, commands = [],defaultdict(list),[]
     for row in window:
         d = row['data']
@@ -504,7 +511,7 @@ def observation(rows,case,key,trial,guard):
             return None,reason
     count = 1 if guard or not mario else 2
     if len(targets)!=count:
-        if len(targets)<count or guard and len(targets)==2:
+        if len(targets)<count:
             return None,'Choisis un CPU' if count==1 else 'Choisis deux CPU immobiles'
         raise ValueError('Cibles ambiguës ou remplacées pendant le coup')
     info = []
@@ -635,21 +642,45 @@ def closest_position(x, left, right):
     return min(choices,key=lambda p:abs(p-x),default=None)
 
 
-def position_hint(rows,kind,guard,key,motion):
-    waiting = ('Attends', 'Je vérifie le placement. Ne frappe pas.', '#a6cbff')
+def stable_ticks(rows,key):
     # Le dernier tick peut être incomplet pendant la lecture du fichier.
-    recent = [r for r in rows[-96:] if r['event']=='fighter' and
-              (r['client'],r['generation'])==key]
+    recent = [r for r in rows[-96:] if r['event']=='fighter']
     if not recent:
-        return waiting
+        return None
     end = recent[-1]['tick']
     ticks = defaultdict(dict)
     for r in recent:
         if end-12<=r['tick']<end:
             d = r['data']
+            if (r['client'],r['generation'])!=key:
+                return None
+            # La fin de charge et le départ du smash peuvent se suivre au
+            # même tick. Seul le placement utilise le dernier état par acteur.
             ticks[r['tick']][actor(d)] = d
     if len(ticks)!=12 or any(row.keys()!=ticks[end-1].keys() for row in ticks.values()):
-        return waiting
+        return None
+    return ticks
+
+
+def guard_pair(ticks):
+    if not ticks:
+        return None
+    ids = sorted(ticks[max(ticks)],key=lambda i:i[3])
+    if (len(ids)==2 and ids[0][0]!=ids[1][0] and ids[0][2:]==(0,0)
+            and ids[1][2]==0 and ids[1][3]!=0):
+        return tuple(ids)
+    return None
+
+
+ONE_CPU = ('Bouclier 1/3 • Un seul adversaire', 'Dans le menu, mets 1 CPU. Laisse-le immobile et reprends le jeu.', '#a6cbff')
+CPU_ACTION = ('Bouclier 3/3 • Action du CPU', 'Choisis « Smash latéral » pour le CPU. Dès la reprise, maintiens ton bouclier.', '#8bf5bb')
+HOLD_GUARD = ('Bouclier 3/3 • À toi', 'Garde le bouclier appuyé. Laisse Mario te frapper.', '#8bf5bb')
+
+
+def placement(ticks,kind,guard,motion,attacking_cpu):
+    if not ticks:
+        return 'Attends', 'Je vérifie le placement. Ne frappe pas.', '#a6cbff'
+    end = max(ticks)+1
     actors = list(ticks[end-1].values())
     j1 = [d for d in actors if d['kind']==kind and d['costume']==0]
     if len(j1)!=1:
@@ -657,7 +688,7 @@ def position_hint(rows,kind,guard,key,motion):
     me = j1[0]
     others = [d for d in actors if d is not me]
     if guard and len(others)!=1:
-        return 'Bouclier • Change le CPU','Dans le menu entraînement, garde un seul CPU Mario et choisis le smash latéral.','#a6cbff'
+        return ONE_CPU
     if len(others)!=(1 if kind else 2) and not guard:
         return 'Menu entraînement', ('Choisis un Bowser immobile.' if kind else 'Choisis deux Mario immobiles.'),'#ffc891'
     if any(d['kind']!=(15 if kind else 0) or (d['costume']==0)!=(kind!=0) for d in others):
@@ -682,16 +713,22 @@ def position_hint(rows,kind,guard,key,motion):
         target = x
     if target!=x:
         side = 'à droite' if target>x else 'à gauche'
+        if guard:
+            if attacking_cpu==near['object']:
+                return 'Bouclier 3/3 • Approche-toi', 'Avance '+side+' vers Mario. Une fois tout près, maintiens ton bouclier.', '#a6cbff'
+            return 'Bouclier 2/3 • Approche-toi', 'Marche '+side+' jusqu’à être contre Mario. Ne frappe pas.', '#a6cbff'
         return 'Marche '+side,'Fais quelques petits pas puis arrête-toi. Attends le vert.','#a6cbff'
     if guard:
-        return 'Bouclier • À toi','Maintiens ton bouclier face au smash latéral du CPU. Ne frappe pas.','#8bf5bb'
+        if attacking_cpu!=near['object']:
+            return CPU_ACTION
+        return HOLD_GUARD
     if any(d['air'] or d['attacks'] or d['stopped'] or abs(d['x']-ticks[end-1][ident]['x'])>.25
            for wave in ticks.values() for ident,d in wave.items()):
         return 'Arrête-toi ici','Relâche le stick et attends le vert.','#a6cbff'
     if kind:
         return 'À toi • Smash haut','Un seul smash haut, sans charge. Regarde et écoute le dernier impact (feu).','#8bf5bb'
     side = 'à droite' if near['x']>x else 'à gauche'
-    return 'À toi • Smash '+side, 'Une impulsion, puis relâche aussitôt. Un seul coup pour les deux Mario.','#8bf5bb'
+    return 'À toi • Smash '+side, 'Donne un coup sec '+side+' avec le stick et appuie sur A en même temps. Relâche aussitôt.','#8bf5bb'
 
 
 def wait_move(a,trace,client,case,key,guard):
@@ -699,12 +736,12 @@ def wait_move(a,trace,client,case,key,guard):
     mario = who=='mario'
     lo,hi = (14,31) if mario else (8,35)
     motion = hash40(move)
+    side_smash = (motion,hash40('attack_s4_hold'))
     title = 'Bouclier' if guard else 'Deux cibles' if mario else 'Smash haut'
-    if guard:
-        a.show(case+' • Bouclier', 'Menu entraînement • garde un seul CPU Mario et choisis le smash latéral.')
-    else:
-        a.show(case+' • '+title, 'Ne frappe pas encore. Je vérifie le placement.')
-    last_hint = None
+    last_hint = ONE_CPU if guard else (title,'Ne frappe pas encore. Je vérifie le placement.','#a6cbff')
+    a.show(case+' • '+last_hint[0],*last_hint[1:])
+    pair = None
+    attacking_cpu = None
     retry = None
     last_data = time.monotonic()
     active = {}
@@ -718,6 +755,8 @@ def wait_move(a,trace,client,case,key,guard):
             if d['kind']!=kind or (d['costume']!=0)!=guard:
                 continue
             ident = actor(d)
+            if guard and (not pair or ident!=pair[1]):
+                continue
             f = frame(d)
             if (row['client'],row['generation'])!=key or d['motion']!=motion:
                 active.pop(ident,None)
@@ -733,15 +772,35 @@ def wait_move(a,trace,client,case,key,guard):
                 retry = reason
         if batch:
             last_data = time.monotonic()
-            hint = position_hint(trace.rows,kind,guard,key,motion)
-            if not guard and retry and hint[0]=='Remise à zéro':
+            ticks = stable_ticks(trace.rows,key)
+            if guard:
+                # L'effectif confirmé autorise uniquement les gestes du prochain lot.
+                current = guard_pair(ticks)
+                if current!=pair:
+                    active.clear()
+                pair = current
+                if ticks and not pair:
+                    attacking_cpu = None
+                if pair and any(r['event']=='fighter' and actor(r['data'])==pair[1] and
+                                (r['client'],r['generation'])==key and
+                                r['data']['motion'] in side_smash for r in batch):
+                    attacking_cpu = pair[1][0]
+            hint = placement(ticks,kind,guard,motion,attacking_cpu)
+            if not ticks and last_hint and (last_hint in (ONE_CPU,CPU_ACTION) or
+                                            last_hint[0] in ('Coup en cours','Arrête-toi ici','Remise à zéro')):
+                hint = last_hint
+            elif (guard and pair and last_hint in (CPU_ACTION,HOLD_GUARD) and not retry
+                  and ticks[max(ticks)][pair[1]]['motion'] in side_smash):
+                # Mario se décale pendant la charge. Ne pas faire lâcher le bouclier.
+                hint = HOLD_GUARD
+            elif not guard and retry and hint[0]=='Remise à zéro':
                 hint = (retry, 'Remets les CPU à 0 %. Au prochain vert, relâche immédiatement le smash.', '#ffc891')
             elif hint[2]=='#8bf5bb':
                 retry = None
             if hint!=last_hint:
                 a.show(case+' • '+hint[0],hint[1],hint[2])
                 last_hint = hint
-        elif last_hint and last_hint[2]=='#8bf5bb' and time.monotonic()-last_data>2:
+        elif last_hint and last_hint!=CPU_ACTION and last_hint[2]=='#8bf5bb' and time.monotonic()-last_data>2:
             a.show(case+' • En attente','Attends la reprise des relevés.')
             last_hint = None
         if trace.last_checkpoint >= trace.config['ticks']-600:
