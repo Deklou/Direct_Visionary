@@ -18,7 +18,8 @@ from datetime import datetime
 STAGE = "A3"
 REV = "32f67533846a8f1cece52c00fd86574163a41fe9"
 PREVIOUS = REV
-CANDIDATE = "d1071a23e6e946f1d8e6d3369176295ca503a302"
+PARENT = "d1071a23e6e946f1d8e6d3369176295ca503a302"
+CANDIDATE = "1e194e7c2c6fcc0f3df2feb391b34bc19e5c3d89"
 REPO = Path.home() / "Desktop" / "Direct_Visionary_Test"
 STORE = REPO.parent / "Visionary_Test" / "validation"
 FIGHTER, MOTION = 21, 49064254701
@@ -970,9 +971,9 @@ def compile_package(c, work, package):
     cmd = (f"cd {linux(root)} && CARGO_TERM_COLOR=never VISIONARY_RUNTIME_RULES={linux(manifest)} "
            "CARGO_TARGET_DIR=target-runtime-sound RUSTFLAGS='-C link-arg=-Wl,--gc-sections' "
            "cargo skyline build --release --features shared-runtime,effect-transform-test")
-    if STAGE != "A6":
+    if package.name not in A6_IDS:
         show("A5   •   Compilation", "Laisse Ryujinx et Visionary fermés. La copie démarrera automatiquement.")
-    filename = f"compilation-{package.name}.log" if STAGE == "A6" else "compilation.log"
+    filename = f"compilation-{package.name}.log" if package.name in A6_IDS else "compilation.log"
     with (work / filename).open("xb") as log:
         proc = subprocess.run(["wsl.exe", "--", "bash", "-lc", cmd], cwd=root,
                               stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
@@ -1098,7 +1099,7 @@ def a5_install(c, work, sd, info):
 
 def a5_move(trace, client, n, entry, step, *, a6=None):
     near = a6 is not None or n > 3
-    label = f"A6 {a6['index']}/5" if a6 else f"{n}/6"
+    label = a6_label(a6["index"]) if a6 else f"{n}/6"
     where = "Place-toi contre Mario au sol." if near else "Reste loin de Mario."
     gesture = "Fais un grand saut sur place, puis A en montant."
     if n == 6 and trace.hit_jump == "jump_f_mini":
@@ -1722,7 +1723,7 @@ def advance_repo():
           git("remote", "get-url", "origin").lower().removesuffix(".git") ==
           "https://github.com/deklou/direct_visionary", "Vérifie la branche de test et le dépôt")
     head = git("rev-parse", "HEAD")
-    check(head in (PREVIOUS, REV) and not git("status", "--porcelain", "--", ".", ":(exclude)dev.ps1") and
+    check(head in (PARENT, REV) and not git("status", "--porcelain", "--", ".", ":(exclude)dev.ps1") and
           not git("diff", "--cached", "--name-only"), "Révision ou modifications locales inattendues")
     if head == REV:
         return
@@ -1876,18 +1877,14 @@ def recover_group(c, pi, info):
 
 
 def completed(c, stage, info):
-    checkers = {c.digest(Path(__file__))}
-    if stage in ("A5", "A1", "A2"):
-        checkers.add(FIRST_GROUP_CHECKER)
-    if stage == "A3" and STAGE == "A6":
-        checkers.add("d0c2fe2b516aa82e53f89491799b7ae4bc35088431bae443144f0ce6838523a1")
+    checker = c.digest(Path(__file__))
     for ok in sorted(STORE.glob(f"A75_GroupeA_*/{stage}/conforme.json"), reverse=True):
         work = c.plain(ok).parent
         stamp = c.read(ok)
         if stamp["build"] != REV or stamp["candidate"] != info["candidate"]:
             continue
         check(c.read(c.plain(work.parent / "candidat.json")) == info and
-              stamp["checker"] in checkers and stamp["stage"] == stage and
+              stamp["checker"] == checker and stamp["stage"] == stage and
               stamp["files"] == proof_files(c, work), "Dossier de reprise modifié")
         plan, rows = c.verify(work / "pilot", REV)
         check_recording(plan, rows)
@@ -1899,7 +1896,7 @@ def completed(c, stage, info):
 
 def proof_files(c, work):
     return {f:c.digest(c.plain(work / f)) for f in ("mesures.json","restored.json","pilot/finish.json",
-            "attendu.json","scenario.json","modproject.json")}
+            "attendu.json","scenario.json","modproject.json","console-ryujinx.log")}
 
 
 def review_marth(c, done, info, sd):
@@ -1940,7 +1937,7 @@ def review_marth(c, done, info, sd):
     record("Aucune attaque complète sous le projet 3. Seule la séance de Marth est à refaire.")
 
 
-def group_a(folder, c, pi, p, *, only_marth=False):
+def group_a(folder, c, pi, p, *, only_marth=False, live=None):
     c.closed()
     first = c.plain(STORE / "A75_Premier")
     old = c.read(c.plain(first / "backup.json"))
@@ -1964,7 +1961,7 @@ def group_a(folder, c, pi, p, *, only_marth=False):
               "Espace libre insuffisant pour la compilation")
         refs = {s:previous_trial(c, s, old) for s in ORDER[1:]}
         record("Scénarios A1 à A3 relus. Nouvelles mesures requises sur " + REV)
-        built = compile_live(c, folder, sd)
+        built = live if live is not None else compile_live(c, folder, sd)
     info = dict(old, build=REV, candidate=c.digest(built))
     check(info["candidate"] not in (old["candidate"], old["before"][c.LIVE.as_posix()]), "Ancien NRO")
     c.write_new(folder / "candidat.json", info)
@@ -1974,6 +1971,8 @@ def group_a(folder, c, pi, p, *, only_marth=False):
     for index, stage in enumerate(ORDER,1):
         previous = completed(c, stage, info)
         if previous:
+            if live is not None:
+                check_boot(c,previous)
             record(stage + " déjà conforme, dossier relu " + str(previous))
             work = previous
         else:
@@ -1984,7 +1983,8 @@ def group_a(folder, c, pi, p, *, only_marth=False):
             load_code()
             work = c.plain(folder / stage)
             work.mkdir()
-            show(f"{index}/4   •   {stage}   •   {TARGETS[6 if stage == 'A5' else refs[stage][1]['filter']['kind']]}",
+            progress = f"{index+5}/9" if live is not None else f"{index}/4"
+            show(f"{progress}   •   {stage}   •   {TARGETS[6 if stage == 'A5' else refs[stage][1]['filter']['kind']]}",
                  "Laisse Visionary fermé. La copie de Ryujinx démarre automatiquement.")
             if stage == "A5":
                 run_a5(work, c, p, group=info)
@@ -1995,6 +1995,8 @@ def group_a(folder, c, pi, p, *, only_marth=False):
             check(result["exit_code"] & 0xFFFFFFFF in (0, 0xC0000374),
                   "Nouvelle erreur de fermeture de Ryujinx. Envoie le bilan.")
             check(c.inventory(source) == c.inventory(sd) == info["before"], "Écart après restauration")
+            if live is not None:
+                check_boot(c,work)
             c.write_new(work / "conforme.json", dict(stage=stage, build=REV, candidate=info["candidate"],
                         checker=c.digest(Path(__file__)), files=proof_files(c, work)))
             record(stage + " conforme. Restauration vérifiée.")
@@ -2005,7 +2007,9 @@ def group_a(folder, c, pi, p, *, only_marth=False):
     detail = "Copie restaurée. Envoie le bilan."
     if warnings:
         detail += " Sortie anormale après capture sur " + ", ".join(warnings) + "."
-    show("A5, A1, A2 et A3 conformes", detail, "#ffc891" if warnings else "#8bf5bb")
+    if live is None:
+        show("A5, A1, A2 et A3 conformes", detail, "#ffc891" if warnings else "#8bf5bb")
+    return done, warnings
 
 
 def verify_cape(rows,log):
@@ -2130,7 +2134,33 @@ def play_air(c, p, out, trace, sd):
 # Deux dégâts incompatibles, une vitesse indépendante et un troisième apport de hitlag.
 A6_IDS = {name: "75a6" + name.lower() + "0"*27 for name in "ABC"}
 A6_STEPS = ("deux mods", "ordre inverse", "priorité à A", "priorité retirée", "trois mods")
+# Reproduire d’abord le démarrage interrompu, puis retirer la priorité au même ordre.
+A6_ORDER = (3, 4, 1, 2, 5)
 A6_BINS = ("Visionary75Test1", "Visionary75Test2", "Visionary75Test3")
+
+
+def a6_label(index):
+    return f"{A6_ORDER.index(index)+1}/9 • A6 (E{index})"
+
+
+def check_boot(c, work):
+    # Le journal Skyline donne la base réelle de main et les hooks installés par chaque NRO.
+    path = c.plain(work / "console-ryujinx.log")
+    base, inside, flags, landing = None, False, 0, 0
+    with path.open(encoding="utf-8-sig", errors="replace") as stream:
+        for line in stream:
+            if "[skyline_main] text:" in line:
+                base = int(line.split("[skyline_main] text:",1)[1].split()[0],16)
+            if "[PluginManager] Running `main` for " in line:
+                inside = line.strip().endswith("/lib_effect_viewer.nro")
+            if inside and base and "[And64InlineHook]" in line:
+                match = re.search(r"inline hook (0x[0-9a-fA-F]+)->.*successfully!",line)
+                if match:
+                    offset = int(match[1],16) - base
+                    flags += offset == 0x208DC90
+                    landing += offset == 0x2087860
+    record(f"Démarrage Visionary | on_flag {flags} | init_settings {landing}")
+    check(flags == landing == 1, "Installation unique des deux hooks non confirmée. Conserve la console de la séance.")
 
 
 def a6_inputs():
@@ -2260,8 +2290,8 @@ def a6_expected(c, index, stock, results):
     from itertools import permutations
     slots = "AB" if index == 1 else "BAC" if index == 5 else "BA"
     orders = ["".join(order) for order in permutations(slots)]
-    if 2 <= index <= 4:
-        orders = [results[0]["order"][::-1]]
+    if index != 5:
+        orders = [slots]
     return dict(build=REV, index=index, slots=slots, orders=orders, priority="A" if index==3 else None,
                 rate=[1.,1.], damage={jump:values[0 if index==3 else 1] for jump,values in DAMAGE.items()},
                 jump=results[0]["jump"] if results else None, longer_stop=index==5,
@@ -2377,19 +2407,21 @@ def a6_review(c, work, expected, spec, info, results):
     a5_check_sites(1, a5_sites(raw,rows,[entry])[0])
     check(not expected["jump"] or report["jump"] == expected["jump"], "Hauteurs de saut différentes")
     check(report["rates"] == [[1.],[1.]] and report["masks"] == [[1],[1]], "Vitesse ou activation différente")
-    if expected["index"] in (2,4,5):
+    controls = [r for r in results if r["index"] in (1,2,4)]
+    if controls:
         for key in ("stopped","impact_ticks"):
             if expected["longer_stop"]:
-                check(report[key] > max(results[i][key] for i in (0,1,3))+1, "Arrêt prolongé du troisième mod absent")
+                check(report[key] > max(r[key] for r in controls)+1, "Arrêt prolongé du troisième mod absent")
             else:
-                check(abs(report[key]-results[0][key])<=1, "Arrêt différent à dégâts identiques")
-    record(f"A6 {expected['index']}/5 | ordre {order} | saut {report['jump']} | dégâts {report['deltas']} "
+                check(all(abs(report[key]-r[key])<=1 for r in controls), "Arrêt différent à dégâts identiques")
+    check_boot(c, work)
+    record(f"{a6_label(expected['index'])} | ordre {order} | saut {report['jump']} | dégâts {report['deltas']} "
            f"| progression {report['rates']} | arrêt Mario {report['stopped']}.")
     return report
 
 
 def a6_one(c, p, folder, info, stock, built, spec, results):
-    index = len(results)+1
+    index = A6_ORDER[len(results)]
     expected = a6_expected(c, index, stock, results)
     for ok in sorted(STORE.glob(f"A75_A6_*/E{index}/conforme.json"),reverse=True):
         work = c.plain(ok).parent
@@ -2400,7 +2432,7 @@ def a6_one(c, p, folder, info, stock, built, spec, results):
               stamp["files"] == proof_files(c,work), "Dossier de reprise A6 modifié")
         report = a6_review(c,work,expected,spec,info,results)
         check(report == c.read(work/"mesures.json")["report"], "Résultat A6 modifié")
-        record(f"A6 {index}/5 déjà vérifiée.")
+        record(a6_label(index)+" déjà vérifiée.")
         return work,report
     c.closed()
     load_code()
@@ -2409,7 +2441,7 @@ def a6_one(c, p, folder, info, stock, built, spec, results):
     exe,_ = check_pair(c,STORE/"A75_Premier",source,base,copy,sd,info["before"])
     work = c.plain(folder/f"E{index}")
     work.mkdir()
-    show(f"A6 {index}/5   •   " + A6_STEPS[index-1], "Laisse les applications fermées. La copie démarre automatiquement.")
+    show(a6_label(index)+"   •   " + A6_STEPS[index-1], "Laisse les applications fermées. La copie démarre automatiquement.")
     project = c.plain(REPO/"tests/validation_projects/vanilla/modproject.json")
     check(c.read(project)["fighters"] == {}, "Projet de référence non vide")
     shutil.copyfile(project,work/"modproject.json")
@@ -2422,7 +2454,7 @@ def a6_one(c, p, folder, info, stock, built, spec, results):
         inventory = a6_install(c,work,sd,info,stock,built,expected)
         plan, select = a6_prepare(c,work,sd,expected,inventory)
         status = capture_live(c,p,work,sd,exe,plan,a6_play,
-                  f"A6 {index}/5. Kirby J1, Mario CPU immobile à 0 %, premiers costumes. "
+                  f"{a6_label(index)}. Kirby J1, Mario CPU immobile à 0 %, premiers costumes. "
                   "Terrain d’entraînement, usure désactivée. Attends le vert.", select=select)
     finally:
         if (work/"intent.json").exists():
@@ -2436,7 +2468,8 @@ def a6_one(c, p, folder, info, stock, built, spec, results):
     return work,report
 
 
-def run_a6(folder, c, p):
+def run_a6(folder, c, p, pi):
+    global STAGE
     c.closed()
     first = c.plain(STORE/"A75_Premier")
     old = c.read(c.plain(first/"backup.json"))
@@ -2456,15 +2489,23 @@ def run_a6(folder, c, p):
         check(c.inventory(source)==old["before"], "Inventaire d’origine différent")
         show("Copie rétablie", "La restauration est vérifiée. Relance la même commande pour reprendre.")
         return
+    if recover_group(c, pi, old):
+        return
     check_pair(c,first,source,base,copy,sd,old["before"])
     check(min(shutil.disk_usage(path).free for path in (REPO,sd,folder))>=2*2**30, "Espace libre insuffisant")
     built = c.plain(REPO/"plugins/slight_replica/target/aarch64-skyline-switch/release"/c.LIVE.name)
-    check(("nro3-"+REV).encode() in built.read_bytes(), "Autre version du NRO de test")
-    group = dict(old,build=REV,candidate=c.digest(built))
-    show("A6   •   Vérifications", "Relecture des quatre séances et du NRO. Laisse les applications fermées.")
-    for stage in ORDER:
-        check(completed(c,stage,group), stage+" non vérifiée sur ce NRO")
-    info = dict(group,checker=c.digest(Path(__file__)))
+    checker = c.digest(Path(__file__))
+    previous = [c.read(c.plain(f)) for f in STORE.glob("A75_A6_*/candidat.json")]
+    verified = [x for x in previous if x.get("build") == REV and x.get("checker") == checker]
+    if verified:
+        known = dict(old,build=REV,candidate=c.digest(built),checker=checker)
+        check(all(x == known for x in verified), "Autre version du NRO de test")
+    else:
+        built = compile_live(c, folder, sd)
+    check(("nro3-"+REV).encode() in built.read_bytes(), "Révision du NRO différente")
+    info = dict(old,build=REV,candidate=c.digest(built),checker=checker)
+    check(info["candidate"] not in (old["candidate"], old["before"][c.LIVE.as_posix()]), "Ancien NRO")
+    record("Live vérifié " + info["candidate"])
     c.write_new(folder/"candidat.json",info)
     spec = a6_spec(c,first)
     stock = a6_packages(c,folder,info)
@@ -2475,13 +2516,25 @@ def run_a6(folder, c, p):
         results.append(report)
         paths.append(str(work))
         if c.read(work/"mesures.json")["exit_code"]:
-            warnings.append(len(results))
+            warnings.append("E"+str(report["index"]))
     check(c.inventory(source)==c.inventory(sd)==info["before"], "Inventaire final différent")
     c.write_new(folder/"bilan.json",dict(info=info,sessions=paths,results=results,unexpected_exit=warnings))
-    detail = "Ordres inversés, priorité, retrait et troisième mod vérifiés. Copie restaurée."
+    show("A6 conforme • 5/9", "Copie restaurée. Laisse les applications fermées pour les quatre séances suivantes.")
+    group = c.plain(STORE/("A75_GroupeA_"+datetime.now().strftime("%Y%m%d_%H%M%S_%f")))
+    group.mkdir()
+    record("Résultats des quatre séances " + str(group))
+    try:
+        STAGE = "GroupeA"
+        done, other = group_a(group, c, pi, p, live=built)
+    finally:
+        STAGE = "A6"
+    warnings.extend(other)
+    check(c.inventory(source)==c.inventory(sd)==info["before"], "Écart après le dernier contrôle")
+    c.write_new(folder/"reprise.json",dict(info=info, a6=paths, groupe=done, unexpected_exit=warnings))
+    detail = "Copie restaurée, inventaire de la source inchangé. Envoie le bilan."
     if warnings:
-        detail += " Sortie anormale après capture " + str(warnings) + "."
-    show("A6   •   Cinq séances conformes",detail+" Envoie le bilan.","#ffc891" if warnings else "#8bf5bb")
+        detail += " Sortie anormale après capture sur " + ", ".join(warnings) + "."
+    show("9/9 • A6, A5, A1, A2 et A3 conformes",detail,"#ffc891" if warnings else "#8bf5bb")
 
 
 def worker():
@@ -2489,7 +2542,7 @@ def worker():
     try:
         if STAGE in ("GroupeA","A6"):
             REV = CANDIDATE
-            if STAGE == "GroupeA" and len(sys.argv) == 2:
+            if len(sys.argv) == 2:
                 advance_repo()
         if STAGE in ("Bilan", "BilanA5"):
             os.environ["GIT_OPTIONAL_LOCKS"] = "0"
@@ -2511,7 +2564,7 @@ def worker():
             record("Résultats locaux "+str(work))
             show("Vérification de la copie","Laisse Visionary et Ryujinx fermés. Le test ouvre lui-même la copie.")
             if STAGE == "A6":
-                run_a6(work, c, p)
+                run_a6(work, c, p, pi)
                 return
             if STAGE == "GroupeA":
                 group_a(work, c, pi, p, only_marth=sys.argv[2:] == ["A3"])
