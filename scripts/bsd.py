@@ -423,7 +423,8 @@ def run(work, c, pi, p):
             if process.poll() is None:
                 reason = "Essai interrompu. " + str(error) if error else "Capture terminée. Garde le panneau ouvert."
                 show("Ferme la copie de Ryujinx", reason, "#ffc891")
-                process.wait()
+            status = process.wait()
+            record("Sortie BSD " + exit_text(status))
             show("Vérifications", "Archivage et restauration de la copie en cours.")
         if error is not None:
             if c.plain(sd / c.DIAG).is_file():
@@ -442,7 +443,10 @@ def run(work, c, pi, p):
                 client=c.digest(out / "client.json")))
     record(f"Révision {REV} | Séance {plan['config']['run']} | {len(rows)} relevés.")
     record("Taux contrôlés pour chaque attaque " + str([[round(v, 3) for _, v in m] for m in measured]))
-    show("A3 vérifié", "Vitesses conservées sur les trois attaques. Copie restaurée.", "#8bf5bb")
+    if status:
+        show("A3   •   Sortie anormale", "Vitesses conformes et copie restaurée. Sortie BSD " + exit_text(status), "#ffb396")
+    else:
+        show("A3 vérifié", "Vitesses conservées sur les trois attaques. Copie restaurée.", "#8bf5bb")
 
 
 def targets(c):
@@ -635,6 +639,7 @@ def native_session(c, work, sd, exe):
         raise
     finally:
         status = process.wait()
+        record("Sortie BSD " + exit_text(status))
         show("Vérifications", "Archivage du témoin et restauration de la copie.")
     captures = new_screens(c, folder, previous)
     check(captures, "Aucune nouvelle capture de Smash détectée dans la copie")
@@ -708,13 +713,148 @@ def run_a4(work, c):
     linked = "oui" if facts["screenshot_logged"] else "non confirmé"
     record(f"Captures Smash {facts['count']} | dernière capture liée au journal {linked} "
            f"| sortie BSD {facts['exit_code']} | SHA-256 {facts['png']}")
+    if facts["exit_code"]:
+        show("A4   •   Sortie anormale", "Copie restaurée. Sortie BSD " + exit_text(facts["exit_code"]) +
+             ". Conserve la capture et copie le bilan.", "#ffb396")
+        return
     show("A4   •   Témoin à vérifier", "Copie restaurée. Envoie le bilan et la dernière capture A4.png. "
          "Le coup et les dégâts restent à confirmer.", "#ffc891")
+
+
+def exit_text(code):
+    value = code & 0xffffffff
+    label = " (corruption du tas)" if value == 0xc0000374 else ""
+    return f"0x{value:08X}{label}"
+
+
+def application_events(start, end):
+    # N'extraire que les champs techniques des erreurs Ryujinx pendant la séance.
+    script = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$filter = @{ LogName='Application'; Id=1000,1001,1026
+    StartTime=[datetime]::FromFileTime(START_TICKS)
+    EndTime=[datetime]::FromFileTime(END_TICKS) }
+try {
+    $events = Get-WinEvent -FilterHashtable $filter -ErrorAction Stop
+} catch {
+    if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { exit 0 }
+    exit 2
+}
+foreach ($e in $events) {
+    $data = @{}
+    $xml = [xml]($e.ToXml())
+    foreach ($d in $xml.GetElementsByTagName('Data')) {
+        $data[$d.GetAttribute('Name')] = $d.InnerText
+    }
+    $time = $e.TimeCreated.ToString('HH:mm:ss')
+    if ($e.Id -eq 1000 -and $e.ProviderName -eq 'Application Error' -and !$data.AppName -and $e.Properties.Count -ge 11) {
+        $fields = @($e.Properties | ForEach-Object { $_.Value })
+        $data = @{ AppName=$fields[0]; ModuleName=$fields[3]; ModuleVersion=$fields[4]
+                   ExceptionCode=$fields[6]; FaultingOffset=$fields[7]; AppPath=$fields[10] }
+    }
+    if ($e.Id -eq 1000 -and $data.AppName -eq 'Ryujinx.exe') {
+        if ($data.AppPath -and $data.AppPath -notlike '*\Visionary75_A\Ryujinx.exe') { continue }
+        $origin = if ($data.AppPath) { 'copie' } else { 'chemin inconnu' }
+        "$time 1000 $origin | $($data.ModuleName) $($data.ModuleVersion) | $($data.ExceptionCode) +$($data.FaultingOffset)"
+    } elseif ($e.Id -eq 1001 -and $data.P1 -eq 'Ryujinx.exe' -and $data.EventName -in 'APPCRASH','BEX64') {
+        "$time 1001 WER $($data.EventName) | $($data.P4) | P7=$($data.P7) P8=$($data.P8)"
+    } elseif ($e.Id -eq 1026 -and $e.ProviderName -eq '.NET Runtime' -and $e.Message -match '\bRyujinx\.exe\b') {
+        "$time 1026 .NET Runtime | Ryujinx"
+    }
+}
+"""
+    def ticks(t):
+        return str(int(t * 10000000) + 116444736000000000)
+    script = script.replace("START_TICKS", ticks(start)).replace("END_TICKS", ticks(end))
+    try:
+        p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                           capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return "lecture Windows indisponible"
+    if p.returncode or p.stderr.strip():
+        return "journal Application inaccessible"
+    lines = p.stdout.decode("utf-8-sig", "replace").splitlines()
+    return " / ".join(lines[:6]) or "aucun événement Ryujinx trouvé"
+
+
+def log_summary(path):
+    # La console et le journal fichier peuvent contenir les mêmes lignes.
+    marks = {}
+    last = None
+    with path.open(encoding="utf-8-sig", errors="replace") as stream:
+        for line in stream:
+            stamp = re.search(r"\b(\d+:\d\d:\d\d\.\d+)\s+\|([A-Z])\|", line)
+            if not stamp:
+                continue
+            elapsed, level = stamp.groups()
+            label = re.match(r"\s*([\w. <>#-]{1,78}):", line[stamp.end():])
+            last = elapsed + " " + (label[1].strip() if label else level)
+            if "Application Loaded:" in line and "01006a800016e000" in line.lower():
+                marks["Smash"] = elapsed
+            if "Screenshot saved to " in line:
+                marks["capture"] = elapsed
+            if re.search(r"\b(?:Dispose\w*|Shutdown|Stopping|Application exit|Exiting)\b", line, re.I):
+                marks["trace de fermeture"] = last
+            if level in ("E", "F") or re.search(r"unhandled exception|fatal error", line, re.I):
+                error = re.search(r"\b[\w.]+Exception\b|\b0x[cC]000[\da-fA-F]{4}\b", line)
+                marks["dernière erreur"] = last + (" " + error[0] if error else "")
+    if last:
+        marks["fin du journal"] = last
+    return marks
+
+
+def review_exits(c):
+    first = c.read(c.plain(STORE / "A75_Premier/backup.json"))
+    copy = c.plain(c.default_sd().parents[2] / "Visionary75_A")
+    check(first["build"] == REV and Path(first["sd"]) == copy / "portable/sdcard", "Copie inconnue")
+    logs = bsd_logs(c, copy)
+    record("Lecture seule | Heures Windows locales et temps écoulés dans Ryujinx.")
+    for stage in ("Reprise", "A2", "A3", "A4"):
+        name = "A1" if stage == "Reprise" else stage
+        pattern = "A75_" + stage + "_"
+        sessions = [d for d in STORE.glob(pattern + "*") if re.fullmatch(pattern + r"\d{8}_\d{6}_\d{6}", d.name)
+                    and c.plain(d / "restored.json").is_file() and c.plain(d / "console-ryujinx.log").is_file()]
+        if not sessions:
+            record(name + " | aucune séance restaurée avec console")
+            continue
+        folder = max(sessions)
+        start = datetime.strptime(folder.name[len(pattern):], "%Y%m%d_%H%M%S_%f").timestamp()
+        end = (folder / "restored.json").stat().st_mtime
+        if not start <= end <= start + 7200:
+            record(name + " | horodatages incohérents")
+            continue
+        archive = c.read(folder / "restored.json")
+        check(archive["before"] == archive["after"] == first["before"], "Écart d’inventaire " + name)
+        record(name + " | " + datetime.fromtimestamp(start).strftime("%d/%m %H:%M:%S") +
+               " – " + datetime.fromtimestamp(end).strftime("%H:%M:%S"))
+        if stage == "A4":
+            proof = c.read(c.plain(folder / "observation.json"))
+            png = c.digest(c.plain(folder / "A4.png"))
+            check(proof["build"] == REV and proof["session"] == folder.name and proof["id"] == "C01" and
+                  proof["png"] == png and proof["restored"] == c.digest(folder / "restored.json") and
+                  proof["context"] == c.digest(c.plain(folder / "temoin.json")) and
+                  archive["intent"] == c.digest(c.plain(folder / "intent.json")), "Preuve A4 différente")
+            record("Sortie BSD " + exit_text(proof["exit_code"]) + " | PNG vérifié " + png)
+            for line in c.plain(folder / "suivi.txt").read_text("utf-8-sig").splitlines():
+                if "Capture détectée |" in line or "Vérifications |" in line:
+                    record(line[:8] + (" capture détectée" if "Capture détectée" in line else " processus terminé"))
+        record("Windows | " + application_events(start, end + 15))
+        candidates = [folder / "console-ryujinx.log"]
+        candidates.extend(p for p in logs if start - 1 <= p.stat().st_mtime <= end + 1)
+        summaries = [log_summary(path) for path in candidates]
+        best = max(summaries, key=lambda x: ("capture" in x, "Smash" in x, len(x)))
+        record("BSD | " + (" | ".join(f"{key} {value}" for key,value in best.items()) or "aucune trace lisible"))
+    show("Lecture terminée", "Copie le bilan. L’absence d’événement Windows ne garantit pas une sortie normale.")
 
 
 def worker():
     global logfile
     try:
+        if STAGE == "Bilan":
+            os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+            c, _, _ = load_code()
+            review_exits(c)
+            return
         import msvcrt
         c, pi, p = load_code()
         with c.plain(STORE/"A75_Reprise.lock").open("a+b") as lock:
@@ -731,7 +871,7 @@ def worker():
                 run(work, c, pi, p)
     except Exception as exc:
         record(traceback.format_exc())
-        show("Essai non validé",str(exc) or type(exc).__name__,"#ffb396")
+        show("Bilan incomplet" if STAGE == "Bilan" else "Essai non validé",str(exc) or type(exc).__name__,"#ffb396")
     finally:
         messages.put(None)
 
@@ -739,7 +879,7 @@ def worker():
 def main():
     global STAGE
     check(os.name=="nt" and sys.version_info>=(3,10),"Windows et Python 3.10+ requis")
-    check(sys.argv[1:] in (["A3"], ["A4"]), "Indique A3 ou A4")
+    check(sys.argv[1:] in (["A3"], ["A4"], ["Bilan"]), "Indique A3, A4 ou Bilan")
     STAGE = sys.argv[1]
     import tkinter as tk
     from tkinter import font,ttk
@@ -767,7 +907,7 @@ def main():
     scroll.grid(row=0,column=1,sticky="ns")
     area.tag_configure("titre",font=heading,spacing3=6)
     toolbar=tk.Frame(win,bg=bg)
-    last=("Préparation","Laisse cette fenêtre ouverte.","#a6cbff")
+    last=("Lecture des journaux" if STAGE == "Bilan" else "Préparation","Laisse cette fenêtre ouverte.","#a6cbff")
 
     def render(title,detail,color):
         area.configure(state="normal")
@@ -785,7 +925,7 @@ def main():
 
     def toggle():
         if toggle_button.cget("text")=="Voir le bilan":
-            render("Bilan "+STAGE,"\n\n".join(history),"#a6cbff")
+            render("Sorties de Ryujinx" if STAGE == "Bilan" else "Bilan "+STAGE,"\n\n".join(history),"#a6cbff")
             toggle_button.configure(text="Retour")
         else:
             render(*last)
