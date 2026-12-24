@@ -453,6 +453,142 @@ def contact_slowdowns(samples,field):
     return [f for f,n in counts.items() if n>=2]
 
 
+def mario_commands(case):
+    clear = 'ATTACK_CLEAR_ID'
+    return ([(22,'ATTACK_PHASE'),(22,clear)] if case=='B1'
+            else [(22,clear),(22,clear),(22,'ATTACK_NEW')]) + [(31,clear)]
+
+
+def guard_context(rows,start,key):
+    """Douze relevés du duel avant le smash, sans troisième combattant."""
+    recent = rows[max(0,start-96):start]
+    pair = guard_pair(stable_ticks(recent,key))
+    if pair:
+        return pair
+    # Lever la garde peut donner un relevé de J1 seul. Remonter d'un tick
+    # de plus et exiger la transition, avec un segment CPU de chaque côté.
+    end = recent[-1]['tick']
+    ticks = defaultdict(dict)
+    for r in recent:
+        if r['event']=='fighter' and end-13<=r['tick']<end:
+            if (r['client'],r['generation'])!=key or r['run']!=recent[-1]['run']:
+                return None
+            ticks[r['tick']][actor(r['data'])] = r['data']
+    single = [t for t,wave in ticks.items() if len(wave)==1]
+    if len(ticks)!=13 or len(single)!=1 or not end-13<single[0]<end-1:
+        return None
+    t = single[0]
+    before = guard_pair({t-1:ticks[t-1]})
+    after = guard_pair({t+1:ticks[t+1]})
+    if not before or not after or before[0]!=after[0] or list(ticks[t])!=[after[0]]:
+        return None
+    player,cpu = after
+    old = before[1]
+    if (old[0]!=cpu[0] or old[2:]!=cpu[2:] or old[1]+1!=cpu[1]
+            or ticks[t][player]['motion']!=hash40('guard_on')
+            or ticks[t][player]['status']==ticks[t-1][player]['status']):
+        return None
+    if all(wave.keys()==set(before if n<t else after) for n,wave in ticks.items() if n!=t):
+        return after
+    return None
+
+
+def guard_observation(rows,case,key,trial):
+    """J1 donne la cadence. Chaque réaction doit aussi être visible côté CPU."""
+    start,stop = trial
+    first,last = rows[start-1],rows[stop-1]
+    pair = guard_context(rows,start,key)
+    if not pair or first['event']!='fighter' or actor(first['data'])!=pair[1]:
+        return None,'Attente d’un seul CPU Mario'
+    player,cpu = pair
+    motion = hash40('attack_s4_s')
+    window = rows[start-1:stop]
+    check(case in CASES[:2] and last['event']=='fighter' and
+          all(r['seq']==start+i and r['run']==first['run'] and (r['client'],r['generation'])==key
+              for i,r in enumerate(window)), 'Séance ou génération différente pendant la garde')
+    defender, attack, commands = {},[],[]
+    for row in window:
+        d,t = row['data'],row['tick']
+        if row['event']=='dispatch':
+            check((d['kind'],d['costume'],d['object'],d['motion'])==(0,cpu[3],cpu[0],motion),
+                  'Commande d’un autre combattant pendant le coup')
+            commands.append((frame(d),d['command'],t))
+        if row['event']!='fighter':
+            continue
+        if actor(d)==player:
+            check(t not in defender,'Relevé de garde en double')
+            defender[t] = d
+        elif (d['object'],d['kind'],d['costume'])==(cpu[0],0,cpu[3]):
+            attack.append(row)
+        else:
+            return None,'Adversaire ou joueur changé pendant la garde'
+    if (attack[-1] is not last or list(defender)!=list(range(first['tick'],last['tick']))
+            or not defender):
+        return None,'Garde incomplète'
+    samples = [r['data'] for r in attack]
+    held = list(defender.values())
+    if any(d['motion']==hash40('shield_break_fly') for d in held):
+        return None,'Bouclier cassé'
+    if any(d['hit'] for d in samples) or any(d['damage']!=held[0]['damage'] for d in held):
+        return None,'Coup reçu ou dégâts modifiés'
+    if not any(d['shield'] for d in samples):
+        return None,'Pas de contact avec la bulle'
+    guard_damage = hash40('guard_damage')
+    guard_moves = (hash40('guard_on'),hash40('guard'),guard_damage)
+    if any(d['motion'] not in guard_moves or d['attacks'] or d['air'] for d in held):
+        return None,'Garde absente ou relâchée avant la fin du smash'
+
+    # J1 peut être rappelé une seconde fois lors de son changement d’état.
+    # On garde les segments CPU distincts et on ne fabrique aucun relevé.
+    spans = [[first]]
+    next_serial = max(r['data']['serial'] for r in rows[:start] if r['event']=='fighter')+1
+    for prev,cur in zip(attack,attack[1:]):
+        p,q = prev['tick'],cur['tick']
+        left,right = prev['data'],cur['data']
+        if q==p+1 and right['serial']==left['serial']:
+            spans[-1].append(cur)
+            continue
+        if q!=p+2 or right['serial']!=next_serial or not first['tick']<p<last['tick']-1:
+            return None,'Segment CPU discontinu sans transition de garde'
+        before,extra = defender[p-1],defender[p+1]
+        transition = (before['status']!=defender[p]['status'] or defender[p]['status']!=extra['status'])
+        if not (transition and guard_damage in (defender[p]['motion'],extra['motion'])
+                and right['shield'] and frame(right)-frame(left) in (0,1)):
+            return None,'Relevé CPU absent hors réaction du bouclier'
+        spans.append([cur])
+        next_serial+=1
+    frames = [frame(d) for d in samples]
+    check(frames[0]==14 and frames[-1]==32 and set(frames)==set(range(14,33))
+          and all(y['frame']>=x['frame'] for x,y in zip(samples,samples[1:]))
+          and len({d['status'] for d in samples})==1
+          and all(d['motion']==motion and not d['air'] and d['attacks']==expected_mask(True,frame(d))
+                  for d in samples), 'Smash du CPU incomplet ou masque inattendu')
+    check([(f,cmd) for f,cmd,t in commands]==mario_commands(case)
+          and all(any(r['tick']==t and frame(r['data'])==f for r in attack) for f,cmd,t in commands),
+          'Commandes du smash absentes, décalées ou dans le désordre')
+    slow = [f for span in spans for f in contact_slowdowns([r['data'] for r in span],'shield')]
+    stops = []
+    for t,d in defender.items():
+        if not d['stopped'] or (t-1 in defender and defender[t-1]['stopped']):
+            continue
+        # Le premier arrêt de J1 peut précéder d'un tick celui du CPU.
+        contact = next((r['data'] for r in attack if r['tick'] in (t,t+1)
+                        and r['data']['shield'] and r['data']['stopped']),None)
+        if not contact or d['motion']!=guard_damage:
+            return None,'Réaction non confirmée des deux côtés'
+        stops.append(frame(contact))
+    if not stops or not 15<=stops[0]<=17:
+        return None,'Premier contact sur la bulle non confirmé'
+    check(stops==slow and all(15<=f<=30 for f in stops), 'Réactions du bouclier et du CPU différentes')
+    signature = dict(blocked=True, damage=[[]], target_stops=stops, attacker_slowdowns=slow,
+                     reactions=[1 if f<22 else 2 for f in stops])
+    anchors = [samples[frames.index(f)]['x'] for f in (14,21,30)]
+    return dict(trial=trial, defender=list(player), cpu_segments=[
+                    [list(actor(s[0]['data'])),s[0]['seq'],s[-1]['seq']] for s in spans],
+                commands=mario_commands(case), signature=signature,
+                travel=[round(abs(x-anchors[0]),3) for x in anchors]),None
+
+
 def observation(rows,case,key,trial,guard):
     """Relecture des fenêtres entières, sans attribuer un impact à une simple commande."""
     _,move,kind = details(case)
@@ -461,21 +597,16 @@ def observation(rows,case,key,trial,guard):
     lo,hi = (14,31) if mario else (8,35)
     start,stop = trial
     check(1<=start<stop<=len(rows), 'Bornes de coup incohérentes')
+    if guard:
+        return guard_observation(rows,case,key,trial)
     first = rows[start-1]
     src = actor(first['data'])
     window = rows[start-1:stop-1]
-    check(first['event']=='fighter' and src[2]==kind and (src[3]!=0)==guard and
+    check(first['event']=='fighter' and src[2]==kind and src[3]==0 and
           rows[stop-1]['event']=='fighter' and actor(rows[stop-1]['data'])==src and
           frame(first['data'])==lo and frame(rows[stop-1]['data'])>hi and
           rows[stop-1]['data']['motion']==motion and
           all((r['client'],r['generation'])==key for r in rows[start-1:stop]),'Source ou génération ambiguë')
-    if guard:
-        # Même condition en direct et à la relecture. Le menu peut laisser
-        # les deux CPU attaquer avant que le changement d'effectif soit visible.
-        pair = guard_pair(stable_ticks(rows[max(0,start-96):start],key))
-        if not pair or pair[1]!=src or any(r['event']=='fighter' and actor(r['data']) not in pair
-                                          for r in window):
-            return None,'Attente d’un seul CPU Mario'
     source, targets, commands = [],defaultdict(list),[]
     for row in window:
         d = row['data']
@@ -498,25 +629,20 @@ def observation(rows,case,key,trial,guard):
               for x,y in zip(source,source[1:]+[rows[stop-1]])),
           'Coup incomplet, masque ou cadence inattendue. Garde le journal.')
     if mario:
-        clear = 'ATTACK_CLEAR_ID'
-        expected = ([(22,'ATTACK_PHASE'),(22,clear)] if case=='B1'
-                    else [(22,clear),(22,clear),(22,'ATTACK_NEW')]) + [(31,clear)]
-        check(commands==expected, 'Ordre des phases différent '+str(commands))
+        check(commands==mario_commands(case), 'Ordre des phases différent '+str(commands))
     else:
         check(not commands, 'Injection inattendue chez Zelda')
-    onset = None
-    if not guard:
-        onset,reason = smash_start(rows,start,key,src,motion,mario)
-        if reason:
-            return None,reason
-    count = 1 if guard or not mario else 2
+    onset,reason = smash_start(rows,start,key,src,motion,mario)
+    if reason:
+        return None,reason
+    count = 2 if mario else 1
     if len(targets)!=count:
         if len(targets)<count:
             return None,'Choisis un CPU' if count==1 else 'Choisis deux CPU immobiles'
         raise ValueError('Cibles ambiguës ou remplacées pendant le coup')
     info = []
     for ident, lines in targets.items():
-        check(ident[2]==(0 if mario else 15) and (ident[3]==0 if guard or not mario else ident[3]!=0),
+        check(ident[2]==(0 if mario else 15) and (ident[3]!=0)==mario,
               'Couleurs ou personnages inattendus')
         offsets = {r['tick']-q['tick'] for r,q in lines}
         check(offsets in ({0},{1}) and [q['seq'] for r,q in lines]==[r['seq'] for r in source],
@@ -525,7 +651,7 @@ def observation(rows,case,key,trial,guard):
         check(not any(d['attacks'] for d in ds),'La cible attaque pendant le test')
         changes = [(frame(q['data']),round(r['data']['damage']-old['data']['damage'],3))
                    for (old,_),(r,q) in zip(lines,lines[1:]) if r['data']['damage']!=old['data']['damage']]
-        if not guard and abs(ds[0]['damage'])>.0001:
+        if abs(ds[0]['damage'])>.0001:
             return None,'Remets les dégâts à zéro'
         stops = [frame(q['data']) for j,(r,q) in enumerate(lines) if r['data']['stopped']
                  and (not j or not ds[j-1]['stopped'])]
@@ -536,17 +662,7 @@ def observation(rows,case,key,trial,guard):
     ticks = [[f for f,d in t['changes']] for t in info]
     hit = any(d['hit'] for d in samples)
     shield = any(d['shield'] for d in samples)
-    if guard:
-        if not shield or hit or any(damage):
-            return None,'Garde le bouclier avant la frappe'
-        if not any(d['shield'] and frame(d)<22 for d in samples):
-            return None,'Rapproche-toi avant de mettre le bouclier'
-        slow = contact_slowdowns(samples,'shield')
-        stops = info[0]['stops']
-        check(any(14<=f<=17 for f in stops+slow), 'Réaction au premier contact non observée')
-        signature = dict(blocked=True, damage=damage, target_stops=stops, attacker_slowdowns=slow,
-                         reactions=sorted({1 if f<21 else 2 for f in stops+slow}))
-    elif mario:
+    if mario:
         near,far = info
         # Le placement guide le joueur. Les deux historiques de dégâts établissent
         # qui a été touché et quand, y compris au bord de la capsule tardive.
@@ -673,8 +789,8 @@ def guard_pair(ticks):
 
 
 ONE_CPU = ('Bouclier 1/3 • Un seul adversaire', 'Dans le menu, mets 1 CPU. Laisse-le immobile et reprends le jeu.', '#a6cbff')
-CPU_ACTION = ('Bouclier 3/3 • Action du CPU', 'Choisis « Smash latéral » pour le CPU. Dès la reprise, maintiens ton bouclier.', '#8bf5bb')
-HOLD_GUARD = ('Bouclier 3/3 • À toi', 'Garde le bouclier appuyé. Laisse Mario te frapper.', '#8bf5bb')
+CPU_ACTION = ('Bouclier 3/3 • Ouvre le menu', 'Mets le CPU sur « Smash latéral ». Reprends le jeu avec le bouclier levé. Toi, ne frappe pas.', '#8bf5bb')
+HOLD_GUARD = ('Bouclier 3/3 • Bloque un smash', 'Le coup doit toucher ta bulle. Maintiens le bouclier jusqu’à la fin du smash, puis relâche avant le suivant.', '#8bf5bb')
 
 
 def placement(ticks,kind,guard,motion,attacking_cpu):
@@ -709,17 +825,19 @@ def placement(ticks,kind,guard,motion,attacking_cpu):
                 return 'Placement des CPU','Réinitialise les positions en entraînement. Ne frappe pas encore.','#ffc891'
         else:
             target = x
-    elif gap<=12:
+    elif gap<=(10 if guard and attacking_cpu is None else 12):
         target = x
     if target!=x:
         side = 'à droite' if target>x else 'à gauche'
         if guard:
             if attacking_cpu==near['object']:
-                return 'Bouclier 3/3 • Approche-toi', 'Avance '+side+' vers Mario. Une fois tout près, maintiens ton bouclier.', '#a6cbff'
+                return 'Bouclier 3/3 • Approche-toi', 'Avance '+side+' vers Mario. Bloque un seul smash avec ton bouclier.', '#a6cbff'
             return 'Bouclier 2/3 • Approche-toi', 'Marche '+side+' jusqu’à être contre Mario. Ne frappe pas.', '#a6cbff'
         return 'Marche '+side,'Fais quelques petits pas puis arrête-toi. Attends le vert.','#a6cbff'
     if guard:
         if attacking_cpu!=near['object']:
+            if me['motion'] in (motion,hash40('attack_s4_hold')):
+                return 'C’est au CPU de frapper','Arrête de frapper. Ouvre le menu pour régler le CPU.','#ffc891'
             return CPU_ACTION
         return HOLD_GUARD
     if any(d['air'] or d['attacks'] or d['stopped'] or abs(d['x']-ticks[end-1][ident]['x'])>.25
@@ -755,8 +873,12 @@ def wait_move(a,trace,client,case,key,guard):
             if d['kind']!=kind or (d['costume']!=0)!=guard:
                 continue
             ident = actor(d)
-            if guard and (not pair or ident!=pair[1]):
-                continue
+            if guard:
+                # Clé de recherche uniquement. La preuve se fait sur J1 et sur
+                # les segments CPU contrôlés séparément dans guard_observation.
+                ident = (d['object'],d['kind'],d['costume'])
+                if ident not in active and (not pair or d['object']!=pair[1][0]):
+                    continue
             f = frame(d)
             if (row['client'],row['generation'])!=key or d['motion']!=motion:
                 active.pop(ident,None)
@@ -776,20 +898,19 @@ def wait_move(a,trace,client,case,key,guard):
             if guard:
                 # L'effectif confirmé autorise uniquement les gestes du prochain lot.
                 current = guard_pair(ticks)
-                if current!=pair:
-                    active.clear()
-                pair = current
+                if ticks:
+                    pair = current
                 if ticks and not pair:
+                    active.clear()
                     attacking_cpu = None
                 if pair and any(r['event']=='fighter' and actor(r['data'])==pair[1] and
                                 (r['client'],r['generation'])==key and
                                 r['data']['motion'] in side_smash for r in batch):
                     attacking_cpu = pair[1][0]
             hint = placement(ticks,kind,guard,motion,attacking_cpu)
-            if not ticks and last_hint and (last_hint in (ONE_CPU,CPU_ACTION) or
-                                            last_hint[0] in ('Coup en cours','Arrête-toi ici','Remise à zéro')):
+            if not ticks and last_hint and (guard or last_hint[0] in ('Coup en cours','Arrête-toi ici','Remise à zéro')):
                 hint = last_hint
-            elif (guard and pair and last_hint in (CPU_ACTION,HOLD_GUARD) and not retry
+            elif (guard and ticks and pair and last_hint in (CPU_ACTION,HOLD_GUARD) and not retry
                   and ticks[max(ticks)][pair[1]]['motion'] in side_smash):
                 # Mario se décale pendant la charge. Ne pas faire lâcher le bouclier.
                 hint = HOLD_GUARD
@@ -849,7 +970,7 @@ def guide(a,case):
 
 def witness(a,case,mode):
     from tkinter import messagebox
-    detail = ('As-tu maintenu la garde de Mario J1 pendant le smash horizontal du CPU, avec un contact visible sur le bouclier ?'
+    detail = ('As-tu vu le smash latéral du CPU toucher la bulle de ton bouclier sans que ton pourcentage augmente ?'
               if case in CASES[:2] else
               'As-tu vu le feu sur Bowser ET entendu le son de feu distinct sur le dernier impact de Zelda ?')
     a.show('Copie restaurée • '+case, 'Confirme uniquement ce que tu as pu observer.')
