@@ -393,8 +393,70 @@ def play(c, p, out, trace, sd):
         c.write_new(out / "client.json", log)
 
 
+def logger_owner(lines, pid):
+    listeners = set()
+    for line in lines.splitlines():
+        fields = line.split()
+        if len(fields) != 5 or fields[0] != "TCP" or not fields[1].endswith(":6969"):
+            continue
+        if fields[1] not in ("0.0.0.0:6969", "127.0.0.1:6969"):
+            continue
+        if fields[2] == "0.0.0.0:0":
+            listeners.add(fields[-1])
+        elif fields[-1] != "0":
+            raise ValueError("Port Skyline déjà utilisé. Aucun deuxième client lancé.")
+    check(not listeners or listeners == {str(pid)}, "Le port Skyline ne correspond pas à la copie")
+    return bool(listeners)
+
+
+class SkylineLog:
+    """Comme l'éditeur, lire le flux Skyline séparément du Live. Ne rien enregistrer."""
+    def __init__(self):
+        self.done = threading.Event()
+        self.thread = None
+        self.count = 0
+
+    def start(self, process, port):
+        check(port != 6969 and os.getenv("VISIONARY_SKYLINE_LOGGER","1") == "1",
+              "Lecture du journal Skyline désactivée ou port Live en conflit")
+        tool = Path(os.environ["SystemRoot"]) / "System32/netstat.exe"
+        for attempt in range(5):
+            check(process.poll() is None, "Copie fermée")
+            lines = subprocess.check_output([str(tool), "-ano", "-p", "TCP"], stdin=subprocess.DEVNULL,
+                                            timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+            if logger_owner(lines.decode("ascii","replace"), process.pid):
+                break
+            time.sleep(.5)
+        else:
+            raise ValueError("Aucun port Skyline local appartenant à la copie")
+        connection = socket.create_connection(("127.0.0.1",6969), timeout=1)
+        self.thread = threading.Thread(target=self.drain, args=(connection,), daemon=True)
+        self.thread.start()
+        record("Journal Skyline de la copie connecté. Lecture locale sans conservation.")
+
+    def drain(self, connection):
+        with connection:
+            while not self.done.is_set():
+                try:
+                    block = connection.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not block:
+                    break
+                self.count += len(block)
+
+    def close(self):
+        if self.thread:
+            self.done.set()
+            self.thread.join(2)
+            record(f"Skyline | {self.count} octets lus puis écartés.")
+
+
 def capture_live(c, p, work, sd, exe, plan, guide, instructions):
     out = work / "pilot"
+    logger = SkylineLog()
     c.closed()
     with (work / "console-ryujinx.log").open("xb") as console:
         process = subprocess.Popen([str(exe), "--root-data-dir", str(sd.parent)], cwd=exe.parent,
@@ -405,6 +467,10 @@ def capture_live(c, p, work, sd, exe, plan, guide, instructions):
         show("Ouvre Smash en entraînement", instructions)
         trace = Trace(sd / c.DIAG, plan, process)
         trace.start(c, sd)
+        if guide is a5_play:
+            show("Connexion à Skyline", "Attends le vert. Reste loin de Mario.")
+            logger.start(process, port_of(sd))
+            trace.logger = logger
         guide(c, p, out, trace, sd)
         trace.finish()
     except Exception as exc:
@@ -415,6 +481,7 @@ def capture_live(c, p, work, sd, exe, plan, guide, instructions):
             reason = "Essai interrompu. " + str(error) if error else "Capture terminée. Garde le panneau ouvert."
             show("Ferme la copie de Ryujinx", reason, "#ffc891")
         status = process.wait()
+        logger.close()
         record("Sortie BSD " + exit_text(status))
         show("Vérifications", "Archivage et restauration de la copie en cours.")
     if error is not None:
@@ -743,7 +810,8 @@ def run_a4(work, c):
 KIRBY, NAIR = 6, 52517807511
 TEST_MOD = "Visionary75Test"
 A5_RATES = ((1., 1.), (1., .5), (2., 1.), (4/3, 1.), (1., 1.), (4/3, 1.))
-A5_DAMAGE = (0, 0, 0, 3, 10, 10)
+# Un CPU, petit saut aérien, usure désactivée. Dégâts reçus = valeur source × 1,2 × 0,85.
+A5_DAMAGE = (0, 0, 0, 3.06, 10.2, 10.2)
 
 
 def a5_scenario(identity, empty):
@@ -834,15 +902,30 @@ def compile_package(c, work, package):
         f.write(image)
 
 
-def a5_files(c, work, first, built):
+def a5_files(c, work, first, built, reuse=None):
     import hashlib
     import secrets
     identity = secrets.token_hex(16)
+    if reuse:
+        check(re.fullmatch(r"A75_A5_[0-9]{8}_[0-9]{6}_[0-9]{6}", reuse), "Nom de séance A5 incorrect")
+        previous = c.plain(STORE / reuse)
+        ack = c.read(c.plain(previous / "restored.json"))
+        setup = c.read(c.plain(previous / "installation.json"))
+        old = c.plain(previous / "paquet")
+        check(ack["before"] == ack["after"] == c.read(c.plain(first / "backup.json"))["before"] and
+              ack["intent"] == c.digest(c.plain(previous / "intent.json")) and
+              c.read(c.plain(previous / "intent.json"))["build"] == REV and
+              setup["live"] == c.digest(built) and contents(c,old) == setup["package"],
+              "Ancien paquet A5 différent ou copie non restaurée")
+        identity = c.read(old / "runtime_rules.json")["id"]
+        check(re.fullmatch("[0-9a-f]{32}",identity), "Identité A5 invalide")
     baseline = c.load_plan(c.plain(first / "pilot"))
     empty = baseline["script"]["sessions"][0][0]["message"]["rules"]
     check(all(not v for k,v in empty.items() if k != "wavedash_mechanics") and
           not empty["wavedash_mechanics"]["fighters"], "Référence Live non vide")
     base, spec = a5_scenario(identity, empty)
+    steps = spec["script"]["sessions"][0]
+    steps.extend(steps[3:5])
     revision = hashlib.sha256(json.dumps([base, "", {}], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     package = work / "paquet"
     package.mkdir()
@@ -858,12 +941,19 @@ def a5_files(c, work, first, built):
     (work / "modproject.visionary-id").write_text(identity + "\n", "ascii")
     c.write_new(work / "scenario.json", spec)
     c.write_new(work / "attendu.json", dict(build=REV, rates=A5_RATES, damage=A5_DAMAGE, suppressed=2,
-                longer_stop=[5,6], manifest=c.digest(package / "runtime_rules.json"),
+                longer_stop=[5,6], late=[4,5], tick=7200, span=[0,15], manifest=c.digest(package / "runtime_rules.json"),
                 script=c.digest(work / "scenario.json"), project=c.digest(work / "modproject.json")))
-    compile_package(c, work, package)
+    if reuse:
+        check(c.digest(old / "runtime_rules.json") == c.digest(package / "runtime_rules.json"),
+              "Ancien scénario A5 différent")
+        shutil.copyfile(old / "plugin.nro", package / "plugin.nro")
+        check(contents(c,package) == setup["package"], "Copie du paquet différente")
+        verify_package((package / "plugin.nro").read_bytes(), (package / "runtime_rules.json").read_bytes())
+    else:
+        compile_package(c, work, package)
     check(c.digest(package / "runtime_rules.json") == c.read(work / "attendu.json")["manifest"],
           "Manifeste changé pendant la compilation")
-    record("Mod compilé et vérifié " + c.digest(package / "plugin.nro") + " | Live " + c.digest(built))
+    record("Mod A5 vérifié " + c.digest(package / "plugin.nro") + " | Live " + c.digest(built))
     shutil.copyfile(built, work / "live.nro")
     return spec
 
@@ -926,7 +1016,7 @@ def a5_install(c, work, sd, info):
 def a5_move(trace, client, n, entry, step):
     near = n > 3
     where = "Place-toi contre Mario au sol." if near else "Reste loin de Mario."
-    action = where + " Relâche le stick. Fais un grand saut sur place, puis A en montant, sans direction."
+    action = where + " Relâche le stick. Appuie sur saut et A en même temps, une fois."
     show(f"{n}/6   •   À toi", action, "#8bf5bb")
     deadline = time.monotonic() + step["hold"]
     reminder = time.monotonic() + 10
@@ -954,8 +1044,6 @@ def a5_move(trace, client, n, entry, step):
                     reason = "Mario manqué"
                 elif not near and touched:
                     reason = "Éloigne-toi de Mario"
-                elif near and math.isclose(max(damage)-min(damage), .85*A5_DAMAGE[n-1], abs_tol=.01):
-                    reason = "Petit saut probable"
                 start, stop = current[0]["seq"], row["seq"]
                 if not reason:
                     entry.update(first=start, stop=stop)
@@ -981,6 +1069,29 @@ def a5_move(trace, client, n, entry, step):
     raise TimeoutError(f"Passage {n} incomplet dans le délai")
 
 
+def a5_wait_late(trace, client, active):
+    # Refaire automatiquement la transition après deux minutes en entraînement.
+    # Les relectures ne modifient pas la génération active.
+    target = 7200
+    deadline = time.monotonic() + 180
+    show("Six coups détectés", "Reste en entraînement sans pause. Contrôle automatique des confirmations Live.")
+    while time.monotonic() < deadline:
+        for r in trace.poll():
+            check(r["event"] not in ("restored","end"), "Fin prématurée du Live")
+            if r["event"] == "checkpoint" and r["tick"] < target:
+                show(f"Suivi du Live   •   {r['tick']//60} s", "Laisse le jeu tourner sans frapper ni faire pause.")
+            if r["event"] == "fighter" and r["tick"] >= target:
+                check((r["client"],r["generation"]) == (client.client,active), "Génération tardive inattendue")
+                return
+        try:
+            h, body = client.status(min(deadline,time.monotonic()+.28))
+            if h == "Nro2Live":
+                check(body["state"]["active"] == active, "Changement inattendu pendant l’attente")
+        except TimeoutError:
+            pass
+    raise TimeoutError("Contrôle tardif non atteint")
+
+
 def a5_play(c, p, out, trace, sd):
     plan = trace.plan
     show("Entraînement détecté", "Place-toi loin de Mario. Attends le signal vert.")
@@ -991,7 +1102,13 @@ def a5_play(c, p, out, trace, sd):
             client = p.Client(conn, plan["registered"])
             active = client.confirm(0, "installed", 0)
             for n, step in enumerate(next(p.steps(plan)), 1):
-                show(f"Préparation du passage {n}/6", "Attends le vert. Garde le jeu en marche.")
+                if n == 7:
+                    a5_wait_late(trace, client, active)
+                if n <= 6:
+                    show(f"Préparation du passage {n}/6", "Attends le vert. Garde le jeu en marche.")
+                else:
+                    show(f"Contrôle automatique {n-6}/2", "Ne fais plus de coups. Garde le jeu en marche.")
+                check(trace.logger.thread.is_alive(), "Journal Skyline déconnecté pendant le test")
                 t = time.monotonic()
                 entry = dict(client=client.client, generation=n, message=p.fingerprint(step["message"]),
                              sent_ms=round((t-start)*1000, 3))
@@ -999,8 +1116,11 @@ def a5_play(c, p, out, trace, sd):
                 client.send(generation=n, **step["message"])
                 active = client.confirm(n, step["expect"], active)
                 entry.update(active=active, result=step["expect"], ms=round((time.monotonic()-t)*1000, 3))
-                a5_move(trace, client, n, entry, step)
-                record(f"Passage {n} détecté, relevés {entry['first']} à {entry['stop']-1}.")
+                record(f"Live {n}/8 confirmé en {entry['ms']:.1f} ms.")
+                if n <= 6:
+                    a5_move(trace, client, n, entry, step)
+                    record(f"Passage {n} détecté, relevés {entry['first']} à {entry['stop']-1}.")
+            log["logger_connected"] = trace.logger.thread.is_alive()
         log["complete"] = True
         show("Six passages détectés", "Ne fais plus de coups. Reste en entraînement sans pause.")
     except Exception as exc:
@@ -1011,12 +1131,14 @@ def a5_play(c, p, out, trace, sd):
 
 
 def a5_observe(rows, entry, n, report):
+    from capture import target_changes
     first, stop = entry["first"], entry["stop"]
-    window = rows[first-1:stop-1]
     check(1 <= first < stop <= len(rows) and rows[stop-1]["event"] == "fighter" and
-          rows[stop-1]["data"]["kind"] == KIRBY and rows[stop-1]["data"]["motion"] != NAIR and
-          all((r["client"], r["generation"]) == (entry["client"], n) and r["event"] != "dispatch"
-              for r in window), "Mouvement ou génération mélangés")
+          rows[stop-1]["data"]["kind"] == KIRBY and rows[stop-1]["data"]["motion"] != NAIR,
+          "Mouvement incomplet")
+    window = rows[first-1:stop-1]
+    check(all((r["client"], r["generation"]) == (entry["client"], n) and r["event"] != "dispatch"
+              for r in window), "Générations mélangées ou commande injectée")
     span, following = [], {}
     for row in window:
         if row["event"] != "fighter":
@@ -1029,38 +1151,53 @@ def a5_observe(rows, entry, n, report):
         else:
             check(span, "Première mesure décalée")
             following[span[-1]["seq"]].append(row)
+    # Une dernière observation au sol peut encore porter le mouvement aérien.
+    # Contrôler exactement du début à la frame moteur 15, avant l'atterrissage.
+    end = next((i for i,r in enumerate(span) if r["data"]["frame"] >= 14.99), None)
+    check(end is not None, "Frame moteur 15 absente")
+    span = span[:end+1]
     samples = [r["data"] for r in span]
-    check(samples and samples[0]["frame"] <= 2 and samples[-1]["frame"] >= 15 and
-          len({(d["object"],d["serial"]) for d in samples}) == 1 and
+    check(abs(samples[0]["frame"]) < .01 and abs(samples[-1]["frame"]-15) < .01 and
+          len({(d["object"],d["serial"],d["status"]) for d in samples}) == 1 and
           all(d["air"] and d["motion"] == NAIR and not d["shield"] for d in samples) and
           all(b["tick"] == a["tick"]+1 and b["data"]["frame"] >= a["data"]["frame"]
-              for a,b in zip(span,span[1:])), "Action incomplète ou interrompue")
+              for a,b in zip(span,span[1:])), "Action incomplète ou interrompue dans la fenêtre")
     early, late = A5_RATES[n-1]
     expected = A5_DAMAGE[n-1]
-    target = [r["data"]["damage"] for batch in following.values() for r in batch]
-    report.update(deltas=[round(b-a,3) for a,b in zip(target,target[1:]) if b != a],
-                  stopped=sum(d["stopped"] for d in samples), rates=[], masks=[])
-    for lo, hi in [(2,7), (12,15)]:
-        group = [d for d in samples if lo <= d["frame"] <= hi]
-        report["rates"].append(sorted({round(d["rate"],5) for d in group}))
-    for lo, hi in [(9,11), (12,15)]:
+    target = [r["data"] for src in span for r in following[src["seq"]]]
+    # Plusieurs observations de Mario au même tick comptent pour un seul tick d'arrêt.
+    frozen = [i for i,src in enumerate(span) if any(r["data"]["stopped"] for r in following[src["seq"]])]
+    held = [i for i,d in enumerate(samples) if 8.99 <= d["frame"] < 9.99]
+    deltas = [round(b["damage"]-a["damage"],3) for a,b in zip(target,target[1:]) if b["damage"] != a["damage"]]
+    report.update(deltas=deltas, stopped=len(frozen), impact_ticks=len(held), rates=[], masks=[])
+    for lo, hi in [(8.99,10.99), (10.99,15.01)]:
         report["masks"].append(sorted({d["attacks"] for d in samples if lo <= d["frame"] < hi}))
-    from capture import target_changes
+    # FT_MOTION_RATE agit sur la progression. Le champ MotionModule::rate reste distinct.
+    for lo, hi in [(-.01,7.99),(10.99,14.99)]:
+        report["rates"].append(sorted({round(b["frame"]-a["frame"],4) for a,b in zip(samples,samples[1:])
+                                       if lo <= a["frame"] < hi}))
     target_changes(span, following, dict(kind=0, costume=0, deltas=[expected] if expected else []))
-    check(any(d["hit"] for d in samples) == bool(expected) and bool(report["stopped"]) == bool(expected),
-          "Impact ou arrêt sur image inattendu")
+    check(all(d["attacks"] == int(d["frame"] >= (10.99 if n == 2 else 8.99)) for d in samples),
+          "Masque de frappe ou réapparition inattendu")
+    check(any(d["hit"] for d in samples) == bool(expected) and bool(frozen) == bool(expected),
+          "Impact ou arrêt de Mario inattendu")
     if expected:
-        check(all(9 <= d["frame"] < 12 for d in samples if d["stopped"]), "Arrêt hors de la première frappe")
         first_hit = next(d["frame"] for d in samples if d["hit"])
-        check(9 <= first_hit < 12, "Impact hors de la première frappe")
-    check(report["masks"] == [[0 if n == 2 else 1], [1]], "Masque de frappe ou réapparition inattendu")
-    for (lo, hi), speed in zip([(2,7), (12,15)], [early,late]):
-        group = [d for d in samples if lo <= d["frame"] <= hi]
-        check(group and all(math.isclose(d["rate"], speed, abs_tol=.001) for d in group),
-              f"Vitesse inattendue entre les frames moteur {lo} et {hi}")
-        steps = [b["frame"]-a["frame"] for a,b in zip(group,group[1:]) if not a["stopped"] and not b["stopped"]]
-        check(len(steps) >= (2 if lo == 2 else 1) and all(math.isclose(x, speed, abs_tol=.015) for x in steps),
-              "Avancée de l’animation incohérente")
+        check(8.99 <= first_hit < 10.01 and len(held) > 1 and
+              frozen == list(range(frozen[0], frozen[-1]+1)) and
+              abs(frozen[0]-held[0]) <= 1 and abs(frozen[-1]-held[-1]) <= 1,
+              "Impact et arrêt de la cible non concordants")
+        changes = [i for i,src in enumerate(span)
+                   if any(r["data"]["damage"] > target[0]["damage"] for r in following[src["seq"]])]
+        check(changes and changes[0] == frozen[0] and abs(changes[0]-held[0]) <= 1, "Dégâts décalés de la première frappe")
+    for a,b in zip(samples,samples[1:]):
+        f = a["frame"]
+        if expected and 8.99 <= f < 9.99:
+            continue
+        speed = early if f < 7.99 else late
+        check(not a["stopped"] and math.isclose(a["rate"],1.,abs_tol=.001)
+              and math.isclose(b["frame"]-f,speed,abs_tol=.01),
+              f"Progression inattendue à la frame moteur {f:.3f}")
 
 
 def a5_sites(raw, rows, sent):
@@ -1095,15 +1232,26 @@ def a5_review(c, work, out, spec, status):
     log = c.read(out / "client.json")
     expected = c.read(work / "attendu.json")
     check(plan["script"] == spec["script"] and plan["registered"] == spec["registered"] and
-          len(log["sent"]) == 6 and log["complete"] and
+          len(log["sent"]) == 8 and log["complete"] and
           c.digest(work / "scenario.json") == expected["script"] and plan["project"] == expected["project"]
           and c.digest(work / "paquet/runtime_rules.json") == expected["manifest"], "Scénario différent")
     raw = (out / "diag.txt").read_text("utf-8-sig")
-    calls = a5_sites(raw, rows, log["sent"])
+    calls = a5_sites(raw, rows, log["sent"][:6])
     record(f"Révision {REV} | Séance {log['run']} | {len(rows)} relevés. Un mod enregistré.")
     record("Appels FT_MOTION_RATE ciblés (frame, valeur initiale) " + str(calls))
     results, issues = [], []
-    for n, entry in enumerate(log["sent"], 1):
+    late = [r["tick"] for r in rows if r["event"] == "installed" and r["generation"] in (7,8)]
+    timings = [round(s["ms"],1) for s in log["sent"]]
+    tcp = re.findall(r"^TCP frame=(\d+) client=(\d+) outbox=Some\((\d+)\).*?dropped=(\d+).*?send_errors=(\d+)", raw, re.M)
+    record(f"Confirmations (ms) {timings} | transition automatique aux ticks {late}.")
+    record("TCP (tick, file, pertes, erreurs) " + str([tuple(map(int,[a,b,d,e])) for a,client,b,d,e in tcp if client != '0']))
+    if len(late) != 2 or min(late) < expected["tick"] or not log.get("logger_connected"):
+        issues.append("Contrôle tardif incomplet")
+    if any(int(lost) or int(errors) for _,_,_,lost,errors in tcp) or not any(client != '0' for _,client,*_ in tcp):
+        issues.append("Compteurs TCP absents ou en erreur")
+    if max(s["ms"] for s in log["sent"]) >= 5000:
+        issues.append("Seuil de cinq secondes de l’éditeur atteint")
+    for n, entry in enumerate(log["sent"][:6], 1):
         report = dict(passage=n)
         results.append(report)
         try:
@@ -1111,12 +1259,12 @@ def a5_review(c, work, out, spec, status):
             a5_check_sites(n, calls[n-1])
         except (ValueError, KeyError, IndexError, TypeError) as error:
             issues.append(f"{n}/6 — {error}")
-        record(f"{n}/6 | vitesses {report.get('rates')} | masques {report.get('masks')} | "
-               f"dégâts {report.get('deltas')} | arrêt {report.get('stopped')}")
-    if results[4].get("stopped",0) <= results[5].get("stopped",0):
+        record(f"{n}/6 | progression {report.get('rates')} | masques {report.get('masks')} | "
+               f"dégâts {report.get('deltas')} | arrêt Mario {report.get('stopped')} | zone F10 {report.get('impact_ticks')}")
+    if any(results[4].get(k,0) <= results[5].get(k,0) for k in ("stopped","impact_ticks")):
         issues.append("Arrêt prolongé du passage 5 non confirmé")
     c.write_new(work / "mesures.json", dict(run=log["run"], observations=results, issues=issues,
-                native=calls, exit_code=status, restored=c.digest(work / "restored.json"),
+                native=calls, confirmations=timings, late=late, exit_code=status, restored=c.digest(work / "restored.json"),
                 expected=c.digest(work / "attendu.json"), finish=c.digest(out / "finish.json")))
     if issues:
         show("A5   •   Mesures à vérifier", "Copie restaurée. " + " | ".join(issues), "#ffc891")
@@ -1127,7 +1275,7 @@ def a5_review(c, work, out, spec, status):
         show("A5 vérifié", "Six passages conformes. Copie restaurée. Envoie le bilan.", "#8bf5bb")
 
 
-def run_a5(work, c, p):
+def run_a5(work, c, p, reuse=None):
     c.closed()
     first = c.plain(STORE / "A75_Premier")
     info = c.read(c.plain(first / "backup.json"))
@@ -1148,8 +1296,8 @@ def run_a5(work, c, p):
     built = c.plain(REPO / "plugins/slight_replica/target/aarch64-skyline-switch/release" / c.LIVE.name)
     check(info["candidate"] != before[c.LIVE.as_posix()] and c.digest(built) == info["candidate"],
           "NRO compilé différent du candidat testé")
-    check(shutil.disk_usage(REPO).free >= 2 * 2**30, "Espace libre insuffisant pour la compilation")
-    spec = a5_files(c, work, first, built)
+    check(reuse or shutil.disk_usage(REPO).free >= 2 * 2**30, "Espace libre insuffisant pour la compilation")
+    spec = a5_files(c, work, first, built, reuse)
     load_code()
     c.closed()
     check(isolated(c, sd) == (source, base, copy), "Cible modifiée")
@@ -1167,7 +1315,7 @@ def run_a5(work, c, p):
         started = time.time()
         status = capture_live(c, p, work, sd, exe, plan, a5_play,
                               "Kirby J1 et Mario CPU immobile à 0 %, premiers costumes. "
-                              "Choisis le terrain d’entraînement. Reste loin de Mario et attends le vert.")
+                              "Terrain d’entraînement, usure désactivée. Reste loin de Mario et attends le vert.")
     finally:
         if (work / "intent.json").exists():
             a5_restore(c, work, sd, info)
@@ -1327,7 +1475,7 @@ def interrupted_a5(c, p, name):
           expected["script"] == c.digest(archive("scenario.json")) and expected["project"] == plan["project"]
           and c.read(archive("scenario.json"))["script"] == plan["script"], "Archives A5 incohérentes")
     steps = next(p.steps(plan))
-    check(1 <= len(sent) <= len(steps) == 6 and
+    check(1 <= len(sent) <= len(steps) and len(steps) in (6,8) and
           all(pair(s) == (sent[0]["client"], i) and s["message"] == p.fingerprint(steps[i-1]["message"])
               for i,s in enumerate(sent,1)), "Envois différents du scénario A5")
     diag = archive("diag-interrompu.txt")
@@ -1421,7 +1569,7 @@ def a5_read_move(rows, trial, calls, n, selected):
         result = str(error)
     rates = [sorted({round(d["rate"],4) for d in actor if a <= d["frame"] <= b}) for a,b in [(2,7),(12,15)]]
     masks = [sorted({d["attacks"] for d in actor if a <= d["frame"] < b}) for a,b in [(9,11),(12,15)]]
-    record(f"{n} | vitesses {rates} | masques {masks} | arrêt {sum(d['stopped'] for d in actor)} | {result}")
+    record(f"{n} | champ rate {rates} | progression {report.get('rates')} | masques {masks} | arrêt Mario {report.get('stopped')} | {result}")
     # Reconstituer les fenêtres réellement traversées, sans inventer les frames sautées.
     transitions = []
     for d in actor:
@@ -1457,7 +1605,7 @@ def worker():
             show("Vérification de la copie","Laisse Visionary et Ryujinx fermés. Le test ouvre lui-même la copie.")
             check(STAGE == "A5" or not unfinished(c, "A5"), "Restaurer la copie avec la commande A5")
             if STAGE == "A5":
-                run_a5(work, c, p)
+                run_a5(work, c, p, sys.argv[2] if len(sys.argv) == 3 else None)
             elif STAGE == "A4":
                 run_a4(work, c)
             else:
@@ -1473,7 +1621,7 @@ def main():
     global STAGE
     check(os.name=="nt" and sys.version_info>=(3,10),"Windows et Python 3.10+ requis")
     check(sys.argv[1:] in (["A3"], ["A4"], ["A5"], ["Bilan"]) or
-          (len(sys.argv) == 3 and sys.argv[1] == "BilanA5"), "Indique A3, A4, A5, Bilan ou BilanA5 et la séance")
+          (len(sys.argv) == 3 and sys.argv[1] in ("BilanA5", "A5")), "Indique A3, A4, A5, Bilan ou BilanA5 et la séance")
     STAGE = sys.argv[1]
     import tkinter as tk
     from tkinter import font,ttk
