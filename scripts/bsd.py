@@ -1,4 +1,4 @@
-"""Mesure A3 de la campagne BSD. Toutes les données d'essai restent locales."""
+"""Séances guidées de la campagne BSD. Toutes les données d'essai restent locales."""
 from pathlib import Path
 import math
 import json
@@ -445,6 +445,273 @@ def run(work, c, pi, p):
     show("A3 vérifié", "Vitesses conservées sur les trois attaques. Copie restaurée.", "#8bf5bb")
 
 
+def targets(c):
+    return c.LIVE, c.MODS / "dr_mario", c.MODS / "marth"
+
+
+def contents(c, root):
+    def fail(error):
+        raise error
+
+    def inspect(path):
+        st = c.plain(path).lstat()
+        if stat.S_ISDIR(st.st_mode):
+            return None
+        check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "Fichier non isolé")
+        return c.digest(path)
+
+    result = {".": inspect(root)}
+    if root.is_dir():
+        for folder, dirs, files in os.walk(root, onerror=fail):
+            for name in dirs + files:
+                child = Path(folder) / name
+                result[child.relative_to(root).as_posix()] = inspect(child)
+    return result
+
+
+def a4_backup(c, work, sd, before):
+    folders = targets(c)
+    saved = work / "sauvegarde"
+    saved.mkdir()
+    (work / "ecartes").mkdir()
+    check(sd.stat().st_dev == work.stat().st_dev, "La copie et la sauvegarde doivent être sur le même volume")
+    required = sum((sd / key).stat().st_size for key in before if any(Path(key).is_relative_to(rel) for rel in folders))
+    check(shutil.disk_usage(work).free >= required + 256 * 2**20, "Espace libre insuffisant")
+    manifest = {}
+    for rel in folders:
+        src, dst = sd / rel, saved / rel.name
+        manifest[rel.name] = contents(c, src)
+        if rel == c.LIVE:
+            shutil.copy2(src, dst)
+        else:
+            shutil.copytree(src, dst)
+        check(contents(c, dst) == manifest[rel.name], "Sauvegarde différente de la copie")
+    check(c.inventory(sd) == before, "La copie a changé pendant la sauvegarde")
+    # Le journal précède tout déplacement. Les chemins de reprise restent fixes.
+    c.write_new(work / "intent.json", dict(build=REV, sd=str(sd), before=before, files=manifest,
+                expected="Marth en course touche Mario immobile à 0 % en entraînement, dégâts visibles.",
+                checker=c.digest(Path(__file__))))
+    return manifest
+
+
+def a4_restore(c, work, sd, before):
+    c.closed()
+    journal = c.read(c.plain(work / "intent.json"))
+    check(journal["build"] == REV and journal["sd"] == str(sd) and journal["before"] == before,
+          "Journal de restauration étranger à la copie")
+    issues = []
+    for rel in reversed(targets(c)):
+        try:
+            dest = c.plain(sd / rel)
+            parked = c.plain(work / "ecartes" / rel.name)
+            backup = c.plain(work / "sauvegarde" / rel.name)
+            expected = journal["files"][rel.name]
+            files = {(rel / name).as_posix(): h for name, h in expected.items() if h is not None}
+            check(files and files == {k: v for k, v in before.items() if Path(k).is_relative_to(rel)},
+                  "Empreintes étrangères à la copie")
+            if parked.exists():
+                check(not os.path.lexists(dest), "Cible recréée, aucun écrasement")
+                check(contents(c, parked) == expected, "Élément déplacé modifié")
+                parked.rename(dest)
+            check(contents(c, dest) == expected == contents(c, backup), "Écart après restauration")
+        except Exception as exc:
+            issues.append(f"{rel.name} — {exc}")
+    check(not issues, "Restauration à vérifier dans " + str(work) + " | " + " | ".join(issues))
+    after = c.inventory(sd)
+    check(after == before and not c.plain(sd / c.ARM).exists(), "Inventaire final différent")
+    c.write_new(work / "restored.json", dict(before=before, after=after, intent=c.digest(work / "intent.json")))
+    record("NRO et deux dossiers remis en place. Empreintes de la copie et des sauvegardes vérifiées.")
+
+
+def a4_quiet(c, sd):
+    paths = (c.DIAG, Path("slight/user/error_logs/effect_viewer_boot.txt"))
+    diagnostics = {}
+    for rel in paths:
+        path = c.plain(sd / rel)
+        diagnostics[rel.name] = (path.stat().st_mtime_ns, c.digest(path)) if path.exists() else None
+    return diagnostics
+
+
+def screenshot_key(c, portable):
+    path = c.plain(portable / "Config.json")
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text("utf-8-sig"), object_hook=lambda d: {k.lower(): v for k,v in d.items()})
+            name = data.get("hotkeys", {}).get("screenshot", "F8")
+            if isinstance(name, str) and re.fullmatch("[a-zA-Z0-9_]{1,30}", name) and name.lower() != "unknown":
+                return name
+            return "la commande de capture de Ryujinx"
+        except (ValueError, AttributeError):
+            pass
+    return "F8 (par défaut)"
+
+
+def complete_png(path):
+    import zlib
+    with path.open("rb") as f:
+        if f.read(8) != b"\x89PNG\r\n\x1a\n":
+            return False
+        header = data = False
+        while raw := f.read(4):
+            length = int.from_bytes(raw, "big")
+            if len(raw) != 4 or length > 128 * 2**20:
+                return False
+            block = f.read(4 + length)
+            if len(block) != 4 + length or f.read(4) != zlib.crc32(block).to_bytes(4, "big"):
+                return False
+            if not header:
+                if block[:4] != b"IHDR" or length != 13:
+                    return False
+                header = True
+            elif block[:4] == b"IDAT" and length:
+                data = True
+            elif block == b"IEND":
+                return data and not f.read(1)
+    return False
+
+
+def new_screens(c, folder, previous):
+    matches = []
+    for path in c.plain(folder).glob("*.png"):
+        if path.name in previous or not re.fullmatch(r".*smash.*_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.png", path.name, re.I):
+            continue
+        try:
+            meta = c.plain(path).lstat()
+            if not (stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and 60 < meta.st_size < 128 * 2**20):
+                continue
+            if complete_png(path):
+                matches.append((meta.st_mtime_ns, path))
+        except (PermissionError, FileNotFoundError):
+            continue
+    return [path for _, path in sorted(matches)]
+
+
+def bsd_logs(c, copy):
+    return {c.plain(path) for base in (copy, copy / "portable")
+            for path in c.plain(base / "Logs").glob("*.log") if path.is_file()}
+
+
+def identify(c, paths, screenshot):
+    games, reports = set(), []
+    for log in sorted(paths):
+        try:
+            with log.open("r", encoding="utf-8-sig", errors="replace") as stream:
+                current = None
+                for line in stream:
+                    match = re.search(r"Application Loaded: .*? v([\w.\-]+) \[([0-9a-f]{16})\]", line, re.I)
+                    if match:
+                        current = (match[1], match[2].upper())
+                        games.add(current)
+                    if "Screenshot saved to " in line and screenshot.name.lower() in line.lower():
+                        reports.append(current)
+        except OSError:
+            continue
+    expected = ("13.0.5", "01006A800016E000")
+    check(not games or games == {expected}, "Titre, version ou nombre de jeux inattendu")
+    return dict(game=sorted(games), screenshot_logged=expected in reports)
+
+
+def native_session(c, work, sd, exe):
+    folder = c.plain(sd.parent / "screenshots")
+    previous = {p.name for p in folder.glob("*.png")}
+    logs = bsd_logs(c, exe.parent)
+    key = screenshot_key(c, sd.parent)
+    console = work / "console-ryujinx.log"
+    with console.open("xb") as output:
+        process = subprocess.Popen([str(exe), "--root-data-dir", str(sd.parent)], cwd=exe.parent,
+                                   creationflags=subprocess.CREATE_NEW_CONSOLE, stdin=subprocess.DEVNULL,
+                                   stdout=output, stderr=subprocess.STDOUT)
+    try:
+        show("A4   •   Entraînement sans Visionary",
+             "Marth J1, premier costume. Mario CPU immobile à 0 %. Touche-le une fois avec une attaque en course. "
+             f"Quand les dégâts sont visibles, appuie sur {key} dans le jeu.", "#8bf5bb")
+        while process.poll() is None:
+            if new_screens(c, folder, previous):
+                show("Capture détectée", "Ferme la copie de Ryujinx. Garde le panneau ouvert pour la restauration.")
+                break
+            time.sleep(0.6)
+    except Exception:
+        show("Ferme la copie de Ryujinx", "Suivi interrompu. Laisse ce panneau ouvert pour la restauration.")
+        raise
+    finally:
+        status = process.wait()
+        show("Vérifications", "Archivage du témoin et restauration de la copie.")
+    captures = new_screens(c, folder, previous)
+    check(captures, "Aucune nouvelle capture de Smash détectée dans la copie")
+    image = captures[-1]
+    result = work / "A4.png"
+    with image.open("rb") as src, result.open("xb") as dest:
+        shutil.copyfileobj(src, dest)
+    check(c.digest(result) == c.digest(image), "Capture archivée différente")
+    facts = identify(c, {console} | (bsd_logs(c, exe.parent) - logs), image)
+    facts.update(name=image.name, png=c.digest(result), count=len(captures), exit_code=status)
+    return facts
+
+
+def run_a4(work, c):
+    c.closed()
+    first = c.plain(STORE / "A75_Premier")
+    info = c.read(c.plain(first / "backup.json"))
+    sd, before = c.plain(Path(info["sd"])), info["before"]
+    source, base, copy = isolated(c, sd)
+    check(info["build"] == REV and work.parent == STORE and copy not in work.parents and base not in work.parents,
+          "Révision ou emplacement de travail inattendu")
+    for previous in sorted(STORE.glob("A75_A4_*")):
+        if c.plain(previous / "intent.json").is_file() and not c.plain(previous / "restored.json").exists():
+            record("Reprise de la restauration de " + previous.name)
+            a4_restore(c, previous, sd, before)
+            check(c.inventory(source) == before, "Inventaire d’origine différent")
+            show("Copie rétablie", "Séance interrompue restaurée. Relance la commande pour commencer A4.")
+            return
+    exe = c.plain(copy / "Ryujinx.exe")
+    check(c.digest(exe) == c.read(c.plain(first / "copie.json"))["Ryujinx.exe"] ==
+          c.digest(c.plain(base / "Ryujinx.exe")), "Exécutable BSD différent")
+    check(c.inventory(source) == c.inventory(sd) == before and
+          not any(c.plain(d / c.ARM).exists() for d in (sd, source)), "Inventaire différent ou mesure encore armée")
+    items = targets(c)
+    rules = [c.read(sd / rel / "runtime_rules.json") for rel in items[1:]]
+    plan = c.load_plan(c.plain(first / "pilot"))
+    check(sorted(mod["id"] for mod in rules) == sorted(plan["registered"]) and
+          all(mod["rules"]["game_version"] == "13.0.5" for mod in rules) and
+          all((sd / rel / "plugin.nro").is_file() for rel in items[1:]), "Paire de mods différente")
+    remaining = {k: v for k,v in before.items() if not any(Path(k).is_relative_to(rel) for rel in items)}
+    check({Path(k) for k in remaining if k.lower().endswith(".nro")} ==
+          {c.PLUGINS / f for f in ("libarcropolis.nro", "libnro_hook.nro", "libsmashline_plugin.nro")} and
+          not any(Path(k).name.lower() == "runtime_rules.json" for k in remaining),
+          "Autre module ou manifeste présent")
+    quiet = a4_quiet(c, sd)
+    manifest = a4_backup(c, work, sd, before)
+    try:
+        c.closed()
+        for rel in items:
+            dst = c.plain(work / "ecartes" / rel.name)
+            check(not os.path.lexists(dst) and contents(c, sd / rel) == manifest[rel.name], "Déplacement refusé")
+            (sd / rel).rename(dst)
+        check(c.inventory(sd) == remaining and all(not (sd / rel).exists() for rel in items),
+              "Un élément Visionary reste présent")
+        check(all(contents(c, work / "ecartes" / rel.name) == manifest[rel.name] for rel in items),
+              "Un élément déplacé a changé")
+        c.write_new(work / "temoin.json", dict(before=remaining, quiet=quiet, exe=c.digest(exe)))
+        record("Sauvegardes vérifiées. Live, Dr. Mario et Marth écartés sur la copie uniquement.")
+        facts = native_session(c, work, sd, exe)
+        check(c.inventory(sd) == remaining and a4_quiet(c, sd) == quiet and
+              all(not (sd / rel).exists() for rel in items), "Activité Visionary ou inventaire modifié")
+    finally:
+        a4_restore(c, work, sd, before)
+        check(c.inventory(source) == before, "L’inventaire d’origine a changé")
+        record("Inventaire de la source inchangé.")
+    c.write_new(work / "observation.json", dict(build=REV, id="C01", session=work.name,
+                review="pending", restored=c.digest(work / "restored.json"),
+                context=c.digest(work / "temoin.json"), **facts))
+    record("Diagnostics Visionary inchangés. " + ("Smash 13.0.5 identifié." if facts["game"] else
+                                                "Version du jeu à vérifier sur la copie."))
+    linked = "oui" if facts["screenshot_logged"] else "non confirmé"
+    record(f"Captures Smash {facts['count']} | dernière capture liée au journal {linked} "
+           f"| sortie BSD {facts['exit_code']} | SHA-256 {facts['png']}")
+    show("A4   •   Témoin à vérifier", "Copie restaurée. Envoie le bilan et la dernière capture A4.png. "
+         "Le coup et les dégâts restent à confirmer.", "#ffc891")
+
+
 def worker():
     global logfile
     try:
@@ -458,7 +725,10 @@ def worker():
             logfile=work/"suivi.txt"
             record("Résultats locaux "+str(work))
             show("Vérification de la copie","Laisse Visionary et Ryujinx fermés. Le test ouvre lui-même la copie.")
-            run(work, c, pi, p)
+            if STAGE == "A4":
+                run_a4(work, c)
+            else:
+                run(work, c, pi, p)
     except Exception as exc:
         record(traceback.format_exc())
         show("Essai non validé",str(exc) or type(exc).__name__,"#ffb396")
@@ -467,8 +737,10 @@ def worker():
 
 
 def main():
+    global STAGE
     check(os.name=="nt" and sys.version_info>=(3,10),"Windows et Python 3.10+ requis")
-    check(not sys.argv[1:], "Option inconnue")
+    check(sys.argv[1:] in (["A3"], ["A4"]), "Indique A3 ou A4")
+    STAGE = sys.argv[1]
     import tkinter as tk
     from tkinter import font,ttk
     win=tk.Tk()
@@ -533,6 +805,10 @@ def main():
             except queue.Empty:
                 break
             if line is None:
+                if STAGE == "A4" and logfile and (logfile.parent / "A4.png").is_file():
+                    def reveal():
+                        subprocess.Popen(["explorer.exe", "/select,", str(logfile.parent / "A4.png")])
+                    ttk.Button(toolbar, text="Voir A4.png", command=reveal).pack(side="left", padx=6)
                 toolbar.grid(row=1,column=0,columnspan=2,sticky="ew",pady=(0,10))
                 win.protocol("WM_DELETE_WINDOW",win.destroy)
                 return
