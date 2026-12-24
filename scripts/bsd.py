@@ -247,7 +247,7 @@ class Trace:
                   "Séance différente ou trou dans le journal")
             if self.seq==1:
                 d=row["data"]
-                check(row["event"]=="start" and d["game"]=="13.0.5" and d["live"]
+                check(row["event"]=="start" and d["game"]=="13.0.5" and d["live"] is (self.plan.get("mode") != "standalone")
                       and d["disabled"]=="acmd" and d["config"]==self.config,"Profil ou capture inattendus")
             if row["event"] == "fighter":
                 self.samples += 1
@@ -276,9 +276,10 @@ class Trace:
                     if select is not None:
                         self.plan = select(raw)
                         check(self.plan["config"] == self.config, "Capture étrangère à ce démarrage")
-                    check(ids==self.plan["registered"] and "NRO2 published " in raw,"Mods ou ordre différents")
+                    published = "NRO2 published " if ids else "NRO2 Live without autonomous rules"
+                    check(ids==self.plan["registered"] and published in raw,"Mods ou ordre différents")
                     check(row["data"]["kind"]==self.config["kind"] and row["data"]["costume"]==0,
-                          TARGETS[self.config["kind"]] + " en J1, premier costume requis")
+                          TARGETS.get(self.config["kind"], "Personnage demandé") + " en J1, premier costume requis")
                     check(c.inventory(sd)==self.plan["before"],"Les mods ont changé au démarrage")
                     return
             time.sleep(.25)
@@ -525,7 +526,7 @@ class SkylineLog:
             record(f"Skyline | {self.count} octets lus puis écartés.")
 
 
-def capture_live(c, p, work, sd, exe, plan, guide, instructions, *, select=None):
+def capture_live(c, p, work, sd, exe, plan, guide, instructions, *, select=None, reader=Trace):
     out = work / "pilot"
     logger = SkylineLog()
     c.closed()
@@ -536,9 +537,9 @@ def capture_live(c, p, work, sd, exe, plan, guide, instructions, *, select=None)
     error = None
     try:
         show("Ouvre Smash en entraînement", instructions)
-        trace = Trace(sd / c.DIAG, plan, process)
+        trace = reader(sd / c.DIAG, plan, process)
         trace.start(c, sd, select)
-        if guide is a5_play or STAGE in ("GroupeA","A6"):
+        if guide is a5_play or STAGE in ("GroupeA","A6","B"):
             show("Connexion à Skyline", "Attends le vert. Reste loin du CPU.")
             logger.start(process, port_of(sd))
             trace.logger = logger
@@ -971,7 +972,7 @@ def compile_package(c, work, package):
     cmd = (f"cd {linux(root)} && CARGO_TERM_COLOR=never VISIONARY_RUNTIME_RULES={linux(manifest)} "
            "CARGO_TARGET_DIR=target-runtime-sound RUSTFLAGS='-C link-arg=-Wl,--gc-sections' "
            "cargo skyline build --release --features shared-runtime,effect-transform-test")
-    if package.name not in A6_IDS:
+    if STAGE != "B" and package.name not in A6_IDS:
         show("A5   •   Compilation", "Laisse Ryujinx et Visionary fermés. La copie démarrera automatiquement.")
     filename = f"compilation-{package.name}.log" if package.name in A6_IDS else "compilation.log"
     with (work / filename).open("xb") as log:
@@ -2540,7 +2541,9 @@ def run_a6(folder, c, p, pi):
 def worker():
     global logfile, REV
     try:
-        if STAGE in ("GroupeA","A6"):
+        if STAGE == "B":
+            REV = CANDIDATE
+        elif STAGE in ("GroupeA","A6"):
             REV = CANDIDATE
             if len(sys.argv) == 2:
                 advance_repo()
@@ -2563,6 +2566,14 @@ def worker():
             logfile=work/"suivi.txt"
             record("Résultats locaux "+str(work))
             show("Vérification de la copie","Laisse Visionary et Ryujinx fermés. Le test ouvre lui-même la copie.")
+            if STAGE == "B":
+                import importlib.util
+                path = Path(__file__).with_name("bsd_b.py")
+                spec = importlib.util.spec_from_file_location("bsd_b", path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                module.run(sys.modules[__name__], work, c, p)
+                return
             if STAGE == "A6":
                 run_a6(work, c, p, pi)
                 return
@@ -2586,8 +2597,8 @@ def worker():
 def main():
     global STAGE
     check(os.name=="nt" and sys.version_info>=(3,10),"Windows et Python 3.10+ requis")
-    check(sys.argv[1:] in (["A3"], ["A4"], ["A5"], ["A6"], ["GroupeA"], ["GroupeA", "A3"], ["Bilan"]) or
-          (len(sys.argv) == 3 and sys.argv[1] in ("BilanA5", "A5")), "Indique A6, GroupeA, A3, A4, A5, Bilan ou BilanA5 et la séance")
+    check(sys.argv[1:] in (["B"], ["A3"], ["A4"], ["A5"], ["A6"], ["GroupeA"], ["GroupeA", "A3"], ["Bilan"]) or
+          (len(sys.argv) == 3 and sys.argv[1] in ("BilanA5", "A5")), "Indique B, A6, GroupeA, A3, A4, A5, Bilan ou BilanA5 et la séance")
     STAGE = sys.argv[1]
     import tkinter as tk
     from tkinter import font,ttk
@@ -2652,6 +2663,9 @@ def main():
                 line=messages.get_nowait()
             except queue.Empty:
                 break
+            if callable(line):
+                line(win)
+                continue
             if line is None:
                 if STAGE == "A4" and logfile and (logfile.parent / "A4.png").is_file():
                     def reveal():

@@ -1,0 +1,867 @@
+"""Parité sur BSD. Un projet V25, deux chemins de production, deux démarrages indépendants."""
+from pathlib import Path
+from queue import Queue
+from collections import defaultdict
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import zipfile
+import zlib
+
+ARCHIVE = 'PR63_Session_a092b7e4'
+SOURCES = (
+    ('01_Continu_R4', '8cadf202b58ac8f0047ef3ba10e43040ddf40090ff058f8688406854edb20dc7'),
+    ('02_Deux_frappes_R8', 'eadb98fe7b9defed4bf2145b49932ccd4801f91504a49e8542021c931c2d250a'),
+)
+CASES = ('B1','B2','B3','B4')
+MOD = 'Visionary75Parity'
+MODES = ('live','standalone')
+TAGS = {'live':'Live seul','standalone':'Autonome seul'}
+A_CHECKER = 'bf5316171c8d301382779f202e98fb982c97c281152c7c1c0bfae574a08976ed'
+H = 'hitbox_rules_scoped'
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def hash40(name):
+    return len(name) << 32 | zlib.crc32(name.encode('ascii'))
+
+
+def prompt(a, function):
+    result = Queue()
+    def task(win):
+        try:
+            result.put(function(win))
+        except Exception as error:
+            result.put(error)
+    a.messages.put(task)
+    answer = result.get()
+    if isinstance(answer, Exception):
+        raise answer
+    return answer
+
+
+def read_projects(path):
+    if path.is_file():
+        with zipfile.ZipFile(path) as z:
+            paths = [name + '/modproject.json' for name,_ in SOURCES]
+            check(all(z.getinfo(k).file_size < 500000 for k in paths), 'Taille de projet inattendue')
+            blobs = [z.read(k) for k in paths]
+    else:
+        paths = [path/name/'modproject.json' for name,_ in SOURCES]
+        check(all(p.stat().st_size < 500000 for p in paths), 'Taille de projet inattendue')
+        blobs = [p.read_bytes() for p in paths]
+    check([hashlib.sha256(b).hexdigest() for b in blobs] == [h for _,h in SOURCES],
+          'Les deux projets V25 ne sont pas ceux de la séance #63')
+    return [json.loads(b) for b in blobs]
+
+
+def find_projects(a):
+    for root in (Path.home()/'Downloads', a.REPO.parent, a.REPO.parent/'Visionary_Validation',
+                 Path('F:/Téléchargements'), a.STORE):
+        for path in [root/(ARCHIVE+'.zip'),root/ARCHIVE,root]:
+            try:
+                return read_projects(path)
+            except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+                pass
+    from tkinter import filedialog
+    a.show("Projets de la #63", "Sélectionne le ZIP de la session PR63, sans l’extraire.")
+    name = prompt(a,lambda win:filedialog.askopenfilename(parent=win,title=ARCHIVE+'.zip',
+                                                         filetypes=[('Session PR63','*.zip')]))
+    check(name, 'Archive non sélectionnée. Aucune installation effectuée.')
+    return read_projects(Path(name))
+
+
+def details(case):
+    return ('mario','attack_s4_s',0) if case in CASES[:2] else ('zelda','attack_hi4',17)
+
+
+def project(data, case):
+    who, move, _ = details(case)
+    original = data[CASES.index(case)%2]['fighters'][who]['scoped_acmd'][0]
+    bank = json.loads(json.dumps(original))
+    edits = bank['edits']
+    for family in ('acmd','move_sources'):
+        edits[family] = {move:edits[family][move]}
+    check(set(edits)=={'acmd','move_sources'} and bank['binding']['scope']['slots']==list(range(8)),
+          'Projet à isoler manuellement')
+    record = edits['acmd'][move]
+    hits = record['hitboxes']
+    if who == 'mario':
+        check(hits[2]['transition']==('continue' if case=='B1' else 'new_hit') and
+              [(h['active_start'],h['active_end'],h['damage']) for h in hits]==[(15,21,4),(15,21,4),(22,30,2)],
+              'Témoin Mario différent')
+    else:
+        check(len(hits)==16 and {h['ground_or_air'] for h in hits[:12]}=={4 if case=='B3' else 8},
+              'Témoin Zelda différent')
+        # Un repère de son et de rendu distinct de la rafale magique sur les deux variantes.
+        stmts = record['script']['stmts']
+        check(stmts[10]=={'Frame':34.0} and len(stmts[11]['Excute'])==4 and
+              all(h['active_start']==34 for h in hits[12:]), 'Dernier impact de Zelda absent')
+        for h in hits[12:] + [x['Attack'] for x in stmts[11]['Excute']]:
+            h.update(collision_attr='collision_attr_fire',sound_attr='COLLISION_SOUND_ATTR_FIRE')
+    return dict(name='Visionary75_'+case, version=25, fighters={who:dict(scoped_acmd=[bank])})
+
+
+# Ce test est ajouté exclusivement dans une archive temporaire du candidat.
+# Il exécute la reconstruction Live de l’éditeur et le producteur de paquet autonome.
+RUST = r"""
+#[test]
+fn b75_prepare_pairs() {
+    use crate::data::{FighterEntry, FighterSource};
+    use std::{fs, path::PathBuf};
+    let root = PathBuf::from(std::env::var_os("VISIONARY_B75_OUT").unwrap());
+    for name in ["B1", "B2", "B3", "B4"] {
+        let dir = root.join(name);
+        let path = dir.join("modproject.json");
+        let raw = fs::read(&path).unwrap();
+        let decode = || {
+            let mut model: ModProjectFile = serde_json::from_slice(&raw).unwrap();
+            model.migrate().unwrap();
+            model
+        };
+        let mut input = decode();
+        let who = if matches!(name, "B1" | "B2") { "mario" } else { "zelda" };
+        assert_eq!(input.fighters.len(), 1);
+        let mut app = VisionaryApp::initial_state(
+            egui::Context::default(), Default::default(), None, Vec::new(), Default::default(), false,
+        );
+        let slots: Vec<u8> = (0..8).collect();
+        app.state.fighters.push(FighterEntry {
+            name: who.into(), display_name: who.into(), param_path: PathBuf::new(),
+            slots: slots.clone(), fighter_dir: PathBuf::new(), source: FighterSource::DataRoot,
+        });
+        app.cancel_base_slots.insert(who.into(), slots);
+        app.scoped_acmd_banks.insert(who.into(), input.fighters.remove(who).unwrap().scoped_acmd);
+        let report = app.rebuild_all_saved_live_rules();
+        assert!(report.replayed_moves == 1 && report.inactive_acmd_banks == 0 &&
+            report.missing_fighter.is_empty() && report.missing_source.is_empty() &&
+            report.missing_capture_donor.is_empty() && report.missing_runtime_constant.is_empty() &&
+            report.rejected_rates.is_empty(), "{} {}", name, report.status_suffix());
+        let mut rows = vec![];
+        app.send_scoped_acmd_union(&app.hitbox_rules_store, |bank| &bank.hitboxes, |rules| {
+            for &(kind, slots, rule) in rules {
+                rows.push(scoped_wire(kind, slots, rule).unwrap());
+            }
+        });
+        assert!(!rows.is_empty());
+        crate::rule_identity::order_hits(&mut rows);
+        let model = decode();
+        let snapshot = build_snapshot(&model, |b| app.verified_acmd_binding(b), Vec::new()).unwrap();
+        assert_eq!(snapshot[H], json!(rows), "Live/export {}", name);
+        let dest = dir.join("package");
+        let (package, source) = shared_export::package(&path, &dest, snapshot, None, &model).unwrap();
+        assert!(source.is_none());
+        let bytes = serde_json::to_vec_pretty(&package).unwrap();
+        let mut registry = compose::Registry::default();
+        assert!(registry.insert(package, bytes.len()).unwrap().starts_with("registered "));
+        let (standalone, notes) = registry.plan().unwrap();
+        assert!(notes.is_empty());
+        let mut live = compose::empty();
+        live[H] = json!(rows);
+        let defaults = json!({"global":{},"fighters":{}});
+        live["wavedash_mechanics"] = defaults.clone();
+        let (merged, warnings) = compose::preview_report(&compose::empty(), &live, &defaults).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(merged[H], standalone[H]);
+        assert_eq!(merged[H], live[H]);
+        fs::write(dest.join("runtime_rules.json"), bytes).unwrap();
+        fs::write(dir.join("live.json"), serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
+        println!("B75_READY {}", name);
+    }
+}
+"""
+
+
+def prepare_editor(a, c, root, data):
+    for case in CASES:
+        trial = root/case
+        (trial/'package').mkdir(parents=True)
+        c.write_new(trial/'modproject.json', project(data,case))
+    log = root/'editeur.log'
+    a.show('B • Préparation des quatre projets', 'Compilation des tests de l’éditeur. Garde les applications fermées. Cette étape peut prendre plusieurs minutes.')
+    with tempfile.TemporaryDirectory(prefix='v75b_') as name, log.open('xb') as stream:
+        temp = c.plain(Path(name))
+        subprocess.run(['git','-C',str(a.REPO),'archive','--format=zip','-o',str(temp/'source.zip'),a.REV],
+                       check=True, stdout=stream, stderr=subprocess.STDOUT)
+        with zipfile.ZipFile(temp/'source.zip') as archive:
+            archive.extractall(temp/'src')
+        src = temp/'src'
+        with (src/'src/app/standalone_runtime/nro3.rs').open('a', encoding='utf-8') as file:
+            file.write(RUST)
+        env = dict(os.environ,VISIONARY_B75_OUT=str(root),CARGO_TERM_COLOR='never')
+        tested = subprocess.run(['cargo','+stable','test','--locked','--release','--bin','visionary','--target-dir',
+                                str(c.plain(a.REPO/'target')),'b75_prepare_pairs','--','--nocapture'],
+                                cwd=src, env=env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
+    console = log.read_text('utf-8',errors='replace')
+    if tested.returncode or re.findall(r'B75_READY (B[1-4])',console)!=list(CASES):
+        errors = re.findall(r"(?m)^(?:error|thread .*panicked|.*Error\().{0,220}",console)
+        raise ValueError('Préparation des projets interrompue avant installation. Voir editeur.log.\n'+
+                         '\n'.join(errors[:4]+[x[:240] for x in console.splitlines()[-13:]]))
+
+
+def verify_rules(case, rows, envelope):
+    _, move, kind = details(case)
+    rules = envelope['rules']
+    check(rows and rows==rules[H] and rules['game_version']=='13.0.5' and envelope['abi']==1
+          and not envelope['files'] and not envelope['scripts'] and re.fullmatch('[a-f0-9]{32}',envelope['id'])
+          and all(not v for k,v in rules.items() if k not in (H,'game_version','format_version'))
+          and all(r['fighter_kind']==kind and r['motion']==hash40(move)
+                  and r['costume_slots']==list(range(8)) for r in rows), 'Portée, version ou parité invalide')
+    if kind == 0:
+        injections = [r['inject'] for r in rows if r.get('inject')]
+        sequence = [(r['frame'],r['command'],r['args'][0]['v']) for r in injections]
+        clear = 'ATTACK_CLEAR_ID'
+        expected = ([(21,'ATTACK_PHASE',0),(21,clear,1)] if case=='B1'
+                    else [(21,clear,0),(21,clear,1),(21,'ATTACK_NEW',0)])
+        check(sequence==expected+[(30,clear,0)] and
+              [r['args'][3]['v'] for r in injections if r['command']!=clear]==[2] and
+              sorted(r.get('hitbox_id') for r in rows if r.get('overrides',{}).get('damage')==4)==[0,1],
+              'Phases Mario manquantes ou différentes')
+    else:
+        changes = [r['overrides'] for r in rows if r.get('overrides')]
+        check(len(changes)==16 and sum(r.get('sound_attr')==8 and
+              r.get('collision_attr')==hash40('collision_attr_fire') for r in changes)==4 and
+              sum(r.get('ground_or_air')==8 for r in changes)==(12 if case=='B4' else 0),
+              'Rehit ou témoin sonore et visuel absent du paquet Zelda')
+
+
+def audit_a(a, c, before, sd, built):
+    digest = c.digest(built)
+    check(('nro3-'+a.REV).encode() in built.read_bytes(), 'Live local différent de la #75')
+    for candidate in sorted(a.STORE.glob('A75_A6_*/reprise.json'),reverse=True):
+        report = c.read(c.plain(candidate))
+        info = report['info']
+        if info['build'] != a.REV or info['checker'] != A_CHECKER:
+            continue
+        check(info['candidate']==digest and info['before']==before and info['sd']==str(sd),
+              'Empreinte du Live ou installation différente de la campagne A')
+        runs = []
+        groups = report['groupe']
+        check(set(groups)=={'A1','A2','A3','A5'} and len(report['a6'])==5,'Groupe A incomplet')
+        paths = list(zip(('E3','E4','E1','E2','E5'),report['a6'])) + list(groups.items())
+        for label, name in paths:
+            work = c.plain(Path(name))
+            check(work.parent.parent==a.STORE and work.name==label,'Dossier de la campagne A étranger')
+            seal = c.read(c.plain(work/'conforme.json'))
+            if label.startswith('E'):
+                check(seal['info']==info and seal['previous']==runs,'Ordre de reprise différent')
+            else:
+                check(seal['checker']==A_CHECKER and seal['candidate']==digest and
+                      seal['stage']==label and seal['build']==a.REV, 'Séance sur un autre build')
+            check(seal['files']==a.proof_files(c,work) and c.read(work/'restored.json')['after']==before,
+                  'Fichiers A modifiés ou restauration non confirmée')
+            plan, rows = c.verify(work/'pilot',a.REV)
+            check(plan['before'][c.LIVE.as_posix()]==digest and rows[-1]['data']['lost']==0 and
+                  plan['config']['run'] not in runs, 'Session A répétée ou incompatible')
+            runs.append(plan['config']['run'])
+        a.record('Neuf captures A relues, aucun rejeu. Live vérifié '+digest)
+        return dict(build=a.REV, candidate=digest, before=before, sd=str(sd), runs=runs)
+    raise ValueError('Bilan des neuf séances A introuvable')
+
+
+def engine(a,c):
+    return [c.digest(Path(a.__file__)), c.digest(Path(__file__))]
+
+
+def plan_files(a,c,repo):
+    return dict(checker=engine(a,c), build=a.REV,
+                files={case:a.contents(c,repo/case) for case in CASES})
+
+
+def fixtures(a,c,folder):
+    for stamp in sorted(a.STORE.glob('A75_B_*/projets.json'),reverse=True):
+        cached = c.read(c.plain(stamp))
+        if cached['build']==a.REV and cached['checker']==engine(a,c):
+            repo = c.plain(stamp.parent/'projets')
+            check(cached==plan_files(a,c,repo),'Projets B modifiés sur disque')
+            break
+    else:
+        repo = folder/'projets'
+        data = find_projects(a)
+        prepare_editor(a,c,repo,data)
+        for pos, case in enumerate(CASES,1):
+            trial = repo/case
+            package = trial/'package'
+            verify_rules(case,c.read(trial/'live.json'),c.read(package/'runtime_rules.json'))
+            a.show(f'B • Compilation {pos}/4', f'{case} • Laisse les applications fermées.')
+            (package/'info.toml').write_text('display_name = "Visionary75Parity"\nauthors = "Visionary"\n'
+                    'version = "1.0.0"\ndescription = "Validation B"\ncategory = "Misc"\n','utf-8')
+            a.compile_package(c,trial,package)
+            check(('nro3-'+a.REV).encode() in (package/'plugin.nro').read_bytes(),
+                  'Révision incorrecte du moteur autonome')
+        c.write_new(folder/'projets.json',plan_files(a,c,repo))
+    ids = set()
+    for case in CASES:
+        trial = repo/case
+        package = trial/'package'
+        manifest = package/'runtime_rules.json'
+        image = package/'plugin.nro'
+        e = c.read(manifest)
+        verify_rules(case,c.read(trial/'live.json'),e)
+        a.verify_package(image.read_bytes(),manifest.read_bytes())
+        check(e['id']==(trial/'modproject.visionary-id').read_text('utf-8').strip() and
+              e['id'] not in ids, 'Identité étrangère ou réutilisée')
+        ids.add(e['id'])
+        a.record(f'{case} | {len(e["rules"][H])} règles | projet {c.digest(trial/"modproject.json")[:16]} | autonome {c.digest(image)}')
+    return repo
+
+
+def scenario(case, mode, empty, rows, identity):
+    who,move,kind = details(case)
+    mario = who=='mario'
+    # Les contacts et la fin du coup sont contrôlés par observation(), y compris en miroir.
+    first, mask = (15,3) if mario else (9,63)
+    window = {str(f):dict(attacks=mask if f>=first else 0) for f in range(first-1,first+2)}
+    spec = dict(filter=dict(kind=kind, motion=hash40(move), bones=[], ticks=10800 if mario else 5400, stride=1),
+                checks=[dict(install=1,costume=0,control=[first-1],frames=window)],
+                registered=[identity] if mode=='standalone' else [])
+    if mode=='live':
+        msg = dict(rules=dict(empty,hitbox_rules_scoped=rows),partial_attacks_v1=True)
+        spec['script'] = dict(repeat=1,sessions=[[dict(message=msg,expect='installed',hold=120)]])
+    return spec
+
+
+def item(c, mode):
+    check(mode in MODES,'Mode B inconnu')
+    return ('live.nro',c.LIVE) if mode=='live' else ('package',c.MODS/MOD)
+
+
+def install(a,c,work,sd,info,mode,remaining,trial,built):
+    name,rel = item(c,mode)
+    before = info['before']
+    check(not os.path.lexists(c.plain(sd/c.ARM)) and not os.path.lexists(c.plain(sd/c.PRIORITIES))
+          and not os.path.lexists(c.plain(sd/c.MODS/MOD)) and c.inventory(sd)==before,
+          'Inventaire, priorité ou dossier de test inattendu')
+    if mode=='live':
+        shutil.copyfile(built,work/name)
+        check(c.digest(work/name)==info['candidate'],'Live différent de la campagne A')
+    else:
+        shutil.copytree(trial/name,work/name)
+        check(a.contents(c,work/name)==a.contents(c,trial/name) and
+              set(a.contents(c,work/name))=={'.','plugin.nro','info.toml','runtime_rules.json'},
+              'Dossier autonome différent')
+    files = a.contents(c,work/name)
+    after = {**remaining,**{(rel/k).as_posix():v for k,v in files.items() if v is not None}}
+    c.write_new(work/'installation.json',dict(mode=mode,files=files,inventory=after))
+    originals = a.save_originals(c,work,sd,before,expected=c.digest(work/'installation.json'))
+    c.closed()
+    for path in a.targets(c):
+        parked = c.plain(work/'ecartes'/path.name)
+        check(not os.path.lexists(parked) and a.contents(c,sd/path)==originals[path.name],'Déplacement refusé')
+        (sd/path).rename(parked)
+    check(not os.path.lexists(c.plain(sd/rel)) and c.inventory(sd)==remaining,'Destination occupée')
+    (work/name).rename(sd/rel)
+    check(c.inventory(sd)==after,'Installation B différente')
+    a.record('Sauvegardes et installation temporaire vérifiées • '+TAGS[mode])
+    return after
+
+
+def restore(a,c,work,sd,before):
+    c.closed()
+    journal = c.read(c.plain(work/'intent.json'))
+    check(journal['build']==a.REV and journal['sd']==str(sd) and journal['before']==before and
+          journal['expected']==c.digest(c.plain(work/'installation.json')), 'Journal de reprise B étranger')
+    setup = c.read(work/'installation.json')
+    name,rel = item(c,setup['mode'])
+    problems = []
+    try:
+        if c.plain(sd/c.ARM).exists():
+            plan = c.load_plan(c.plain(work/'pilot'))
+            check(plan['sd']==str(sd) and plan['config']['build']==a.REV and plan['mode']==setup['mode'],
+                  'Armement de séance différent')
+            c.cleanup(sd,plan)
+    except Exception as exc:
+        problems.append(str(exc))
+    try:
+        tmp, archived = c.plain(sd/rel),c.plain(work/name)
+        if not os.path.lexists(archived) and tmp.exists():
+            check(a.contents(c,tmp)==setup['files'],'Contenu temporaire modifié, conservé dans la copie')
+            tmp.rename(archived)
+        check(a.contents(c,archived)==setup['files'],'Contenu du test absent ou modifié')
+    except Exception as exc:
+        problems.append(str(exc))
+    a.restore_originals(c,work,sd,before,problems)
+
+
+def frame(d):
+    return math.floor(d['frame']+.0001)+1
+
+
+def expected_mask(mario,f):
+    if mario:
+        return 3 if 15<=f<=21 else 1 if 22<=f<=30 else 0
+    return 63 if 9<=f<=23 or 25<=f<=32 else 15 if f==34 else 0
+
+
+def actor(d):
+    return (d['object'],d['serial'],d['kind'],d['costume'])
+
+
+def observation(rows,case,key,trial,guard):
+    """Relecture des fenêtres entières, sans attribuer un impact à une simple commande."""
+    _,move,kind = details(case)
+    motion = hash40(move)
+    mario = kind==0
+    lo,hi = (14,31) if mario else (8,35)
+    start,stop = trial
+    check(1<=start<stop<=len(rows), 'Bornes de coup incohérentes')
+    first = rows[start-1]
+    src = actor(first['data'])
+    window = rows[start-1:stop-1]
+    check(first['event']=='fighter' and src[2]==kind and (src[3]!=0)==guard and
+          rows[stop-1]['event']=='fighter' and actor(rows[stop-1]['data'])==src and
+          frame(first['data'])==lo and frame(rows[stop-1]['data'])>hi and
+          rows[stop-1]['data']['motion']==motion and
+          all((r['client'],r['generation'])==key for r in rows[start-1:stop]),'Source ou génération ambiguë')
+    source, targets, commands = [],defaultdict(list),[]
+    for row in window:
+        d = row['data']
+        if row['event']=='dispatch':
+            check((d['kind'],d['costume'],d['object'],d['motion'])==(kind,src[3],src[0],motion),
+                  'Commande d’un autre combattant pendant le coup')
+            commands.append((frame(d),d['command']))
+        if row['event']!='fighter':
+            continue
+        if actor(d)==src:
+            source.append(row)
+        else:
+            targets[actor(d)].append((row,source[-1]))
+    samples = [r['data'] for r in source]
+    check({frame(d) for d in samples}==set(range(lo,hi+1)) and
+          len({d['status'] for d in samples})==1 and
+          all(d['motion']==motion and not d['air'] and d['attacks']==expected_mask(mario,frame(d))
+              for d in samples) and
+          all(y['tick']==x['tick']+1 and y['data']['frame']>=x['data']['frame']
+              for x,y in zip(source,source[1:]+[rows[stop-1]])),
+          'Coup incomplet, masque ou cadence inattendue. Garde le journal.')
+    if mario:
+        clear = 'ATTACK_CLEAR_ID'
+        expected = ([(22,'ATTACK_PHASE'),(22,clear)] if case=='B1'
+                    else [(22,clear),(22,clear),(22,'ATTACK_NEW')]) + [(31,clear)]
+        check(commands==expected, 'Ordre des phases différent '+str(commands))
+    else:
+        check(not commands, 'Injection inattendue chez Zelda')
+    count = 1 if guard or not mario else 2
+    if len(targets)!=count:
+        if len(targets)<count or guard and len(targets)==2:
+            return None,'Choisis un CPU' if count==1 else 'Choisis deux CPU immobiles'
+        raise ValueError('Cibles ambiguës ou remplacées pendant le coup')
+    info = []
+    for ident, lines in targets.items():
+        check(ident[2]==(0 if mario else 15) and (ident[3]==0 if guard or not mario else ident[3]!=0),
+              'Couleurs ou personnages inattendus')
+        offsets = {r['tick']-q['tick'] for r,q in lines}
+        check(offsets in ({0},{1}) and [q['seq'] for r,q in lines]==[r['seq'] for r in source],
+              'Cible absente ou décalage instable pendant la frappe')
+        ds = [r['data'] for r,q in lines]
+        check(not any(d['attacks'] for d in ds),'La cible attaque pendant le test')
+        changes = [(frame(q['data']),round(r['data']['damage']-old['data']['damage'],3))
+                   for (old,_),(r,q) in zip(lines,lines[1:]) if r['data']['damage']!=old['data']['damage']]
+        if not guard and abs(ds[0]['damage'])>.0001:
+            return None,'Remets les dégâts à zéro'
+        stops = [frame(q['data']) for j,(r,q) in enumerate(lines) if r['data']['stopped']
+                 and (not j or not ds[j-1]['stopped'])]
+        info.append(dict(identity=list(ident),gap=round(abs(ds[0]['x']-samples[0]['x']),2),
+                         changes=changes, stops=stops))
+    info.sort(key=lambda t:t['gap'])
+    damage = [[d for f,d in t['changes']] for t in info]
+    ticks = [[f for f,d in t['changes']] for t in info]
+    hit = any(d['hit'] for d in samples)
+    shield = any(d['shield'] for d in samples)
+    check(not (hit and shield),'Contact mixte, garde incomplète')
+    if guard:
+        if not shield or hit or any(damage):
+            return None,'Garde le bouclier avant la frappe'
+        if not any(d['shield'] and frame(d)<22 for d in samples):
+            return None,'Rapproche-toi avant de mettre le bouclier'
+        check(any(14<=f<=17 for f in info[0]['stops']), 'Arrêt de la cible sur bouclier non observé')
+        signature = dict(blocked=True, damage=damage,
+                         reactions=[1 if f<21 else 2 for f in info[0]['stops']])
+    elif mario:
+        near,far = info
+        if near['gap']>15 or far['gap']<20 or far['gap']>48:
+            return None,'Vise le plus proche, le second à 2–4 grands carreaux'
+        if not any(damage):
+            return None,'Place-toi contre le premier CPU'
+        expected = [[4],[2]] if case=='B1' else [[4,2],[2]]
+        valid = [scale for scale in (1,1.2) if damage==[[round(v*scale,3) for v in group] for group in expected]]
+        check(hit and not shield and len(valid)==1 and 14<=ticks[0][0]<=16 and
+              21<=ticks[1][0]<=23 and (case=='B1' or 21<=ticks[0][1]<=23) and
+              all(t['stops'] for t in info),'Dégâts ou chronologie des deux cibles à vérifier '+str(info))
+        signature = dict(damage=damage, multiplier=valid[0], phases=[[1 if f<21 else 2 for f in fs] for fs in ticks])
+    else:
+        if not any(damage):
+            return None,'Place Zelda contre Bowser'
+        step = 4 if case=='B3' else 8
+        dates = list(range(9,24,step))+list(range(25,33,step))+[34]
+        expected = [round(1.2*(2 if f<25 else .8 if f<34 else 5),3) for f in dates]
+        check(hit and not shield and damage==[expected] and all(abs(f-g)<=1 for f,g in zip(ticks[0],dates))
+              and all(abs((b-a)-(y-x))<=1 for a,b,x,y in zip(ticks[0],ticks[0][1:],dates,dates[1:])),
+              'Cadence ou dégâts de Zelda à vérifier '+str(info))
+        signature = dict(damage=damage, rehit=step)
+    # Déplacement relatif. Le départ absolu et le côté choisi par le joueur sont libres.
+    anchors = [14,21,30] if mario else [8,23,32,34]
+    travel = [round(abs(next(d['x'] for d in samples if frame(d)==f)-samples[0]['x']),3) for f in anchors]
+    return dict(trial=trial, source=list(src), commands=commands, targets=info, signature=signature, travel=travel),None
+
+
+def matches(a,b):
+    check(a['signature']==b['signature'] and a['commands']==b['commands'] and
+          len(a['travel'])==len(b['travel']) and all(abs(x-y)<=.5 for x,y in zip(a['travel'],b['travel'])),
+          'Écart Live/autonome sur les contacts, les phases ou le déplacement. Conserve les deux dossiers.')
+
+
+def trace_type(a):
+    class Session(a.Trace):
+        def __init__(self,*args):
+            super().__init__(*args)
+            self.rows = []
+
+        def poll(self):
+            batch = super().poll()
+            self.rows.extend(batch)
+            return batch
+
+        def finish(self):
+            if self.plan['mode']=='live':
+                return super().finish()
+            deadline = time.monotonic()+400
+            while time.monotonic()<deadline:
+                for r in self.poll():
+                    if r['event']=='end':
+                        return
+                    if r['event']=='checkpoint':
+                        a.show(f"Fin de capture • {r['tick']*100//self.config['ticks']} %",
+                               'Laisse le jeu tourner en entraînement, sans pause.')
+                time.sleep(.25)
+            raise TimeoutError('Mesure autonome interrompue')
+    return Session
+
+
+def poll_game(trace, client):
+    if client:
+        try:
+            header,body = client.status(time.monotonic()+.16)
+            if header=='Nro2Live':
+                check(body['state']['active']==1,'Génération Live modifiée')
+        except TimeoutError:
+            pass
+    else:
+        time.sleep(.15)
+    batch = trace.poll()
+    check(not any(r['event'] in ('restored','end') for r in batch),'Fin de mesure avant la fin des gestes')
+    return batch
+
+
+def position_hint(rows,kind,guard):
+    # Une seule vague de relevés. Ne pas réutiliser un CPU retiré depuis le menu.
+    recent = [r for r in rows[-20:] if r['event']=='fighter']
+    if not recent:
+        return ''
+    actors = {actor(r['data']):r['data'] for r in recent if r['tick']==recent[-1]['tick']-1}
+    human = [d for d in actors.values() if d['kind']==kind and d['costume']==0]
+    if len(human)!=1:
+        return 'Vérifie les costumes'
+    others = [d for d in actors.values() if d is not human[0]]
+    if len(others)!=(1 if guard or kind!=0 else 2):
+        return 'Choisis un CPU' if guard or kind!=0 else 'Choisis deux CPU'
+    if guard:
+        return 'Maintiens le bouclier'
+    if any(d['damage']>.0001 for d in others):
+        return 'Remets les dégâts à zéro'
+    gaps = sorted(abs(d['x']-human[0]['x']) for d in others)
+    if gaps[0]>13:
+        return 'Rapproche-toi du premier CPU'
+    if kind==0 and not 20<=gaps[1]<=48:
+        return 'Second CPU trop '+('près' if gaps[1]<20 else 'loin')
+    return 'Placement possible'
+
+
+def wait_move(a,trace,client,case,key,guard):
+    who,move,kind = details(case)
+    mario = who=='mario'
+    lo,hi = (14,31) if mario else (8,35)
+    if guard:
+        instruction = ('Menu entraînement • 1 CPU Mario, comportement Smash latéral. '
+                       'Au contact, maintiens ton bouclier avant son coup et jusqu’au signal.')
+    elif mario:
+        instruction = ('2 CPU immobiles à 0 %. Mets-toi contre le premier, l’autre 2 à 4 grands carreaux plus loin. '
+                       'Un smash horizontal sans charge vers le premier. Relâche tout.')
+    else:
+        instruction = ('Au contact de Bowser à 0 %, smash haut sans charge. Relâche tout. '
+                       'Regarde et écoute le dernier impact (feu).')
+    title = 'Bouclier' if guard else 'Deux cibles' if mario else 'Smash haut'
+    a.show(case+' • '+title,instruction,'#8bf5bb')
+    reminder = time.monotonic()+5
+    last_hint = None
+    active = {}
+    deadline = time.monotonic()+390
+    while time.monotonic()<deadline:
+        batch = poll_game(trace,client)
+        for row in batch:
+            if row['event']!='fighter':
+                continue
+            d = row['data']
+            if d['kind']!=kind or (d['costume']!=0)!=guard:
+                continue
+            ident = actor(d)
+            f = frame(d)
+            if (row['client'],row['generation'])!=key or d['motion']!=hash40(move):
+                active.pop(ident,None)
+            elif f==lo:
+                active.setdefault(ident,row['seq'])
+            elif f>hi and ident in active:
+                trial = [active.pop(ident),row['seq']]
+                report, reason = observation(trace.rows,case,key,trial,guard)
+                if report:
+                    a.record(f"{title} • relevés {trial} • {report['signature']}")
+                    return trial
+                reminder = time.monotonic()+4
+                last_hint = None
+                a.show(reason,instruction,'#8bf5bb')
+        if time.monotonic()>reminder:
+            hint = position_hint(trace.rows,kind,guard)
+            if hint and hint!=last_hint:
+                a.show(case+' • '+hint,instruction,'#8bf5bb')
+                last_hint = hint
+            reminder = time.monotonic()+.8
+        if trace.last_checkpoint >= trace.config['ticks']-600:
+            break
+    raise TimeoutError('Geste incomplet • '+title)
+
+
+def guide(a,case):
+    def play(c,p,out,trace,sd):
+        plan = trace.plan
+        live = plan['mode']=='live'
+        client = sock = None
+        log = dict(run=plan['config']['run'],sent=[],complete=False)
+        try:
+            key = (0,0)
+            if live:
+                sock = socket.create_connection(('127.0.0.1',a.port_of(sd)), timeout=5)
+                client = p.Client(sock,[],False)
+                client.confirm(0,'installed',0)
+                step, = next(p.steps(plan))
+                sent = time.monotonic()
+                client.send(generation=1,**step['message'])
+                client.confirm(1,'installed',0)
+                key = (client.client,1)
+                log['sent'].append(dict(client=key[0],generation=1,active=1,message=p.fingerprint(step['message']),
+                                        sent_ms=0.,result='installed',ms=round(1000*(time.monotonic()-sent),3)))
+            a.show(case+' • Contrôle du démarrage','Reste en entraînement et attends le vert.')
+            deadline = time.monotonic()+50
+            while trace.last_checkpoint<600:
+                check(time.monotonic()<deadline, 'Premier contrôle non reçu')
+                poll_game(trace,client)
+            attempts = [wait_move(a,trace,client,case,key,False)]
+            if case in CASES[:2]:
+                attempts.append(wait_move(a,trace,client,case,key,True))
+            c.write_new(out.parent/'gestes.json',dict(run=log['run'],key=key,attempts=attempts))
+            log['complete']=True
+            a.show('Mesures prises', 'Relâche tout. Remets le CPU immobile puis garde le jeu en marche.'
+                   if case in CASES[:2] else 'Laisse le jeu tourner sans frapper ni faire pause.')
+        finally:
+            if sock is not None:
+                sock.close()
+            if live:
+                c.write_new(out/'client.json',log)
+    return play
+
+
+def witness(a,case,mode):
+    from tkinter import messagebox
+    detail = ('As-tu maintenu la garde de Mario J1 pendant le smash horizontal du CPU, avec un contact visible sur le bouclier ?'
+              if case in CASES[:2] else
+              'As-tu vu le feu sur Bowser ET entendu le son de feu distinct sur le dernier impact de Zelda ?')
+    a.show('Copie restaurée • '+case, 'Confirme uniquement ce que tu as pu observer.')
+    return prompt(a,lambda win:messagebox.askyesno(case+' • '+TAGS[mode],
+                  detail+'\n\nEn cas de doute, choisis Non. La capture restera disponible.',parent=win,default='no'))
+
+
+def review(a,c,work,trial,case,mode,spec,info,remaining):
+    out = work/'pilot'
+    plan,rows = c.verify(out,a.REV)
+    a.record(f"{case} • {TAGS[mode]} • {plan['config']['run']} • {rows[-1]['data']['samples']} observations, zéro perte")
+    live = mode=='live'
+    check(plan['mode']==mode and plan['sd']==info['sd'] and plan['registered']==spec['registered']
+          and plan['checks']==spec['checks'] and plan['script']==spec.get('script')
+          and all(plan['config'][k]==v for k,v in spec['filter'].items()) and
+          plan['project']==c.digest(trial/'modproject.json') and
+          rows[0]['data']['worker_clock'] is live and not plan['partial'], 'Configuration B différente')
+    name,rel = item(c,mode)
+    assets = a.contents(c,work/name)
+    check(assets==({'.':info['candidate']} if live else a.contents(c,trial/name)),
+          'NRO ou paquet B différent du témoin')
+    expected = {**remaining,**{(rel/k).as_posix():v for k,v in assets.items() if v is not None}}
+    setup = c.read(work/'installation.json')
+    restored = c.read(work/'restored.json')
+    check(expected==plan['before']==setup['inventory'] and setup['mode']==mode and
+          setup['files']==assets and restored['before']==restored['after']==info['before'] and
+          restored['intent']==c.digest(work/'intent.json'), 'Restauration ou installation B non confirmée')
+    raw = (out/'diag.txt').read_text('utf-8-sig')
+    check('Visionary shared planner v2 + attack-phases-v1' in raw and not any(
+          marker in raw for marker in ('NRO2 refused','NRO2 late package refused','NRO2 generation refused',
+                                        'NRO2 choice ','Ignoring unreadable priorities')), 'Publication non confirmée')
+    if live:
+        a.check_boot(c,work)
+        log = c.read(out/'client.json')
+        key = (log['sent'][0]['client'],1)
+        check(len(log['sent'])==1 and raw.count('NRO2 Live without autonomous rules')==1 and
+              len([r for r in rows if r['event']=='restored'])==1, 'Retour à la base absent')
+    else:
+        key = (0,0)
+        check(not (out/'client.json').exists() and raw.count('NRO2 published ')==1 and
+              'NRO2 Live applied' not in raw and 'NRO2 Live without autonomous' not in raw,
+              'Activité Live en mode autonome')
+    data = c.read(work/'gestes.json')
+    attempts = data['attempts']
+    check(data['run']==plan['config']['run'] and data['key']==list(key) and
+          len(attempts)==(2 if case in CASES[:2] else 1) and
+          (len(attempts)==1 or attempts[0][1]<attempts[1][0]), 'Gestes ou identité de séance différents')
+    results = []
+    for pos,trial_bounds in enumerate(attempts):
+        report,reason = observation(rows,case,key,trial_bounds,bool(pos))
+        check(report is not None,reason)
+        results.append(report)
+    return (plan,rows), results
+
+
+def seals(a,c,work):
+    return {f:c.digest(c.plain(work/f)) for f in ('mesures.json','scenario.json','restored.json',
+            'installation.json','gestes.json','pilot/finish.json','console-ryujinx.log','observation.json')}
+
+
+def instructions(case,tag):
+    if case in CASES[:2]:
+        return tag+'. Mario J1 premier costume, CPU Mario deuxième costume. Terrain d’entraînement, usure désactivée. Mets 2 CPU immobiles à 0 %. Attends le vert.'
+    return tag+'. Zelda J1 et Bowser CPU immobile à 0 %, premiers costumes. Terrain d’entraînement, usure désactivée. Active le son. Attends le vert.'
+
+
+def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous):
+    sd = Path(info['sd'])
+    trial = repo/case
+    identity = c.read(trial/'package/runtime_rules.json')['id']
+    spec = scenario(case,mode,empty,c.read(trial/'live.json'),identity)
+    index = CASES.index(case)*2 + MODES.index(mode)+1
+    tag = f'{index}/8 • {case} • {TAGS[mode]}'
+    label = case+'_'+mode
+    key = dict(version=engine(a,c),info=info,case=case,mode=mode,project=c.digest(trial/'modproject.json'),
+               package=c.digest(trial/'package/plugin.nro'), previous=previous)
+    for ok in sorted(a.STORE.glob('A75_B_*/'+label+'/conforme.json'),reverse=True):
+        stamp = c.read(c.plain(ok))
+        if stamp['key']!=key:
+            continue
+        work = ok.parent
+        check(seals(a,c,work)==stamp['files'] and c.read(work/'observation.json')['confirmed'] is True
+              and c.read(work/'scenario.json')==spec, 'Dossier B modifié')
+        verified, reports = review(a,c,work,trial,case,mode,spec,info,remaining)
+        check(c.read(work/'mesures.json')['reports']==json.loads(json.dumps(reports)), 'Bilan de reprise différent')
+        a.record(tag+' • dossier relu, séance conservée')
+        return work,verified,reports
+    a.show(tag,'Laisse Visionary fermé. La copie démarre automatiquement.')
+    c.closed()
+    a.load_code()
+    source,base,copy = a.isolated(c,sd)
+    exe,current = a.check_pair(c,a.STORE/'A75_Premier',source,base,copy,sd,info['before'])
+    check(remaining==current and root.parent==a.STORE and not {copy,base}.intersection(root.parents),
+          'Emplacement ou inventaire différent')
+    check(c.read(repo.parent/'projets.json')==plan_files(a,c,repo), 'Projets modifiés avant le test')
+    work = c.plain(root/label)
+    work.mkdir()
+    c.write_new(work/'scenario.json',spec)
+    diag = c.plain(sd/c.DIAG)
+    shutil.copyfile(diag,work/'diag-precedent.txt')
+    check(c.digest(diag)==c.digest(work/'diag-precedent.txt'),'Diagnostic mal sauvegardé')
+    try:
+        inventory = install(a,c,work,sd,info,mode,current,trial,built)
+        plan = c.prepare(sd,work/'pilot',a.REV,mode,work/'scenario.json',trial/'modproject.json')
+        check(plan['before']==inventory and plan['project']==key['project'],'Déploiement ou projet modifié')
+        status = a.capture_live(c,p,work,sd,exe,plan,guide(a,case),instructions(case,tag),reader=trace_type(a))
+    finally:
+        if (work/'intent.json').exists():
+            restore(a,c,work,sd,info['before'])
+        check(c.inventory(source)==info['before'],'Inventaire d’origine modifié')
+        a.record('Inventaire de la source inchangé.')
+    verified,reports = review(a,c,work,trial,case,mode,spec,info,remaining)
+    c.write_new(work/'mesures.json',dict(reports=reports,exit_code=status))
+    check(status & 0xFFFFFFFF in (0,0xC0000374),'Nouvelle erreur de fermeture de BSD. Envoie le bilan.')
+    confirmed = witness(a,case,mode)
+    c.write_new(work/'observation.json',dict(confirmed=confirmed,case=case,mode=mode,
+                run=plan['config']['run'], witness='shield' if case in CASES[:2] else 'fire_effect_and_sound'))
+    check(confirmed,'Observation non confirmée. Capture conservée. Envoie le bilan.')
+    c.write_new(work/'conforme.json',dict(key=key,files=seals(a,c,work)))
+    a.record(tag+' • mesure conforme, restauration vérifiée.')
+    return work,verified,reports
+
+
+def run(a,folder,c,p):
+    c.closed()
+    first = c.plain(a.STORE/'A75_Premier')
+    old = c.read(c.plain(first/'backup.json'))
+    sd = c.plain(Path(old['sd']))
+    source,base,copy = a.isolated(c,sd)
+    before = old['before']
+    check(old['build']==a.PREVIOUS and folder.parent==a.STORE and copy not in folder.parents and
+          base not in folder.parents and c.PRIORITIES.as_posix() not in before,
+          'Révision, priorité ou emplacement de la copie différent')
+    pending = [c.plain(x.parent) for x in a.STORE.glob('A75_B_*/B[1-4]_*/intent.json')
+               if not c.plain(x.parent/'restored.json').exists()]
+    if pending:
+        check(len(pending)==1,'Plusieurs restaurations B en attente')
+        restore(a,c,pending[0],sd,before)
+        check(c.inventory(source)==before,'Inventaire d’origine modifié')
+        a.show('Copie rétablie','Restauration vérifiée. Relance la même commande pour reprendre.')
+        return
+    _,remaining = a.check_pair(c,first,source,base,copy,sd,before)
+    a.show('B • Vérifications','Relecture des neuf captures et du plugin. Garde les applications fermées.')
+    built = c.plain(a.REPO/'plugins/slight_replica/target/aarch64-skyline-switch/release'/c.LIVE.name)
+    info = audit_a(a,c,before,sd,built)
+    check(min(shutil.disk_usage(d).free for d in (folder,a.REPO,sd))>=3*2**30,
+          'Espace insuffisant pour les compilations et les captures')
+    empty = a.a6_spec(c,first)['script']['sessions'][0][0]['message']['rules']
+    repo = fixtures(a,c,folder)
+    used, paths, warnings, results = [],[],[],{}
+    for case in CASES:
+        sessions, reports = [],[]
+        for mode in MODES:
+            work, pair, measures = run_one(a,c,p,folder,repo,info,case,mode,built,remaining,empty,used.copy())
+            run_id = pair[0]['config']['run']
+            check(run_id not in used and run_id not in info['runs'],'Séance réutilisée')
+            paths.append(str(work))
+            used.append(run_id)
+            if c.read(work/'mesures.json')['exit_code']:
+                warnings.append(case+' '+mode)
+            sessions.append(pair)
+            reports.append(measures)
+        c.compare(*sessions)
+        for live,solo in zip(*reports):
+            matches(live,solo)
+        results[case] = [r['signature'] for r in reports[0]]
+        if case=='B2':
+            check(results['B1'][0]['multiplier']==results['B2'][0]['multiplier'],'Multiplicateur différent entre les témoins')
+        a.record(case+' • parité contrôlée sur le projet, les commandes, les cibles et le déplacement.')
+        del sessions, pair
+    check(c.inventory(source)==c.inventory(sd)==before,'Écart final des fichiers')
+    # Les arrêts de la cible sont un indice de réaction, pas un compteur d'impacts.
+    reactions = [results[name][1]['reactions'] for name in CASES[:2]]
+    contrast = reactions==[[1],[1,2]]
+    a.record(f'Bouclier • phases avec arrêt de J1 en continuation et en nouvelle frappe {reactions}')
+    c.write_new(folder/'bilan.json',dict(info=info,runs=used,paths=paths,results=results,
+                shield_contrast=contrast,unexpected_exit=warnings))
+    detail = 'Copie restaurée. Inventaire de la source inchangé. Envoie le bilan.'
+    if warnings:
+        detail += ' Sorties anormales après capture sur '+', '.join(warnings)+'.'
+    title = '8/8 • B1 à B4 conformes' if contrast else '8/8 • Réaction du bouclier à vérifier'
+    a.show(title,detail,'#ffc891' if warnings or not contrast else '#8bf5bb')
