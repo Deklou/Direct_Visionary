@@ -31,6 +31,8 @@ FIRST_B = ['e214439c6018086ccb133eb96f45b55ea03ead17b84f74966c726950dd7aebe5',
            '08c62a270e1a8e1a282777ff227e975d94c77e022a7109c0d83e41ea16d5c330']
 MARIO_CHECKER = [FIRST_B[0], '64104ca8caba64a909cec69ae9a09ebf534293690b26e22ef2cecc6243c432df']
 PLACEMENT_CHECKER = [FIRST_B[0], '7e0142d44c04aecc97552be82d50af51b5af591b98faa928c82c0082e4e313f7']
+ZELDA_CHECKER = [FIRST_B[0], '4c4054217676023187393de5943dfd456811ee702fe0b564b1f55b3fe288b03f']
+PROJECT_READERS = (FIRST_B,MARIO_CHECKER,PLACEMENT_CHECKER,ZELDA_CHECKER)
 
 
 def check(ok, message):
@@ -287,14 +289,14 @@ def plan_files(a,c,repo):
 def check_projects(a,c,repo):
     saved = c.read(c.plain(repo.parent/'projets.json'))
     current = plan_files(a,c,repo)
-    check(saved['checker'] in (current['checker'],FIRST_B,MARIO_CHECKER,PLACEMENT_CHECKER) and
+    check(saved['checker'] in (current['checker'],*PROJECT_READERS) and
           saved==dict(current,checker=saved['checker']), 'Projets B modifiés sur disque')
 
 
 def fixtures(a,c,folder):
     for stamp in sorted(a.STORE.glob('A75_B_*/projets.json'),reverse=True):
         cached = c.read(c.plain(stamp))
-        if cached['build']==a.REV and cached['checker'] in (engine(a,c),FIRST_B,MARIO_CHECKER,PLACEMENT_CHECKER):
+        if cached['build']==a.REV and cached['checker'] in (engine(a,c),*PROJECT_READERS):
             repo = c.plain(stamp.parent/'projets')
             check_projects(a,c,repo)
             a.record('Quatre projets B vérifiés, compilation conservée.')
@@ -799,6 +801,56 @@ def placement_control(sessions,reports):
                 travel=[s['travel'] for s in shields],delta=delta,tolerance=.5)
 
 
+def bowser_start(rows,report):
+    # F8 précède les zones actives. La sélection du geste ne dépend pas du recul.
+    start,stop = report['trial']
+    first = rows[start-1]
+    z = first['data']
+    target, = report['targets']
+    other = next(r for r in rows[start:stop] if r['event']=='fighter')
+    cpu = other['data']
+    check(frame(z)==8 and not z['attacks'] and list(actor(cpu))==target['identity']
+          and other['tick']-first['tick'] in (0,1) and not cpu['damage'] and not cpu['air'],
+          'Départ de Zelda ou cible à vérifier')
+    return dict(gap=cpu['x']-z['x'],motion=cpu['motion'],frame=cpu['frame'],
+                speed=max(abs(z['speed']),abs(cpu['speed'])))
+
+
+def bowser_ready(start,reference):
+    return (start['motion']==reference['motion']==hash40('wait') and 0<=start['frame']<=170
+            and abs(start['gap']-reference['gap'])<=.5 and start['speed']<=.001)
+
+
+def bowser_window(rows,report):
+    start,stop = report['trial']
+    window = [r['data'] for r in rows[start-1:stop] if r['event']=='fighter']
+    # Jusqu'à F33, avant la projection de Bowser. observation() a déjà
+    # vérifié la continuité et l'identité des deux combattants.
+    expected = list(range(8,34))
+    pairs = window[:2*len(expected)]
+    zs,bs = pairs[::2],pairs[1::2]
+    check(len(bs)==len(expected) and [frame(d) for d in zs]==expected and
+          all(list(actor(z))==report['source'] and list(actor(cpu))==report['targets'][0]['identity']
+              and cpu['motion']==bs[0]['motion'] and cpu['frame']==bs[0]['frame']+i
+              for i,(z,cpu) in enumerate(zip(zs,bs))), 'Animation de Bowser discontinue')
+    return max(abs((z['x']-zs[0]['x'])+(cpu['x']-bs[0]['x'])) for z,cpu in zip(zs,bs))
+
+
+def bowser_control(sessions,reports):
+    (live,),(solo,) = reports
+    delta = travel_delta(live,solo)
+    if max(delta)<=.5:
+        return None
+    starts = [bowser_start(p[1],r) for p,r in zip(sessions,(live,solo))]
+    residuals = [bowser_window(p[1],r) for p,r in zip(sessions,(live,solo))]
+    ref,other = starts
+    check(bowser_ready(ref,ref) and 10<=ref['gap']<=12 and other['motion']==hash40('wait_3')
+          and other['speed']<=.001 and max(residuals)<=.001 and max(live['travel'])<=.001
+          and max(delta[:3])>.5, 'Écart B4 sans séparation symétrique identifiable. Conserve les captures.')
+    return dict(runs=[p[0]['config']['run'] for p in sessions],starts=starts,residuals=residuals,
+                travel=[live['travel'],solo['travel']],delta=delta,tolerance=.5)
+
+
 def trace_type(a):
     class Session(a.Trace):
         def __init__(self,*args):
@@ -890,7 +942,7 @@ HOLD_GUARD = ('Bouclier 3/3 • Garde la bulle levée', 'Garde le bouclier même
 RETRY_GUARD = ('Bouclier • Relâche', 'Reviens contre Mario. Bloque son prochain smash en gardant la bulle levée.', '#ffc891')
 
 
-def placement(ticks,kind,guard,motion,attacking_cpu,reference=None):
+def placement(ticks,kind,guard,motion,attacking_cpu,reference=None,green=False):
     if not ticks:
         return 'Attends', 'Je vérifie le placement. Ne frappe pas.', '#a6cbff'
     end = max(ticks)+1
@@ -922,6 +974,16 @@ def placement(ticks,kind,guard,motion,attacking_cpu,reference=None):
                 return 'Placement des CPU','Réinitialise les positions en entraînement. Ne frappe pas encore.','#ffc891'
         else:
             target = x
+    elif kind and reference is not None:
+        # Laisser le temps de réagir au vert avant le prochain cycle de Bowser.
+        if gap<15 and (near['motion']!=reference['motion'] or near['frame']>(135 if green else 95)):
+            return 'Attends le vert', 'Relâche le stick. Je surveille l’animation de Bowser.', '#a6cbff'
+        if abs(near['x']-x-reference['gap'])<=.5:
+            target = x
+        elif near['x']-x<reference['gap']:
+            return 'Un pas à gauche','Fais un petit pas à gauche, puis relâche le stick.', '#a6cbff'
+        else:
+            return 'Approche-toi de Bowser','Marche à droite jusqu’à le toucher, puis relâche le stick.', '#a6cbff'
     elif kind and gap<10:
         side = 'à gauche' if target>x else 'à droite'
         return 'Un pas en arrière', 'Recule un peu '+side+', puis relâche le stick.', '#a6cbff'
@@ -946,6 +1008,8 @@ def placement(ticks,kind,guard,motion,attacking_cpu,reference=None):
         return HOLD_GUARD
     if any(d['air'] or d['attacks'] or d['stopped'] or abs(d['x']-ticks[end-1][ident]['x'])>.25
            for wave in ticks.values() for ident,d in wave.items()):
+        return 'Arrête-toi ici','Relâche le stick et attends le vert.','#a6cbff'
+    if kind and reference is not None and (abs(me['speed'])>.001 or abs(near['speed'])>.001):
         return 'Arrête-toi ici','Relâche le stick et attends le vert.','#a6cbff'
     if kind:
         return 'À toi • Smash haut','Fais un smash haut bref. Regarde le feu sur Bowser et écoute le dernier impact.','#8bf5bb'
@@ -997,6 +1061,12 @@ def wait_move(a,trace,client,case,key,guard,reference=None):
                     if abs(gap-reference)>.5:
                         reason = f'Distance de départ {gap:.2f} • témoin {reference:.2f}'
                         report = None
+                if not mario and report and reference is not None:
+                    initial = bowser_start(trace.rows,report)
+                    a.record(f"Bowser avant contact • {initial}")
+                    if not bowser_ready(initial,reference):
+                        reason = 'Placement ou animation de départ différent'
+                        report = None
                 if report:
                     a.record(f"{title} • relevés {trial} • {report['signature']}")
                     if not mario:
@@ -1023,7 +1093,8 @@ def wait_move(a,trace,client,case,key,guard,reference=None):
                                 (r['client'],r['generation'])==key and
                                 r['data']['motion'] in side_smash for r in batch):
                     attacking_cpu = pair[1][0]
-            hint = placement(ticks,kind,guard,motion,attacking_cpu,reference)
+            green = last_hint is not None and last_hint[2]=='#8bf5bb'
+            hint = placement(ticks,kind,guard,motion,attacking_cpu,reference,green)
             if guard and retry and pair:
                 hint = RETRY_GUARD
                 retry = None
@@ -1076,7 +1147,7 @@ def guide(a,case,reference=None):
             while trace.last_checkpoint<600:
                 check(time.monotonic()<deadline, 'Premier contrôle non reçu')
                 poll_game(trace,client)
-            attempts = [wait_move(a,trace,client,case,key,False)]
+            attempts = [wait_move(a,trace,client,case,key,False,reference if case=='B4' else None)]
             if case in CASES[:2]:
                 attempts.append(wait_move(a,trace,client,case,key,True,reference))
             c.write_new(out.parent/'gestes.json',dict(run=log['run'],key=key,attempts=attempts))
@@ -1171,12 +1242,20 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archiv
     key = dict(version=engine(a,c),info=info,case=case,mode=mode,project=c.digest(trial/'modproject.json'),
                package=c.digest(trial/'package/plugin.nro'), previous=previous)
     if reference is not None:
-        check(case=='B2' and mode=='live','Contrôle B2 incompatible')
-        tag = 'B2 • Reprise Live'
+        if case=='B4':
+            check(mode=='standalone' and archive is None and bowser_ready(reference,reference),
+                  'Contrôle B4 incompatible')
+            tag = 'B4 • Reprise autonome'
+        else:
+            check(case=='B2' and mode=='live','Contrôle B2 incompatible')
+            tag = 'B2 • Reprise Live'
         key['reference'] = reference
     if archive is not None:
-        check(case in CASES[:2] and key['version'][0]==MARIO_CHECKER[0], 'Lanceur Mario différent')
-        key['version'] = MARIO_CHECKER if reference is None else PLACEMENT_CHECKER
+        check(key['version'][0]==FIRST_B[0], 'Lanceur BSD différent')
+        if case in CASES[:2]:
+            key['version'] = MARIO_CHECKER if reference is None else PLACEMENT_CHECKER
+        else:
+            key['version'] = ZELDA_CHECKER
         candidates = [archive/label/'conforme.json']
     else:
         candidates = sorted(a.STORE.glob('A75_B_*/'+label+'/conforme.json'),reverse=True)
@@ -1188,6 +1267,10 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archiv
         check(seals(a,c,work)==stamp['files'] and c.read(work/'observation.json')['confirmed'] is True
               and c.read(work/'scenario.json')==spec, 'Dossier B modifié')
         verified, reports = review(a,c,work,trial,case,mode,spec,info,remaining)
+        if case in CASES[2:]:
+            check(c.read(work/'observation.json')==dict(confirmed=True,case=case,mode=mode,
+                  run=verified[0]['config']['run'],witness='fire_effect_and_sound'),
+                  'Confirmation sonore et visuelle étrangère à cette séance')
         check(c.read(work/'mesures.json')['reports']==json.loads(json.dumps(reports)), 'Bilan de reprise différent')
         a.record(tag+' • dossier relu, séance conservée')
         return work,verified,reports
@@ -1254,6 +1337,8 @@ def run(a,folder,c,p):
     name = os.environ.get('VISIONARY_B_REPRISE')
     control_archive = None
     control_name = os.environ.get('VISIONARY_B_CONTROLE')
+    zelda_archive = None
+    zelda_name = os.environ.get('VISIONARY_B_ZELDA')
     if name:
         check(re.fullmatch(r'A75_B_\d{8}_\d{6}_\d{6}',name),'Nom de séance B invalide')
         archive = c.plain(a.STORE/name)
@@ -1265,18 +1350,25 @@ def run(a,folder,c,p):
         control_archive = c.plain(a.STORE/control_name)
         check(c.plain(control_archive/'B2_live/conforme.json').is_file(),
               'Contrôle B2 absent. Aucune séance relancée.')
+    if zelda_name:
+        check(control_archive and re.fullmatch(r'A75_B_\d{8}_\d{6}_\d{6}',zelda_name),
+              'Reprise de Zelda sans les deux dossiers Mario')
+        zelda_archive = c.plain(a.STORE/zelda_name)
+        check(all(c.plain(zelda_archive/(case+'_'+mode)/'conforme.json').is_file()
+                  for case in CASES[2:] for mode in MODES),'Dossier de Zelda incomplet. Aucun rejeu.')
     check(min(shutil.disk_usage(d).free for d in (folder,a.REPO,sd))>=3*2**30,
           'Espace insuffisant pour les compilations et les captures')
     empty = a.a6_spec(c,first)['script']['sessions'][0][0]['message']['rules']
     repo = fixtures(a,c,folder)
     used, paths, warnings, results = [],[],[],{}
     control = None
+    zelda = None
     seen = set(info['runs'])
     for case in CASES:
         sessions, reports = [],[]
         for mode in MODES:
             work, pair, measures = run_one(a,c,p,folder,repo,info,case,mode,built,remaining,empty,
-                                           used.copy(),archive if case in CASES[:2] else None)
+                                           used.copy(),archive if case in CASES[:2] else zelda_archive)
             run_id = pair[0]['config']['run']
             check(run_id not in seen,'Séance réutilisée')
             seen.add(run_id)
@@ -1318,6 +1410,29 @@ def run(a,folder,c,p):
                 a.record(f"B2 • contrôle à {gap:.3f}, témoin à {ref:.3f}. "
                          f"Déplacements {measures[1]['travel']} et {reports[1][1]['travel']}.")
                 c.compare(*sessions)
+        if case=='B4' and zelda_archive is not None:
+            zelda = bowser_control(sessions,reports)
+            if zelda:
+                zelda['paths'] = paths[-2:]
+                ref = zelda['starts'][0]
+                c.write_new(folder/'controle-zelda.json',zelda)
+                a.record('B4 • Écart initial conservé. Un seul contrôle autonome avec Bowser au repos.')
+                work,pair,measures = run_one(a,c,p,folder,repo,info,case,'standalone',built,remaining,
+                                              empty,used.copy(),reference=ref)
+                run_id = pair[0]['config']['run']
+                check(run_id not in seen,'Séance B4 réutilisée')
+                seen.add(run_id)
+                initial = bowser_start(pair[1],measures[0])
+                check(bowser_ready(initial,ref),'Placement B4 différent au départ')
+                residual = bowser_window(pair[1],measures[0])
+                if c.read(work/'mesures.json')['exit_code']:
+                    warnings.append('B4 reprise autonome')
+                sessions[1],reports[1] = pair,measures
+                used[-1],paths[-1] = run_id,str(work)
+                zelda.update(run=run_id,start=initial,residual=residual,travel_solo=measures[0]['travel'])
+                a.record(f"B4 • distances {ref['gap']:.3f} et {initial['gap']:.3f} • "
+                         f"déplacements {reports[0][0]['travel']} et {measures[0]['travel']}")
+                c.compare(*sessions)
         for live,solo in zip(*reports):
             matches(live,solo)
         results[case] = [r['signature'] for r in reports[0]]
@@ -1329,7 +1444,7 @@ def run(a,folder,c,p):
     contrast = reactions==[[1],[1,2]]
     a.record(f'Bouclier • phases avec réaction mesurée en continuation et en nouvelle frappe {reactions}')
     c.write_new(folder/'bilan.json',dict(info=info,runs=used,paths=paths,results=results,control=control,
-                shield_contrast=contrast,unexpected_exit=warnings))
+                shield_contrast=contrast,unexpected_exit=warnings,zelda=zelda))
     detail = 'Copie restaurée. Inventaire de la source inchangé. Envoie le bilan.'
     if warnings:
         detail += ' Sorties anormales après capture sur '+', '.join(warnings)+'.'
