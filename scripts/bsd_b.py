@@ -26,6 +26,9 @@ MODES = ('live','standalone')
 TAGS = {'live':'Live seul','standalone':'Autonome seul'}
 A_CHECKER = 'bf5316171c8d301382779f202e98fb982c97c281152c7c1c0bfae574a08976ed'
 H = 'hitbox_rules_scoped'
+# Le premier lanceur B produit les mêmes fichiers. Les preuves de jeu restent liées au lecteur exact.
+FIRST_B = ['e214439c6018086ccb133eb96f45b55ea03ead17b84f74966c726950dd7aebe5',
+           '08c62a270e1a8e1a282777ff227e975d94c77e022a7109c0d83e41ea16d5c330']
 
 
 def check(ok, message):
@@ -279,12 +282,20 @@ def plan_files(a,c,repo):
                 files={case:a.contents(c,repo/case) for case in CASES})
 
 
+def check_projects(a,c,repo):
+    saved = c.read(c.plain(repo.parent/'projets.json'))
+    current = plan_files(a,c,repo)
+    check(saved['checker'] in (current['checker'],FIRST_B) and
+          saved==dict(current,checker=saved['checker']), 'Projets B modifiés sur disque')
+
+
 def fixtures(a,c,folder):
     for stamp in sorted(a.STORE.glob('A75_B_*/projets.json'),reverse=True):
         cached = c.read(c.plain(stamp))
-        if cached['build']==a.REV and cached['checker']==engine(a,c):
+        if cached['build']==a.REV and cached['checker'] in (engine(a,c),FIRST_B):
             repo = c.plain(stamp.parent/'projets')
-            check(cached==plan_files(a,c,repo),'Projets B modifiés sur disque')
+            check_projects(a,c,repo)
+            a.record('Quatre projets B vérifiés, compilation conservée.')
             break
     else:
         repo = folder/'projets'
@@ -564,47 +575,90 @@ def poll_game(trace, client):
     return batch
 
 
-def position_hint(rows,kind,guard):
-    # Une seule vague de relevés. Ne pas réutiliser un CPU retiré depuis le menu.
-    recent = [r for r in rows[-20:] if r['event']=='fighter']
+def closest_position(x, left, right):
+    # Le second coup couvre les deux côtés. Chercher le trajet le plus court
+    # vers une position où une seule des deux cibles est à portée au début.
+    choices = []
+    for near,far in ((left,right),(right,left)):
+        for start,end in ((near-13,near-5),(near+5,near+13)):
+            for low,high in ((far-48,far-20),(far+20,far+48)):
+                lo,hi = max(start,low),min(end,high)
+                if hi-lo>=1:
+                    choices.append((lo+hi)/2)
+    return min(choices,key=lambda p:abs(p-x),default=None)
+
+
+def position_hint(rows,kind,guard,key,motion):
+    waiting = ('Attends', 'Je vérifie le placement. Ne frappe pas.', '#a6cbff')
+    # Le dernier tick peut être incomplet pendant la lecture du fichier.
+    recent = [r for r in rows[-96:] if r['event']=='fighter' and
+              (r['client'],r['generation'])==key]
     if not recent:
-        return ''
-    actors = {actor(r['data']):r['data'] for r in recent if r['tick']==recent[-1]['tick']-1}
-    human = [d for d in actors.values() if d['kind']==kind and d['costume']==0]
-    if len(human)!=1:
-        return 'Vérifie les costumes'
-    others = [d for d in actors.values() if d is not human[0]]
-    if len(others)!=(1 if guard or kind!=0 else 2):
-        return 'Choisis un CPU' if guard or kind!=0 else 'Choisis deux CPU'
+        return waiting
+    end = recent[-1]['tick']
+    ticks = defaultdict(dict)
+    for r in recent:
+        if end-12<=r['tick']<end:
+            d = r['data']
+            ticks[r['tick']][actor(d)] = d
+    if len(ticks)!=12 or any(row.keys()!=ticks[end-1].keys() for row in ticks.values()):
+        return waiting
+    actors = list(ticks[end-1].values())
+    j1 = [d for d in actors if d['kind']==kind and d['costume']==0]
+    if len(j1)!=1:
+        return 'Vérifie les costumes','J1 en premier costume. Pour Mario, le CPU doit avoir une autre couleur.','#ffc891'
+    me = j1[0]
+    others = [d for d in actors if d is not me]
+    if guard and len(others)!=1:
+        return 'Bouclier • Change le CPU','Dans le menu entraînement, garde un seul CPU Mario et choisis le smash latéral.','#a6cbff'
+    if len(others)!=(1 if kind else 2) and not guard:
+        return 'Menu entraînement', ('Choisis un Bowser immobile.' if kind else 'Choisis deux Mario immobiles.'),'#ffc891'
+    if any(d['kind']!=(15 if kind else 0) or (d['costume']==0)!=(kind!=0) for d in others):
+        return 'Vérifie le CPU', ('Bowser en premier costume.' if kind else 'Mario dans une autre couleur que J1.'),'#ffc891'
+    if not guard and me['motion']==motion:
+        return 'Coup en cours','Relâche tout et laisse le mouvement finir.','#a6cbff'
+    if not guard and any(d['damage']>.0001 for d in others):
+        return 'Remise à zéro','Réinitialise les dégâts des CPU à 0 % avant le prochain coup.','#ffc891'
+    x = me['x']
+    near = min(others,key=lambda d:abs(d['x']-x))
+    gap = abs(near['x']-x)
+    target = near['x']
+    if not kind and not guard:
+        far = max(abs(d['x']-x) for d in others)
+        if not (5<=gap<=13 and 20<=far<=48):
+            target = closest_position(x,others[0]['x'],others[1]['x'])
+            if target is None:
+                return 'Placement des CPU','Réinitialise les positions en entraînement. Ne frappe pas encore.','#ffc891'
+        else:
+            target = x
+    elif gap<=12:
+        target = x
+    if target!=x:
+        side = 'à droite' if target>x else 'à gauche'
+        return 'Marche '+side,'Avance doucement, sans attaquer.','#a6cbff'
     if guard:
-        return 'Maintiens le bouclier'
-    if any(d['damage']>.0001 for d in others):
-        return 'Remets les dégâts à zéro'
-    gaps = sorted(abs(d['x']-human[0]['x']) for d in others)
-    if gaps[0]>13:
-        return 'Rapproche-toi du premier CPU'
-    if kind==0 and not 20<=gaps[1]<=48:
-        return 'Second CPU trop '+('près' if gaps[1]<20 else 'loin')
-    return 'Placement possible'
+        return 'Bouclier • À toi','Maintiens ton bouclier face au smash latéral du CPU. Ne frappe pas.','#8bf5bb'
+    if any(d['air'] or d['attacks'] or d['stopped'] or abs(d['x']-ticks[end-1][ident]['x'])>.25
+           for wave in ticks.values() for ident,d in wave.items()):
+        return 'Arrête-toi ici','Relâche le stick et attends le vert.','#a6cbff'
+    if kind:
+        return 'À toi • Smash haut','Un seul smash haut, sans charge. Regarde et écoute le dernier impact (feu).','#8bf5bb'
+    side = 'à droite' if near['x']>x else 'à gauche'
+    return 'À toi • Smash '+side, 'Un seul smash horizontal vers le Mario le plus proche. Relâche aussitôt.','#8bf5bb'
 
 
 def wait_move(a,trace,client,case,key,guard):
     who,move,kind = details(case)
     mario = who=='mario'
     lo,hi = (14,31) if mario else (8,35)
-    if guard:
-        instruction = ('Menu entraînement • 1 CPU Mario, comportement Smash latéral. '
-                       'Au contact, maintiens ton bouclier avant son coup et jusqu’au signal.')
-    elif mario:
-        instruction = ('2 CPU immobiles à 0 %. Mets-toi contre le premier, l’autre 2 à 4 grands carreaux plus loin. '
-                       'Un smash horizontal sans charge vers le premier. Relâche tout.')
-    else:
-        instruction = ('Au contact de Bowser à 0 %, smash haut sans charge. Relâche tout. '
-                       'Regarde et écoute le dernier impact (feu).')
+    motion = hash40(move)
     title = 'Bouclier' if guard else 'Deux cibles' if mario else 'Smash haut'
-    a.show(case+' • '+title,instruction,'#8bf5bb')
-    reminder = time.monotonic()+5
+    if guard:
+        a.show(case+' • Bouclier', 'Menu entraînement • garde un seul CPU Mario et choisis le smash latéral.')
+    else:
+        a.show(case+' • '+title, 'Ne frappe pas encore. Je vérifie le placement.')
     last_hint = None
+    last_data = time.monotonic()
     active = {}
     deadline = time.monotonic()+390
     while time.monotonic()<deadline:
@@ -617,7 +671,7 @@ def wait_move(a,trace,client,case,key,guard):
                 continue
             ident = actor(d)
             f = frame(d)
-            if (row['client'],row['generation'])!=key or d['motion']!=hash40(move):
+            if (row['client'],row['generation'])!=key or d['motion']!=motion:
                 active.pop(ident,None)
             elif f==lo:
                 active.setdefault(ident,row['seq'])
@@ -627,15 +681,16 @@ def wait_move(a,trace,client,case,key,guard):
                 if report:
                     a.record(f"{title} • relevés {trial} • {report['signature']}")
                     return trial
-                reminder = time.monotonic()+4
-                last_hint = None
-                a.show(reason,instruction,'#8bf5bb')
-        if time.monotonic()>reminder:
-            hint = position_hint(trace.rows,kind,guard)
-            if hint and hint!=last_hint:
-                a.show(case+' • '+hint,instruction,'#8bf5bb')
+                a.record('Essai écarté • '+reason)
+        if batch:
+            last_data = time.monotonic()
+            hint = position_hint(trace.rows,kind,guard,key,motion)
+            if hint!=last_hint:
+                a.show(case+' • '+hint[0],hint[1],hint[2])
                 last_hint = hint
-            reminder = time.monotonic()+.8
+        elif last_hint and last_hint[2]=='#8bf5bb' and time.monotonic()-last_data>2:
+            a.show(case+' • En attente','Attends la reprise des relevés.')
+            last_hint = None
         if trace.last_checkpoint >= trace.config['ticks']-600:
             break
     raise TimeoutError('Geste incomplet • '+title)
@@ -777,7 +832,7 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous):
     exe,current = a.check_pair(c,a.STORE/'A75_Premier',source,base,copy,sd,info['before'])
     check(remaining==current and root.parent==a.STORE and not {copy,base}.intersection(root.parents),
           'Emplacement ou inventaire différent')
-    check(c.read(repo.parent/'projets.json')==plan_files(a,c,repo), 'Projets modifiés avant le test')
+    check_projects(a,c,repo)
     work = c.plain(root/label)
     work.mkdir()
     c.write_new(work/'scenario.json',spec)
