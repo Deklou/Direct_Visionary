@@ -392,3 +392,60 @@ if macros::is_excute(agent) {
     }
     assert!(export(&edited).unwrap_err().to_string().contains("mouth"));
 }
+
+#[test]
+fn t04_export_preserves_native_write_boundaries() {
+    use crate::game_link::{CAT_ATK_SETOFF_MUL, CAT_MOTION_MODULE_SET_RATE, CAT_MOTION_RATE, CAT_SHIELDSTUN};
+    for (native, custom, reason) in [
+        (CAT_MOTION_MODULE_SET_RATE, CAT_MOTION_MODULE_SET_RATE, "Animation Speed"),
+        (CAT_ATK_SETOFF_MUL, CAT_SHIELDSTUN, "Shieldstun"),
+    ] {
+        let mut point = json!({"category":native,"fighter_kind":1,"motion":123,
+            "costume_slots":[0,1],"overrides":{}});
+        let mut edit = json!({"category":custom,"fighter_kind":1,"motion":123,"costume_slots":[1,2]});
+        if custom == CAT_MOTION_MODULE_SET_RATE {
+            edit["inject"] = json!({"frame":4});
+            edit["frame_end"] = json!(8);
+        }
+        for frame in [3, 4, 8, 9, 10] {
+            point["frame_start"] = json!(frame);
+            point["frame_end"] = json!(frame);
+            for order in [[point.clone(), edit.clone()], [edit.clone(), point.clone()]] {
+                assert!(verify_native_writes(&order).unwrap_err().to_string().contains(reason));
+            }
+        }
+        // The custom edit owns c01 and c02. Exercise every nonempty selection.
+        for mask in 1..=255u8 {
+            let slots: Vec<_> = (0..8u8).filter(|i| mask & (1 << i) != 0).collect();
+            let mut selected = point.clone();
+            selected["costume_slots"] = json!(slots);
+            let result = verify_native_writes(&[selected, edit.clone()]);
+            if mask & 0b0000_0110 == 0 {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains(reason), "mask {mask}");
+            }
+        }
+        for (field, value) in [("motion", json!(124)), ("fighter_kind", json!(2))] {
+            let mut independent = point.clone();
+            independent[field] = value;
+            verify_native_writes(&[independent, edit.clone()]).unwrap();
+        }
+        if native == CAT_MOTION_MODULE_SET_RATE {
+            point["category"] = json!(CAT_MOTION_RATE);
+            verify_native_writes(&[point, edit]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn t04_script_fallback_uses_type_and_preserves_explicit_transitions() {
+    let typed = anyhow::Error::new(AmbiguousAttack(0)).context("source");
+    let same_text = anyhow::Error::msg(typed.to_string());
+    let legacy = [hit(0, 4, 8, HitTransition::Legacy)];
+    assert!(can_replace_attack_script(&typed, &legacy));
+    assert!(!can_replace_attack_script(&same_text, &legacy));
+    for transition in [HitTransition::Continue, HitTransition::NewHit] {
+        assert!(!can_replace_attack_script(&typed, &[hit(0, 4, 8, transition)]));
+    }
+}

@@ -87,18 +87,22 @@ jobs:
           echo acmd > "$RUNNER_TEMP/off.txt"
           python3 tools/build_plugin.py --debug-off "$RUNNER_TEMP/off.txt"
           grep -aFq visionary_register_v1 target/output/lib_effect_viewer.nro
+          grep -aFq 'Visionary shared planner v2 + attack-phases-v1' target/output/lib_effect_viewer.nro
       - name: Live with full effects
         run: |
           python3 tools/build_plugin.py
           grep -aFq visionary_register_v1 target/output/lib_effect_viewer.nro
+          grep -aFq 'Visionary shared planner v2 + attack-phases-v1' target/output/lib_effect_viewer.nro
       - name: Standalone mod
         run: |
           export VISIONARY_RUNTIME_RULES="$RUNNER_TEMP/runtime_rules.json"
           jq '{abi:1, id:"00000000000000000000000000000001", requires:["runtime-v1"], scripts:"", files:{}, rules:.}' src/standalone_probe.json > "$VISIONARY_RUNTIME_RULES"
           cargo skyline build --release --features shared-runtime,effect-transform-test
           grep -aFq visionary_register_v1 target/aarch64-skyline-switch/release/lib_effect_viewer.nro
+          grep -aFq 'Visionary shared planner v2 + attack-phases-v1' target/aarch64-skyline-switch/release/lib_effect_viewer.nro
           export VISIONARY_STANDALONE_SOURCE="$RUNNER_TEMP/effects.rs"
           echo 'pub fn install() {}' > "$VISIONARY_STANDALONE_SOURCE"
           cargo skyline build --release --features shared-runtime,effect-transform-test,standalone-source-effects
           grep -aFq visionary_register_v1 target/aarch64-skyline-switch/release/lib_effect_viewer.nro
+          grep -aFq 'Visionary shared planner v2 + attack-phases-v1' target/aarch64-skyline-switch/release/lib_effect_viewer.nro
           git diff --exit-code -- Cargo.lock

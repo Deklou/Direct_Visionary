@@ -62,7 +62,6 @@ impl VisionaryApp {
         rules
     }
 
-    /// Saved timing ranges, applied through the live plugin only.
     pub(super) fn draw_recovery_rate_section(&mut self, ui: &mut Ui) {
         let Some((binding, _, motion)) = self.self_damage_context() else {
             ui.weak("Select a verified character and move to edit playback speed.");
@@ -169,7 +168,7 @@ impl VisionaryApp {
             }
         }
         ui.weak("End frame is included. Speed returns to 1x on the following frame.");
-        ui.weak("Saved in the project; live preview only (not standalone export).");
+        ui.weak("Standalone export rejects native MotionModule::set_rate edits on the same move and costumes.");
 
         if !changed {
             return;

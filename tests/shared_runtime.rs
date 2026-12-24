@@ -879,3 +879,6 @@ fn scripted_fighters_are_isolated_only_with_complete_ownership() {
     a["script_fighters"] = json!({"92":[18,"mariod"]});
     assert!(plan(&[a,b]).is_err());
 }
+
+#[path = "nro3/coexistence.rs"]
+mod coexistence;

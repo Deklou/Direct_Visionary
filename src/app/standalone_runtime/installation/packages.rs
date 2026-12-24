@@ -15,6 +15,7 @@ pub(super) fn supported(package: &Value) -> bool {
         && rules["format_version"] == 1
         && rules["game_version"] == "13.0.5"
         && package["requires"] == required
+        && crate::mod_export::shared_scripts::valid_phase_declaration(package, rules)
         && package["id"].as_str().is_some_and(|id| {
             id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         })

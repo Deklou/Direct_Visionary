@@ -952,6 +952,10 @@ impl std::fmt::Display for AmbiguousAttack {
 
 impl std::error::Error for AmbiguousAttack {}
 
+fn can_replace_attack_script(error: &anyhow::Error, hits: &[crate::data::Hitbox]) -> bool {
+    error.is::<AmbiguousAttack>() && !hits.iter().any(|h| h.transition.explicit())
+}
+
 fn collision_rules(
     record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
     captures: &[crate::game_link::CaptureLine],
@@ -1918,8 +1922,7 @@ fn hybrid_acmd_source(
                             // The structural planner may not express an authored multi-phase
                             // ATTACK timeline. A complete source replacement can preserve it.
                             if let Err(error) = collision_rules(record, source, motion, &captures) {
-                                use_game = !record.hitboxes.iter().any(|h| h.transition.explicit())
-                                    && error.is::<AmbiguousAttack>();
+                                use_game = can_replace_attack_script(&error, &record.hitboxes);
                             }
                             if use_game && data.animation_speed.iter().any(|edit| edit.motion == motion
                                 && edit.binding.scope.slots.iter().any(|slot| slots.contains(slot))) {
@@ -2108,6 +2111,33 @@ fn build_package_nro(plugin_root: &std::path::Path, rules: &std::path::Path, des
     Ok(())
 }
 
+fn verify_native_writes(hitboxes: &[Value]) -> Result<()> {
+    // A custom animation speed range takes priority over direct native rate setters.
+    for rule in hitboxes.iter().filter(|r| r["category"].as_u64() == Some(crate::game_link::CAT_MOTION_MODULE_SET_RATE as u64) && r.get("overrides").is_some_and(|v| !v.is_null())) {
+        if hitboxes.iter().any(|other| other["category"] == rule["category"]
+            && other.get("inject").is_some_and(|v| !v.is_null())
+            && other["fighter_kind"] == rule["fighter_kind"] && other["motion"] == rule["motion"]
+            && rule["costume_slots"].as_array().is_some_and(|slots|
+                other["costume_slots"].as_array().is_some_and(|scope| slots.iter().any(|slot| scope.contains(slot)))))
+        {
+            bail!("native playback rate conflicts with Animation Speed: fighter {} motion {} costumes {}",
+                rule["fighter_kind"], rule["motion"], rule["costume_slots"]);
+        }
+    }
+    // Shieldstun takes priority over the two-argument setoff macro in the live hook.
+    for rule in hitboxes.iter().filter(|r| r["category"].as_u64() == Some(crate::game_link::CAT_ATK_SETOFF_MUL as u64)) {
+        if hitboxes.iter().any(|other| other["category"].as_u64() == Some(crate::game_link::CAT_SHIELDSTUN as u64)
+            && other["fighter_kind"] == rule["fighter_kind"] && other["motion"] == rule["motion"]
+            && rule["costume_slots"].as_array().is_some_and(|slots|
+                other["costume_slots"].as_array().is_some_and(|scope| slots.iter().any(|slot| scope.contains(slot)))))
+        {
+            bail!("native shield setoff conflicts with Shieldstun: fighter {} motion {} costumes {}",
+                rule["fighter_kind"], rule["motion"], rule["costume_slots"]);
+        }
+    }
+    Ok(())
+}
+
 fn build_snapshot(
     project: &ModProjectFile,
     verify: impl Fn(&CancelBinding) -> bool,
@@ -2271,29 +2301,7 @@ fn build_snapshot_inner(
     hitboxes.extend(combat_rules);
     crate::rule_identity::order_hits(&mut hitboxes);
     validate_injected_combat_pairs(&hitboxes)?;
-    // A custom animation speed range takes priority over direct native rate setters.
-    for rule in hitboxes.iter().filter(|r| r["category"].as_u64() == Some(crate::game_link::CAT_MOTION_MODULE_SET_RATE as u64) && r.get("overrides").is_some_and(|v| !v.is_null())) {
-        if hitboxes.iter().any(|other| other["category"] == rule["category"]
-            && other.get("inject").is_some_and(|v| !v.is_null())
-            && other["fighter_kind"] == rule["fighter_kind"] && other["motion"] == rule["motion"]
-            && rule["costume_slots"].as_array().is_some_and(|slots|
-                other["costume_slots"].as_array().is_some_and(|scope| slots.iter().any(|slot| scope.contains(slot)))))
-        {
-            bail!("native playback rate conflicts with Animation Speed: fighter {} motion {} costumes {}",
-                rule["fighter_kind"], rule["motion"], rule["costume_slots"]);
-        }
-    }
-    // Shieldstun takes priority over the two-argument setoff macro in the live hook.
-    for rule in hitboxes.iter().filter(|r| r["category"].as_u64() == Some(crate::game_link::CAT_ATK_SETOFF_MUL as u64)) {
-        if hitboxes.iter().any(|other| other["category"].as_u64() == Some(crate::game_link::CAT_SHIELDSTUN as u64)
-            && other["fighter_kind"] == rule["fighter_kind"] && other["motion"] == rule["motion"]
-            && rule["costume_slots"].as_array().is_some_and(|slots|
-                other["costume_slots"].as_array().is_some_and(|scope| slots.iter().any(|slot| scope.contains(slot)))))
-        {
-            bail!("native shield setoff conflicts with Shieldstun: fighter {} motion {} costumes {}",
-                rule["fighter_kind"], rule["motion"], rule["costume_slots"]);
-        }
-    }
+    verify_native_writes(&hitboxes)?;
     if spawns.len() > 4096 { bail!("effect rule limit exceeded (4096)"); }
     if require_rules && hitboxes.is_empty() && cancels.is_empty() && recovery.is_empty() && spawns.is_empty()
         && mechanics.is_none() {

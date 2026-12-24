@@ -184,9 +184,13 @@ pub(super) fn package(project: &Path, root: &Path, rules: Value, source: Option<
     if !script_groups.iter().all(|g| script_fighters.contains_key(&g.agent)) {
         script_fighters.clear();
     }
-    let envelope = json!({"abi":1,"id":id,"engine":env!("CARGO_PKG_VERSION"),"revision":revision,
+    let mut envelope = json!({"abi":1,"id":id,"engine":env!("CARGO_PKG_VERSION"),"revision":revision,
         "name":model.name,"targets":targets,"script_fighters":script_fighters,
         "requires":requires,"scripts":scripts,"script_groups":script_groups,"rules":rules,"files":files});
+    let phases = crate::mod_export::shared_scripts::phase_commands(&rules);
+    if !phases.is_empty() {
+        envelope["required_phase_commands"] = json!(phases);
+    }
     if serde_json::to_vec_pretty(&envelope)?.len() > 2 * 1024 * 1024 {
         bail!("shared snapshot exceeds 2 MiB");
     }
@@ -304,11 +308,10 @@ mod tests {
 }
 
 #[cfg(test)]
-mod binary_tests {
+pub(super) mod binary_tests {
     use super::*;
 
-    #[test]
-    fn verify_exported_symbol_and_not_just_embedded_text() {
+    pub(in crate::app::standalone_runtime) fn endpoint_fixture() -> Vec<u8> {
         let mut image = vec![0u8; 336];
         image[4] = 200;
         image[200..204].copy_from_slice(b"MOD0");
@@ -322,9 +325,17 @@ mod binary_tests {
         image[0x7c] = 24;
         let name = b"visionary_register_v1\0";
         image[128..128 + name.len()].copy_from_slice(name);
-        assert!(verify_endpoint(&image).is_err());
         image[156] = 0x12;
         image[158] = 1;
+        image
+    }
+
+    #[test]
+    fn verify_exported_symbol_and_not_just_embedded_text() {
+        let mut image = endpoint_fixture();
+        image[156] = 0;
+        assert!(verify_endpoint(&image).is_err());
+        image[156] = 0x12;
         verify_endpoint(&image).unwrap();
         image[216..220].copy_from_slice(&288u32.to_le_bytes());
         image[232] = 24;
@@ -334,6 +345,24 @@ mod binary_tests {
         image.copy_within(152..176, 176);
         assert!(verify_endpoint(&image).is_err());
         assert!(verify_endpoint(&image[..160]).is_err());
+    }
+
+    #[test]
+    fn export_declares_only_used_attack_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("export");
+        std::fs::create_dir(&root).unwrap();
+        let project = dir.path().join("modproject.json");
+        std::fs::write(&project, "{}").unwrap();
+        let model = crate::mod_project::ModProjectFile::default();
+        let export = |names: &[&str]| {
+            let hits: Vec<_> = names.iter().map(|name| json!({"inject":{"command":name}})).collect();
+            package(&project, &root, json!({"hitbox_rules_scoped":hits}), None, &model).unwrap().0
+        };
+        assert!(export(&["ATTACK"]).get("required_phase_commands").is_none());
+        let phases = export(&["ATTACK_PHASE", "ATTACK_NEW", "ATTACK_PHASE", "ATTACK"]);
+        assert_eq!(phases["required_phase_commands"], json!(["ATTACK_NEW", "ATTACK_PHASE"]));
+        assert_eq!(phases["requires"], json!(["runtime-v1"]));
     }
 
     #[test]
