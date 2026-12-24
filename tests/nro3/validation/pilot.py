@@ -138,10 +138,11 @@ def install(sd, folder, expected):
     _,rows = verify(out,build)
     report = describe(rows)
     print("Build",build,"NRO",candidate)
-    print(report["events"],"Instances observées",len(report["actors"]))
-    require(report["events"].get("installed",0) and
-            len({r["data"]["object"] for r in rows if r["event"] == "fighter" and r["generation"]}) >= 2,
-            "Installation Live ou deuxième combattant non observé")
+    print(report["events"])
+    print("Identifiants de combattants", report["objects"], "| Segments de suivi", report["segments"])
+    print("Passages Live avec au moins deux identifiants", report["paired_live_ticks"])
+    require(report["events"].get("installed",0) and report["paired_live_ticks"] > 0,
+            "Installation Live ou présence conjointe de deux combattants non observée")
     require(not any(r["event"] == "refused" or r["data"].get("partial") for r in rows),
             "Refus ou application partielle dans la capture")
     print("Capture vérifiée. Aucun coup certifié.")

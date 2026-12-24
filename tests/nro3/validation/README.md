@@ -18,6 +18,8 @@ Entrer en **entraînement** avec un adversaire. Visionary démarre à la premiè
 python -B tests/nro3/validation/pilot.py --restore $dossier
 ```
 
+Le bilan distingue les identifiants d’objet des segments de suivi. Un même identifiant peut apparaître dans plusieurs segments après une interruption, une réapparition ou un changement d’identité. Le pilote exige deux identifiants sur au moins un même passage avec la même mise à jour Live active. Cela ne garantit pas la continuité d’un mouvement.
+
 Un NRO tiers ou une demande de capture étrangère ne sont jamais écrasés. Cette reprise concerne seulement le pilote. Pour les autres séances, utiliser des **copies isolées**, préparées et autorisées séparément. La commande `arm` ne déplace aucun mod.
 
 ## Séances ciblées
@@ -53,6 +55,7 @@ Exemple **synthétique** de format, sans valeur de référence pour le jeu.
 - `registered` suit l’ordre réel des identifiants complets du journal. Un dossier présent sur disque ne garantit aucune inscription. `install` désigne la publication installée par rang, 0 pour la base. `restored: true` sélectionne le retour à la base après cette installation. En autonome, utiliser `--mode standalone`, le même projet et les mêmes contrôles, avec les inscriptions propres à cette voie.
 - Les fenêtres utilisent F1 pour la frame moteur [0,1[. Chaque tentative doit contenir la plage complète dans la même vie et la même génération, avec un témoin contrasté. `attacks` est le masque des ID 0 à 7. Les commandes sont ordonnées par catégorie et nom. Une cible ambiguë exige une autre configuration. Un trou ou un saut de frame empêche de conclure.
 - Le compteur d’observation suit les callbacks du pilote, pas le rendu. Le relevé par combattant précède la mise à jour des compteurs de récupération. Les variations de pourcentage par cible, les indicateurs de contact et de bouclier et les commandes exécutées sont distincts. Aucune attribution certaine de l’auteur ni aucun décompte d’impacts ne découlent de ces seuls signaux. Garder une preuve externe pour le bouclier, les effets visibles ou audibles et toute ambiguïté.
+- Les relevés d’une cible sont lus dans l’ordre entre deux observations de la source. Le compteur avance après le relevé du combattant pilote. Le décalage doit rester constant, 0 ou 1. Plusieurs relevés de la même cible sur un passage peuvent contenir une variation de dégâts. Une cible absente, un changement de segment ou une source ambiguë empêche de conclure. Le bilan ne calcule les hausses (`rises`) qu’en mesure continue.
 - Dans une séance automatisée, ajouter `script` avec `repeat` et `sessions` (liste de listes d’étapes). Chaque étape définit `message` (contenu de `nro2_live` sans client ni génération), `expect` (`installed`, `partial`, `refused`) et `hold` en secondes. `until` peut déclencher l’étape suivante sur des champs de TrainingFrame du pilote si `measure_v1` est fourni. Une fin de session coupe la connexion. Les changements à la frame utilisent le mécanisme existant `measure_v1.after`. Indiquer `script.replaceable` pour les hybrides et `partial: true` pour les conflits partiels attendus.
 
 Une fois en entraînement, avec l’éditeur fermé, lancer le client local pour les scripts préparés. Il ne communique qu’avec la boucle locale.

@@ -152,21 +152,64 @@ def parse(raw, config, live):
 
 def describe(rows):
     counts = Counter(r["event"] for r in rows)
-    objects, previous = {}, {}
+    stride = rows[0]["data"]["config"]["stride"] if rows else 1
+    objects, previous, segments = {}, {}, set()
+    installation = 0
+    live = defaultdict(set)
     for row in rows:
+        if row["event"] in ("installed", "restored"):
+            installation += 1
         if row["event"] != "fighter":
             continue
         d = row["data"]
-        key = d["serial"]
-        entry = objects.setdefault(key, dict(serial=key, object=d["object"], kind=d["kind"],
-                                             costume=d["costume"], hit=False, shield=False, rises=0))
+        obj, serial = d["object"], d["serial"]
+        key = (obj, d["kind"], d["costume"])
+        entry = objects.setdefault(key, dict(object=obj, kind=d["kind"], costume=d["costume"],
+                                             samples=0, segments=0, gaps=0, extra_samples=0,
+                                             hit=False, shield=False, rises=0))
+        entry["samples"] += 1
         entry["hit"] |= d["hit"]
         entry["shield"] |= d["shield"]
-        old = previous.get(key)
-        if old and pair(old) == pair(row) and row["tick"] == old["tick"] + 1:
-            entry["rises"] += int(d["damage"] > old["data"]["damage"])
-        previous[key] = row
-    return dict(events=dict(counts), actors=list(objects.values()))
+        if serial not in segments:
+            segments.add(serial)
+            entry["segments"] += 1
+        if row["generation"]:
+            live[pair(row), row["tick"]].add(obj)
+        old, epoch = previous.get(obj, (None, None))
+        if old is not None:
+            elapsed = row["tick"] - old["tick"]
+            entry["gaps"] += int(elapsed > stride)
+            entry["extra_samples"] += int(elapsed == 0)
+            # Multiple callbacks may occur within a driver tick. The capture
+            # sequence orders them, but never bridge lives, gaps or installations.
+            if (stride == 1 and elapsed in (0, 1) and epoch == installation and pair(old) == pair(row)
+                    and old["data"]["serial"] == serial):
+                entry["rises"] += int(d["damage"] > old["data"]["damage"])
+        previous[obj] = row, installation
+    return dict(events=dict(counts), actors=list(objects.values()), objects=len(previous),
+                segments=len(segments), paired_live_ticks=sum(len(ids) >= 2 for ids in live.values()))
+
+
+def target_changes(span, following, target):
+    """Use ordered target observations between consecutive source callbacks."""
+    identity = (target["kind"], target["costume"])
+    samples, offsets, tracks = [], set(), set()
+    for source in span:
+        batch = [r for r in following[source["seq"]]
+                 if (r["data"]["kind"], r["data"]["costume"]) == identity]
+        require(batch, "Cible absente entre deux relevés de la source")
+        for r in batch:
+            d = r["data"]
+            offsets.add(r["tick"] - source["tick"])
+            tracks.add((d["object"], d["serial"]))
+            samples.append(d["damage"])
+    # The driver increments the counter after its own observation. A target
+    # follows at +1 if the source is the driver, otherwise it may follow at +0.
+    require(offsets in ({0}, {1}) and len(tracks) == 1,
+            "Cible ambiguë, décalage variable ou suivi interrompu")
+    deltas = [round(b - a, 3) for a, b in zip(samples, samples[1:]) if b != a]
+    require(deltas == target["deltas"], "Variation des dégâts différente du témoin")
+    return deltas
 
 
 FIELDS = {"attacks", "hit", "shield", "damage", "speed", "stopped", "locked", "timer", "status",
@@ -202,7 +245,9 @@ def window(rows, config, key, case):
     targets = [(t["kind"], t["costume"]) for t in case.get("targets", [])]
     require(len(targets) == len(set(targets)), "Cible répétée")
     want = (config["kind"], case["costume"], config["motion"])
-    actions, current, other, commands = [], [], defaultdict(list), defaultdict(list)
+    actions, current, following, commands = [], [], defaultdict(list), defaultdict(list)
+    source_seq = None
+    source_visits = Counter()
     for row in rows:
         d, tick = row["data"], row["tick"]
         if row["event"] == "dispatch" and pair(row) == key:
@@ -210,9 +255,12 @@ def window(rows, config, key, case):
         if row["event"] != "fighter":
             continue
         if (d["kind"], d["costume"]) != want[:2]:
-            if pair(row) == key:
-                other[tick].append(d)
+            if source_seq is not None and pair(row) == key:
+                following[source_seq].append(row)
             continue
+        source_seq = row["seq"] if pair(row) == key else None
+        if source_seq is not None:
+            source_visits[tick] += 1
         if current:
             last = current[-1]
             if (tick != last["tick"] + 1 or d["serial"] != last["data"]["serial"]
@@ -231,6 +279,7 @@ def window(rows, config, key, case):
         seen = set()
         dispatches = []
         for row in span:
+            require(source_visits[row["tick"]] == 1, "Source ambiguë sur le même passage du pilote")
             d = row["data"]
             f = math.floor(d["frame"]) + 1
             seen.add(f)
@@ -242,19 +291,7 @@ def window(rows, config, key, case):
         require(seen == set(frames), "Action interrompue, cible ambiguë ou frame absente")
         if "commands" in case:
             require(dispatches == case["commands"], "Exécution absente, dupliquée ou inattendue")
-        changes = []
-        for target in case.get("targets", []):
-            samples = []
-            for row in span:
-                match = [d for d in other[row["tick"]]
-                         if (d["kind"], d["costume"]) == (target["kind"], target["costume"])]
-                require(len(match) == 1, "Cible absente ou ambiguë")
-                samples.append(match[0])
-            require(len({s["serial"] for s in samples}) == 1, "Cible réapparue")
-            deltas = [round(b["damage"] - a["damage"], 3) for a,b in zip(samples, samples[1:])
-                      if a["damage"] != b["damage"]]
-            require(deltas == target["deltas"], "Variation des dégâts différente du témoin")
-            changes.append(deltas)
+        changes = [target_changes(span, following, t) for t in case.get("targets", [])]
         results.append((dispatches, changes))
     require(results, "Aucune occurrence complète du mouvement")
     return results

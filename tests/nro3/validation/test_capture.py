@@ -221,3 +221,97 @@ class Evidence(unittest.TestCase):
         for bad in ["NRO2 registered ab", "NRO2 refused invalid", "Visionary mod: not applied"]:
             with self.assertRaises(ValueError):
                 parse(no_mod+bad+"\n",CONFIG,True)
+
+
+    def test_driver_gaps_split_segments_not_object_counts(self):
+        rows = trace()
+        rows.pop(8)  # No target callback during the second visit to the driver.
+        for r in rows:
+            if r["event"] == "fighter" and r["data"]["object"] == 8 and r["tick"] >= 2:
+                r["data"]["serial"] = 3
+        for seq,r in enumerate(rows,1):
+            r["seq"] = seq
+        rows[-1]["data"]["samples"] -= 1
+        rows = parse(raw(rows),CONFIG,True)
+        report = describe(rows)
+        self.assertEqual(len(report["actors"]),2)
+        self.assertEqual((report["objects"],report["segments"]),(2,3))
+        target = report["actors"][1]
+        self.assertEqual((target["segments"],target["gaps"],target["rises"]),(2,1,0))
+        with self.assertRaises(ValueError):
+            assess(rows,PLAN)
+
+    def test_ordered_damage_inside_one_driver_tick(self):
+        rows = trace()
+        # A target is sampled both before and after a damage change.
+        rows.insert(10,deepcopy(rows[10]))
+        rows[10]["data"]["damage"] = 0
+        for seq,r in enumerate(rows,1):
+            r["seq"] = seq
+        rows[-1]["data"]["samples"] += 1
+        rows = parse(raw(rows),CONFIG,True)
+        target = describe(rows)["actors"][1]
+        self.assertEqual((target["rises"],target["extra_samples"]),(1,1))
+        self.assertEqual(assess(rows,PLAN)[0][0][1],[[3]])
+        for key in ("serial","object"):
+            bad = deepcopy(rows)
+            bad[11]["data"][key] += 1
+            with self.assertRaises(ValueError):
+                assess(bad,PLAN)
+        rows[10]["data"]["damage"] = 1
+        with self.assertRaises(ValueError):
+            assess(rows,PLAN)  # Two different increases cannot be collapsed into one.
+
+    def test_driver_advances_before_opponent_callback(self):
+        rows = trace()
+        for r in rows:
+            if r["event"] == "fighter" and r["data"]["object"] == 8:
+                r["tick"] += 1
+        # The last driver visit ends the capture before another opponent sample.
+        rows.pop(-3)
+        rows[-1]["data"]["samples"] -= 1
+        for seq,r in enumerate(rows,1):
+            r["seq"] = seq
+        rows = parse(raw(rows),CONFIG,True)
+        self.assertEqual(assess(rows,PLAN)[0][0][1],[[3]])
+        # A delta observed before the first source sample must not count.
+        rows[8]["data"]["damage"] = 3
+        rows[5]["data"]["damage"] = 3
+        with self.assertRaises(ValueError):
+            assess(rows,PLAN)
+
+    def test_successive_objects_do_not_establish_coexistence(self):
+        rows = trace()
+        self.assertEqual(describe(rows)["paired_live_ticks"],60)
+        single = [r for r in rows if r["event"] != "fighter" or
+                  r["data"]["object"] == (7 if r["tick"] < 30 else 8)]
+        report = describe(single)
+        self.assertEqual(report["objects"],2)
+        self.assertEqual(report["paired_live_ticks"],0)
+
+    def test_damage_boundaries(self):
+        for key in ("serial","generation","client"):
+            rows = trace()
+            if key == "serial":
+                rows[10]["data"]["serial"] = 3
+            else:
+                rows[10][key] = 2
+            self.assertEqual(describe(rows)["actors"][1]["rises"],0)
+
+
+    def test_inconsistent_target_timing_and_duplicate_source_are_inconclusive(self):
+        rows = trace()
+        rows[8]["tick"] += 1
+        with self.assertRaisesRegex(ValueError, "décalage variable"):
+            assess(rows, PLAN)
+        rows = trace()
+        rows.insert(4, dict(rows[4], data=dict(rows[4]["data"], motion=12)))
+        with self.assertRaisesRegex(ValueError, "Source ambiguë"):
+            assess(rows, PLAN)
+
+    def test_no_damage_inferred_across_two_visits_to_base(self):
+        rows = trace()
+        before = dict(rows[8], client=0, generation=0)
+        after = dict(rows[10], client=0, generation=0)
+        brief = [rows[0], before, rows[3], rows[-2], after]
+        self.assertEqual(describe(brief)["actors"][0]["rises"], 0)
