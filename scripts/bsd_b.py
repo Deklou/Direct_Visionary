@@ -419,6 +419,40 @@ def actor(d):
     return (d['object'],d['serial'],d['kind'],d['costume'])
 
 
+def smash_start(rows,start,key,src,motion,mario):
+    """Remonter le même geste jusqu'au démarrage, avant la fenêtre active."""
+    hold = hash40('attack_s4_hold' if mario else 'attack_hi4_hold')
+    tick = rows[start-1]['tick']
+    for i in range(start-2,-1,-1):
+        r = rows[i]
+        if (r['client'],r['generation'])!=key:
+            break
+        d = r['data']
+        if r['event']!='fighter' or d['object']!=src[0]:
+            continue
+        if actor(d)!=src or r['tick']!=tick-1:
+            break
+        tick = r['tick']
+        if d['motion']==hold:
+            return None,'Smash chargé'
+        if d['motion']!=motion:
+            break
+        if d['frame']<=1:
+            return r['seq'],None
+    return None,'Début du smash manquant'
+
+
+def contact_slowdowns(samples,field):
+    # L'attaquant peut avancer de fractions de frame pendant le contact
+    # alors que la cible continue son animation. Ce n'est pas un compteur de coups.
+    counts = defaultdict(int)
+    for prev,cur in zip(samples,samples[1:]):
+        if (cur[field] and cur['attacks'] and prev['rate']==cur['rate']==1
+                and frame(prev)==frame(cur) and 0<=cur['frame']-prev['frame']<.1):
+            counts[frame(cur)]+=1
+    return [f for f,n in counts.items() if n>=2]
+
+
 def observation(rows,case,key,trial,guard):
     """Relecture des fenêtres entières, sans attribuer un impact à une simple commande."""
     _,move,kind = details(case)
@@ -463,6 +497,11 @@ def observation(rows,case,key,trial,guard):
         check(commands==expected, 'Ordre des phases différent '+str(commands))
     else:
         check(not commands, 'Injection inattendue chez Zelda')
+    onset = None
+    if not guard:
+        onset,reason = smash_start(rows,start,key,src,motion,mario)
+        if reason:
+            return None,reason
     count = 1 if guard or not mario else 2
     if len(targets)!=count:
         if len(targets)<count or guard and len(targets)==2:
@@ -490,27 +529,35 @@ def observation(rows,case,key,trial,guard):
     ticks = [[f for f,d in t['changes']] for t in info]
     hit = any(d['hit'] for d in samples)
     shield = any(d['shield'] for d in samples)
-    check(not (hit and shield),'Contact mixte, garde incomplète')
     if guard:
         if not shield or hit or any(damage):
             return None,'Garde le bouclier avant la frappe'
         if not any(d['shield'] and frame(d)<22 for d in samples):
             return None,'Rapproche-toi avant de mettre le bouclier'
-        check(any(14<=f<=17 for f in info[0]['stops']), 'Arrêt de la cible sur bouclier non observé')
-        signature = dict(blocked=True, damage=damage,
-                         reactions=[1 if f<21 else 2 for f in info[0]['stops']])
+        slow = contact_slowdowns(samples,'shield')
+        stops = info[0]['stops']
+        check(any(14<=f<=17 for f in stops+slow), 'Réaction au premier contact non observée')
+        signature = dict(blocked=True, damage=damage, target_stops=stops, attacker_slowdowns=slow,
+                         reactions=sorted({1 if f<21 else 2 for f in stops+slow}))
     elif mario:
         near,far = info
-        if near['gap']>15 or far['gap']<20 or far['gap']>48:
-            return None,'Vise le plus proche, le second à 2–4 grands carreaux'
+        # Le placement guide le joueur. Les deux historiques de dégâts établissent
+        # qui a été touché et quand, y compris au bord de la capsule tardive.
+        check(not shield,'Bouclier inattendu sur les cibles immobiles')
         if not any(damage):
-            return None,'Place-toi contre le premier CPU'
+            return None,'Cibles manquées'
+        if (not damage[1] and far['gap']>48) or (not damage[0] and near['gap']>15):
+            return None,'Cible hors de portée'
+        if far['gap']<20 and ticks[1] and ticks[1][0]<21:
+            return None,'Cibles groupées sur la première phase'
         expected = [[4],[2]] if case=='B1' else [[4,2],[2]]
-        valid = [scale for scale in (1,1.2) if damage==[[round(v*scale,3) for v in group] for group in expected]]
-        check(hit and not shield and len(valid)==1 and 14<=ticks[0][0]<=16 and
-              21<=ticks[1][0]<=23 and (case=='B1' or 21<=ticks[0][1]<=23) and
-              all(t['stops'] for t in info),'Dégâts ou chronologie des deux cibles à vérifier '+str(info))
-        signature = dict(damage=damage, multiplier=valid[0], phases=[[1 if f<21 else 2 for f in fs] for fs in ticks])
+        check(hit and damage==expected and 14<=ticks[0][0]<=16 and
+              21<=ticks[1][0]<=23 and (case=='B1' or 21<=ticks[0][1]<=23),
+              'Dégâts ou chronologie des deux cibles à vérifier '+str(info))
+        slow = contact_slowdowns(samples,'hit')
+        check(slow==[15,22],'Ralentissements de Mario à vérifier '+str(slow))
+        signature = dict(damage=damage, attacker_slowdowns=slow, target_stops=[t['stops'] for t in info],
+                         phases=[[1 if f<21 else 2 for f in fs] for fs in ticks])
     else:
         if not any(damage):
             return None,'Place Zelda contre Bowser'
@@ -524,7 +571,7 @@ def observation(rows,case,key,trial,guard):
     # Déplacement relatif. Le départ absolu et le côté choisi par le joueur sont libres.
     anchors = [14,21,30] if mario else [8,23,32,34]
     travel = [round(abs(next(d['x'] for d in samples if frame(d)==f)-samples[0]['x']),3) for f in anchors]
-    return dict(trial=trial, source=list(src), commands=commands, targets=info, signature=signature, travel=travel),None
+    return dict(trial=trial, onset=onset, source=list(src), commands=commands, targets=info, signature=signature, travel=travel),None
 
 
 def matches(a,b):
@@ -580,8 +627,8 @@ def closest_position(x, left, right):
     # vers une position où une seule des deux cibles est à portée au début.
     choices = []
     for near,far in ((left,right),(right,left)):
-        for start,end in ((near-13,near-5),(near+5,near+13)):
-            for low,high in ((far-48,far-20),(far+20,far+48)):
+        for start,end in ((near-19,near-11),(near+11,near+19)):
+            for low,high in ((far-54,far-24),(far+24,far+54)):
                 lo,hi = max(start,low),min(end,high)
                 if hi-lo>=1:
                     choices.append((lo+hi)/2)
@@ -615,7 +662,7 @@ def position_hint(rows,kind,guard,key,motion):
         return 'Menu entraînement', ('Choisis un Bowser immobile.' if kind else 'Choisis deux Mario immobiles.'),'#ffc891'
     if any(d['kind']!=(15 if kind else 0) or (d['costume']==0)!=(kind!=0) for d in others):
         return 'Vérifie le CPU', ('Bowser en premier costume.' if kind else 'Mario dans une autre couleur que J1.'),'#ffc891'
-    if not guard and me['motion']==motion:
+    if not guard and me['motion'] in (motion,hash40('attack_s4_hold'),hash40('attack_hi4_hold')):
         return 'Coup en cours','Relâche tout et laisse le mouvement finir.','#a6cbff'
     if not guard and any(d['damage']>.0001 for d in others):
         return 'Remise à zéro','Réinitialise les dégâts des CPU à 0 % avant le prochain coup.','#ffc891'
@@ -625,7 +672,7 @@ def position_hint(rows,kind,guard,key,motion):
     target = near['x']
     if not kind and not guard:
         far = max(abs(d['x']-x) for d in others)
-        if not (5<=gap<=13 and 20<=far<=48):
+        if not (11<=gap<=19 and 24<=far<=54):
             target = closest_position(x,others[0]['x'],others[1]['x'])
             if target is None:
                 return 'Placement des CPU','Réinitialise les positions en entraînement. Ne frappe pas encore.','#ffc891'
@@ -635,7 +682,7 @@ def position_hint(rows,kind,guard,key,motion):
         target = x
     if target!=x:
         side = 'à droite' if target>x else 'à gauche'
-        return 'Marche '+side,'Avance doucement, sans attaquer.','#a6cbff'
+        return 'Marche '+side,'Fais quelques petits pas puis arrête-toi. Attends le vert.','#a6cbff'
     if guard:
         return 'Bouclier • À toi','Maintiens ton bouclier face au smash latéral du CPU. Ne frappe pas.','#8bf5bb'
     if any(d['air'] or d['attacks'] or d['stopped'] or abs(d['x']-ticks[end-1][ident]['x'])>.25
@@ -644,7 +691,7 @@ def position_hint(rows,kind,guard,key,motion):
     if kind:
         return 'À toi • Smash haut','Un seul smash haut, sans charge. Regarde et écoute le dernier impact (feu).','#8bf5bb'
     side = 'à droite' if near['x']>x else 'à gauche'
-    return 'À toi • Smash '+side, 'Un seul smash horizontal vers le Mario le plus proche. Relâche aussitôt.','#8bf5bb'
+    return 'À toi • Smash '+side, 'Une impulsion, puis relâche aussitôt. Un seul coup pour les deux Mario.','#8bf5bb'
 
 
 def wait_move(a,trace,client,case,key,guard):
@@ -658,6 +705,7 @@ def wait_move(a,trace,client,case,key,guard):
     else:
         a.show(case+' • '+title, 'Ne frappe pas encore. Je vérifie le placement.')
     last_hint = None
+    retry = None
     last_data = time.monotonic()
     active = {}
     deadline = time.monotonic()+390
@@ -682,9 +730,14 @@ def wait_move(a,trace,client,case,key,guard):
                     a.record(f"{title} • relevés {trial} • {report['signature']}")
                     return trial
                 a.record('Essai écarté • '+reason)
+                retry = reason
         if batch:
             last_data = time.monotonic()
             hint = position_hint(trace.rows,kind,guard,key,motion)
+            if not guard and retry and hint[0]=='Remise à zéro':
+                hint = (retry, 'Remets les CPU à 0 %. Au prochain vert, relâche immédiatement le smash.', '#ffc891')
+            elif hint[2]=='#8bf5bb':
+                retry = None
             if hint!=last_hint:
                 a.show(case+' • '+hint[0],hint[1],hint[2])
                 last_hint = hint
@@ -800,7 +853,7 @@ def seals(a,c,work):
 
 def instructions(case,tag):
     if case in CASES[:2]:
-        return tag+'. Mario J1 premier costume, CPU Mario deuxième costume. Terrain d’entraînement, usure désactivée. Mets 2 CPU immobiles à 0 %. Attends le vert.'
+        return tag+'. Mario J1 premier costume, Mario CPU deuxième costume. Terrain d’entraînement, usure désactivée. Mets 2 CPU immobiles à 0 %. Laisse-les en place, attends les consignes.'
     return tag+'. Zelda J1 et Bowser CPU immobile à 0 %, premiers costumes. Terrain d’entraînement, usure désactivée. Active le son. Attends le vert.'
 
 
@@ -904,15 +957,13 @@ def run(a,folder,c,p):
         for live,solo in zip(*reports):
             matches(live,solo)
         results[case] = [r['signature'] for r in reports[0]]
-        if case=='B2':
-            check(results['B1'][0]['multiplier']==results['B2'][0]['multiplier'],'Multiplicateur différent entre les témoins')
         a.record(case+' • parité contrôlée sur le projet, les commandes, les cibles et le déplacement.')
         del sessions, pair
     check(c.inventory(source)==c.inventory(sd)==before,'Écart final des fichiers')
-    # Les arrêts de la cible sont un indice de réaction, pas un compteur d'impacts.
+    # Les indices côté attaquant et côté défenseur restent séparés dans les preuves.
     reactions = [results[name][1]['reactions'] for name in CASES[:2]]
     contrast = reactions==[[1],[1,2]]
-    a.record(f'Bouclier • phases avec arrêt de J1 en continuation et en nouvelle frappe {reactions}')
+    a.record(f'Bouclier • phases avec réaction mesurée en continuation et en nouvelle frappe {reactions}')
     c.write_new(folder/'bilan.json',dict(info=info,runs=used,paths=paths,results=results,
                 shield_contrast=contrast,unexpected_exit=warnings))
     detail = 'Copie restaurée. Inventaire de la source inchangé. Envoie le bilan.'
