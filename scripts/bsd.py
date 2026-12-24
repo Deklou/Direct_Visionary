@@ -284,6 +284,8 @@ class Trace:
         deadline=time.monotonic()+step["hold"]
         reminder=False
         seen=False
+        dash = (self.config["kind"], self.config["motion"]) == (FIGHTER, MOTION)
+        measured = None
         while time.monotonic()<deadline:
             batch=self.poll()
             for i,row in enumerate(batch):
@@ -291,11 +293,26 @@ class Trace:
                 if (row["client"],row["generation"])!=(client.client,n) or row["event"]!="fighter":
                     continue
                 d=row["data"]
+                if dash and d["kind"] == FIGHTER:
+                    check(d["costume"] == 0, "Premier costume de Marth requis")
+                    if d["motion"] != MOTION:
+                        if seen:
+                            check(measured is not None, f"Attaque {n} interrompue avant la frame 33")
+                            self.pending = batch[i+1:]
+                            return measured
+                        continue
+                    if not seen:
+                        check(0 <= d["frame"] <= 1, f"Début de l’attaque {n} manquant")
+                        seen = True
+                    # Une publication Live peut changer au milieu de l’animation.
+                    # Garder le repère à 33, attendre la sortie avant l’envoi suivant.
+                    if measured is None and d["frame"] >= 33:
+                        measured = row["seq"]
+                        show(f"{n}/3   •   Coup mesuré", "Relâche le stick et laisse Marth finir le mouvement.")
+                    continue
                 if d["kind"]==self.config["kind"] and d["motion"]==self.config["motion"]:
                     seen=True
-                    reached = (all(d.get(k) == v for k,v in step["until"].items()) if "until" in step
-                               else d["costume"] == 0 and d["frame"] >= 33)
-                    if reached:
+                    if all(d.get(k) == v for k,v in step["until"].items()):
                         self.pending=batch[i+1:]
                         return row["seq"]
             if not seen and not reminder and deadline-time.monotonic()<step["hold"]-8:
@@ -1680,6 +1697,8 @@ ACTIONS = {
     21: ACTION,
 }
 ORDER = ("A5", "A1", "A2", "A3")
+# Contrôles inchangés pour A5, A1 et A2 par rapport au lanceur e8ec041.
+FIRST_GROUP_CHECKER = "c7b3a013d967539d0cbc824f750ab687a9ec81d866674182d8bb41776ef40250"
 
 
 def advance_repo():
@@ -1842,13 +1861,16 @@ def recover_group(c, pi, info):
 
 
 def completed(c, stage, info):
+    checkers = {c.digest(Path(__file__))}
+    if stage in ("A5", "A1", "A2"):
+        checkers.add(FIRST_GROUP_CHECKER)
     for ok in sorted(STORE.glob(f"A75_GroupeA_*/{stage}/conforme.json"), reverse=True):
         work = c.plain(ok).parent
         stamp = c.read(ok)
         if stamp["build"] != REV or stamp["candidate"] != info["candidate"]:
             continue
         check(c.read(c.plain(work.parent / "candidat.json")) == info and
-              stamp["checker"] == c.digest(Path(__file__)) and stamp["stage"] == stage and
+              stamp["checker"] in checkers and stamp["stage"] == stage and
               stamp["files"] == proof_files(c, work), "Dossier de reprise modifié")
         plan, rows = c.verify(work / "pilot", REV)
         check_recording(plan, rows)
@@ -1863,7 +1885,45 @@ def proof_files(c, work):
             "attendu.json","scenario.json","modproject.json")}
 
 
-def group_a(folder, c, pi, p):
+def review_marth(c, done, info, sd):
+    # L’ancien pilote pouvait confondre une fin de mouvement et un nouveau départ.
+    roots = {Path(path).parent for path in done.values()}
+    check(len(roots) == 1, "Les trois séances ne viennent pas du même groupe")
+    work = c.plain(roots.pop() / "A3")
+    out = c.plain(work / "pilot")
+    plan, rows = c.verify(out, REV)
+    check_recording(plan, rows)
+    log = c.read(out / "client.json")
+    expected = c.read(c.plain(work / "attendu.json"))
+    schedule = rate_schedule(c, sd, plan)
+    check(c.read(c.plain(work / "backup.json")) == info and
+          c.read(c.plain(work / "restored.json"))["after"] == info["before"] and
+          plan["before"] == {**info["before"], c.LIVE.as_posix():info["candidate"]} and
+          plan["sd"] == str(sd) and expected["checker"] == FIRST_GROUP_CHECKER and
+          expected["script"] == c.digest(c.plain(work / "scenario.json")) and
+          expected["project"] == plan["project"] and expected["schedule"] == list(map(list, schedule)) and
+          (plan["config"]["kind"], plan["config"]["motion"]) == (FIGHTER, MOTION),
+          "Ancienne capture de Marth différente")
+    try:
+        verify_rates(rows, log, schedule)
+    except ValueError as exc:
+        if str(exc) != "Attaque 3 incomplète":
+            raise
+    else:
+        raise ValueError("Trois attaques déjà mesurées. Conserve les résultats pour vérification.")
+    entry = log["sent"][2]
+    key = entry["client"], entry["generation"]
+    action = [r for r in rows if r["event"] == "fighter" and (r["client"],r["generation"]) == key
+              and r["data"]["kind"] == FIGHTER and r["data"]["motion"] == MOTION]
+    check(action, "Aucune observation de l’attaque 3")
+    starts = sum(r["data"]["frame"] <= 1 for r in action)
+    record(f"Ancienne A3 | Premier relevé de l’attaque sous le projet 3 à la frame "
+           f"{action[0]['data']['frame']:.2f} | relevés de début (frame 0 à 1) : {starts}.")
+    check(not starts, "Début de coup retrouvé. Envoie le bilan avant de rejouer.")
+    record("Aucune attaque complète sous le projet 3. Seule la séance de Marth est à refaire.")
+
+
+def group_a(folder, c, pi, p, *, only_marth=False):
     c.closed()
     first = c.plain(STORE / "A75_Premier")
     old = c.read(c.plain(first / "backup.json"))
@@ -1875,15 +1935,23 @@ def group_a(folder, c, pi, p):
     if recover_group(c, pi, old):
         return
     check_pair(c, first, source, base, copy, sd, old["before"])
-    check(min(shutil.disk_usage(path).free for path in (REPO, folder, sd)) >= 2 * 2**30,
-          "Espace libre insuffisant pour la compilation")
-    refs = {s:previous_trial(c, s, old) for s in ORDER[1:]}
-    record("Scénarios A1 à A3 relus. Nouvelles mesures requises sur " + REV)
-    built = compile_live(c, folder, sd)
+    if only_marth:
+        show("Reprise de Marth", "Vérification du NRO et des trois séances. Laisse les applications fermées.")
+        check(min(shutil.disk_usage(path).free for path in (folder, sd)) >= 256 * 2**20,
+              "Espace libre insuffisant pour les journaux")
+        refs = {"A3": previous_trial(c, "A3", old)}
+        built = c.plain(REPO / "plugins/slight_replica/target/aarch64-skyline-switch/release" / c.LIVE.name)
+        check(("nro3-" + REV).encode() in built.read_bytes(), "Révision du NRO de test différente")
+    else:
+        check(min(shutil.disk_usage(path).free for path in (REPO, folder, sd)) >= 2 * 2**30,
+              "Espace libre insuffisant pour la compilation")
+        refs = {s:previous_trial(c, s, old) for s in ORDER[1:]}
+        record("Scénarios A1 à A3 relus. Nouvelles mesures requises sur " + REV)
+        built = compile_live(c, folder, sd)
     info = dict(old, build=REV, candidate=c.digest(built))
     check(info["candidate"] not in (old["candidate"], old["before"][c.LIVE.as_posix()]), "Ancien NRO")
     c.write_new(folder / "candidat.json", info)
-    record("Live compilé et vérifié " + info["candidate"])
+    record("Live vérifié " + info["candidate"])
     done = {}
     warnings = []
     for index, stage in enumerate(ORDER,1):
@@ -1892,6 +1960,9 @@ def group_a(folder, c, pi, p):
             record(stage + " déjà conforme, dossier relu " + str(previous))
             work = previous
         else:
+            check(not only_marth or stage == "A3", stage + " non vérifiée sur ce NRO. Reprise interrompue.")
+            if only_marth:
+                review_marth(c, done, info, sd)
             c.closed()
             load_code()
             work = c.plain(folder / stage)
@@ -2044,7 +2115,8 @@ def worker():
     try:
         if STAGE == "GroupeA":
             REV = CANDIDATE
-            advance_repo()
+            if len(sys.argv) == 2:
+                advance_repo()
         if STAGE in ("Bilan", "BilanA5"):
             os.environ["GIT_OPTIONAL_LOCKS"] = "0"
             sys.dont_write_bytecode = True
@@ -2065,7 +2137,7 @@ def worker():
             record("Résultats locaux "+str(work))
             show("Vérification de la copie","Laisse Visionary et Ryujinx fermés. Le test ouvre lui-même la copie.")
             if STAGE == "GroupeA":
-                group_a(work, c, pi, p)
+                group_a(work, c, pi, p, only_marth=sys.argv[2:] == ["A3"])
                 return
             check(STAGE == "A5" or not unfinished(c, "A5"), "Restaurer la copie avec la commande A5")
             if STAGE == "A5":
@@ -2084,7 +2156,7 @@ def worker():
 def main():
     global STAGE
     check(os.name=="nt" and sys.version_info>=(3,10),"Windows et Python 3.10+ requis")
-    check(sys.argv[1:] in (["A3"], ["A4"], ["A5"], ["GroupeA"], ["Bilan"]) or
+    check(sys.argv[1:] in (["A3"], ["A4"], ["A5"], ["GroupeA"], ["GroupeA", "A3"], ["Bilan"]) or
           (len(sys.argv) == 3 and sys.argv[1] in ("BilanA5", "A5")), "Indique GroupeA, A3, A4, A5, Bilan ou BilanA5 et la séance")
     STAGE = sys.argv[1]
     import tkinter as tk
