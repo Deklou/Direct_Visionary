@@ -254,9 +254,9 @@ class Trace:
                 if row["event"]=="fighter":
                     raw=self.path.read_text("utf-8-sig")
                     ids=re.findall(r"^NRO2 registered ([0-9a-f]{32})$",raw,re.M)
-                    check(ids==self.plan["registered"] and "NRO2 published " in raw,"Paire de mods ou ordre différent")
+                    check(ids==self.plan["registered"] and "NRO2 published " in raw,"Mods ou ordre différents")
                     check(row["data"]["kind"]==self.config["kind"] and row["data"]["costume"]==0,
-                          "Marth en J1, premier costume requis")
+                          ("Kirby" if self.config["kind"] == KIRBY else "Marth") + " en J1, premier costume requis")
                     check(c.inventory(sd)==self.plan["before"],"Les mods ont changé au démarrage")
                     return
             time.sleep(.25)
@@ -393,6 +393,38 @@ def play(c, p, out, trace, sd):
         c.write_new(out / "client.json", log)
 
 
+def capture_live(c, p, work, sd, exe, plan, guide, instructions):
+    out = work / "pilot"
+    c.closed()
+    with (work / "console-ryujinx.log").open("xb") as console:
+        process = subprocess.Popen([str(exe), "--root-data-dir", str(sd.parent)], cwd=exe.parent,
+                                   creationflags=subprocess.CREATE_NEW_CONSOLE, stdin=subprocess.DEVNULL,
+                                   stdout=console, stderr=subprocess.STDOUT)
+    error = None
+    try:
+        show("Ouvre Smash en entraînement", instructions)
+        trace = Trace(sd / c.DIAG, plan, process)
+        trace.start(c, sd)
+        guide(c, p, out, trace, sd)
+        trace.finish()
+    except Exception as exc:
+        error = exc
+        record("Mesure interrompue | " + str(exc))
+    finally:
+        if process.poll() is None:
+            reason = "Essai interrompu. " + str(error) if error else "Capture terminée. Garde le panneau ouvert."
+            show("Ferme la copie de Ryujinx", reason, "#ffc891")
+        status = process.wait()
+        record("Sortie BSD " + exit_text(status))
+        show("Vérifications", "Archivage et restauration de la copie en cours.")
+    if error is not None:
+        if c.plain(sd / c.DIAG).is_file():
+            shutil.copyfile(sd / c.DIAG, work / "diag-interrompu.txt")
+        raise error
+    c.collect(out)
+    return status
+
+
 def run(work, c, pi, p):
     sd, source, exe, built, info, schedule = prepare(c, work)
     out = work / "pilot"
@@ -403,34 +435,8 @@ def run(work, c, pi, p):
         pi.replace_live(sd, built, original, candidate)
         plan = c.prepare(sd, out, REV, "live", work / "scenario.json", work / "modproject.json")
         check(plan["before"] == {**info["before"], c.LIVE.as_posix(): candidate}, "Copie modifiée")
-        c.closed()
-        with (work / "console-ryujinx.log").open("xb") as console:
-            process = subprocess.Popen([str(exe), "--root-data-dir", str(sd.parent)], cwd=exe.parent,
-                                       creationflags=subprocess.CREATE_NEW_CONSOLE, stdin=subprocess.DEVNULL,
-                                       stdout=console, stderr=subprocess.STDOUT)
-        error = None
-        try:
-            show("Ouvre Smash en entraînement",
-                 "Marth en J1, premier costume. CPU immobile différent de Marth. Choisis un terrain plat et large.")
-            trace = Trace(sd / c.DIAG, plan, process)
-            trace.start(c, sd)
-            play(c, p, out, trace, sd)
-            trace.finish()
-        except Exception as exc:
-            error = exc
-            record("Mesure interrompue | " + str(exc))
-        finally:
-            if process.poll() is None:
-                reason = "Essai interrompu. " + str(error) if error else "Capture terminée. Garde le panneau ouvert."
-                show("Ferme la copie de Ryujinx", reason, "#ffc891")
-            status = process.wait()
-            record("Sortie BSD " + exit_text(status))
-            show("Vérifications", "Archivage et restauration de la copie en cours.")
-        if error is not None:
-            if c.plain(sd / c.DIAG).is_file():
-                shutil.copyfile(sd / c.DIAG, work / "diag-interrompu.txt")
-            raise error
-        c.collect(out)
+        status = capture_live(c, p, work, sd, exe, plan, play,
+                              "Marth en J1, premier costume. CPU immobile différent de Marth. Choisis un terrain plat et large.")
     finally:
         pi.restore(sd, work)
         check(c.inventory(source) == info["before"], "L’inventaire d’origine a changé")
@@ -473,7 +479,7 @@ def contents(c, root):
     return result
 
 
-def a4_backup(c, work, sd, before):
+def save_originals(c, work, sd, before, expected):
     folders = targets(c)
     saved = work / "sauvegarde"
     saved.mkdir()
@@ -493,17 +499,17 @@ def a4_backup(c, work, sd, before):
     check(c.inventory(sd) == before, "La copie a changé pendant la sauvegarde")
     # Le journal précède tout déplacement. Les chemins de reprise restent fixes.
     c.write_new(work / "intent.json", dict(build=REV, sd=str(sd), before=before, files=manifest,
-                expected="Marth en course touche Mario immobile à 0 % en entraînement, dégâts visibles.",
+                expected=expected,
                 checker=c.digest(Path(__file__))))
     return manifest
 
 
-def a4_restore(c, work, sd, before):
+def restore_originals(c, work, sd, before, problems=None):
     c.closed()
     journal = c.read(c.plain(work / "intent.json"))
     check(journal["build"] == REV and journal["sd"] == str(sd) and journal["before"] == before,
           "Journal de restauration étranger à la copie")
-    issues = []
+    issues = list(problems or [])
     for rel in reversed(targets(c)):
         try:
             dest = c.plain(sd / rel)
@@ -653,21 +659,12 @@ def native_session(c, work, sd, exe):
     return facts
 
 
-def run_a4(work, c):
-    c.closed()
-    first = c.plain(STORE / "A75_Premier")
-    info = c.read(c.plain(first / "backup.json"))
-    sd, before = c.plain(Path(info["sd"])), info["before"]
-    source, base, copy = isolated(c, sd)
-    check(info["build"] == REV and work.parent == STORE and copy not in work.parents and base not in work.parents,
-          "Révision ou emplacement de travail inattendu")
-    for previous in sorted(STORE.glob("A75_A4_*")):
-        if c.plain(previous / "intent.json").is_file() and not c.plain(previous / "restored.json").exists():
-            record("Reprise de la restauration de " + previous.name)
-            a4_restore(c, previous, sd, before)
-            check(c.inventory(source) == before, "Inventaire d’origine différent")
-            show("Copie rétablie", "Séance interrompue restaurée. Relance la commande pour commencer A4.")
-            return
+def unfinished(c, stage):
+    return [folder for folder in sorted(STORE.glob(f"A75_{stage}_*"))
+            if c.plain(folder / "intent.json").is_file() and not c.plain(folder / "restored.json").exists()]
+
+
+def check_pair(c, first, source, base, copy, sd, before):
     exe = c.plain(copy / "Ryujinx.exe")
     check(c.digest(exe) == c.read(c.plain(first / "copie.json"))["Ryujinx.exe"] ==
           c.digest(c.plain(base / "Ryujinx.exe")), "Exécutable BSD différent")
@@ -684,8 +681,29 @@ def run_a4(work, c):
           {c.PLUGINS / f for f in ("libarcropolis.nro", "libnro_hook.nro", "libsmashline_plugin.nro")} and
           not any(Path(k).name.lower() == "runtime_rules.json" for k in remaining),
           "Autre module ou manifeste présent")
+    return exe, remaining
+
+
+def run_a4(work, c):
+    c.closed()
+    first = c.plain(STORE / "A75_Premier")
+    info = c.read(c.plain(first / "backup.json"))
+    sd, before = c.plain(Path(info["sd"])), info["before"]
+    source, base, copy = isolated(c, sd)
+    check(info["build"] == REV and work.parent == STORE and copy not in work.parents and base not in work.parents,
+          "Révision ou emplacement de travail inattendu")
+    for previous in sorted(STORE.glob("A75_A4_*")):
+        if c.plain(previous / "intent.json").is_file() and not c.plain(previous / "restored.json").exists():
+            record("Reprise de la restauration de " + previous.name)
+            restore_originals(c, previous, sd, before)
+            check(c.inventory(source) == before, "Inventaire d’origine différent")
+            show("Copie rétablie", "Séance interrompue restaurée. Relance la commande pour commencer A4.")
+            return
+    exe, remaining = check_pair(c, first, source, base, copy, sd, before)
+    items = targets(c)
     quiet = a4_quiet(c, sd)
-    manifest = a4_backup(c, work, sd, before)
+    manifest = save_originals(c, work, sd, before,
+                              expected="Marth en course touche Mario immobile à 0 % en entraînement, dégâts visibles.")
     try:
         c.closed()
         for rel in items:
@@ -702,7 +720,7 @@ def run_a4(work, c):
         check(c.inventory(sd) == remaining and a4_quiet(c, sd) == quiet and
               all(not (sd / rel).exists() for rel in items), "Activité Visionary ou inventaire modifié")
     finally:
-        a4_restore(c, work, sd, before)
+        restore_originals(c, work, sd, before)
         check(c.inventory(source) == before, "L’inventaire d’origine a changé")
         record("Inventaire de la source inchangé.")
     c.write_new(work / "observation.json", dict(build=REV, id="C01", session=work.name,
@@ -719,6 +737,442 @@ def run_a4(work, c):
         return
     show("A4   •   Témoin à vérifier", "Copie restaurée. Envoie le bilan et la dernière capture A4.png. "
          "Le coup et les dégâts restent à confirmer.", "#ffc891")
+
+
+# A5. Les valeurs sont des arguments ACMD. Le moteur avance de 1 / argument.
+KIRBY, NAIR = 6, 52517807511
+TEST_MOD = "Visionary75Test"
+A5_RATES = ((1., 1.), (1., .5), (2., 1.), (4/3, 1.), (1., 1.), (4/3, 1.))
+A5_DAMAGE = (0, 0, 0, 3, 10, 10)
+
+
+def a5_scenario(identity, empty):
+    def point(site, value):
+        # Fenêtre inclusive de VisionaryApp::rule_frame_window, borne haute f32 exclue.
+        high = {1: .4999999701976776, 9: 8.499999046325684}[site]
+        return dict(fighter_kind=KIRBY, motion=NAIR, costume_slots=[0], category=9, suppress=False,
+                    frame_start=site-1.5, frame_end=high, overrides=dict(motion_rate=value))
+
+    def strike(remove=False, **fields):
+        return dict(fighter_kind=KIRBY, motion=NAIR, costume_slots=[0], hitbox_id=0,
+                    frame_start=8.5, frame_end=9.499999046325684, func="ATTACK", suppress=remove,
+                    overrides=dict(source_attack=[10, 46, 117, 0, 35], **fields))
+
+    base = dict(format_version=1, game_version="13.0.5", hitbox_rules_scoped=[point(1, 1.), strike(damage=3.)],
+                cancel_rules_scoped=[], recovery_rules_scoped=[], spawn_rules_scoped=[])
+    changes = [
+        [],
+        [point(9, 2.), strike(remove=True)],
+        [point(1, .5)],
+        [point(1, .75), strike(size=35.)],
+        [strike(size=35., damage=None, hitlag=2.)],
+        [strike(size=35.)],
+    ]
+    steps = []
+    for pos, hits in enumerate(changes, 1):
+        message = dict(rules=dict(empty, hitbox_rules_scoped=hits), partial_attacks_v1=pos != 6)
+        if pos == 6:
+            message["replace"] = identity
+        steps.append(dict(message=message, expect="installed", hold=60))
+    spec = dict(filter=dict(kind=KIRBY, motion=NAIR, bones=[], ticks=10800, stride=1),
+                registered=[identity], script=dict(repeat=1, sessions=[steps]))
+    return base, spec
+
+
+def verify_package(image, rules):
+    # Même contrôle du point d'entrée et des références locales que shared_export.
+    import struct
+    def block(start, size):
+        check(start + size <= len(image), "Table NRO tronquée")
+        return image[start:start+size]
+
+    def word(at):
+        return int.from_bytes(block(at, 4), "little")
+
+    check(image[16:20] == b"NRO0" and rules and rules in image, "Manifeste absent du NRO compilé")
+    names = block(word(0x70), word(0x74))
+    symbols = block(word(0x78), word(0x7c))
+    count = 0
+    for offset, kind, visible, section, _, _ in struct.iter_unpack("<IBBHQQ", symbols):
+        if kind == 0x12 and visible == 0 and section and names.startswith(b"visionary_register_v1\0", offset):
+            count += 1
+    module = word(4)
+    check(count == 1 and block(module, 4) == b"MOD0", "Interface partagée du NRO invalide")
+    cursor, tags = module + word(module + 4), {}
+    while word(cursor):
+        tags[word(cursor)] = word(cursor + 8)
+        cursor += 16
+    for key, size in ((7, 8), (23, 2)):
+        for _, _, index, _ in struct.iter_unpack("<QIIQ", block(tags[key], tags[size])):
+            entry = symbols[index*24:index*24+24]
+            check(len(entry) == 24 and not (entry[4] == 0x12 and any(entry[6:8])),
+                  "Référence de fonction non isolée dans le NRO")
+
+
+def compile_package(c, work, package):
+    import shlex
+    def linux(path):
+        check(re.fullmatch(r"[a-zA-Z]:[\\/][^\r\n]+", str(path)), "Chemin WSL attendu")
+        return shlex.quote("/mnt/" + path.drive[0].lower() + path.as_posix()[2:])
+
+    root = c.plain(REPO / "plugins/slight_replica")
+    output = c.plain(root / "target-runtime-sound/aarch64-skyline-switch/release" / c.LIVE.name)
+    manifest = package / "runtime_rules.json"
+    cmd = (f"cd {linux(root)} && CARGO_TERM_COLOR=never VISIONARY_RUNTIME_RULES={linux(manifest)} "
+           "CARGO_TARGET_DIR=target-runtime-sound RUSTFLAGS='-C link-arg=-Wl,--gc-sections' "
+           "cargo skyline build --release --features shared-runtime,effect-transform-test")
+    show("A5   •   Compilation", "Laisse Ryujinx et Visionary fermés. La copie démarrera automatiquement.")
+    with (work / "compilation.log").open("xb") as log:
+        proc = subprocess.run(["wsl.exe", "--", "bash", "-lc", cmd], cwd=root,
+                              stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    if proc.returncode:
+        tail = (work / "compilation.log").read_text("utf-8", errors="replace").splitlines()
+        raise ValueError("Échec de compilation avant déploiement. " + "\n".join(tail[-10:]))
+    image = c.plain(output).read_bytes()
+    verify_package(image, manifest.read_bytes())
+    with (package / "plugin.nro").open("xb") as f:
+        f.write(image)
+
+
+def a5_files(c, work, first, built):
+    import hashlib
+    import secrets
+    identity = secrets.token_hex(16)
+    baseline = c.load_plan(c.plain(first / "pilot"))
+    empty = baseline["script"]["sessions"][0][0]["message"]["rules"]
+    check(all(not v for k,v in empty.items() if k != "wavedash_mechanics") and
+          not empty["wavedash_mechanics"]["fighters"], "Référence Live non vide")
+    base, spec = a5_scenario(identity, empty)
+    revision = hashlib.sha256(json.dumps([base, "", {}], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    package = work / "paquet"
+    package.mkdir()
+    c.write_new(package / "runtime_rules.json", dict(abi=1, engine="0.1.0", revision=revision, id=identity,
+                name=TEST_MOD, scripts="", script_groups=[], script_fighters={}, files={}, requires=["runtime-v1"],
+                targets={f"{KIRBY}:{NAIR}": "Kirby / attack_air_n"}, rules=base))
+    (package / "info.toml").write_text('display_name = "Visionary75Test"\nauthors = "Visionary"\n'
+                                        'version = "1.0.0"\ndescription = "Validation A5"\ncategory = "Misc"\n', "utf-8")
+    # Le projet vide est le témoin. Les éditions sont publiées par le scénario, sans lancer l'éditeur.
+    reference = c.plain(REPO / "tests/validation_projects/vanilla/modproject.json")
+    check(c.read(reference)["fighters"] == {}, "Le projet de référence contient des éditions")
+    shutil.copyfile(reference, work / "modproject.json")
+    (work / "modproject.visionary-id").write_text(identity + "\n", "ascii")
+    c.write_new(work / "scenario.json", spec)
+    c.write_new(work / "attendu.json", dict(build=REV, rates=A5_RATES, damage=A5_DAMAGE, suppressed=2,
+                longer_stop=[5,6], manifest=c.digest(package / "runtime_rules.json"),
+                script=c.digest(work / "scenario.json"), project=c.digest(work / "modproject.json")))
+    compile_package(c, work, package)
+    check(c.digest(package / "runtime_rules.json") == c.read(work / "attendu.json")["manifest"],
+          "Manifeste changé pendant la compilation")
+    record("Mod compilé et vérifié " + c.digest(package / "plugin.nro") + " | Live " + c.digest(built))
+    shutil.copyfile(built, work / "live.nro")
+    return spec
+
+
+def a5_restore(c, work, sd, info):
+    c.closed()
+    journal = c.read(c.plain(work / "intent.json"))
+    check(journal["sd"] == str(sd) and journal["build"] == REV and journal["before"] == info["before"],
+          "Journal de restauration étranger à la copie")
+    setup = c.read(c.plain(work / "installation.json"))
+    check(setup["live"] == info["candidate"] and setup["sd"] == str(sd), "Cible de reprise différente")
+    problems = []
+    out = work / "pilot"
+    if c.plain(sd / c.ARM).exists():
+        try:
+            plan = c.load_plan(c.plain(out))
+            check(plan["config"]["build"] == REV and plan["sd"] == str(sd), "Séance étrangère")
+            c.cleanup(sd, plan)
+        except Exception as error:
+            problems.append(str(error))
+    for rel, name, wanted in ((c.MODS / TEST_MOD, "paquet", setup["package"]),
+                              (c.LIVE, "live.nro", {".": info["candidate"]})):
+        try:
+            src, dst = c.plain(sd / rel), c.plain(work / name)
+            if not os.path.lexists(dst) and src.exists():
+                check(contents(c, src) == wanted, "Contenu de test modifié, conservé sur la copie")
+                src.rename(dst)
+            check(contents(c, dst) == wanted, "Fichier de test manquant ou différent")
+        except Exception as error:
+            problems.append(f"{name} — {error}")
+    restore_originals(c, work, sd, info["before"], problems)
+
+
+def a5_install(c, work, sd, info):
+    before = info["before"]
+    mod = c.MODS / TEST_MOD
+    check(not os.path.lexists(c.plain(sd / mod)) and not c.plain(sd / c.ARM).exists()
+          and c.inventory(sd) == before, "La copie a changé ou un test est déjà installé")
+    package = contents(c, work / "paquet")
+    check(c.digest(work / "live.nro") == info["candidate"], "Live du candidat différent")
+    check(set(package) == {".", "runtime_rules.json", "info.toml", "plugin.nro"}, "Contenu du paquet inattendu")
+    c.write_new(work / "installation.json", dict(package=package, live=info["candidate"], sd=str(sd)))
+    originals = save_originals(c, work, sd, before, expected="Voir attendu.json et scenario.json")
+    c.closed()
+    for rel in targets(c):
+        dst = c.plain(work / "ecartes" / rel.name)
+        check(not os.path.lexists(dst) and contents(c, sd / rel) == originals[rel.name], "Déplacement refusé")
+        (sd / rel).rename(dst)
+    for name, rel in (("live.nro", c.LIVE), ("paquet", mod)):
+        check(not os.path.lexists(c.plain(sd / rel)), "Nouvelle destination déjà utilisée")
+        (work / name).rename(sd / rel)
+    expected = {k:v for k,v in before.items() if not any(Path(k).is_relative_to(rel) for rel in targets(c))}
+    expected[c.LIVE.as_posix()] = info["candidate"]
+    expected.update({(mod / k).as_posix():v for k,v in package.items() if v is not None})
+    check(c.inventory(sd) == expected, "Inventaire de test différent")
+    record("Sauvegardes vérifiées. Un seul mod de test et le Live du candidat sur la copie.")
+    return expected
+
+
+def a5_move(trace, client, n, entry, step):
+    near = n > 3
+    where = "Place-toi contre Mario au sol." if near else "Reste loin de Mario."
+    action = where + " Relâche le stick. Fais un grand saut sur place, puis A en montant, sans direction."
+    show(f"{n}/6   •   À toi", action, "#8bf5bb")
+    deadline = time.monotonic() + step["hold"]
+    reminder = time.monotonic() + 10
+    current = []
+    entry["retries"] = []
+    while time.monotonic() < deadline:
+        batch = trace.poll()
+        for i, row in enumerate(batch):
+            check(row["event"] not in ("restored", "end"), "Fin de séance avant les six passages")
+            if row["event"] != "fighter" or (row["client"], row["generation"]) != (client.client, n):
+                continue
+            d = row["data"]
+            check(d["kind"] in (0, KIRBY) and d["costume"] == 0, "Kirby J1 et Mario CPU, premiers costumes requis")
+            if d["kind"] == KIRBY and d["motion"] != NAIR:
+                if not current:
+                    continue
+                actor = [r["data"] for r in current if r["data"]["kind"] == KIRBY]
+                damage = [r["data"]["damage"] for r in current if r["data"]["kind"] == 0]
+                check(damage, "Mario CPU absent des relevés")
+                touched = any(d["hit"] or d["shield"] for d in actor) or max(damage) > min(damage)
+                reason = ""
+                if actor[-1]["frame"] < 15:
+                    reason = "Coup trop court"
+                elif near and not touched:
+                    reason = "Mario manqué"
+                elif not near and touched:
+                    reason = "Éloigne-toi de Mario"
+                elif near and math.isclose(max(damage)-min(damage), .85*A5_DAMAGE[n-1], abs_tol=.01):
+                    reason = "Petit saut probable"
+                start, stop = current[0]["seq"], row["seq"]
+                if not reason:
+                    entry.update(first=start, stop=stop)
+                    trace.pending = batch[i+1:]
+                    return
+                entry["retries"].append([start, stop, reason])
+                current = []
+                show(f"{n}/6   •   {reason}, recommence", action, "#8bf5bb")
+                reminder = time.monotonic() + 10
+            elif current or d["kind"] == KIRBY:
+                if not current:
+                    show(f"{n}/6   •   Coup détecté", "Attends le prochain signal. Laisse le jeu tourner.")
+                current.append(row)
+        if not current and time.monotonic() > reminder:
+            show(f"{n}/6   •   Aérien neutre attendu", action, "#8bf5bb")
+            reminder = time.monotonic() + 15
+        try:
+            h, body = client.status(min(deadline, time.monotonic()+.28))
+            if h == "Nro2Live":
+                check(body["state"]["active"] == n, "Changement de configuration inattendu")
+        except TimeoutError:
+            pass
+    raise TimeoutError(f"Passage {n} incomplet dans le délai")
+
+
+def a5_play(c, p, out, trace, sd):
+    plan = trace.plan
+    show("Entraînement détecté", "Place-toi loin de Mario. Attends le signal vert.")
+    log = dict(run=plan["config"]["run"], sent=[], complete=False)
+    start = time.monotonic()
+    try:
+        with socket.create_connection(("127.0.0.1", port_of(sd)), timeout=5) as conn:
+            client = p.Client(conn, plan["registered"])
+            active = client.confirm(0, "installed", 0)
+            for n, step in enumerate(next(p.steps(plan)), 1):
+                show(f"Préparation du passage {n}/6", "Attends le vert. Garde le jeu en marche.")
+                t = time.monotonic()
+                entry = dict(client=client.client, generation=n, message=p.fingerprint(step["message"]),
+                             sent_ms=round((t-start)*1000, 3))
+                log["sent"].append(entry)
+                client.send(generation=n, **step["message"])
+                active = client.confirm(n, step["expect"], active)
+                entry.update(active=active, result=step["expect"], ms=round((time.monotonic()-t)*1000, 3))
+                a5_move(trace, client, n, entry, step)
+                record(f"Passage {n} détecté, relevés {entry['first']} à {entry['stop']-1}.")
+        log["complete"] = True
+        show("Six passages détectés", "Ne fais plus de coups. Reste en entraînement sans pause.")
+    except Exception as exc:
+        log["error"] = str(exc)
+        raise
+    finally:
+        c.write_new(out / "client.json", log)
+
+
+def a5_observe(rows, entry, n, report):
+    first, stop = entry["first"], entry["stop"]
+    window = rows[first-1:stop-1]
+    check(1 <= first < stop <= len(rows) and rows[stop-1]["event"] == "fighter" and
+          rows[stop-1]["data"]["kind"] == KIRBY and rows[stop-1]["data"]["motion"] != NAIR and
+          all((r["client"], r["generation"]) == (entry["client"], n) and r["event"] != "dispatch"
+              for r in window), "Mouvement ou génération mélangés")
+    span, following = [], {}
+    for row in window:
+        if row["event"] != "fighter":
+            continue
+        d = row["data"]
+        check(d["costume"] == 0 and d["kind"] in (0, KIRBY), "Combattant inattendu")
+        if d["kind"] == KIRBY:
+            span.append(row)
+            following[row["seq"]] = []
+        else:
+            check(span, "Première mesure décalée")
+            following[span[-1]["seq"]].append(row)
+    samples = [r["data"] for r in span]
+    check(samples and samples[0]["frame"] <= 2 and samples[-1]["frame"] >= 15 and
+          len({(d["object"],d["serial"]) for d in samples}) == 1 and
+          all(d["air"] and d["motion"] == NAIR and not d["shield"] for d in samples) and
+          all(b["tick"] == a["tick"]+1 and b["data"]["frame"] >= a["data"]["frame"]
+              for a,b in zip(span,span[1:])), "Action incomplète ou interrompue")
+    early, late = A5_RATES[n-1]
+    expected = A5_DAMAGE[n-1]
+    target = [r["data"]["damage"] for batch in following.values() for r in batch]
+    report.update(deltas=[round(b-a,3) for a,b in zip(target,target[1:]) if b != a],
+                  stopped=sum(d["stopped"] for d in samples), rates=[], masks=[])
+    for lo, hi in [(2,7), (12,15)]:
+        group = [d for d in samples if lo <= d["frame"] <= hi]
+        report["rates"].append(sorted({round(d["rate"],5) for d in group}))
+    for lo, hi in [(9,11), (12,15)]:
+        report["masks"].append(sorted({d["attacks"] for d in samples if lo <= d["frame"] < hi}))
+    from capture import target_changes
+    target_changes(span, following, dict(kind=0, costume=0, deltas=[expected] if expected else []))
+    check(any(d["hit"] for d in samples) == bool(expected) and bool(report["stopped"]) == bool(expected),
+          "Impact ou arrêt sur image inattendu")
+    if expected:
+        check(all(9 <= d["frame"] < 12 for d in samples if d["stopped"]), "Arrêt hors de la première frappe")
+        first_hit = next(d["frame"] for d in samples if d["hit"])
+        check(9 <= first_hit < 12, "Impact hors de la première frappe")
+    check(report["masks"] == [[0 if n == 2 else 1], [1]], "Masque de frappe ou réapparition inattendu")
+    for (lo, hi), speed in zip([(2,7), (12,15)], [early,late]):
+        group = [d for d in samples if lo <= d["frame"] <= hi]
+        check(group and all(math.isclose(d["rate"], speed, abs_tol=.001) for d in group),
+              f"Vitesse inattendue entre les frames moteur {lo} et {hi}")
+        steps = [b["frame"]-a["frame"] for a,b in zip(group,group[1:]) if not a["stopped"] and not b["stopped"]]
+        check(len(steps) >= (2 if lo == 2 else 1) and all(math.isclose(x, speed, abs_tol=.015) for x in steps),
+              "Avancée de l’animation incohérente")
+
+
+def a5_sites(raw, rows, sent):
+    # La ligne du hook précède parfois la première observation de l’aérien.
+    # Lier chaque appel à son mouvement, sans compter les tentatives précédentes.
+    pattern = re.compile(rf"RATE hit motion={NAIR:#x} frame=([-.0-9]+) was=([-.0-9]+) suppress=false")
+    calls = []
+    seq = 0
+    for line in raw.splitlines():
+        if line.startswith("V75 "):
+            seq += 1
+        elif match := pattern.fullmatch(line):
+            calls.append((seq, float(match[1]), float(match[2])))
+    result = []
+    for entry in sent:
+        first, stop = entry["first"], entry["stop"]
+        previous = first - 1
+        while previous and rows[previous-1]["event"] == "fighter" and rows[previous-1]["data"]["kind"] != KIRBY:
+            previous -= 1
+        result.append([(frame, value) for anchor, frame, value in calls if previous <= anchor < stop])
+    return result
+
+
+def a5_review(c, work, out, spec, status):
+    plan, rows = c.verify(out, REV)
+    log = c.read(out / "client.json")
+    expected = c.read(work / "attendu.json")
+    check(plan["script"] == spec["script"] and plan["registered"] == spec["registered"] and
+          len(log["sent"]) == 6 and log["complete"] and
+          c.digest(work / "scenario.json") == expected["script"] and plan["project"] == expected["project"]
+          and c.digest(work / "paquet/runtime_rules.json") == expected["manifest"], "Scénario différent")
+    raw = (out / "diag.txt").read_text("utf-8-sig")
+    calls = a5_sites(raw, rows, log["sent"])
+    record(f"Révision {REV} | Séance {log['run']} | {len(rows)} relevés. Un mod enregistré.")
+    record("Appels FT_MOTION_RATE ciblés (frame, valeur initiale) " + str(calls))
+    results, issues = [], []
+    for n, entry in enumerate(log["sent"], 1):
+        report = dict(passage=n)
+        results.append(report)
+        try:
+            a5_observe(rows, entry, n, report)
+            sites = [(0, .75), (8, 1.)] if n == 2 else ([] if n == 6 else [(0, .75)])
+            observed = calls[n-1]
+            check(len(observed) == len(sites) and all(f-.5 <= where < f+.5 and math.isclose(value, native, abs_tol=.001)
+                  for (where, value), (f, native) in zip(observed, sites)), "Appels natifs de vitesse différents")
+        except (ValueError, KeyError, IndexError, TypeError) as error:
+            issues.append(f"{n}/6 — {error}")
+        record(f"{n}/6 | vitesses {report.get('rates')} | masques {report.get('masks')} | "
+               f"dégâts {report.get('deltas')} | arrêt {report.get('stopped')}")
+    if results[4].get("stopped",0) <= results[5].get("stopped",0):
+        issues.append("Arrêt prolongé du passage 5 non confirmé")
+    c.write_new(work / "mesures.json", dict(run=log["run"], observations=results, issues=issues,
+                native=calls, exit_code=status, restored=c.digest(work / "restored.json"),
+                expected=c.digest(work / "attendu.json"), finish=c.digest(out / "finish.json")))
+    if issues:
+        show("A5   •   Mesures à vérifier", "Copie restaurée. " + " | ".join(issues), "#ffc891")
+    elif status:
+        show("A5   •   Sortie anormale", "Six passages conformes. Copie restaurée. Sortie BSD " +
+             exit_text(status) + ". Envoie le bilan.", "#ffc891")
+    else:
+        show("A5 vérifié", "Six passages conformes. Copie restaurée. Envoie le bilan.", "#8bf5bb")
+
+
+def run_a5(work, c, p):
+    c.closed()
+    first = c.plain(STORE / "A75_Premier")
+    info = c.read(c.plain(first / "backup.json"))
+    sd, before = c.plain(Path(info["sd"])), info["before"]
+    source, base, copy = isolated(c, sd)
+    check(info["build"] == REV and work.parent == STORE and copy not in work.parents and base not in work.parents,
+          "Révision ou emplacement de travail inattendu")
+    pending = unfinished(c, "A5")
+    if pending:
+        check(len(pending) == 1, "Plusieurs restaurations en attente")
+        record("Reprise de la restauration de " + pending[0].name)
+        a5_restore(c, pending[0], sd, info)
+        check(c.inventory(source) == before, "Inventaire d’origine différent")
+        show("Copie rétablie", "Séance interrompue restaurée. Relance la commande pour commencer A5.")
+        return
+    check(not unfinished(c, "A4"), "La copie doit d’abord être restaurée après A4")
+    exe, _ = check_pair(c, first, source, base, copy, sd, before)
+    built = c.plain(REPO / "plugins/slight_replica/target/aarch64-skyline-switch/release" / c.LIVE.name)
+    check(info["candidate"] != before[c.LIVE.as_posix()] and c.digest(built) == info["candidate"],
+          "NRO compilé différent du candidat testé")
+    check(shutil.disk_usage(REPO).free >= 2 * 2**30, "Espace libre insuffisant pour la compilation")
+    spec = a5_files(c, work, first, built)
+    load_code()
+    c.closed()
+    check(isolated(c, sd) == (source, base, copy), "Cible modifiée")
+    check_pair(c, first, source, base, copy, sd, before)
+    diag = c.plain(sd / c.DIAG)
+    shutil.copyfile(diag, work / "diag-precedent.txt")
+    check(c.digest(diag) == c.digest(work / "diag-precedent.txt"), "Diagnostic mal sauvegardé")
+    out = work / "pilot"
+    try:
+        expected = a5_install(c, work, sd, info)
+        plan = c.prepare(sd, out, REV, "live", work / "scenario.json", work / "modproject.json")
+        check(plan["before"] == expected and plan["registered"] == spec["registered"] and
+              plan["script"] == spec["script"] and
+              all(plan["config"][k] == v for k,v in spec["filter"].items()), "Scénario modifié")
+        started = time.time()
+        status = capture_live(c, p, work, sd, exe, plan, a5_play,
+                              "Kirby J1 et Mario CPU immobile à 0 %, premiers costumes. "
+                              "Choisis le terrain d’entraînement. Reste loin de Mario et attends le vert.")
+    finally:
+        if (work / "intent.json").exists():
+            a5_restore(c, work, sd, info)
+        check(c.inventory(source) == before, "L’inventaire d’origine a changé")
+        record("Inventaire de la source inchangé.")
+    if status:
+        record("Windows | " + application_events(started, time.time()))
+    a5_review(c, work, out, spec, status)
 
 
 def exit_text(code):
@@ -865,7 +1319,10 @@ def worker():
             logfile=work/"suivi.txt"
             record("Résultats locaux "+str(work))
             show("Vérification de la copie","Laisse Visionary et Ryujinx fermés. Le test ouvre lui-même la copie.")
-            if STAGE == "A4":
+            check(STAGE == "A5" or not unfinished(c, "A5"), "Restaurer la copie avec la commande A5")
+            if STAGE == "A5":
+                run_a5(work, c, p)
+            elif STAGE == "A4":
                 run_a4(work, c)
             else:
                 run(work, c, pi, p)
@@ -879,7 +1336,7 @@ def worker():
 def main():
     global STAGE
     check(os.name=="nt" and sys.version_info>=(3,10),"Windows et Python 3.10+ requis")
-    check(sys.argv[1:] in (["A3"], ["A4"], ["Bilan"]), "Indique A3, A4 ou Bilan")
+    check(sys.argv[1:] in (["A3"], ["A4"], ["A5"], ["Bilan"]), "Indique A3, A4, A5 ou Bilan")
     STAGE = sys.argv[1]
     import tkinter as tk
     from tkinter import font,ttk
