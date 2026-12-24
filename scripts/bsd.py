@@ -1084,6 +1084,12 @@ def a5_sites(raw, rows, sent):
     return result
 
 
+def a5_check_sites(n, observed):
+    sites = [(0, .75), (8, 1.)] if n == 2 else ([] if n == 6 else [(0, .75)])
+    check(len(observed) == len(sites) and all(f-.5 <= where < f+.5 and math.isclose(value, native, abs_tol=.001)
+          for (where, value), (f, native) in zip(observed, sites)), "Appels natifs de vitesse différents")
+
+
 def a5_review(c, work, out, spec, status):
     plan, rows = c.verify(out, REV)
     log = c.read(out / "client.json")
@@ -1102,10 +1108,7 @@ def a5_review(c, work, out, spec, status):
         results.append(report)
         try:
             a5_observe(rows, entry, n, report)
-            sites = [(0, .75), (8, 1.)] if n == 2 else ([] if n == 6 else [(0, .75)])
-            observed = calls[n-1]
-            check(len(observed) == len(sites) and all(f-.5 <= where < f+.5 and math.isclose(value, native, abs_tol=.001)
-                  for (where, value), (f, native) in zip(observed, sites)), "Appels natifs de vitesse différents")
+            a5_check_sites(n, calls[n-1])
         except (ValueError, KeyError, IndexError, TypeError) as error:
             issues.append(f"{n}/6 — {error}")
         record(f"{n}/6 | vitesses {report.get('rates')} | masques {report.get('masks')} | "
@@ -1301,13 +1304,146 @@ def review_exits(c):
     show("Lecture terminée", "Copie le bilan. L’absence d’événement Windows ne garantit pas une sortie normale.")
 
 
+def interrupted_a5(c, p, name):
+    """Read the archived prefix only. An interrupted run has no final proof."""
+    from capture import decode, pair, TRANSITIONS
+    check(re.fullmatch(r"A75_A5_[0-9]{8}_[0-9]{6}_[0-9]{6}", name), "Nom de séance A5 incorrect")
+    folder = c.plain(STORE / name)
+    def archive(rel):
+        return c.plain(folder / rel)
+
+    plan = c.load_plan(archive("pilot"))
+    cfg = plan["config"]
+    log = c.read(archive("pilot/client.json"))
+    ack = c.read(archive("restored.json"))
+    intent = c.read(archive("intent.json"))
+    expected = c.read(archive("attendu.json"))
+    sent = log["sent"]
+    check(ack["intent"] == c.digest(archive("intent.json")) and ack["after"] == ack["before"] == intent["before"]
+          and intent["build"] == cfg["build"] == expected["build"] == REV and
+          plan["mode"] == "live" and log["complete"] is False and log["run"] == cfg["run"] and
+          (cfg["kind"], cfg["motion"]) == (KIRBY, NAIR) and len(plan["registered"]) == 1 and
+          expected["manifest"] == c.digest(archive("paquet/runtime_rules.json")) and
+          expected["script"] == c.digest(archive("scenario.json")) and expected["project"] == plan["project"]
+          and c.read(archive("scenario.json"))["script"] == plan["script"], "Archives A5 incohérentes")
+    steps = next(p.steps(plan))
+    check(1 <= len(sent) <= len(steps) == 6 and
+          all(pair(s) == (sent[0]["client"], i) and s["message"] == p.fingerprint(steps[i-1]["message"])
+              for i,s in enumerate(sent,1)), "Envois différents du scénario A5")
+    diag = archive("diag-interrompu.txt")
+    raw = diag.read_text("utf-8-sig", errors="replace")
+    check(re.findall(r"^build=(.+)$", raw, re.M) == ["nro3-" + REV] and
+          re.findall(r"^NRO2 registered ([0-9a-f]{32})$", raw, re.M) == plan["registered"]
+          and raw.count("NRO2 owner=") == raw.count("NRO2 published ") == 1, "Version ou mod différent")
+    record(f"Lecture seule | {name} | {REV[:12]} | Live {c.digest(archive('live.nro'))[:16]} "
+           f"| mod {c.digest(archive('paquet/plugin.nro'))[:16]} | journal {c.digest(diag)[:16]}")
+    record("Client (temps depuis le début du pilotage et délai de confirmation) | " + " | ".join(
+           f"{s['generation']} à {s['sent_ms']/1000:.2f} s, " +
+           (f"{s['ms']:.1f} ms" if "ms" in s else "sans confirmation") for s in sent))
+    rows, events, alerts, tcp = [], [], [], []
+    gap = None
+    tick = 0
+    for line in raw.splitlines():
+        if line.startswith("V75 "):
+            try:
+                r = decode(line[4:])
+            except ValueError:
+                gap = gap or len(rows)+1
+                continue
+            check(r["run"] == cfg["run"], "Séance mélangée")
+            tick = r["tick"]
+            if gap is None:
+                if r["seq"] == len(rows)+1:
+                    rows.append(r)
+                else:
+                    gap = len(rows)+1
+            event, d = r["event"], r["data"]
+            if event in TRANSITIONS or event == "restored":
+                events.append(f"{d['client']}/{d['generation']} {event}@{tick}")
+            if event in ("end","checkpoint") and (event == "end" or d["lost"]):
+                alerts.append(f"{tick} {event} perdus={d['lost']}")
+        elif line.startswith("TCP frame="):
+            tcp.append((tick, line[:240]))
+        elif line.startswith(("NRO2 Live ", "NRO3 ignored frame:", "NRO3 Live partial ",
+                              "SRV recv ", "TCP send ", "NRO2 restore failed", "TCP mode=")):
+            alerts.append(f"{tick} {line[:200]}")
+    check(rows and rows[0]["event"] == "start" and rows[0]["data"] ==
+          dict(config=cfg, game="13.0.5", disabled="acmd", live=True), "Début de capture différent")
+    record("Jeu (événement@tick) | " + " | ".join(events[-22:]))
+    record("Journal Live | " + " | ".join(alerts[-12:]))
+    if gap:
+        record(f"Rupture au relevé {gap}. Seule la partie continue est relue pour les coups.")
+    actions = [s for s in sent if "first" in s and s["stop"] <= len(rows)]
+    anchor = rows[actions[-1]["stop"]-1] if actions else rows[0]
+    record(f"Depuis la fin du dernier coup retenu | {anchor['tick']} → {rows[-1]['tick']} "
+           f"sur {cfg['ticks']} | dernière génération {pair(rows[-1])} | "
+           f"temps jeu ≈ {(rows[-1]['time']-anchor['time'])/19200000:.2f} s")
+    if tcp:
+        i = next((i for i,(t,_) in enumerate(tcp) if t >= anchor["tick"]), len(tcp)-1)
+        for k in sorted({max(0,i-1),i,(i+len(tcp)-1)//2,len(tcp)-1}):
+            record(f"Vers {tcp[k][0]} | {tcp[k][1]}")
+    for entry in actions:
+        n = entry["generation"]
+        trials = [dict(entry, first=a, stop=b) for a,b,_ in entry.get("retries",[])] + [entry]
+        for trial, calls in zip(trials, a5_sites(raw, rows, trials)):
+            a5_read_move(rows, trial, calls, n, trial is entry)
+    show("Lecture terminée", "Séance interrompue, A5 reste ouverte. Copie le bilan.")
+
+
+def a5_read_move(rows, trial, calls, n, selected):
+    first, stop = trial["first"], trial["stop"]
+    check(1 <= first < stop <= len(rows), "Intervalle de coup illisible")
+    window = rows[first-1:stop-1]
+    fighters = [r for r in window if r["event"] == "fighter"]
+    actor = [r["data"] for r in fighters if r["data"]["kind"] == KIRBY]
+    target = [r["data"] for r in fighters if r["data"]["kind"] == 0]
+    check(actor and target, "Combattant absent")
+    active = next((d for d in actor if d["attacks"]), None)
+    contact = next((d for d in actor if d["hit"]), None)
+    def frame(d):
+        return round(d["frame"],3) if d else "-"
+    dx = "-"
+    if active:
+        index = next(i for i,row in enumerate(fighters) if row["data"] is active)
+        other = next((row["data"] for row in fighters[index+1:] if row["data"]["kind"] == 0),None)
+        if other:
+            dx = round(abs(active["x"] - other["x"]),2)
+    ref = f"{n} {'retenu' if selected else 'réessai'} #{first}"
+    record(f"{ref} | début {frame(actor[0])} | zone {frame(active)} | écart X {dx} | "
+           f"impact {frame(contact)} | Mario {target[0]['damage']:.2f} → {target[-1]['damage']:.2f} | FT {calls}")
+    if not selected:
+        return
+    report, result = {}, "mesures partielles concordantes"
+    try:
+        a5_observe(rows, trial, n, report)
+        a5_check_sites(n, calls)
+    except (ValueError, KeyError, TypeError, IndexError) as error:
+        result = str(error)
+    rates = [sorted({round(d["rate"],4) for d in actor if a <= d["frame"] <= b}) for a,b in [(2,7),(12,15)]]
+    masks = [sorted({d["attacks"] for d in actor if a <= d["frame"] < b}) for a,b in [(9,11),(12,15)]]
+    record(f"{n} | vitesses {rates} | masques {masks} | arrêt {sum(d['stopped'] for d in actor)} | {result}")
+    # Reconstituer les fenêtres réellement traversées, sans inventer les frames sautées.
+    transitions = []
+    for d in actor:
+        if not 6 <= d["frame"] <= 15:
+            continue
+        state = (frame(d), round(d["rate"],3), d["attacks"])
+        if not transitions or transitions[-1] != state:
+            transitions.append(state)
+    record(f"{n} (frame/vitesse/masque) | " + " ".join(f"{f}/{v}/{m}" for f,v,m in transitions[:24]))
+
+
 def worker():
     global logfile
     try:
-        if STAGE == "Bilan":
+        if STAGE in ("Bilan", "BilanA5"):
             os.environ["GIT_OPTIONAL_LOCKS"] = "0"
-            c, _, _ = load_code()
-            review_exits(c)
+            sys.dont_write_bytecode = True
+            c, _, p = load_code()
+            if STAGE == "BilanA5":
+                interrupted_a5(c, p, sys.argv[2])
+            else:
+                review_exits(c)
             return
         import msvcrt
         c, pi, p = load_code()
@@ -1328,7 +1464,7 @@ def worker():
                 run(work, c, pi, p)
     except Exception as exc:
         record(traceback.format_exc())
-        show("Bilan incomplet" if STAGE == "Bilan" else "Essai non validé",str(exc) or type(exc).__name__,"#ffb396")
+        show("Bilan incomplet" if STAGE in ("Bilan", "BilanA5") else "Essai non validé",str(exc) or type(exc).__name__,"#ffb396")
     finally:
         messages.put(None)
 
@@ -1336,7 +1472,8 @@ def worker():
 def main():
     global STAGE
     check(os.name=="nt" and sys.version_info>=(3,10),"Windows et Python 3.10+ requis")
-    check(sys.argv[1:] in (["A3"], ["A4"], ["A5"], ["Bilan"]), "Indique A3, A4, A5 ou Bilan")
+    check(sys.argv[1:] in (["A3"], ["A4"], ["A5"], ["Bilan"]) or
+          (len(sys.argv) == 3 and sys.argv[1] == "BilanA5"), "Indique A3, A4, A5, Bilan ou BilanA5 et la séance")
     STAGE = sys.argv[1]
     import tkinter as tk
     from tkinter import font,ttk
@@ -1364,7 +1501,7 @@ def main():
     scroll.grid(row=0,column=1,sticky="ns")
     area.tag_configure("titre",font=heading,spacing3=6)
     toolbar=tk.Frame(win,bg=bg)
-    last=("Lecture des journaux" if STAGE == "Bilan" else "Préparation","Laisse cette fenêtre ouverte.","#a6cbff")
+    last=("Lecture des journaux" if STAGE in ("Bilan", "BilanA5") else "Préparation","Laisse cette fenêtre ouverte.","#a6cbff")
 
     def render(title,detail,color):
         area.configure(state="normal")
@@ -1382,7 +1519,7 @@ def main():
 
     def toggle():
         if toggle_button.cget("text")=="Voir le bilan":
-            render("Sorties de Ryujinx" if STAGE == "Bilan" else "Bilan "+STAGE,"\n\n".join(history),"#a6cbff")
+            render("Sorties de Ryujinx" if STAGE == "Bilan" else "Bilan "+STAGE.removeprefix("Bilan"),"\n\n".join(history),"#a6cbff")
             toggle_button.configure(text="Retour")
         else:
             render(*last)
