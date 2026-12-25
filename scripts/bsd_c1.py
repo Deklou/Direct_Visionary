@@ -393,7 +393,7 @@ def reread(name,run_id):
 
 def run(c,p,root,case=None):
     stage='C1' if case is None else case.stage
-    check(stage in ('C1','C2'),'Cas de test inconnu')
+    check(stage in ('C1','C2','C3'),'Cas de test inconnu')
     c.closed()
     first=c.plain(a.STORE/'A75_Premier')
     old=c.read(c.plain(first/'backup.json'))
@@ -416,6 +416,9 @@ def run(c,p,root,case=None):
     if case is not None:
         check(not any(not (f.parent/'restored.json').exists() for f in a.STORE.glob('A75_C1_*/C1/intent.json')),
               'Une restauration C1 reste à vérifier')
+    if stage=='C3':
+        check(not any(not (f.parent/'restored.json').exists() for f in a.STORE.glob('A75_C2_*/C2/intent.json')),
+              'Une restauration C2 reste à vérifier')
     exe,remaining=a.check_pair(c,first,source,base,copy,sd,before)
     built=c.plain(a.REPO/'plugins/slight_replica/target/aarch64-skyline-switch/release'/c.LIVE.name)
     info=b.audit_a(a,c,before,sd,built)
