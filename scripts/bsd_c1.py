@@ -393,7 +393,7 @@ def reread(name,run_id):
 
 def run(c,p,root,case=None):
     stage='C1' if case is None else case.stage
-    check(stage in ('C1','C2','C3'),'Cas de test inconnu')
+    check(stage in ('C1','C2','C3','C4'),'Cas de test inconnu')
     c.closed()
     first=c.plain(a.STORE/'A75_Premier')
     old=c.read(c.plain(first/'backup.json'))
@@ -413,12 +413,10 @@ def run(c,p,root,case=None):
         return
     check(not any(not (f.parent/'restored.json').exists() for f in a.STORE.glob('A75_B_*/B*/intent.json')),
           'Une restauration B reste à vérifier')
-    if case is not None:
-        check(not any(not (f.parent/'restored.json').exists() for f in a.STORE.glob('A75_C1_*/C1/intent.json')),
-              'Une restauration C1 reste à vérifier')
-    if stage=='C3':
-        check(not any(not (f.parent/'restored.json').exists() for f in a.STORE.glob('A75_C2_*/C2/intent.json')),
-              'Une restauration C2 reste à vérifier')
+    for i in range(1,int(stage[1:])):
+        check(not any(not (f.parent/'restored.json').exists()
+                      for f in a.STORE.glob(f'A75_C{i}_*/C{i}/intent.json')),
+              f'Une restauration C{i} reste à vérifier')
     exe,remaining=a.check_pair(c,first,source,base,copy,sd,before)
     built=c.plain(a.REPO/'plugins/slight_replica/target/aarch64-skyline-switch/release'/c.LIVE.name)
     info=b.audit_a(a,c,before,sd,built)
@@ -463,7 +461,12 @@ def run(c,p,root,case=None):
             b.restore(a,c,work,sd,before)
         check(c.inventory(source)==c.inventory(sd)==before,'Inventaire final différent')
         a.record('Inventaire de la source inchangé. Copie vérifiée.')
-    reports=review(c,work,info,spec,project,remaining,case)
+    try:
+        reports=review(c,work,info,spec,project,remaining,case)
+    except ValueError:
+        if hasattr(case,'diagnose'):
+            case.diagnose(c,work)
+        raise
     check(status & 0xFFFFFFFF in (0,0xC0000374),'Sortie BSD différente à examiner')
     c.write_new(work/'conforme.json',dict(info=info,run=plan['config']['run'],reports=reports,
                 checker=c.digest(Path(__file__)),finish=c.digest(work/'pilot/finish.json'),exit_code=status))

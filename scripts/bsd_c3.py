@@ -11,7 +11,7 @@ import time
 
 def launcher():
     path=Path(__file__).with_name('bsd_c2.py')
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='5effbfe630dbb837fb2d291586a5b8a4fde03a12db6a376a15221557d818330d':
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='c9095143eb034d601a2717ee08f221b74ddab9ff63a21aede9f062e9475cd971':
         raise ValueError('Lanceur C2 différent')
     spec=importlib.util.spec_from_file_location('bsd_c2',path)
     module=importlib.util.module_from_spec(spec)
@@ -436,10 +436,14 @@ def reread(name,run,previous):
     """Relire les seules archives, sans ouvrir l’émulateur ni écrire de verdict."""
     check(re.fullmatch(r'A75_C3_[0-9]{8}_[0-9]{6}_[0-9]{6}',name)
           and re.fullmatch(r'[0-9a-f]{32}',run),'Séance C3 invalide')
-    case=Contact(previous)
     os.environ['GIT_OPTIONAL_LOCKS']='0'
     a.logfile=None
     c,_,_=a.load_code()
+    return review_saved(c,name,run,previous)
+
+
+def review_saved(c,name,run,previous,current=None):
+    case=Contact(previous)
     work=c.plain(a.STORE/name/'C3')
     out=c.plain(work/'pilot')
     plan=c.load_plan(out)
@@ -456,7 +460,12 @@ def reread(name,run,previous):
           and c.read(install)==dict(mode='live',files=a.contents(c,built),inventory=plan['before']),
           'Journal de préparation ou installation différente')
     remaining={k:v for k,v in before.items() if not any(Path(k).is_relative_to(rel) for rel in a.targets(c))}
-    info=b.audit_a(a,c,before,sd,built)
+    if current is None:
+        info=b.audit_a(a,c,before,sd,built)
+    else:
+        check(current['before']==before and current['sd']==str(sd) and current['candidate']==c.digest(built)
+              and current['build']==a.REV,'Copie ou Live différents de C3')
+        info=deepcopy(current)
     spec,project=case.reference(c,info,remaining)
     check(run!=info['previous']['run'] and run not in info['runs'],'Capture réutilisée')
     history=c.plain(work.parent/'suivi.txt').read_text('utf-8-sig')
