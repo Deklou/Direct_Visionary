@@ -272,7 +272,64 @@ def measure(rows,plant,start,n,key):
     a.record(f'Coup {n} • écart {gap:.1f} • hausses {rises} • arrêts cible {stopped} • '
              f'création à {order[0][2]}, retrait à {order[1][2]} • mémoire en fin de frappe {history}')
     return dict(first=onset['seq'],stop=plant[end]['seq'],sites=[r['data']['site'] for r in commands],
+                target_span=[following[span[0]['seq']][0]['seq'],following[span[-1]['seq']][-1]['seq']],
                 target=list(b.actor(targets[0])),distance=gap,damage=rises,stopped=stopped,history=history)
+
+
+def between(rows,one,two,key):
+    # La mémoire du contact appartient à la Plante. Son suivi doit être continu.
+    interval=rows[one['first']-1:two['stop']]
+    player=[r for r in interval if r['event']=='fighter' and r['data']['kind']==PLANT]
+    ids={b.actor(r['data']) for r in player}
+    rest=sum(one['stop']<=r['seq']<two['first'] and not r['data']['air']
+             and r['data']['status']==0 for r in player)
+    a.record(f"Entre les coups • commandes identiques {one['sites']==two['sites']} • "
+             f"Plante {sorted(ids)} • repos au sol {rest} relevés • Mario {one['target']} → {two['target']}")
+    check(one['sites']==two['sites'],f"Empreintes des commandes différentes • {one['sites']} → {two['sites']}")
+    check(len(ids)==1,'Objet, segment ou costume de la Plante différent')
+    check(rest>0,'Aucun retour au repos au sol entre les deux coups')
+    check(all((r['client'],r['generation'])==key for r in interval),'Publication différente entre les coups')
+    check(all(y['tick']==x['tick']+1 for x,y in zip(player,player[1:])),
+          'Suivi discontinu de la Plante entre les coups')
+    driver={r['tick']:r['data'] for r in player}
+
+    # Chaque frappe a déjà sa propre cible continue (target_changes).
+    # Examiner uniquement l'intervalle entre les deux fenêtres, bornes incluses.
+    lo,hi=one['target_span'][1],two['target_span'][0]
+    cpu=[r for r in rows[lo-1:hi] if r['event']=='fighter' and r['data']['kind']!=PLANT]
+    identity={(r['data']['object'],r['data']['kind'],r['data']['costume']) for r in cpu}
+    check(len(identity)==1 and cpu[0]['seq']==lo and cpu[-1]['seq']==hi,
+          f'Autre cible ou costume entre les frappes • {sorted(identity)}')
+    damage=cpu[0]['data']['damage']
+    check(all(r['data']['damage']==damage and not r['data']['attacks'] for r in cpu),
+          'Dégâts modifiés ou CPU actif entre les fenêtres')
+    check(all(not d['attacks'] and not d['damage'] for t,d in driver.items()
+              if cpu[0]['tick']<=t<=cpu[-1]['tick']),'Autre attaque ou dégâts de J1 entre les fenêtres')
+
+    # Ledger::observe attribue un nouveau numéro après un passage sans CPU.
+    # Conserver les segments distincts, sans déduire d'impact entre eux.
+    next_serial=max(r['data']['serial'] for r in rows[:lo] if r['event']=='fighter')+1
+    breaks=[]
+    problems=[]
+    for left,right in zip(cpu,cpu[1:]):
+        p,q=left['tick'],right['tick']
+        x,y=left['data'],right['data']
+        if q-p in (0,1) and x['serial']==y['serial']:
+            continue
+        states=[driver[t]['status'] for t in range(p,q) if t in driver]
+        if not (q-p in (2,3) and y['serial']==next_serial and len(states)==q-p
+                and all(i!=j for i,j in zip(states,states[1:]))
+                and x['status']==y['status'] and not x['stopped'] and not y['stopped']):
+            problems.append(f"{p} → {q}, segments {x['serial']} → {y['serial']}, "
+                            f"états J1 {states[:5]}, Mario {x['status']} → {y['status']}, "
+                            f"arrêts {x['stopped']} → {y['stopped']}")
+        breaks.append((p,q))
+        next_serial+=1
+    check(not problems,f"{len(problems)} rupture(s) CPU inexpliquée(s) • "+' | '.join(problems[:8]))
+    a.record(f"Plante suivie sans interruption • Mario {damage:.3f} % • "
+             f"{len(breaks)+1} segment(s) CPU • transitions de J1 hors des frappes {breaks}")
+    if breaks:
+        a.record('Mario est suivi séparément sur chaque coup. Continuité de sa vie entre segments non certifiée.')
 
 
 def verify(rows,raw,log,spec):
@@ -288,12 +345,9 @@ def verify(rows,raw,log,spec):
           'Deux mouvements distincts et quatre commandes attendus')
     reports=[measure(rows,plant,i,n,key) for n,i in enumerate(starts,1)]
     one,two=reports
-    check(one['sites']==two['sites'] and one['target']==two['target'] and
-          len({b.actor(r['data']) for r in plant if one['first']<=r['seq']<=two['stop']})==1
-          and any(one['stop']<=r['seq']<two['first'] and not r['data']['air']
-                  and r['data']['status']==0 for r in plant),'Pas de retour au repos ou identité différente')
     windows=cancel_windows(raw)
     a.record(f'Fenêtres d’annulation observées • {windows}')
+    between(rows,one,two,key)
     check(len(windows)==2 and one['first']<=windows[0][0]<one['stop'] and windows[0][2]==0
           and two['first']<=windows[1][0]<two['stop'] and 12<=windows[1][1]<=16
           and windows[1][2]==1<<8,'Ouverture après le seul coup manqué non confirmée')
