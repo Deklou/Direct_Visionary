@@ -10,6 +10,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -293,7 +294,7 @@ def check_projects(a,c,repo):
           saved==dict(current,checker=saved['checker']), 'Projets B modifiés sur disque')
 
 
-def fixtures(a,c,folder):
+def fixtures(a,c,folder,cached_only=False):
     for stamp in sorted(a.STORE.glob('A75_B_*/projets.json'),reverse=True):
         cached = c.read(c.plain(stamp))
         if cached['build']==a.REV and cached['checker'] in (engine(a,c),*PROJECT_READERS):
@@ -302,6 +303,7 @@ def fixtures(a,c,folder):
             a.record('Quatre projets B vérifiés, compilation conservée.')
             break
     else:
+        check(not cached_only,'Paquets B absents. Aucune compilation ni installation.')
         repo = folder/'projets'
         data = find_projects(a)
         prepare_editor(a,c,repo,data)
@@ -1231,7 +1233,7 @@ def instructions(case,tag):
     return tag+'. Zelda J1 et Bowser CPU immobile à 0 %, premiers costumes. Terrain d’entraînement, usure désactivée. Active le son. Attends le vert.'
 
 
-def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archive=None,reference=None):
+def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archive=None,reference=None,visual=None):
     sd = Path(info['sd'])
     trial = repo/case
     identity = c.read(trial/'package/runtime_rules.json')['id']
@@ -1250,7 +1252,12 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archiv
             check(case=='B2' and mode=='live','Contrôle B2 incompatible')
             tag = 'B2 • Reprise Live'
         key['reference'] = reference
-    if archive is not None:
+    if visual:
+        check(case=='B4' and mode=='standalone' and archive is None and reference is None,
+              'Essai visuel réservé à B4 autonome')
+        tag = 'B4 • Contrôle visuel'
+        candidates = []
+    elif archive is not None:
         check(key['version'][0]==FIRST_B[0], 'Lanceur BSD différent')
         if case in CASES[:2]:
             key['version'] = MARIO_CHECKER if reference is None else PLACEMENT_CHECKER
@@ -1293,7 +1300,9 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archiv
         inventory = install(a,c,work,sd,info,mode,current,trial,built)
         plan = c.prepare(sd,work/'pilot',a.REV,mode,work/'scenario.json',trial/'modproject.json')
         check(plan['before']==inventory and plan['project']==key['project'],'Déploiement ou projet modifié')
-        status = a.capture_live(c,p,work,sd,exe,plan,guide(a,case,reference),instructions(case,tag),reader=trace_type(a))
+        detail = ('Zelda J1, Bowser CPU immobile à 0 %, premiers costumes. Terrain d’entraînement, usure désactivée. '
+                  'Garde le jeu en fenêtre. Attends le vert.' if visual else instructions(case,tag))
+        status = a.capture_live(c,p,work,sd,exe,plan,visual or guide(a,case,reference),detail,reader=trace_type(a))
     finally:
         if (work/'intent.json').exists():
             restore(a,c,work,sd,info['before'])
@@ -1302,6 +1311,8 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archiv
     verified,reports = review(a,c,work,trial,case,mode,spec,info,remaining)
     c.write_new(work/'mesures.json',dict(reports=reports,exit_code=status))
     check(status & 0xFFFFFFFF in (0,0xC0000374),'Nouvelle erreur de fermeture de BSD. Envoie le bilan.')
+    if visual:
+        return work,verified,reports
     confirmed = witness(a,case,mode)
     c.write_new(work/'observation.json',dict(confirmed=confirmed,case=case,mode=mode,
                 run=plan['config']['run'], witness='shield' if case in CASES[:2] else 'fire_effect_and_sound'))
@@ -1309,6 +1320,195 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archiv
     c.write_new(work/'conforme.json',dict(key=key,files=seals(a,c,work)))
     a.record(tag+' • mesure conforme, restauration vérifiée.')
     return work,verified,reports
+
+
+def visual_guide(a,helper):
+    def play(c,p,out,trace,sd):
+        a.show('B4 • Préparation', 'Reste en entraînement, sans frapper. Garde la même taille de fenêtre.')
+        deadline = time.monotonic()+60
+        while trace.last_checkpoint<600:
+            check(time.monotonic()<deadline,'Premier contrôle non reçu')
+            poll_game(trace,None)
+        folder = c.plain(out.parent/'images')
+        folder.mkdir()
+        a.show('B4 • Vérification de l’image', 'Attends le vert. Garde le jeu en fenêtre, sans le redimensionner.')
+        with (folder/'capture.log').open('xb') as log:
+            camera = subprocess.Popen([*helper,str(trace.process.pid),str(folder)],
+                                      stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL)
+            try:
+                trial = visual_move(a,trace,folder,camera)
+                (folder/'impact').touch(exist_ok=False)
+                a.show('Coup détecté', 'Ne frappe plus. Laisse le jeu tourner pendant la sauvegarde des images.')
+                check(camera.wait(timeout=45)==0,'Capture interrompue. Conserve le fichier images/capture.log.')
+                c.write_new(out.parent/'gestes.json',dict(run=trace.config['run'],key=[0,0],attempts=[trial]))
+            finally:
+                if camera.poll() is None:
+                    (folder/'annuler').touch()
+                    try:
+                        camera.wait(timeout=6)
+                    except subprocess.TimeoutExpired:
+                        camera.terminate()
+                        camera.wait()
+                if camera.returncode:
+                    a.record((folder/'capture.log').read_text('utf-8',errors='replace').strip()[-500:])
+    return play
+
+
+def visual_move(a,trace,folder,camera):
+    last = start = None
+    motion = hash40('attack_hi4')
+    ready = False
+    deadline = time.monotonic()+80
+    while time.monotonic()<deadline and trace.last_checkpoint<trace.config['ticks']-300:
+        check(camera.poll() is None,'Image indisponible. Garde le bilan et images/capture.log.')
+        batch = poll_game(trace,None)
+        for row in batch:
+            d = row['data']
+            if row['event']!='fighter' or d['kind']!=17 or d['costume']!=0 or d['motion']!=motion:
+                continue
+            if frame(d)==8 and start is None:
+                check(ready,'Smash avant que la capture soit prête. Ne rejoue pas.')
+                start = row['seq']
+                a.show('B4 • Coup en cours', 'Relâche tout. Un seul coup suffit.')
+            if start and frame(d)>35:
+                return [start,row['seq']]
+        if start or ready or not (folder/'pret').is_file():
+            continue
+        ticks = stable_ticks(trace.rows,(0,0))
+        if not ticks:
+            continue
+        actors = list(ticks[max(ticks)].values())
+        if len(actors)!=2 or sorted((d['kind'],d['costume']) for d in actors)!=[(15,0),(17,0)]:
+            hint = ('Menu entraînement','Zelda J1 et un seul Bowser CPU immobile, premiers costumes.')
+        else:
+            cpu,me = sorted(actors,key=lambda d:d['kind'])
+            gap = cpu['x']-me['x']
+            if cpu['damage'] or me['damage']:
+                hint = ('Remise à zéro','Remets les dégâts à 0 % avant le coup.')
+            elif abs(gap)>12.5:
+                side = 'à droite' if gap>0 else 'à gauche'
+                hint = ('Approche-toi de Bowser','Marche '+side+' jusqu’à le toucher, puis relâche le stick.')
+            elif any(d['air'] or d['attacks'] or d['stopped'] or abs(d['speed'])>.01
+                     for pair in ticks.values() for d in pair.values()):
+                hint = ('Arrête-toi ici','Relâche tout et attends le vert.')
+            else:
+                ready = True
+                hint = ('À toi • Un seul smash haut','Fais un smash haut bref et relâche tout. Les images sont automatiques.')
+        if hint!=last:
+            a.show('B4 • '+hint[0],hint[1],'#8bf5bb' if ready else '#a6cbff')
+            last = hint
+    raise TimeoutError('Aucun smash haut complet détecté. Ne relance pas le test.')
+
+
+def prior_visual(a,c,repo,info,remaining,empty,control):
+    saved = c.read(c.plain(control/'controle-zelda.json'))
+    work = control/'B4_standalone'
+    trial = repo/'B4'
+    sessions,reports = [],[]
+    for i,(folder,mode) in enumerate(zip([*map(Path,saved['paths']),work],('live','standalone','standalone'))):
+        check(folder.parent.parent==a.STORE and folder.name=='B4_'+mode and
+              re.fullmatch(r'A75_B_\d{8}_\d{6}_\d{6}',folder.parent.name),'Dossier B4 étranger')
+        c.plain(folder)
+        spec = scenario('B4',mode,empty,c.read(trial/'live.json'),c.read(trial/'package/runtime_rules.json')['id'])
+        check(c.read(folder/'scenario.json')==spec,'Scénario B4 modifié')
+        pair,measures = review(a,c,folder,trial,'B4',mode,spec,info,remaining)
+        run_id = pair[0]['config']['run']
+        check(c.read(folder/'observation.json')==dict(case='B4',mode=mode,run=run_id,
+              witness='fire_effect_and_sound',confirmed=i<2) and
+              c.read(folder/'mesures.json')['reports']==json.loads(json.dumps(measures)),
+              'Observation ou mesures B4 différentes')
+        if i<2:
+            stamp = c.read(c.plain(folder/'conforme.json'))
+            check(stamp['files']==seals(a,c,folder) and stamp['key']['info']==info
+                  and stamp['key']['version']==ZELDA_CHECKER,'Séance initiale B4 modifiée')
+        else:
+            check(not (folder/'conforme.json').exists(),'La reprise ne correspond pas à un refus')
+        sessions.append(pair)
+        reports.append(measures)
+    runs = [plan['config']['run'] for plan,rows in sessions]
+    check(len(set(runs))==3 and not set(runs).intersection(info['runs']),'Séance réutilisée')
+    for solo in sessions[1:]:
+        c.compare(sessions[0],solo)
+    initial = bowser_control(sessions[:2],reports[:2])
+    check(initial and dict(initial,paths=saved['paths'])==saved,'Témoin de placement modifié')
+    start = bowser_start(sessions[2][1],reports[2][0])
+    check(bowser_ready(start,initial['starts'][0]),'Position de contrôle inattendue')
+    bowser_window(sessions[2][1],reports[2][0])
+    matches(reports[0][0],reports[2][0])
+    a.record('B4 • Trois dossiers relus. Dégâts et déplacement du contrôle conformes au Live. Réponse négative conservée.')
+    return runs,sessions[0],reports[0][0]
+
+
+def gallery(c,work):
+    folder = c.plain(work/'images')
+    frames = c.read(c.plain(folder/'images.json'))
+    check(12<=len(frames)<=120 and all(x['image']==f'{i:03}.png' and
+          c.digest(c.plain(folder/x['image']))==x['sha256'] for i,x in enumerate(frames))
+          and all(x['pts']<y['pts'] for x,y in zip(frames,frames[1:])), 'Séquence absente ou altérée')
+    page = folder/'revoir.html'
+    html = """<!doctype html><html lang="fr"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>B4 • Dernier impact</title>
+<style>body{background:#171523;color:#fff;text-align:center;font:18px system-ui}
+img{display:block;max-height:70vh;max-width:96vw;margin:12px auto}button{padding:9px 16px}
+input{width:45vw;vertical-align:middle}p{color:#d8d1e8}</style>
+<h3>B4 • Observe Bowser au dernier impact et pendant la projection</h3>
+<img id="view" alt="Capture du jeu"><button id="play">Pause</button>
+<input id="bar" type="range" min="0" value="0" max="COUNT"><span id="label"></span>
+<p>Flèches gauche et droite pour avancer image par image. Espace pour mettre en pause.</p>
+<script>
+const bar=document.querySelector('#bar'), play=document.querySelector('#play');
+let pos=0, running=true;
+const frames=Array.from({length:Number(bar.max)+1},(_,i)=>{
+ const f=new Image(); f.src=String(i).padStart(3,'0')+'.png';return f});
+function draw(i,go){
+ running=go;pos=(i+frames.length)%frames.length;bar.value=pos;
+ document.querySelector('#view').src=frames[pos].src;
+ document.querySelector('#label').textContent=(pos+1)+' / '+frames.length;
+ play.textContent=go?'Pause':'Lecture';
+}
+play.onclick=()=>draw(pos,!running);
+bar.oninput=()=>draw(Number(bar.value),false);
+document.onkeydown=e=>{
+ if(!['ArrowLeft','ArrowRight',' '].includes(e.key))return;
+ e.preventDefault();if(e.key===' ') draw(pos,!running);
+ else draw(pos+(e.key==='ArrowRight'?1:-1),false);
+};
+draw(0,true);setInterval(()=>{if(running)draw(pos+1,true)},100);
+</script></html>"""
+    with page.open('x',encoding='utf-8') as out:
+        out.write(html.replace('COUNT',str(len(frames)-1)))
+    return page,len(frames)
+
+
+def run_visual(a,c,p,root,info,built,remaining,name):
+    check(re.fullmatch(r'A75_B_\d{8}_\d{6}_\d{6}',name),'Nom du contrôle B4 invalide')
+    control = c.plain(a.STORE/name)
+    check(not any(c.read(c.plain(path))['control']==name for path in a.STORE.glob('A75_B_*/visuel.json')),
+          'Contrôle visuel déjà lancé pour cette séance. Aucun rejeu.')
+    check(shutil.disk_usage(root).free>=3*2**30,'Espace insuffisant pour les images')
+    repo = fixtures(a,c,root,cached_only=True)
+    empty = a.a6_spec(c,a.STORE/'A75_Premier')['script']['sessions'][0][0]['message']['rules']
+    runs,live,reference = prior_visual(a,c,repo,info,remaining,empty,control)
+    helper = [sys.executable,'-I','-B','-X','utf8',str(Path(__file__).with_name('bsd_image.py'))]
+    check(Path(helper[-1]).is_file(),'Module de capture manquant')
+    test = subprocess.run([*helper,'check'],timeout=20,capture_output=True)
+    check(test.returncode==0,'Capture Windows indisponible avant installation. '+
+          test.stderr.decode('utf-8','replace').strip()[-320:])
+    c.write_new(root/'visuel.json',dict(control=name,runs=runs,checker=engine(a,c),capture=c.digest(Path(helper[-1]))))
+    work,pair,measures = run_one(a,c,p,root,repo,info,'B4','standalone',built,remaining,empty,runs,
+                                 visual=visual_guide(a,helper))
+    run_id = pair[0]['config']['run']
+    check(run_id not in runs+info['runs'],'Séance visuelle réutilisée')
+    c.compare(live,pair)
+    check(measures[0]['signature']==reference['signature'],'Chronologie ou dégâts différents')
+    page,n = gallery(c,work)
+    c.write_new(work/'relecture.json',dict(run=run_id,prior=runs,visual='remaining',
+                images=c.digest(page.parent/'images.json'),diag=c.digest(work/'pilot/diag.txt'),
+                gestures=c.digest(work/'gestes.json'),measures=c.digest(work/'mesures.json')))
+    a.record(f'B4 • {run_id} • {n} images • {page}')
+    a.show('B4 • Copie restaurée','Revois le dernier impact au ralenti. Indique si les flammes sont visibles, absentes ou indécidables.')
+    os.startfile(str(page))
 
 
 def run(a,folder,c,p):
@@ -1333,6 +1533,8 @@ def run(a,folder,c,p):
     a.show('B • Vérifications','Relecture des neuf captures et du plugin. Garde les applications fermées.')
     built = c.plain(a.REPO/'plugins/slight_replica/target/aarch64-skyline-switch/release'/c.LIVE.name)
     info = audit_a(a,c,before,sd,built)
+    if 'VISIONARY_B_VISUEL' in os.environ:
+        return run_visual(a,c,p,folder,info,built,remaining,os.environ['VISIONARY_B_VISUEL'])
     archive = None
     name = os.environ.get('VISIONARY_B_REPRISE')
     control_archive = None
