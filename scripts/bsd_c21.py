@@ -104,6 +104,7 @@ def wait_server(trace,port,index):
     began=time.monotonic()
     stable=0
     missing=[]
+    last=None
     while time.monotonic()-began<20:
         rows=trace.read()
         check(not trace.done and game.poll() is None,'La capture a fini avant l’ouverture de Visionary')
@@ -116,15 +117,21 @@ def wait_server(trace,port,index):
             check(not ids or ids=={str(game.pid)},f'Port {endpoint} occupé par un autre processus • arrêt')
             if not ids:
                 missing.append(endpoint)
-        stable=0 if missing else stable+1
+        if missing!=last:
+            a.record(f'{index}/2 • Live {port} '+('absent' if port in missing else 'en écoute')+
+                     ' • Skyline 6969 '+('absent' if 6969 in missing else 'en écoute'))
+            last=missing
+        # Le journal Skyline peut ne plus écouter une fois son premier client parti.
+        # Le Live garde son propre serveur et sa connexion est contrôlée dans les deux sens.
+        stable=0 if port in missing or (index==1 and 6969 in missing) else stable+1
         if stable==2:
             check(game.poll() is None,'Copie fermée')
             elapsed=round(time.monotonic()-began,2)
-            a.record(f'{index}/2 • Live {port} et Skyline 6969 en écoute sur la copie • attente {elapsed} s.')
-            return elapsed
+            a.record(f'{index}/2 • Live vérifié sur la copie • attente {elapsed} s.')
+            return elapsed,6969 not in missing
         time.sleep(.25)
-    ready=startup(trace.path.read_text('utf-8-sig',errors='replace'),port)
-    raise TimeoutError(f'Écoute non stabilisée en 20 s • ports absents {missing} • écoute Live annoncée {ready is not None}')
+    # Ne pas masquer le résultat Windows par une déconnexion précédente.
+    raise TimeoutError(f'{index}/2 • Écoute non stabilisée en 20 s • ports absents au dernier contrôle {missing}')
 
 
 def paired(rows,port,game,editor):
@@ -164,7 +171,7 @@ def one(c,trace,sd,image,sha,root,index):
     port=a.port_of(sd)
     check(0<port<65536 and port!=6969 and c.digest(image)==sha,'Port ou éditeur différent')
     game=trace.process
-    elapsed=wait_server(trace,port,index)
+    elapsed,skyline=wait_server(trace,port,index)
     check(game.poll() is None and not trace.done,'Séance déjà terminée')
     env={k:v for k,v in os.environ.items() if not k.upper().startswith('VISIONARY_')}
     env.update(VISIONARY_SD_DIR=str(sd),VISIONARY_PLUGIN_ADDR=f'127.0.0.1:{port}',
@@ -200,7 +207,8 @@ def one(c,trace,sd,image,sha,root,index):
                 if proc.poll() is not None:
                     check(proc.returncode==0 and cue,'Visionary fermé avant le signal ou en erreur')
                     if restored and trace.tick>=restored['tick']+45:
-                        return dict(pid=proc.pid,game=game.pid,peer=peer,port=port,wait_s=elapsed,sha=sha,exit=proc.returncode,
+                        return dict(pid=proc.pid,game=game.pid,peer=peer,port=port,wait_s=elapsed,skyline=skyline,
+                                    sha=sha,exit=proc.returncode,
                                     start=start,cue=cue,restored=restored['seq'],after=trace.seq)
                 time.sleep(.12)
             raise TimeoutError('Relance non terminée')
@@ -276,6 +284,60 @@ def installation(c,work,info,plan):
           and journal['expected']==c.digest(work/'installation.json') and journal['before']==before
           and all(a.contents(c,work/'sauvegarde'/rel.name)==journal['files'][rel.name] for rel in a.targets(c)),
           'Restauration C21 à contrôler')
+
+
+def first_opening(c,work,info,sha):
+    """Relire la tentative limitée au premier éditeur. Elle ne démontre pas la relance."""
+    from capture import decode
+    plan=c.load_plan(c.plain(work/'pilot'))
+    installation(c,work,info,plan)
+    check(not (work/'pilot/finish.json').exists() and not (work.parent/'bilan.json').exists()
+          and not (work/'pilot/client.json').exists() and not (work/'editeur-2.log').exists()
+          and not (work/'ouverture-2.json').exists(),'Une seconde ouverture est déjà enregistrée')
+    entry=c.read(c.plain(work/'ouverture-1.json'))
+    follow=c.plain(work.parent/'suivi.txt').read_text('utf-8-sig')
+    check(entry['exit']==0 and entry['sha']==sha and entry['port']==a.port_of(info['sd'])==7878
+          and entry['game']!=entry['pid'] and 'Éditeur fermé normalement. Retour à la base observé.' in follow
+          and '2/2 • Démarrage du Live' in follow and 'Sortie BSD 0x00000000' in follow
+          and 'Mesure interrompue | Échec réseau dans le diagnostic' in follow,
+          'Arrêt du premier éditeur non confirmé')
+    path=c.plain(work/'diag-interrompu.txt')
+    raw=path.read_text('utf-8-sig')
+    d2.boot(raw,[])
+    check(re.findall(r'^build=(.+)$',raw,re.M)==['nro3-'+a.REV] and c.digest(path)!=plan['previous'],
+          'Diagnostic étranger à la tentative')
+    rows=[decode(s[4:]) for s in raw.splitlines() if s.startswith('V75 ')]
+    start,cue,end,after=(entry[k] for k in ('start','cue','restored','after'))
+    check(0<start<cue<end<after<=len(rows) and rows[0]['event']=='start' and
+          rows[0]['data']['config']==plan['config'] and rows[0]['data']['game']=='13.0.5' and
+          rows[0]['data']['live'] is True and rows[0]['data']['disabled']=='acmd' and
+          all(r['run']==plan['config']['run'] and r['seq']==i for i,r in enumerate(rows,1)),
+          'Chronologie ou identité de la tentative différente')
+    installs=[r for r in rows if r['event']=='installed']
+    keys=[d2.key(r) for r in installs]
+    check(keys and all(start<r['seq']<=cue and not r['data']['partial'] for r in installs) and
+          all([d2.key(r['data']) for r in rows if r['event']==event]==keys for event in ('received','prepared'))
+          and len({key[0] for key in keys})==1 and d2.key(rows[cue-1])==keys[-1]
+          and not any(r['event'] in ('refused','superseded') for r in rows)
+          and [r['seq'] for r in rows if r['event']=='restored']==[end]
+          and all(d2.key(r)==(0,0) for r in rows[end-1:]) and rows[after-1]['tick']>=rows[end-1]['tick']+45,
+          'Installation ou retour à la base non établi')
+    # Seul le recv du client fermé est attendu ici. Vérifier séparément le serveur.
+    disconnects=re.findall(r'^SRV recv fd=(\d+) rc=-1 errno=104 — client disconnected$',raw,re.M)
+    accepted=re.findall(r'^SRV accepted fd=(\d+) listener=(\d+)$',raw,re.M)
+    check(len(accepted)==1 and disconnects==[accepted[0][0]] and raw.count('SRV recv ')==1,
+          'Fermeture de la première connexion ambiguë')
+    lines=raw.splitlines()
+    closed=next(i for i,s in enumerate(lines) if s.startswith('SRV recv '))
+    check(next(i for i,s in enumerate(lines) if s.startswith('SRV accepted '))<closed,
+          'Déconnexion avant ouverture')
+    startup('\n'.join(lines[:closed]+lines[closed+1:]),entry['port'])
+    fds=re.findall(r'^TCP frame=\d+ .*?listen_fd=(-?\d+) ', '\n'.join(lines[closed+1:]),re.M)
+    a.record('C21 • Une ouverture, éditeur fermé normalement, base rétablie. Seconde ouverture absente.')
+    a.record('Après la déconnexion • descripteurs Live relevés '+str(fds)+'. Restauration vérifiée.')
+    check(all(fd==accepted[0][1] for fd in fds),'Écoute Live interrompue ou remplacée après fermeture')
+    return dict(run=plan['config']['run'],diag=c.digest(path),restored=c.digest(work/'restored.json'),
+                opening=c.digest(work/'ouverture-1.json'),client=keys[-1][0],listen_fds=fds)
 
 
 def interrupted(c,work,info,sha):
@@ -356,10 +418,11 @@ def status():
     return result
 
 
-def run(c,p,root,digest,retry=None):
+def run(c,p,root,digest,retry=None,second=False):
     c.closed()
-    attempts=[c.plain(x).parent for x in a.STORE.glob('A75_C21_*/session/intent.json')]
-    check(len(attempts)==(1 if retry else 0),'Séance C21 déjà engagée ou archive absente. Aucun rejeu.')
+    attempts=sorted(c.plain(x).parent for x in a.STORE.glob('A75_C21_*/session/intent.json'))
+    check((not second or retry) and len(attempts)==(2 if second else 1 if retry else 0),
+          'Séance C21 déjà engagée ou archive absente. Aucun rejeu.')
     info=reference(c,digest)
     sd=info['sd']
     check(root.parent==a.STORE and not {info['copy'],info['base'],a.REPO}.intersection([root,*root.parents])
@@ -373,6 +436,12 @@ def run(c,p,root,digest,retry=None):
         sha=c.digest(image)
         check(sha==retry,'Éditeur différent de la première tentative')
         prior=interrupted(c,attempts[0],info,sha)
+        if second:
+            other=first_opening(c,attempts[1],info,sha)
+            check(other['run']!=prior['run'] and other['diag']!=prior['diag']
+                  and c.digest(attempts[1]/'diag-precedent.txt')==prior['diag'],
+                  'Enchaînement des deux tentatives à vérifier')
+            prior=[prior,other]
         a.record('Éditeur déjà compilé et vérifié • '+sha)
     else:
         image,sha=build(c,root)
@@ -418,7 +487,7 @@ def run(c,p,root,digest,retry=None):
            'Copie restaurée.'+warning+' Envoie le bilan sans relancer.')
 
 
-def worker(digest,retry=None):
+def worker(digest,retry=None,second=False):
     try:
         import msvcrt
         c,_,p=a.load_code()
@@ -430,7 +499,7 @@ def worker(digest,retry=None):
             a.logfile=root/'suivi.txt'
             a.record('Résultats locaux • '+str(root))
             a.show('C21 • Vérifications','Laisse Ryujinx et Visionary fermés pendant la relecture.')
-            run(c,p,root,digest,retry)
+            run(c,p,root,digest,retry,second)
     except Exception as exc:
         a.record(traceback.format_exc())
         a.show('C21 • À vérifier',str(exc)+' • Envoie le bilan sans relancer.','#ffb396')
@@ -438,7 +507,7 @@ def worker(digest,retry=None):
         a.messages.put(None)
 
 
-def main(digest,retry=None):
+def main(digest,retry=None,second=False):
     stage='C21'
     os.environ["GIT_OPTIONAL_LOCKS"]="0"
     import tkinter as tk
@@ -467,9 +536,19 @@ def main(digest,retry=None):
         area.configure(state='disabled')
         area.yview_moveto(0)
     def copy():
-        win.clipboard_clear()
-        win.clipboard_append('\n'.join(a.history))
-        button.configure(text='Bilan copié')
+        try:
+            tool=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+            command=("$ErrorActionPreference='Stop'; [Console]::InputEncoding=[Text.Encoding]::UTF8; "
+                     "$value=[Console]::In.ReadToEnd(); Set-Clipboard -Value $value; "
+                     "if ((Get-Clipboard -Raw) -cne $value) { exit 1 }")
+            text='\n'.join(a.history).replace('\r\n','\n').replace('\n','\r\n')
+            subprocess.run([str(tool),'-NoProfile','-NonInteractive','-Command',command],
+                           input=text.encode('utf-8'),creationflags=subprocess.CREATE_NO_WINDOW,
+                           check=True,timeout=8)
+            button.configure(text='Bilan copié')
+        except (OSError,KeyError,subprocess.SubprocessError):
+            button.configure(text='Copie à vérifier')
+            render('Bilan disponible dans suivi.txt',str(a.logfile)+'\n\n'+'\n'.join(a.history),'#ffc891')
     button=ttk.Button(bar,text='Copier le bilan',command=copy)
     button.pack(side='left',padx=8,pady=6)
     ttk.Button(bar,text='Voir le bilan',command=lambda:render(stage,'\n'.join(a.history),'#a6cbff')).pack(side='left')
@@ -488,6 +567,6 @@ def main(digest,retry=None):
         except queue.Empty:
             win.after(60,refresh)
     render('C21 • Relance de Visionary','Vérification de la copie en cours.','#a6cbff')
-    threading.Thread(target=worker,args=(digest,retry),daemon=False).start()
+    threading.Thread(target=worker,args=(digest,retry,second),daemon=False).start()
     refresh()
     win.mainloop()
