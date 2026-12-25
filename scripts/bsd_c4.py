@@ -9,7 +9,7 @@ import time
 
 def launcher():
     path=Path(__file__).with_name('bsd_c3.py')
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='69754bc0dabc2914dc6e77f431e4451e74d7e7a5a0552f10a205f9a0b40e724e':
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='9d64ca60f70dddec94dea752ec9d6ccc0dfc663dc9be6af1f907448edb1d0e0c':
         raise ValueError('Lanceur C3 différent')
     spec=importlib.util.spec_from_file_location('bsd_c3',path)
     module=importlib.util.module_from_spec(spec)

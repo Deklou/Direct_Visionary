@@ -393,7 +393,7 @@ def reread(name,run_id):
 
 def run(c,p,root,case=None):
     stage='C1' if case is None else case.stage
-    check(stage in ('C1','C2','C3','C4','C5','C6','C7'),'Cas de test inconnu')
+    check(stage in ('C1','C2','C3','C4','C5','C6','C7','C7P'),'Cas de test inconnu')
     c.closed()
     first=c.plain(a.STORE/'A75_Premier')
     old=c.read(c.plain(first/'backup.json'))
@@ -413,7 +413,7 @@ def run(c,p,root,case=None):
         return
     check(not any(not (f.parent/'restored.json').exists() for f in a.STORE.glob('A75_B_*/B*/intent.json')),
           'Une restauration B reste à vérifier')
-    for i in range(1,int(stage[1:])):
+    for i in range(1,8 if stage=='C7P' else int(stage[1:])):
         check(not any(not (f.parent/'restored.json').exists()
                       for f in a.STORE.glob(f'A75_C{i}_*/C{i}/intent.json')),
               f'Une restauration C{i} reste à vérifier')

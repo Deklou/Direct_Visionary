@@ -11,7 +11,7 @@ import time
 
 def launcher():
     path=Path(__file__).with_name('bsd_c5.py')
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='9fb1a8601285e92d9b1b76e7effdc15b3085e527301f8f7787b16cb5e881da0a':
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='6cd3828fb4d21e29ea3265a80a67f3aeda879d5f9ba0f9556fa420b374a6dd99':
         raise ValueError('Lecteur C5 différent')
     spec=importlib.util.spec_from_file_location('bsd_c5',path)
     module=importlib.util.module_from_spec(spec)
@@ -402,7 +402,7 @@ def review_saved(c,name,run,finish,current=None):
 
 def review_archive(c,name,run,case,current=None):
     stage=case.stage
-    check(stage in ('C6','C7'),'Lecteur de séance inconnu')
+    check(stage in ('C6','C7','C7P'),'Lecteur de séance inconnu')
     check(re.fullmatch('A75_'+stage+r'_[0-9]{8}_[0-9]{6}_[0-9]{6}',name)
           and re.fullmatch(r'[0-9a-f]{32}',run),f'Séance {stage} invalide')
     work=c.plain(a.STORE/name/case.stage)

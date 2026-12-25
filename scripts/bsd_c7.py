@@ -12,7 +12,7 @@ import time
 
 def launcher():
     path=Path(__file__).with_name('bsd_c6.py')
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='e8cedfd0595e707f7c414eb62001cf3293dac36da917f25ed9d8ccd991c94a83':
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='2e4115112a1c9f05cf01937630614de29ca7851216c4c4e5278e1489f968b55a':
         raise ValueError('Lecteur C6 différent')
     spec=importlib.util.spec_from_file_location('bsd_c6',path)
     module=importlib.util.module_from_spec(spec)
@@ -118,7 +118,7 @@ def pause(client,stamp):
     return note
 
 
-def resume(client,entry,stamp,note):
+def resume(client,entry,stamp,note,instructions=None):
     # Une confirmation spontanée ne sert pas au verdict. Après reprise, demander
     # l’état de la même génération sans retransmettre les règles.
     until=time.monotonic()+6
@@ -131,7 +131,10 @@ def resume(client,entry,stamp,note):
         if head=='TrainingFrame' or body['state']['active']:
             note['early']=True
             break
-    a.show('Ferme le menu d’entraînement','Appuie sur + pour reprendre le jeu. Reste immobile et attends le panneau.')
+    if instructions is None:
+        a.show('Ferme le menu d’entraînement','Appuie sur + pour reprendre le jeu. Reste immobile et attends le panneau.')
+    else:
+        a.show(*instructions)
     note['resume']=stamp()
     limit=time.monotonic()+22
     while time.monotonic()<limit:
@@ -155,6 +158,19 @@ def resume(client,entry,stamp,note):
             entry.update(active=1,result='installed',ms=round(at-entry['sent_ms'],3))
             return
     raise TimeoutError('Statut de reprise non reçu')
+
+
+def identify(client,log):
+    # Pendant la pause, le serveur peut déjà identifier le nouveau client,
+    # mais la restauration attend le prochain passage du combattant.
+    limit=time.monotonic()+4
+    while not client.client and time.monotonic()<limit:
+        try:
+            client.status(time.monotonic()+.4)
+        except TimeoutError:
+            pass
+    check(client.client and client.client not in {e['client'] for e in log['sent']},
+          'Nouvelle connexion absente pendant la pause')
 
 
 def guide(c,p,out,trace,sd):
@@ -196,16 +212,7 @@ def guide(c,p,out,trace,sd):
         time.sleep(.65)
         with connect() as sock:
             client=p.Client(sock,[],False)
-            # Pendant la pause, le serveur peut déjà identifier le nouveau client,
-            # mais la restauration attend le prochain passage du combattant.
-            limit=time.monotonic()+4
-            while not client.client and time.monotonic()<limit:
-                try:
-                    client.status(time.monotonic()+.4)
-                except TimeoutError:
-                    pass
-            check(client.client and client.client not in {e['client'] for e in log['sent']},
-                  'Nouvelle connexion absente pendant la pause')
+            identify(client,log)
             entry=send(client,third,1,False)
             resume(client,entry,stamp,note)
             a.show('Reprise • Placement','Attends le panneau avant le dernier coup.')
@@ -299,12 +306,14 @@ def check_bones(span,bones,indices,client,near):
 
 
 def check_pause(player,rows,log,updates):
-    before,restore,after=updates[3:6]
-    note=log['pause']
-    entry=log['sent'][3]
+    return pause_evidence(player,rows,log['pause'],log['sent'][2],log['sent'][3],updates[3:6])
+
+
+def pause_evidence(player,rows,note,opening,entry,updates):
+    before,restore,after=updates
     t=entry['sent_ms']
     check(note['reply'] is not None and note['last_frame'] is not None and
-          log['sent'][2]['sent_ms']<=note['prompt']<=note['last_frame']<=note['reply']<=note['cut']<t
+          opening['sent_ms']<=note['prompt']<=note['last_frame']<=note['reply']<=note['cut']<t
           and note['reply']-note['last_frame']>=1499 and note['early'] is False
           and note['resume']-t>=5999 and note['resume']<=note['query']<=note['status']
           and abs(note['status']-t-entry['ms'])<.01 and note['client']==entry['client']
@@ -329,7 +338,7 @@ def check_pause(player,rows,log,updates):
     return seconds
 
 
-def verify(rows,raw,log,spec):
+def verify_actions(rows,raw,log,spec):
     sent=log['sent']
     one,two,three=[sent[i]['client'] for i in (0,2,3)]
     updates=[r for r in rows if r['event'] in ('installed','refused','superseded','restored')]
@@ -386,9 +395,14 @@ def verify(rows,raw,log,spec):
     check_bones(last,bones,indices,three,False)
     a.record(f"Impact • changement au passage {swap['tick']}, retour à la base à {reset['tick']}. Deux os rétablis pendant l’arrêt.")
     a.record('Après reconnexion • deuxième os seul avancé, zone F7–F9. Aucun dégât supplémentaire.')
-    seconds=check_pause(player,rows,log,updates)
-    return dict(first=first[0]['seq'],last=last[0]['seq'],stops=len(stops),damage=expected,
-                change=swap['tick'],restored=reset['tick'],pause=seconds)
+    actions=dict(first=first[0]['seq'],last=last[0]['seq'],stops=len(stops),damage=expected,
+                 change=swap['tick'],restored=reset['tick'])
+    return actions,player,updates
+
+
+def verify(rows,raw,log,spec):
+    actions,player,updates=verify_actions(rows,raw,log,spec)
+    return dict(actions,pause=check_pause(player,rows,log,updates))
 
 
 def diagnose(c,work):
