@@ -189,6 +189,49 @@ class Trace(a.Trace):
         return batch
 
 
+def trajectory(begin,aux,end,gravity,stop,window):
+    """Cape de Dr. Mario au départ arrêté. Le journal de fin ne relit pas l'accélération du jeu."""
+    native,half=gravity[1:3]
+    def close(value,expected,tol=1e-6):
+        return math.isclose(float(value),expected,abs_tol=tol,rel_tol=0)
+    check(close(native,-.087) and close(half,native/2) and
+          all(r['data']['status']==477 for r in window) and
+          begin['method']=='native_getter' and begin['keep_initial_y']=='false' and
+          float(begin['initial_y'])==float(begin['y_after'])==0 and
+          close(begin['accel_before'],native) and close(begin['accel_after'],half)
+          and int(end['fast_fall_clamps'])==0,'Départ, accélération ou chute rapide hors référence')
+    n=stop-4
+    engine=end['result']=='engine_changed_no_restore'
+    check(end['result']=='restored' or (engine and end['reason']=='rule_changed'),
+          'Fin de suspension incompatible avec la coupure')
+    reads=int(end['getter_reads'])
+    check(reads==n-int(engine) and reads>0,'Nombre de pas à demi-gravité insuffisant ou incohérent')
+    start=float(begin['pos_y'])
+    samples=[(seq,d) for seq,d in aux if d['phase']=='sample']
+    getters=[(seq,d) for seq,d in aux if d['phase']=='getter']
+    check(len(samples)==min(n,3) and len(getters)==1 and len(aux)==len(samples)+1
+          and all(d['boid']==begin['boid'] for _,d in aux),'Mesures de la cape incomplètes ou étrangères')
+    seq,g=getters[0]
+    check(window[1]['seq']<=seq<window[2]['seq'] and float(g['frame']) in (4,5)
+          and close(g['base'],-native) and close(g['value'],-half),'Première lecture de gravité inattendue')
+    for k,(seq,d) in enumerate(samples):
+        check(seq==window[k+1]['seq']-1 and float(d['frame'])==4+k and d['suspended']=='false'
+              and close(d['accel'],half) and close(d['gravity_y'],k*half)
+              and close(d['all_y'],k*half) and close(d['pos_y'],start+half*k*(k+1)/2,5e-5),
+              f'Vitesse ou position différente à F{k+5}')
+    # Un pas natif avant la fin change une seule intégration de vitesse et de position.
+    # La marge couvre les arrondis f32, bien en dessous des 0,0435 séparant les deux cas.
+    held=half*n*(n+1)/2
+    early=held+native-half
+    observed=float(end['delta_y'])
+    expected,other=(early,held) if engine else (held,early)
+    check(close(float(end['pos_y'])-start,observed,5e-5) and
+          close(observed,expected,5e-5) and not close(observed,other,5e-5),
+          f'Déplacement {observed}, attendu {expected:.6f}, autre hypothèse {other:.6f}')
+    return dict(delta=observed,expected=expected,alternative=other,reads=reads,
+                evidence='trajectory' if engine else 'readback')
+
+
 def verify(rows,raw,log,gravity):
     def key(r):
         return r['client'],r['generation']
@@ -199,12 +242,20 @@ def verify(rows,raw,log,gravity):
           'Transitions Live ou identités inattendues')
     check(raw.count('NRO2 Live restored base')==2,'Deux retours à la base requis')
     stalls=[]
+    details=[]
     seq=0
     for line in raw.splitlines():
         if line.startswith('V75 '):
             seq+=1
-        if line.startswith(('MOVEMENT_STALL phase=begin ', 'MOVEMENT_STALL phase=end ')):
-            stalls.append((seq,dict(re.findall(r'(\w+)=([^ ]+)',line))))
+        if line.startswith('MOVEMENT_STALL '):
+            fields=dict(re.findall(r'(\w+)=([^ ]+)',line))
+            if fields.get('phase') in ('begin','end'):
+                stalls.append((seq,fields))
+                if fields['phase']=='begin':
+                    details.append([])
+            else:
+                check(len(stalls)%2==1,'Mesure de gravité hors suspension')
+                details[-1].append((seq,fields))
     check([x['phase'] for _,x in stalls]==['begin','end']*3,
           'Trois suspensions complètes sont requises')
     doc=[r for r in rows if r['event']=='fighter' and r['data']['kind']==18]
@@ -212,6 +263,7 @@ def verify(rows,raw,log,gravity):
     check(len(starts)==3,'Il faut trois capes aériennes complètes')
     check(len({b.actor(r['data']) for r in doc[starts[0]:starts[-1]+13]})==1,'Dr. Mario a changé')
     full=[]
+    problems=[]
     for j,pos in enumerate(starts):
         window=doc[pos:pos+13]
         before,after=updates[2*j:2*j+2]
@@ -253,12 +305,22 @@ def verify(rows,raw,log,gravity):
         check(lo==window[1]['seq']-1 and hi==window[stop-3]['seq']-1 and
               float(begin['frame'])==4 and float(end['frame'])==stop and
               int(begin['percent'])==50 and math.isclose(float(end['original']),gravity[1],rel_tol=1e-5)
-              and end['reason']==('range_end' if j==2 else 'rule_changed') and end['result']=='restored',
+              and end['reason']==('range_end' if j==2 else 'rule_changed'),
               f"Restauration physique non confirmée pour la cape {j+1} • "+str(end))
+        try:
+            proof=trajectory(begin,details[j],end,gravity,stop,window)
+            route='retour déduit du déplacement' if proof['evidence']=='trajectory' else 'réécriture relue'
+            a.record(f"Cape {j+1} • F{stop+1} • {end['result']} • {route} • {proof['reads']} lectures à 50 %"
+                     f" • déplacement {proof['delta']:.7f}, attendu {proof['expected']:.7f}, autre cas {proof['alternative']:.7f}")
+        except (ValueError,TypeError,KeyError,OverflowError) as exc:
+            problems.append(f'Cape {j+1} • {exc}')
+            a.record(f'Cape {j+1} • {exc} • statut {samples[0]["status"]} • '+str([begin,*[d for _,d in details[j]],end]))
+            proof=None
         full.append(dict(first=window[0]['seq'],last=window[-1]['seq'],last_half=stop,
-                         restored_at=stop+1,reason=end['reason'],result=end['result']))
+                         restored_at=stop+1,reason=end['reason'],result=end['result'],proof=proof))
     check(all(r['data']['stall'] is None or any(w['first']<=r['seq']<=w['last'] for w in full)
               for r in rows if r['event']=='fighter'),'Suspension hors des trois fenêtres')
+    check(not problems,'Restauration physique non confirmée • '+' / '.join(problems))
     return full
 
 
@@ -276,13 +338,55 @@ def review(c,work,info,spec,project,remaining):
           and plan['project']==c.digest(project) and c.digest(work/'live.nro')==info['candidate']
           and c.read(work/'scenario.json')==spec and plan['checks']==spec['checks'] and not plan['partial']
           and plan['script']==spec['script'] and all(plan['config'][k]==v for k,v in spec['filter'].items())
-          and restored['before']==restored['after']==info['before']
-          and restored['intent']==c.digest(work/'intent.json')
+          and restored==dict(before=info['before'],after=info['before'],intent=c.digest(work/'intent.json'))
           and 'Visionary shared planner v2 + attack-phases-v1' in raw
           and raw.count('NRO2 Live without autonomous rules')==1 and 'NRO2 refused' not in raw
           and 'NRO2 restore failed' not in raw and 'NRO2 late package refused' not in raw,
           'Séance, installation ou restauration non conforme')
     return verify(rows,raw,log,spec['checks'][0]['frames']['5']['stall'])
+
+
+def reread(name,run_id):
+    """Relire les seules archives, sans lancer la copie ni écrire de verdict."""
+    check(re.fullmatch(r'A75_C1_[0-9]{8}_[0-9]{6}_[0-9]{6}',name)
+          and re.fullmatch(r'[0-9a-f]{32}',run_id),'Nom de séance invalide')
+    os.environ['GIT_OPTIONAL_LOCKS']='0'
+    a.logfile=None
+    c,_,_=a.load_code()
+    work=c.plain(a.STORE/name/'C1')
+    out=c.plain(work/'pilot')
+    plan=c.load_plan(out)
+    check(plan['config']['run']==run_id and plan['config']['build']==a.REV,'Autre capture ou révision')
+    a.record('C1 • Archives en lecture seule • '+name)
+    intent=c.read(c.plain(work/'intent.json'))
+    install=c.plain(work/'installation.json')
+    before=intent['before']
+    sd=Path(intent['sd'])
+    built=c.plain(work/'live.nro')
+    check(intent['build']==a.REV and intent['checker']==c.digest(Path(a.__file__))
+          and intent['expected']==c.digest(install) and c.PRIORITIES.as_posix() not in before,
+          'Journal de préparation étranger')
+    remaining={k:v for k,v in before.items() if not any(Path(k).is_relative_to(rel) for rel in a.targets(c))}
+    check(c.read(install)==dict(mode='live',files=a.contents(c,built),inventory=plan['before']),
+          'Installation archivée différente')
+    info=b.audit_a(a,c,before,sd,built)
+    spec,project=reference(c,info)
+    try:
+        reports=review(c,work,info,spec,project,remaining)
+    except (ValueError,TypeError,KeyError,OverflowError):
+        # Montrer les trois fins même si la première transition empêche de poursuivre.
+        raw=c.plain(out/'diag.txt').read_text('utf-8-sig')
+        for line in [line for line in raw.splitlines() if line.startswith('MOVEMENT_STALL phase=end ')][:3]:
+            a.record(line)
+        raise
+    history=c.plain(work.parent/'suivi.txt').read_text('utf-8-sig')
+    exits=re.findall(r'Sortie BSD (0x[0-9A-F]{8})',history)
+    check(exits in (['0x00000000'],['0xC0000374']) and
+          0<=history.find('Capture terminée.')<history.find('Sortie BSD '),'Fin de capture à vérifier')
+    a.record('C1 • Trois trajectoires compatibles, deux retours à la base et restauration des fichiers vérifiés.')
+    a.record('Sortie BSD après capture '+exits[0]+(' • anormale' if exits[0]!='0x00000000' else ''))
+    a.record('Empreinte de fin '+c.digest(out/'finish.json')+' • aucun fichier de séance modifié.')
+    return reports
 
 
 def run(c,p,root):
@@ -341,8 +445,6 @@ def run(c,p,root):
         check(c.inventory(source)==c.inventory(sd)==before,'Inventaire final différent')
         a.record('Inventaire de la source inchangé. Copie vérifiée.')
     reports=review(c,work,info,spec,project,remaining)
-    for name,r in zip(('Changement de projet','Déconnexion','Après reconnexion'),reports):
-        a.record(f"{name} • gravité 50 % de F5 à F{r['last_half']} • retour vérifié à F{r['restored_at']}.")
     check(status & 0xFFFFFFFF in (0,0xC0000374),'Sortie BSD différente à examiner')
     c.write_new(work/'conforme.json',dict(info=info,run=plan['config']['run'],reports=reports,
                 checker=c.digest(Path(__file__)),finish=c.digest(work/'pilot/finish.json'),exit_code=status))
@@ -423,4 +525,9 @@ def main():
 
 
 if __name__=='__main__':
-    main()
+    if len(sys.argv)==1:
+        main()
+    elif len(sys.argv)==4 and sys.argv[1]=='--relire':
+        reread(*sys.argv[2:])
+    else:
+        raise SystemExit('Arguments C1 invalides, aucun lancement.')
