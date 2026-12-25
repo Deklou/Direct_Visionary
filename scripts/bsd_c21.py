@@ -81,9 +81,50 @@ def sockets():
     return [f for f in map(str.split,output.decode('ascii','replace').splitlines()) if len(f)==5 and f[0]=='TCP']
 
 
-def listener(rows,port,pid):
-    owners={r[4] for r in rows if r[1] in (f'0.0.0.0:{port}',f'127.0.0.1:{port}') and r[2]=='0.0.0.0:0'}
-    check(owners=={str(pid)},'Le port local '+str(port)+' ne correspond pas à la copie')
+def owners(rows,port):
+    return {r[4] for r in rows if r[1] in (f'0.0.0.0:{port}',f'127.0.0.1:{port}') and r[2]=='0.0.0.0:0'}
+
+
+def startup(raw,port):
+    lines=raw.splitlines()
+    errors=[s for s in lines if s.startswith('SRV ') and (
+        re.search(r' (?:rc|errno)=(?!0\b)-?\d+',s) or ' -> -' in s or
+        s.startswith(('SRV listen :','SRV recreating','SRV listener recovery','SRV handshake failed')))]
+    check(not errors and 'PORT ALREADY BOUND' not in raw,
+          'Échec réseau dans le diagnostic • '+str(errors[:2]))
+    ready=[i for i,s in enumerate(lines) if s.startswith(f'SRV listening on :{port} ')]
+    check(len(ready)<=1,'Plusieurs démarrages du serveur')
+    return ready[0] if ready else None
+
+
+def wait_server(trace,port,index):
+    # Le premier relevé peut précéder Listen de plusieurs secondes. Aucune connexion de sondage.
+    game=trace.process
+    a.show(f'{index}/2 • Démarrage du Live','Reste en entraînement, sans pause. Visionary va s’ouvrir seul.')
+    began=time.monotonic()
+    stable=0
+    missing=[]
+    while time.monotonic()-began<20:
+        rows=trace.read()
+        check(not trace.done and game.poll() is None,'La capture a fini avant l’ouverture de Visionary')
+        check(not any(r['event'] in ('received','prepared','installed','refused','restored') for r in rows),
+              'Publication inattendue avant l’ouverture de Visionary')
+        table=sockets()
+        missing=[]
+        for endpoint in (port,6969):
+            ids=owners(table,endpoint)
+            check(not ids or ids=={str(game.pid)},f'Port {endpoint} occupé par un autre processus • arrêt')
+            if not ids:
+                missing.append(endpoint)
+        stable=0 if missing else stable+1
+        if stable==2:
+            check(game.poll() is None,'Copie fermée')
+            elapsed=round(time.monotonic()-began,2)
+            a.record(f'{index}/2 • Live {port} et Skyline 6969 en écoute sur la copie • attente {elapsed} s.')
+            return elapsed
+        time.sleep(.25)
+    ready=startup(trace.path.read_text('utf-8-sig',errors='replace'),port)
+    raise TimeoutError(f'Écoute non stabilisée en 20 s • ports absents {missing} • écoute Live annoncée {ready is not None}')
 
 
 def paired(rows,port,game,editor):
@@ -123,9 +164,7 @@ def one(c,trace,sd,image,sha,root,index):
     port=a.port_of(sd)
     check(0<port<65536 and port!=6969 and c.digest(image)==sha,'Port ou éditeur différent')
     game=trace.process
-    table=sockets()
-    for endpoint in (port,6969):
-        listener(table,endpoint,game.pid)
+    elapsed=wait_server(trace,port,index)
     check(game.poll() is None and not trace.done,'Séance déjà terminée')
     env={k:v for k,v in os.environ.items() if not k.upper().startswith('VISIONARY_')}
     env.update(VISIONARY_SD_DIR=str(sd),VISIONARY_PLUGIN_ADDR=f'127.0.0.1:{port}',
@@ -161,7 +200,7 @@ def one(c,trace,sd,image,sha,root,index):
                 if proc.poll() is not None:
                     check(proc.returncode==0 and cue,'Visionary fermé avant le signal ou en erreur')
                     if restored and trace.tick>=restored['tick']+45:
-                        return dict(pid=proc.pid,game=game.pid,peer=peer,port=port,sha=sha,exit=proc.returncode,
+                        return dict(pid=proc.pid,game=game.pid,peer=peer,port=port,wait_s=elapsed,sha=sha,exit=proc.returncode,
                                     start=start,cue=cue,restored=restored['seq'],after=trace.seq)
                 time.sleep(.12)
             raise TimeoutError('Relance non terminée')
@@ -220,11 +259,8 @@ def analyse(rows,opens,sha):
     return reports
 
 
-def review(c,work,info,sha):
-    out=work/'pilot'
-    plan,rows=c.verify(out,a.REV)
+def installation(c,work,info,plan):
     spec=scenario()
-    d2.boot((out/'diag.txt').read_text('utf-8-sig'),[])
     a.check_boot(c,work)
     setup=c.read(work/'installation.json')
     before=info['before']
@@ -235,10 +271,63 @@ def review(c,work,info,sha):
           and c.read(work/'scenario.json')==spec and all(plan['config'][k]==v for k,v in spec['filter'].items())
           and plan['previous']==c.digest(work/'diag-precedent.txt') and c.digest(work/'live.nro')==info['candidate'],
           'Configuration C21 différente')
-    check(c.read(work/'restored.json')==dict(before=before,after=before,intent=c.digest(work/'intent.json'))
+    check(plan['config']['build']==journal['build']==a.REV and journal['sd']==plan['sd']
+          and c.read(work/'restored.json')==dict(before=before,after=before,intent=c.digest(work/'intent.json'))
           and journal['expected']==c.digest(work/'installation.json') and journal['before']==before
           and all(a.contents(c,work/'sauvegarde'/rel.name)==journal['files'][rel.name] for rel in a.targets(c)),
           'Restauration C21 à contrôler')
+
+
+def interrupted(c,work,info,sha):
+    """Relire la tentative avant le premier éditeur, sans en faire une preuve de C21."""
+    plan=c.load_plan(c.plain(work/'pilot'))
+    installation(c,work,info,plan)
+    port=a.port_of(info['sd'])
+    check(port==7878 and not (work/'pilot/finish.json').exists()
+          and not any(work.glob('editeur-*.log')) and not any(work.glob('ouverture-*.json'))
+          and not (work.parent/'bilan.json').exists(),'Séance déjà engagée ou résultat à examiner')
+    record=c.plain(work.parent/'suivi.txt').read_text('utf-8-sig')
+    check('Mesure interrompue | Le port local 7878 ne correspond pas à la copie' in record and
+          'Sortie BSD 0x00000000' in record and 'Éditeur vérifié • '+a.REV[:12]+' • '+sha in record,
+          'La tentative ne correspond pas à l’arrêt avant ouverture')
+    diag=c.plain(work/'diag-interrompu.txt')
+    raw=diag.read_text('utf-8-sig')
+    d2.boot(raw,[])
+    check(re.findall(r'^build=(.+)$',raw,re.M)==['nro3-'+a.REV] and
+          c.digest(diag)!=plan['previous'],'Version du diagnostic interrompu différente')
+    ready=startup(raw,port)
+    first=None
+    last=0
+    from capture import decode
+    for i,line in enumerate(raw.splitlines()):
+        if not line.startswith('V75 '):
+            continue
+        row=decode(line[4:])
+        check(row['run']==plan['config']['run'] and row['seq']==last+1 and d2.key(row)==(0,0)
+              and row['event'] in ('start','fighter','checkpoint','dispatch','end'),
+              'Capture mélangée ou activité Live avant la première ouverture')
+        last=row['seq']
+        if last==1:
+            check(row['event']=='start' and row['data']['config']==plan['config']
+                  and row['data']['game']=='13.0.5' and row['data']['live'] is True
+                  and row['data']['disabled']=='acmd','Démarrage C21 différent')
+        if first is None and row['event']=='fighter':
+            first=i
+    check(first is not None and 'SRV accepted ' not in raw and 'NRO2 Live applied ' not in raw,
+          'Autre connexion ou entraînement absent')
+    check(ready is not None or 'SRV game frames running' in raw or 'SRV thread entered' in raw,
+          'Aucune trace du démarrage du serveur')
+    progress=('écoute non encore consignée à la fermeture' if ready is None else
+              'écoute consignée '+('après' if ready>first else 'avant')+' le premier relevé')
+    a.record('C21 interrompu • '+progress+'. Aucun éditeur ouvert. Restauration vérifiée.')
+    return dict(run=plan['config']['run'],diag=c.digest(diag),restored=c.digest(work/'restored.json'))
+
+
+def review(c,work,info,sha):
+    out=work/'pilot'
+    plan,rows=c.verify(out,a.REV)
+    d2.boot((out/'diag.txt').read_text('utf-8-sig'),[])
+    installation(c,work,info,plan)
     log=c.read(out/'client.json')
     check(log==dict(run=plan['config']['run'],opens=[c.read(work/f'ouverture-{i}.json') for i in (1,2)]),
           'Suivi étranger à la séance')
@@ -267,9 +356,10 @@ def status():
     return result
 
 
-def run(c,p,root,digest):
+def run(c,p,root,digest,retry=None):
     c.closed()
-    check(not any(a.STORE.glob('A75_C21_*/session/intent.json')),'Une séance C21 a déjà été engagée. Aucun rejeu.')
+    attempts=[c.plain(x).parent for x in a.STORE.glob('A75_C21_*/session/intent.json')]
+    check(len(attempts)==(1 if retry else 0),'Séance C21 déjà engagée ou archive absente. Aucun rejeu.')
     info=reference(c,digest)
     sd=info['sd']
     check(root.parent==a.STORE and not {info['copy'],info['base'],a.REPO}.intersection([root,*root.parents])
@@ -277,7 +367,18 @@ def run(c,p,root,digest):
           'Emplacement des sauvegardes ou espace libre à vérifier')
     check(not os.path.lexists(c.plain(sd/c.MODS/'visionary_dev')) and
           not os.environ.get('VISIONARY_EDEN_MOD_DIR'),'Autre déploiement actif')
-    image,sha=build(c,root)
+    prior=None
+    if retry:
+        image=c.plain(a.REPO/'target/release/visionary.exe')
+        sha=c.digest(image)
+        check(sha==retry,'Éditeur différent de la première tentative')
+        prior=interrupted(c,attempts[0],info,sha)
+        a.record('Éditeur déjà compilé et vérifié • '+sha)
+    else:
+        image,sha=build(c,root)
+    table=sockets()
+    for port in (a.port_of(sd),6969):
+        check(not owners(table,port),f'Port {port} déjà occupé avant le lancement. Aucun déploiement.')
     c.closed()
     check(a.isolated(c,sd)==(info['source'],info['base'],info['copy'])
           and c.digest(info['live'])==info['candidate'],'Copie ou NRO modifié')
@@ -307,7 +408,7 @@ def run(c,p,root,digest):
     check(code&0xffffffff in (0,0xc0000374),'Sortie BSD inattendue après capture')
     check(c.digest(image)==sha,'Binaire de l’éditeur modifié')
     token,reports=review(c,work,info,sha)
-    result=dict(run=token,build=a.REV,reader=c.digest(Path(__file__)),d2f=digest,editor=sha,live=info['candidate'],
+    result=dict(run=token,build=a.REV,reader=c.digest(Path(__file__)),d2f=digest,editor=sha,live=info['candidate'],prior=prior,
                 files=d2.seal(c,work),reports=reports,confirmed=seen,exit=code&0xffffffff)
     c.write_new(root/'bilan.json',result)
     a.record('Confirmations dans Status • '+{True:'deux',False:'au moins une absente',None:'incertain'}[seen])
@@ -317,7 +418,7 @@ def run(c,p,root,digest):
            'Copie restaurée.'+warning+' Envoie le bilan sans relancer.')
 
 
-def worker(digest):
+def worker(digest,retry=None):
     try:
         import msvcrt
         c,_,p=a.load_code()
@@ -329,7 +430,7 @@ def worker(digest):
             a.logfile=root/'suivi.txt'
             a.record('Résultats locaux • '+str(root))
             a.show('C21 • Vérifications','Laisse Ryujinx et Visionary fermés pendant la relecture.')
-            run(c,p,root,digest)
+            run(c,p,root,digest,retry)
     except Exception as exc:
         a.record(traceback.format_exc())
         a.show('C21 • À vérifier',str(exc)+' • Envoie le bilan sans relancer.','#ffb396')
@@ -337,7 +438,7 @@ def worker(digest):
         a.messages.put(None)
 
 
-def main(digest):
+def main(digest,retry=None):
     stage='C21'
     os.environ["GIT_OPTIONAL_LOCKS"]="0"
     import tkinter as tk
@@ -387,6 +488,6 @@ def main(digest):
         except queue.Empty:
             win.after(60,refresh)
     render('C21 • Relance de Visionary','Vérification de la copie en cours.','#a6cbff')
-    threading.Thread(target=worker,args=(digest,),daemon=False).start()
+    threading.Thread(target=worker,args=(digest,retry),daemon=False).start()
     refresh()
     win.mainloop()
