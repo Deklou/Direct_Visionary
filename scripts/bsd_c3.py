@@ -174,8 +174,57 @@ def cancel_windows(raw):
     return events
 
 
-def measure(rows,plant,start,n,key):
+def check_contact(span,following,hit,expected):
     from capture import target_changes
+    # Conserver les deux lectures de Mario si le passage de 0 aux dégâts
+    # et son entrée en arrêt se produisent entre deux lectures de la Plante.
+    rises=target_changes(span,following,dict(kind=0,costume=0,deltas=[expected] if hit else []))
+    ds=[r['data'] for r in span]
+    stopped=[]
+    damaged=[]
+    for i,src in enumerate(span):
+        batch=[r['data'] for r in following[src['seq']]]
+        if len(batch)!=1:
+            check(hit and len(batch)==2 and batch[0]['damage']==0<batch[1]['damage']
+                  and not batch[0]['stopped'] and batch[1]['stopped'],
+                  'Relevés de Mario ambigus pendant le coup')
+        if batch[-1]['stopped']:
+            stopped.append(i)
+        if batch[-1]['damage']>0:
+            damaged.append(i)
+
+    # Le ralentissement peut survenir sur toute la plage active. Le repérer
+    # indépendamment des dégâts et du drapeau de contact.
+    frames=[int(d['frame']) for d in ds]
+    holds={f for prev,f in zip(frames,frames[1:]) if prev==f and 3<=f<11}
+    contact=[i for i,d in enumerate(ds) if d['hit']]
+    if hit:
+        check(len(holds)==1,'Ralentissement absent ou multiple pendant la frappe')
+        held=[i for i,f in enumerate(frames) if f in holds]
+        check(contact and stopped and damaged and
+              stopped==list(range(stopped[0],stopped[-1]+1)) and damaged[0]==stopped[0] and
+              stopped[0] in held and contact[0] in held and
+              stopped[0]-held[0]<=1 and abs(stopped[-1]-held[-1])<=1 and
+              abs(contact[0]-stopped[0])<=1,
+              'Dégâts, contact et arrêt de Mario non concordants')
+        a.record(f"Impact • frame moteur {frames[held[0]]} • premier signal à {ds[contact[0]]['frame']:.6f}")
+    else:
+        check(not contact and not stopped and not holds,'Contact ou arrêt pendant le coup à vide')
+
+    # La mesure précède la mise à jour de la mémoire dans le même callback.
+    # Chaque relevé doit donc refléter le cumul des seuls relevés précédents.
+    active=touched=False
+    for i,d in enumerate(ds):
+        state=d['whiff']
+        if i or state is not None:
+            check(state==[True,active,touched] and all(type(x) is bool for x in state),
+                  f"Mémoire de contact inattendue à {d['frame']:.6f}")
+        active |= bool(d['attacks'])
+        touched |= d['hit']
+    return rises,len(stopped)
+
+
+def measure(rows,plant,start,n,key):
     hit=n==1
     onset=plant[start]
     src=b.actor(onset['data'])
@@ -212,38 +261,18 @@ def measure(rows,plant,start,n,key):
     following={r['seq']:[] for r in span}
     for lo,hi in zip(span,action[1:]):
         following[lo['seq']]=[r for r in rows[lo['seq']:hi['seq']-1] if r['event']=='fighter']
-    batches=list(following.values())
-    targets=[r['data'] for batch in batches for r in batch]
+    targets=[r['data'] for batch in following.values() for r in batch]
     check(len({b.actor(d) for d in targets})==1 and all(d['kind']==d['costume']==0 and not d['attacks']
           for d in targets),'Cible absente, active ou ambiguë')
     gap=abs(targets[0]['x']-ds[0]['x'])
     check((gap<=22 and targets[0]['damage']==0) if hit else gap>=48,
           f'Coup {n} • distance de départ {gap:.2f} ou dégâts initiaux inattendus')
-    rises=[round(y['damage']-x['damage'],3) for x,y in zip(targets,targets[1:]) if y['damage']!=x['damage']]
-    stopped=[i for i,batch in enumerate(batches) if any(r['data']['stopped'] for r in batch)]
-    contact=[i for i,d in enumerate(ds) if d['hit']]
-    held=[i for i,d in enumerate(ds) if 3<=d['frame']<4]
-    tail=[d['whiff'] for d in ds if 11<=d['frame']<13]
-    a.record(f'Coup {n} • écart {gap:.1f} • hausses {rises} • arrêts cible {len(stopped)} • '
-             f'création à {order[0][2]}, retrait à {order[1][2]} • mémoire en fin de frappe {tail[-1]}')
-    target_changes(span,following,dict(kind=0,costume=0,deltas=[expected] if hit else []))
-    if hit:
-        check(contact and stopped and len(held)>1 and
-              stopped==list(range(stopped[0],stopped[-1]+1)) and
-              abs(stopped[0]-held[0])<=1 and abs(stopped[-1]-held[-1])<=1 and
-              abs(contact[0]-stopped[0])<=1 and
-              next(i for i,rs in enumerate(batches) if any(r['data']['damage']>0 for r in rs))==stopped[0],
-              'Dégâts, contact et arrêt de Mario non concordants')
-    else:
-        check(not contact and not stopped and len(held)==1,'Contact ou arrêt pendant le coup à vide')
-    # La mémoire est lue juste avant sa mise à jour. Contrôler le début et le maintien
-    # à partir de F6, une fois que la frappe F4 a été observée sur la cible.
-    check(any(d['whiff']==[True,False,False] for d in ds if d['frame']<3)
-          and all(d['whiff']==[True,True,hit] for d in ds if d['frame']>=5)
-          and (hit or not any(d['whiff'] and d['whiff'][2] for d in ds)),
-          'Mémoire de contact inattendue au coup '+str(n))
+    rises,stopped=check_contact(span,following,hit,expected)
+    history=ds[-1]['whiff']
+    a.record(f'Coup {n} • écart {gap:.1f} • hausses {rises} • arrêts cible {stopped} • '
+             f'création à {order[0][2]}, retrait à {order[1][2]} • mémoire en fin de frappe {history}')
     return dict(first=onset['seq'],stop=plant[end]['seq'],sites=[r['data']['site'] for r in commands],
-                target=list(b.actor(targets[0])),distance=gap,damage=rises,stopped=len(stopped),history=tail[-1])
+                target=list(b.actor(targets[0])),distance=gap,damage=rises,stopped=stopped,history=history)
 
 
 def verify(rows,raw,log,spec):
@@ -330,6 +359,11 @@ def details(rows,raw):
     for i,r in enumerate(plant):
         if r['data']['motion']!=MOVE or (i and plant[i-1]['data']['motion']==MOVE):
             continue
+        if i:
+            prev=plant[i-1]
+            d=prev['data']
+            a.record(f"Avant le coup • mouvement {d['motion']:#x}, statut {d['status']}, "
+                     f"en l’air {d['air']}, intervalle {r['tick']-prev['tick']}")
         last=None
         for src,nxt in zip(plant[i:i+80],plant[i+1:i+81]):
             d=src['data']
