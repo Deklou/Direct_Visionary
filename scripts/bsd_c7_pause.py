@@ -11,7 +11,7 @@ import time
 
 def launcher():
     path=Path(__file__).with_name('bsd_c7.py')
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='2230973e97aec8210d413f69fcce28a504683008744aca0f34ae8ccd74a2eb90':
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='b59c5244990ebf4683f345dd490b5d13f4b4c7bde307fb94ff4b578af053e6ad':
         raise ValueError('Lecteur C7 différent')
     spec=importlib.util.spec_from_file_location('bsd_c7',path)
     module=importlib.util.module_from_spec(spec)

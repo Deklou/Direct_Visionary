@@ -11,7 +11,7 @@ import time
 
 def launcher():
     path=Path(__file__).with_name('bsd_c5.py')
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='6cd3828fb4d21e29ea3265a80a67f3aeda879d5f9ba0f9556fa420b374a6dd99':
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='5acefb247824db1b1d42c891d99bb1964d3bdd31c7321b666858214b3052e17f':
         raise ValueError('Lecteur C5 différent')
     spec=importlib.util.spec_from_file_location('bsd_c5',path)
     module=importlib.util.module_from_spec(spec)
@@ -402,7 +402,7 @@ def review_saved(c,name,run,finish,current=None):
 
 def review_archive(c,name,run,case,current=None):
     stage=case.stage
-    check(stage in ('C6','C7','C7P'),'Lecteur de séance inconnu')
+    check(stage in ('C6','C7','C7P','C8'),'Lecteur de séance inconnu')
     check(re.fullmatch('A75_'+stage+r'_[0-9]{8}_[0-9]{6}_[0-9]{6}',name)
           and re.fullmatch(r'[0-9a-f]{32}',run),f'Séance {stage} invalide')
     work=c.plain(a.STORE/name/case.stage)
@@ -427,6 +427,10 @@ def review_archive(c,name,run,case,current=None):
               and current['build']==a.REV,'Copie ou Live différents de '+stage)
         info=deepcopy(current)
     spec,project=case.reference(c,info,remaining)
+    if isinstance(project,dict):
+        expected=project
+        project=c.plain(work.parent/'modproject.json')
+        check(c.read(project)==expected,'Projet de référence modifié')
     check(run not in info['runs'] and c.digest(c.plain(out/'modproject.json'))==c.digest(project),
           'Capture réutilisée ou projet différent')
     history=c.plain(work.parent/'suivi.txt').read_text('utf-8-sig')
