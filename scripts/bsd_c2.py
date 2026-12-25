@@ -53,8 +53,9 @@ def scenario(plan,empty):
     steps,=plan['script']['sessions']
     check(len(steps)==3 and steps[0]['message']['rules']==steps[2]['message']['rules']==empty,
           'Projet vide A1 non reconnu')
-    rules=[r for r in steps[1]['message']['rules'][b.H] if r.get('fighter_kind')==PLANT
-           and r['motion']==MOVE and r['category']==3 and 0 in r['costume_slots']]
+    # Comme dans HitboxRule, une catégorie omise désigne une attaque (0).
+    rules=[r for r in steps[1]['message']['rules'][b.H] if r.get('category',0)==3
+           and r.get('fighter_kind')==PLANT and r['motion']==MOVE and 0 in r['costume_slots']]
     check(len(rules)==5 and {r['hitbox_id'] for r in rules}==set(bones),'Cinq règles de capsule requises')
     selected=[]
     for bone in bones[:2]:
