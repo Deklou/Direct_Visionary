@@ -1,0 +1,392 @@
+"""C21. Deux ouvertures du vrai éditeur dans un même entraînement, sur la copie BSD."""
+from datetime import datetime
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+
+def previous():
+    path=Path(__file__).with_name('bsd_d2_flash.py')
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='ebe9819e9b1d835da5067550d8f5b123b6662b7af1a20c7736d448fb3d4ea06e':
+        raise ValueError('Lecteur D2F différent')
+    spec=importlib.util.spec_from_file_location('bsd_d2_flash',path)
+    mod=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+flash=previous()
+a,d1,d2,check=flash.a,flash.d1,flash.d2,flash.check
+a.STAGE='C21'  # L’éditeur réel est le seul client du Live et du journal Skyline.
+SETUP=('Mario J1, Mario CPU immobile, costumes 1 et 2. Terrain d’entraînement à 1x, menu fermé. '
+       'Ne fais aucun coup. Visionary va s’ouvrir tout seul.')
+
+
+def reference(c,digest):
+    check(re.fullmatch('[a-f0-9]{64}',digest),'Empreinte D2F invalide')
+    found=[f for f in a.STORE.glob('A75_D2F_*/bilan.json') if c.digest(c.plain(f))==digest]
+    check(len(found)==1,'Bilan D2F absent ou ambigu')
+    root=found[0].parent
+    report=c.read(found[0])
+    info,previous=flash.reference(c,report['d2'])
+    new,work=root/'export',root/'tir'
+    d1.staged(c,new,info,True)
+    check(d1.seal(c,new,info)==c.read(new/'dossier.json'),'Archive du paquet corrigé différente')
+    flash.verify_delta(c,info['work'],new,flash.original(c,info['work']))
+    candidate=dict(info,work=new,package=a.contents(c,new/'package'),dossier=c.digest(new/'dossier.json'))
+    spec=d2.scenario(c,candidate,True)
+    spec['filter']['ticks']=3600
+    spec['script']['sessions'][0][0]['hold']=45
+    log,entries=flash.verify(c,work,candidate,spec)
+    check(report==dict(build=a.REV,reader=c.digest(Path(flash.__file__)),camera=flash.CAMERA,
+          run=log['run'],d2=report['d2'],original=info['dossier'],corrected=candidate['dossier'],
+          live=info['candidate'],plugin=candidate['package']['plugin.nro'],files=d2.seal(c,work),
+          images=log['images'],count=len(entries),flash=True,exit=0)
+          and log['run'] not in {r['run'] for r in previous['reports']}
+          and c.read(work/'observation.json')==dict(run=log['run'],visible=True,images=log['images']),
+          'Observation ou empreintes D2F différentes')
+    a.record('D2 et flash relus • aucun rejeu. Live '+info['candidate'])
+    return info
+
+
+def build(c,root):
+    a.show('C21 • Éditeur','Vérification de la compilation Windows. Laisse les applications fermées.')
+    target=c.plain(a.REPO/'target')
+    binary=c.plain(target/'release/visionary.exe')
+    check(not os.environ.get('CARGO_BUILD_TARGET'),'Cible Cargo personnalisée')
+    d1.execute(['cargo','+stable','build','--release','--locked','--bin','visionary','--target-dir',str(target)],
+               a.REPO,root/'compilation.log')
+    a.load_code()
+    image=c.plain(binary)
+    with image.open('rb') as stream:
+        check(stream.read(2)==b'MZ','Exécutable Windows invalide')
+    sha=c.digest(image)
+    a.record('Éditeur vérifié • '+a.REV[:12]+' • '+sha)
+    return image,sha
+
+
+def sockets():
+    tool=Path(os.environ['SystemRoot'])/'System32/netstat.exe'
+    output=subprocess.check_output([str(tool),'-ano','-p','TCP'],stdin=subprocess.DEVNULL,
+                                   timeout=6,creationflags=subprocess.CREATE_NO_WINDOW)
+    return [f for f in map(str.split,output.decode('ascii','replace').splitlines()) if len(f)==5 and f[0]=='TCP']
+
+
+def listener(rows,port,pid):
+    owners={r[4] for r in rows if r[1] in (f'0.0.0.0:{port}',f'127.0.0.1:{port}') and r[2]=='0.0.0.0:0'}
+    check(owners=={str(pid)},'Le port local '+str(port)+' ne correspond pas à la copie')
+
+
+def paired(rows,port,game,editor):
+    remote=f'127.0.0.1:{port}'
+    peers={r[1] for r in rows if r[2]==remote and r[4]==str(editor) and r[1].startswith('127.0.0.1:')}
+    return [r[2] for r in rows if r[1]==remote and r[2] in peers and r[4]==str(game)]
+
+
+def scenario():
+    return dict(filter=dict(kind=0,motion=d2.FIRE,bones=[],ticks=7200,stride=1),checks=[],registered=[])
+
+
+class Trace(d2.Trace):
+    tick=0
+    done=False
+
+    def read(self):
+        rows=self.poll()
+        if rows:
+            self.tick=rows[-1]['tick']
+            self.done=rows[-1]['event']=='end'
+        return rows
+
+    def finish(self):
+        last=None
+        while not self.done:
+            self.read()
+            pct=100*self.tick//self.config['ticks']
+            if pct//10!=last and not self.done:
+                last=pct//10
+                a.show(f'Fin de capture • {pct} %','Laisse Smash tourner en entraînement, sans pause.')
+            check(time.monotonic()<self.deadline,'Fin de capture manquante')
+            time.sleep(.25)
+
+
+def one(c,trace,sd,image,sha,root,index):
+    port=a.port_of(sd)
+    check(0<port<65536 and port!=6969 and c.digest(image)==sha,'Port ou éditeur différent')
+    game=trace.process
+    table=sockets()
+    for endpoint in (port,6969):
+        listener(table,endpoint,game.pid)
+    check(game.poll() is None and not trace.done,'Séance déjà terminée')
+    env={k:v for k,v in os.environ.items() if not k.upper().startswith('VISIONARY_')}
+    env.update(VISIONARY_SD_DIR=str(sd),VISIONARY_PLUGIN_ADDR=f'127.0.0.1:{port}',
+               VISIONARY_SKYLINE_LOGGER='1',VISIONARY_SKIP_AUTO_DEPLOY='1',
+               VISIONARY_CACHE_DIR=str(root/'cache'))
+    title=f'{index}/2 • Ouverture de Visionary'
+    a.show(title,'Ne charge aucun projet. Attends le signal vert avant de fermer Visionary.')
+    start=trace.seq
+    with (root/f'editeur-{index}.log').open('xb') as log:
+        proc=subprocess.Popen([str(image),'--no-auto-deploy'],cwd=a.REPO,env=env,
+                              stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+        try:
+            installed=restored=peer=cue=None
+            while time.monotonic()<trace.deadline:
+                for row in trace.read():
+                    event=row['event']
+                    if event=='installed':
+                        check(not restored and not row['data']['partial'],'Installation tardive ou partielle')
+                        installed=row
+                    if event=='restored':
+                        check(cue and not restored,'Déconnexion inattendue de Visionary')
+                        restored=row
+                    check(event not in ('refused','end'),'Refus Live ou fin de capture avant la fermeture')
+                if installed and not peer:
+                    links=paired(sockets(),port,game.pid,proc.pid)
+                    if len(links)==1:
+                        peer=links[0]
+                if peer and not cue and trace.tick>=installed['tick']+60:
+                    check(proc.poll() is None,'Fermeture de Visionary avant le signal')
+                    cue=trace.seq
+                    a.show(f'{index}/2 • Ouvre Status dans Visionary',
+                        'Regarde si « Last confirmed Live update » apparaît. Puis ferme uniquement Visionary, même si la ligne manque. Garde Smash ouvert.',d2.GREEN)
+                if proc.poll() is not None:
+                    check(proc.returncode==0 and cue,'Visionary fermé avant le signal ou en erreur')
+                    if restored and trace.tick>=restored['tick']+45:
+                        return dict(pid=proc.pid,game=game.pid,peer=peer,port=port,sha=sha,exit=proc.returncode,
+                                    start=start,cue=cue,restored=restored['seq'],after=trace.seq)
+                time.sleep(.12)
+            raise TimeoutError('Relance non terminée')
+        finally:
+            if proc.poll() is None:
+                a.show('Ferme Visionary','Ferme uniquement Visionary. Attends ensuite la consigne pour Ryujinx.','#ffc891')
+                proc.wait()
+
+
+def guide(image,sha):
+    def play(c,p,out,trace,sd):
+        trace.deadline=time.monotonic()+300
+        opens=[]
+        for i in (1,2):
+            entry=one(c,trace,sd,image,sha,out.parent,i)
+            opens.append(entry)
+            c.write_new(out.parent/f'ouverture-{i}.json',entry)
+            a.record(f'{i}/2 • Éditeur fermé normalement. Retour à la base observé.')
+        c.write_new(out/'client.json',dict(run=trace.config['run'],opens=opens))
+        a.show('Deux ouvertures enregistrées','Laisse le jeu tourner sans pause. Garde Visionary fermé.')
+    return play
+
+
+def analyse(rows,opens,sha):
+    check(len(opens)==2 and len({e['pid'] for e in opens})==2 and len({e['game'] for e in opens})==1,
+          'Deux processus éditeur pour le même Ryujinx non établis')
+    events=[r for r in rows if r['event'] in ('installed','refused','restored','superseded')]
+    check([r['seq'] for r in events if r['event']=='restored']==[e['restored'] for e in opens]
+          and all(r['event'] in ('installed','restored') and not r['data']['partial'] for r in events),
+          'Déconnexion supplémentaire ou publication incomplète')
+    reports=[]
+    previous=0
+    for i,entry in enumerate(opens,1):
+        start,cue,end,after=(entry[k] for k in ('start','cue','restored','after'))
+        check(previous<=start<cue<end<after<=len(rows) and entry['exit']==0 and entry['sha']==sha
+              and entry['pid']!=entry['game'] and re.fullmatch(r'127\.0\.0\.1:[0-9]+',entry['peer'])
+              and 0<entry['port']<65536,'Chronologie ou processus différent')
+        span=rows[start:end-1]
+        installed=[d2.key(r) for r in span if r['event']=='installed']
+        check(installed and installed[0][1]==1 and len({k[0] for k in installed})==1
+              and d2.key(rows[cue-1])==installed[-1] and d2.key(rows[start-1])==(0,0)
+              and all([d2.key(r['data']) for r in span if r['event']==ev]==installed
+                      for ev in ('received','prepared')),'Cycle Live incomplet ou client étranger')
+        for part,key in ((rows[start:cue],installed[-1]),(rows[end:after],(0,0))):
+            players=[r for r in part if r['event']=='fighter' and d2.key(r)==key]
+            check({(r['data']['kind'],r['data']['costume']) for r in players}=={(0,0),(0,1)}
+                  and len({r['data']['object'] for r in players})==2
+                  and players[-1]['tick']-players[0]['tick']>=30,
+                  'Les deux Mario ne sont pas suivis pendant la publication ou après le retour')
+        reports.append(dict(client=installed[-1][0],generation=installed[-1][1],base=rows[end-1]['tick']))
+        previous=after
+    check(reports[0]['client']!=reports[1]['client'] and
+          sum(r['event']=='received' for r in rows)==sum(r['event']=='installed' for r in events) and
+          all(any(o['start']<r['seq']<o['restored'] for o in opens) for r in events if r['event']=='installed')
+          and d2.key(rows[-1])==(0,0),'Client réutilisé ou publication étrangère')
+    return reports
+
+
+def review(c,work,info,sha):
+    out=work/'pilot'
+    plan,rows=c.verify(out,a.REV)
+    spec=scenario()
+    d2.boot((out/'diag.txt').read_text('utf-8-sig'),[])
+    a.check_boot(c,work)
+    setup=c.read(work/'installation.json')
+    before=info['before']
+    journal=c.read(work/'intent.json')
+    check(plan['before']==setup['inventory']==d2.expected(c,info,False) and not setup['enabled']
+          and setup['d1']==info['dossier'] and plan['sd']==str(info['sd']) and plan['mode']=='live'
+          and plan['registered']==[] and plan['script'] is None and plan['project'] is None
+          and c.read(work/'scenario.json')==spec and all(plan['config'][k]==v for k,v in spec['filter'].items())
+          and plan['previous']==c.digest(work/'diag-precedent.txt') and c.digest(work/'live.nro')==info['candidate'],
+          'Configuration C21 différente')
+    check(c.read(work/'restored.json')==dict(before=before,after=before,intent=c.digest(work/'intent.json'))
+          and journal['expected']==c.digest(work/'installation.json') and journal['before']==before
+          and all(a.contents(c,work/'sauvegarde'/rel.name)==journal['files'][rel.name] for rel in a.targets(c)),
+          'Restauration C21 à contrôler')
+    log=c.read(out/'client.json')
+    check(log==dict(run=plan['config']['run'],opens=[c.read(work/f'ouverture-{i}.json') for i in (1,2)]),
+          'Suivi étranger à la séance')
+    reports=analyse(rows,log['opens'],sha)
+    a.record(f"C21 • {log['run']} • {rows[-1]['data']['samples']} observations, zéro perte.")
+    for i,report in enumerate(reports,1):
+        a.record(f"{i}/2 • client {report['client']} • génération {report['generation']} • retour à la base au passage {report['base']}.")
+    return log['run'],reports
+
+
+def status():
+    from tkinter import messagebox
+    reply=queue.Queue()
+    def ask(win):
+        try:
+            reply.put(messagebox.askyesnocancel('C21 • Status',
+                'As-tu vu « Last confirmed Live update » dans Status à chacune des deux ouvertures de Visionary ?'
+                '\n\nOui pour les deux. Non si une confirmation manquait. Annuler en cas de doute.',
+                parent=win,default='cancel'))
+        except Exception as exc:
+            reply.put(exc)
+    a.messages.put(ask)
+    result=reply.get()
+    if isinstance(result,Exception):
+        raise result
+    return result
+
+
+def run(c,p,root,digest):
+    c.closed()
+    check(not any(a.STORE.glob('A75_C21_*/session/intent.json')),'Une séance C21 a déjà été engagée. Aucun rejeu.')
+    info=reference(c,digest)
+    sd=info['sd']
+    check(root.parent==a.STORE and not {info['copy'],info['base'],a.REPO}.intersection([root,*root.parents])
+          and root.stat().st_dev==sd.stat().st_dev and shutil.disk_usage(root).free>=2*2**30,
+          'Emplacement des sauvegardes ou espace libre à vérifier')
+    check(not os.path.lexists(c.plain(sd/c.MODS/'visionary_dev')) and
+          not os.environ.get('VISIONARY_EDEN_MOD_DIR'),'Autre déploiement actif')
+    image,sha=build(c,root)
+    c.closed()
+    check(a.isolated(c,sd)==(info['source'],info['base'],info['copy'])
+          and c.digest(info['live'])==info['candidate'],'Copie ou NRO modifié')
+    exe,_=a.check_pair(c,a.STORE/'A75_Premier',info['source'],info['base'],info['copy'],sd,info['before'])
+    work=c.plain(root/'session')
+    work.mkdir()
+    (work/'cache').mkdir()
+    c.write_new(work/'scenario.json',scenario())
+    diag=c.plain(sd/c.DIAG)
+    shutil.copyfile(diag,work/'diag-precedent.txt')
+    check(c.digest(diag)==c.digest(work/'diag-precedent.txt'),'Diagnostic mal sauvegardé')
+    a.show('C21 • La copie va démarrer','Laisse Visionary fermé. Le panneau se charge des deux ouvertures.')
+    try:
+        wanted=d2.install(c,work,info,False)
+        plan=c.prepare(sd,work/'pilot',a.REV,'live',work/'scenario.json')
+        check(plan['before']==wanted and plan['registered']==[] and plan['previous']==c.digest(work/'diag-precedent.txt'),
+              'Installation ou diagnostic différent')
+        code=a.capture_live(c,p,work,sd,exe,plan,guide(image,sha),SETUP,reader=Trace)
+    finally:
+        if (work/'intent.json').exists():
+            d2.restore(c,work,info,False)
+        check(c.inventory(info['source'])==c.inventory(sd)==info['before'],'Inventaire final différent')
+        a.record('Inventaire de la source inchangé. Copie restaurée et vérifiée.')
+    a.show('Copie restaurée','Réponds uniquement pour les confirmations que tu as vues dans Status.')
+    seen=status()
+    c.write_new(work/'observation.json',dict(run=plan['config']['run'],confirmed=seen,exit=code&0xffffffff,editor=sha))
+    check(code&0xffffffff in (0,0xc0000374),'Sortie BSD inattendue après capture')
+    check(c.digest(image)==sha,'Binaire de l’éditeur modifié')
+    token,reports=review(c,work,info,sha)
+    result=dict(run=token,build=a.REV,reader=c.digest(Path(__file__)),d2f=digest,editor=sha,live=info['candidate'],
+                files=d2.seal(c,work),reports=reports,confirmed=seen,exit=code&0xffffffff)
+    c.write_new(root/'bilan.json',result)
+    a.record('Confirmations dans Status • '+{True:'deux',False:'au moins une absente',None:'incertain'}[seen])
+    a.record('Empreinte du bilan • '+c.digest(root/'bilan.json'))
+    warning=' Sortie BSD anormale après capture.' if code else ''
+    a.show('C21 • '+('Relance vérifiée' if seen else 'Affichage à vérifier'),
+           'Copie restaurée.'+warning+' Envoie le bilan sans relancer.')
+
+
+def worker(digest):
+    try:
+        import msvcrt
+        c,_,p=a.load_code()
+        with c.plain(a.STORE/'A75_Reprise.lock').open('a+b') as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+            root=c.plain(a.STORE/('A75_C21_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')))
+            root.mkdir()
+            a.logfile=root/'suivi.txt'
+            a.record('Résultats locaux • '+str(root))
+            a.show('C21 • Vérifications','Laisse Ryujinx et Visionary fermés pendant la relecture.')
+            run(c,p,root,digest)
+    except Exception as exc:
+        a.record(traceback.format_exc())
+        a.show('C21 • À vérifier',str(exc)+' • Envoie le bilan sans relancer.','#ffb396')
+    finally:
+        a.messages.put(None)
+
+
+def main(digest):
+    stage='C21'
+    os.environ["GIT_OPTIONAL_LOCKS"]="0"
+    import tkinter as tk
+    from tkinter import ttk
+    check(os.name=='nt' and sys.version_info>=(3,10),'Windows et Python 3.10+ requis')
+    win=tk.Tk()
+    win.title('Visionary 75   •   '+stage)
+    win.geometry('500x216+20+320')
+    win.minsize(310,164)
+    win.attributes('-topmost',True)
+    win.protocol('WM_DELETE_WINDOW',win.bell)
+    bar=ttk.Frame(win)
+    scroll=ttk.Scrollbar(win)
+    area=tk.Text(win,wrap='word',font=('Segoe UI',12),bg='#211c30',fg='white',padx=14,pady=8,
+                 state='disabled',width=1,height=1,yscrollcommand=scroll.set)
+    area.tag_configure('title',font=('Segoe UI',15,'bold'),spacing3=5)
+    scroll.configure(command=area.yview)
+    scroll.pack(side='right',fill='y')
+    area.pack(fill='both',expand=True)
+    def render(title,detail,color):
+        area.configure(state='normal')
+        area.delete('1.0','end')
+        area.tag_configure('title',foreground=color)
+        area.insert('end',title+'\n','title')
+        area.insert('end',detail)
+        area.configure(state='disabled')
+        area.yview_moveto(0)
+    def copy():
+        win.clipboard_clear()
+        win.clipboard_append('\n'.join(a.history))
+        button.configure(text='Bilan copié')
+    button=ttk.Button(bar,text='Copier le bilan',command=copy)
+    button.pack(side='left',padx=8,pady=6)
+    ttk.Button(bar,text='Voir le bilan',command=lambda:render(stage,'\n'.join(a.history),'#a6cbff')).pack(side='left')
+    def refresh():
+        try:
+            while True:
+                message=a.messages.get_nowait()
+                if message is None:
+                    bar.pack(side='bottom',fill='x',before=area)
+                    win.protocol('WM_DELETE_WINDOW',win.destroy)
+                    return
+                if callable(message):
+                    message(win)
+                else:
+                    render(*message)
+        except queue.Empty:
+            win.after(60,refresh)
+    render('C21 • Relance de Visionary','Vérification de la copie en cours.','#a6cbff')
+    threading.Thread(target=worker,args=(digest,),daemon=False).start()
+    refresh()
+    win.mainloop()
