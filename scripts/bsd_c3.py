@@ -2,6 +2,7 @@
 from copy import deepcopy
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import re
 import socket
@@ -198,12 +199,16 @@ def measure(rows,plant,start,n,key):
     check(all((r['client'],r['generation'])==key for r in window),'Changement de projet pendant le coup')
     commands=[r for r in window if r['event']=='dispatch']
     order=[(r['data']['category'],r['data']['command'],r['data']['frame']) for r in commands]
-    check(order==[(0,'ATTACK',3),(37,'ATTACK_CLEAR_ID',11)],f'Coup {n} • commandes reçues {order}')
-    for r in commands:
+    # Après le contact, MotionModule::frame peut conserver une fraction de frame.
+    # Seul le retrait du premier coup peut porter ce résidu. Aucun arrondi des mesures.
+    check(len(order)==2 and order[0]==(0,'ATTACK',3) and order[1][:2]==(37,'ATTACK_CLEAR_ID')
+          and 11<=order[1][2]<=(11.001 if hit else 11),f'Coup {n} • commandes reçues {order}')
+    for r,at in zip(commands,(3,11)):
         cmd=r['data']
+        first=next(v for v in span if v['data']['frame']>=at)
         check((cmd['object'],cmd['kind'],cmd['costume'],cmd['motion'])==(src[0],PLANT,0,MOVE)
-              and any(v['seq']>r['seq'] and v['tick']==r['tick'] and v['data']['frame']==cmd['frame']
-                      for v in span),'Commande décalée ou étrangère')
+              and first['seq']>r['seq'] and first['tick']==r['tick']
+              and first['data']['frame']==cmd['frame'],'Commande décalée ou étrangère')
     following={r['seq']:[] for r in span}
     for lo,hi in zip(span,action[1:]):
         following[lo['seq']]=[r for r in rows[lo['seq']:hi['seq']-1] if r['event']=='fighter']
@@ -220,7 +225,7 @@ def measure(rows,plant,start,n,key):
     held=[i for i,d in enumerate(ds) if 3<=d['frame']<4]
     tail=[d['whiff'] for d in ds if 11<=d['frame']<13]
     a.record(f'Coup {n} • écart {gap:.1f} • hausses {rises} • arrêts cible {len(stopped)} • '
-             f'création 1, retrait 1 • mémoire en fin de frappe {tail[-1]}')
+             f'création à {order[0][2]}, retrait à {order[1][2]} • mémoire en fin de frappe {tail[-1]}')
     target_changes(span,following,dict(kind=0,costume=0,deltas=[expected] if hit else []))
     if hit:
         check(contact and stopped and len(held)>1 and
@@ -312,3 +317,72 @@ class Contact:
 
 def main(run):
     c1.main(Contact(run))
+
+
+def details(rows,raw):
+    """Limiter le diagnostic aux changements observés pendant les deux coups."""
+    for r in rows:
+        d=r['data']
+        if r['event']=='dispatch':
+            a.record(f"Commande • {r['tick']} {d['command']} à {d['frame']}")
+    a.record(f"Fenêtres d’annulation • {cancel_windows(raw)}")
+    plant=[r for r in rows if r['event']=='fighter' and r['data']['kind']==PLANT]
+    for i,r in enumerate(plant):
+        if r['data']['motion']!=MOVE or (i and plant[i-1]['data']['motion']==MOVE):
+            continue
+        last=None
+        for src,nxt in zip(plant[i:i+80],plant[i+1:i+81]):
+            d=src['data']
+            if d['motion']!=MOVE or d['frame']>=17:
+                break
+            batch=rows[src['seq']:nxt['seq']-1]
+            cpu=[(round(t['data']['damage'],5),int(t['data']['stopped'])) for t in batch
+                 if t['event']=='fighter' and t['data']['kind']==0]
+            state=(d['attacks'],int(d['hit']),d['whiff'],cpu)
+            if state!=last:
+                a.record(f"Relevé {src['seq']} à {d['frame']:.6f} • zone, contact, mémoire, Mario (%, arrêt) {state}")
+                last=state
+
+
+def reread(name,run,previous):
+    """Relire les seules archives, sans ouvrir l’émulateur ni écrire de verdict."""
+    check(re.fullmatch(r'A75_C3_[0-9]{8}_[0-9]{6}_[0-9]{6}',name)
+          and re.fullmatch(r'[0-9a-f]{32}',run),'Séance C3 invalide')
+    case=Contact(previous)
+    os.environ['GIT_OPTIONAL_LOCKS']='0'
+    a.logfile=None
+    c,_,_=a.load_code()
+    work=c.plain(a.STORE/name/'C3')
+    out=c.plain(work/'pilot')
+    plan=c.load_plan(out)
+    check(plan['config']['run']==run and run!=previous and plan['config']['build']==a.REV,
+          'Autre capture ou révision')
+    a.record('C3 • Archives en lecture seule • '+name)
+    intent=c.read(c.plain(work/'intent.json'))
+    install=c.plain(work/'installation.json')
+    before=intent['before']
+    sd=Path(intent['sd'])
+    built=c.plain(work/'live.nro')
+    check(intent['build']==a.REV and intent['checker']==c.digest(Path(a.__file__))
+          and intent['expected']==c.digest(install) and c.PRIORITIES.as_posix() not in before
+          and c.read(install)==dict(mode='live',files=a.contents(c,built),inventory=plan['before']),
+          'Journal de préparation ou installation différente')
+    remaining={k:v for k,v in before.items() if not any(Path(k).is_relative_to(rel) for rel in a.targets(c))}
+    info=b.audit_a(a,c,before,sd,built)
+    spec,project=case.reference(c,info,remaining)
+    check(run!=info['previous']['run'] and run not in info['runs'],'Capture réutilisée')
+    history=c.plain(work.parent/'suivi.txt').read_text('utf-8-sig')
+    exits=re.findall(r'Sortie BSD (0x[0-9A-F]{8})',history)
+    check(exits in (['0x00000000'],['0xC0000374']) and
+          0<=history.find('Capture terminée.')<history.find('Sortie BSD '),'Fin de capture à vérifier')
+    try:
+        reports=c1.review(c,work,info,spec,project,remaining,case)
+    except ValueError as exc:
+        a.record('C3 • Non validé • '+str(exc))
+        _,rows=c.verify(out,a.REV)
+        details(rows,(out/'diag.txt').read_text('utf-8-sig'))
+        raise
+    a.record('C3 • Une hausse de dégâts sur Mario, puis un coup manqué. Mémoire du contact et restauration vérifiées.')
+    a.record('Sortie BSD après capture '+exits[0]+(' • anormale' if exits[0]!='0x00000000' else ''))
+    a.record('Empreinte de fin '+c.digest(out/'finish.json')+' • aucun fichier de séance modifié.')
+    return reports
