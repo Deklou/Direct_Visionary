@@ -11,7 +11,7 @@ import time
 
 def launcher():
     path=Path(__file__).with_name('bsd_c5.py')
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='1140e480213da270a0a5aac142522031fb5c4d1b49054b297d5f4fd848e71b3f':
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='9fb1a8601285e92d9b1b76e7effdc15b3085e527301f8f7787b16cb5e881da0a':
         raise ValueError('Lecteur C5 différent')
     spec=importlib.util.spec_from_file_location('bsd_c5',path)
     module=importlib.util.module_from_spec(spec)
@@ -397,14 +397,19 @@ def reread(name,run,finish):
 
 
 def review_saved(c,name,run,finish,current=None):
-    check(re.fullmatch(r'A75_C6_[0-9]{8}_[0-9]{6}_[0-9]{6}',name)
-          and re.fullmatch(r'[0-9a-f]{32}',run),'Séance C6 invalide')
-    case=Return(finish)
+    return review_archive(c,name,run,Return(finish),current)
+
+
+def review_archive(c,name,run,case,current=None):
+    stage=case.stage
+    check(stage in ('C6','C7'),'Lecteur de séance inconnu')
+    check(re.fullmatch('A75_'+stage+r'_[0-9]{8}_[0-9]{6}_[0-9]{6}',name)
+          and re.fullmatch(r'[0-9a-f]{32}',run),f'Séance {stage} invalide')
     work=c.plain(a.STORE/name/case.stage)
     out=c.plain(work/'pilot')
     plan=c.load_plan(out)
     check(plan['config']['run']==run and plan['config']['build']==a.REV,'Autre capture ou révision')
-    a.record('C6 • Archives en lecture seule • '+name)
+    a.record(stage+' • Archives en lecture seule • '+name)
     intent=c.read(c.plain(work/'intent.json'))
     install=c.plain(work/'installation.json')
     before=intent['before']
@@ -419,7 +424,7 @@ def review_saved(c,name,run,finish,current=None):
         info=b.audit_a(a,c,before,sd,built)
     else:
         check(current['before']==before and current['sd']==str(sd) and current['candidate']==c.digest(built)
-              and current['build']==a.REV,'Copie ou Live différents de C6')
+              and current['build']==a.REV,'Copie ou Live différents de '+stage)
         info=deepcopy(current)
     spec,project=case.reference(c,info,remaining)
     check(run not in info['runs'] and c.digest(c.plain(out/'modproject.json'))==c.digest(project),
@@ -429,9 +434,9 @@ def review_saved(c,name,run,finish,current=None):
     try:
         reports=c1.review(c,work,info,spec,project,remaining,case)
     except ValueError as exc:
-        a.record('C6 • Non validé • '+str(exc))
+        a.record(stage+' • Non validé • '+str(exc))
         if c.read(c.plain(out/'finish.json')).get('diag')==c.digest(c.plain(out/'diag.txt')):
-            diagnose(c,work)
+            case.diagnose(c,work)
         raise
     a.record(case.result+' • Restauration vérifiée.')
     a.record('Sortie BSD après capture '+status+(' • anormale' if status!='0x00000000' else ''))

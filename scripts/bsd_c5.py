@@ -11,7 +11,7 @@ import time
 
 def launcher():
     path=Path(__file__).with_name('bsd_c4.py')
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='80fef5f32a4ce8a8c77633a452777b4485f177f1bbb1c777a60e14acb3385bf1':
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='c1dc71230f8eb8af2359f40dbc59e81dfa3596761713a02af566a4a654bb16e4':
         raise ValueError('Lanceur C4 différent')
     spec=importlib.util.spec_from_file_location('bsd_c4',path)
     module=importlib.util.module_from_spec(spec)

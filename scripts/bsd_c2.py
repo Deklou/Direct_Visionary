@@ -10,7 +10,7 @@ import time
 
 def launcher():
     path=Path(__file__).with_name('bsd_c1.py')
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='bc31ce58bd3c9e57d0f703bff09c0dac6dbbe321bab2a25e67f0412bec4c0dc7':
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!='9c941661d04eba888a074e3fe7933fcb5098949329715b196fd8a5d435e1c81f':
         raise ValueError('Lanceur C différent')
     spec=importlib.util.spec_from_file_location('bsd_c1',path)
     module=importlib.util.module_from_spec(spec)
