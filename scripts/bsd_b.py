@@ -1233,14 +1233,16 @@ def instructions(case,tag):
     return tag+'. Zelda J1 et Bowser CPU immobile à 0 %, premiers costumes. Terrain d’entraînement, usure désactivée. Active le son. Attends le vert.'
 
 
-def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archive=None,reference=None,visual=None):
+def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archive=None,reference=None,visual=None,witness_source_name=None):
     sd = Path(info['sd'])
-    trial = repo/case
+    witness_mode = witness_source_name is not None
+    check(not witness_mode or (visual and case=='B4' and mode=='standalone'),'Témoin B4 autonome requis')
+    trial = root/'sans-feu' if witness_mode else repo/case
     identity = c.read(trial/'package/runtime_rules.json')['id']
-    spec = scenario(case,mode,empty,c.read(trial/'live.json'),identity)
+    spec = scenario(case,mode,empty,[] if witness_mode else c.read(trial/'live.json'),identity)
     index = CASES.index(case)*2 + MODES.index(mode)+1
     tag = f'{index}/8 • {case} • {TAGS[mode]}'
-    label = case+'_'+mode
+    label = 'B4_temoin' if witness_mode else case+'_'+mode
     key = dict(version=engine(a,c),info=info,case=case,mode=mode,project=c.digest(trial/'modproject.json'),
                package=c.digest(trial/'package/plugin.nro'), previous=previous)
     if reference is not None:
@@ -1255,7 +1257,7 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archiv
     if visual:
         check(case=='B4' and mode=='standalone' and archive is None and reference is None,
               'Essai visuel réservé à B4 autonome')
-        tag = 'B4 • Contrôle visuel'
+        tag = 'B4 • Témoin sans feu' if witness_mode else 'B4 • Contrôle visuel'
         candidates = []
     elif archive is not None:
         check(key['version'][0]==FIRST_B[0], 'Lanceur BSD différent')
@@ -1290,6 +1292,8 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archiv
     check(remaining==current and root.parent==a.STORE and not {copy,base}.intersection(root.parents),
           'Emplacement ou inventaire différent')
     check_projects(a,c,repo)
+    if witness_mode:
+        check_witness(a,c,repo/case,trial)
     work = c.plain(root/label)
     work.mkdir()
     c.write_new(work/'scenario.json',spec)
@@ -1302,6 +1306,9 @@ def run_one(a,c,p,root,repo,info,case,mode,built,remaining,empty,previous,archiv
         check(plan['before']==inventory and plan['project']==key['project'],'Déploiement ou projet modifié')
         detail = ('Zelda J1, Bowser CPU immobile à 0 %, premiers costumes. Terrain d’entraînement, usure désactivée. '
                   'Garde le jeu en fenêtre. Attends le vert.' if visual else instructions(case,tag))
+        if witness_mode:
+            c.write_new(root/'temoin.json',dict(source=witness_source_name,runs=previous,checker=engine(a,c),
+                        run=plan['config']['run'],project=key['project'],package=key['package']))
         status = a.capture_live(c,p,work,sd,exe,plan,visual or guide(a,case,reference),detail,reader=trace_type(a))
     finally:
         if (work/'intent.json').exists():
@@ -1439,13 +1446,18 @@ def prior_visual(a,c,repo,info,remaining,empty,control):
     return runs,sessions[0],reports[0][0]
 
 
-def gallery(c,work):
+def checked_frames(c,work):
     folder = c.plain(work/'images')
     frames = c.read(c.plain(folder/'images.json'))
     check(12<=len(frames)<=120 and all(x['image']==f'{i:03}.png' and
           c.digest(c.plain(folder/x['image']))==x['sha256'] for i,x in enumerate(frames))
           and all(x['pts']<y['pts'] for x,y in zip(frames,frames[1:])), 'Séquence absente ou altérée')
-    page = folder/'revoir.html'
+    return frames
+
+
+def gallery(c,work):
+    frames = checked_frames(c,work)
+    page = work/'images/revoir.html'
     html = """<!doctype html><html lang="fr"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <title>B4 • Dernier impact</title>
@@ -1481,6 +1493,162 @@ draw(0,true);setInterval(()=>{if(running)draw(pos+1,true)},100);
     return page,len(frames)
 
 
+def camera_check():
+    helper = [sys.executable,'-I','-B','-X','utf8',str(Path(__file__).with_name('bsd_image.py'))]
+    check(Path(helper[-1]).is_file(),'Module de capture manquant')
+    test = subprocess.run([*helper,'check'],timeout=20,capture_output=True)
+    check(test.returncode==0,'Capture Windows indisponible avant installation. '+
+          test.stderr.decode('utf-8','replace').strip()[-320:])
+    return helper
+
+
+def without_fire(c,base):
+    """Le projet du témoin et son paquet sont dérivés des deux originaux archivés."""
+    model = c.read(base/'modproject.json')
+    edits = model['fighters']['zelda']['scoped_acmd'][0]['edits']['acmd']['attack_hi4']
+    pristine = edits['hitboxes_pristine']
+    hits = edits['hitboxes']
+    stmts = edits['script']['stmts']
+    check(len(pristine)==len(hits)==16 and stmts[10]=={'Frame':34.0}
+          and len(stmts[11]['Excute'])==4,'Projet B4 inattendu')
+    for i,stmt in enumerate(stmts[11]['Excute']):
+        native,hit = pristine[12+i],hits[12+i]
+        check(native['active_start']==hit['active_start']==34 and native['id']==i
+              and native['collision_attr']=='collision_attr_magic','Attribut natif B4 inconnu')
+        for part in (hit,stmt['Attack']):
+            check(part['id']==i and part['collision_attr']=='collision_attr_fire'
+                  and part['sound_attr']=='COLLISION_SOUND_ATTR_FIRE','Dernier impact B4 différent')
+            part['collision_attr'] = native['collision_attr']
+
+    envelope = c.read(base/'package/runtime_rules.json')
+    rules = envelope['rules']
+    verify_rules('B4',c.read(base/'live.json'),envelope)
+    def revision():
+        raw = json.dumps([rules,'',{}],sort_keys=True,separators=(',',':'),allow_nan=False)
+        return hashlib.sha256(raw.encode()).hexdigest()
+    check(envelope['revision']==revision(),'Révision de départ différente')
+    rows = rules[H]
+    check(len(rows)==16 and all('collision_attr' not in row['overrides'] for row in rows[:12]),
+          'Autre changement d’attribut dans B4')
+    for i,row in enumerate(rows[12:]):
+        ov = row['overrides']
+        check(row['hitbox_id']==i and row['func']=='ATTACK' and not row['suppress']
+              and row['frame_start']==32.5 and 33<=row['frame_end']<33.5
+              and ov['source_attack']==[5,88,222,0,24] and ov['collision_attr']==hash40('collision_attr_fire')
+              and ov['sound_attr']==8,'Zone finale B4 inattendue')
+        # L’absence de surcharge laisse la primitive native fournir son attribut.
+        del ov['collision_attr']
+    envelope['revision'] = revision()
+    return model,envelope
+
+
+def check_witness(a,c,base,trial):
+    model,envelope = without_fire(c,base)
+    dest = trial/'package'
+    manifest = dest/'runtime_rules.json'
+    image = (dest/'plugin.nro').read_bytes()
+    check(c.read(trial/'modproject.json')==model and c.read(manifest)==envelope
+          and (dest/'info.toml').read_bytes()==(base/'package/info.toml').read_bytes()
+          and ('nro3-'+a.REV).encode() in image and (base/'package/runtime_rules.json').read_bytes() not in image,
+          'Le témoin diffère de la seule modification prévue')
+    a.verify_package(image,manifest.read_bytes())
+
+
+def visual_stamp(c,work,run_id,prior):
+    return dict(run=run_id,prior=prior,visual='remaining',
+                images=c.digest(c.plain(work/'images/images.json')),diag=c.digest(c.plain(work/'pilot/diag.txt')),
+                gestures=c.digest(c.plain(work/'gestes.json')),measures=c.digest(c.plain(work/'mesures.json')))
+
+
+def check_publication(work):
+    raw = (work/'pilot/diag.txt').read_text('utf-8-sig')
+    check(raw.count('NRO2 published hits/cancels/recovery/spawns=(16, 0, 0, 0)')==1
+          and 'hitbox_rules set: 16 rule(s) [attack=16]' in raw,'Publication des 16 règles B4 non confirmée')
+
+
+def witness_source(a,c,repo,info,remaining,empty,source,helper):
+    saved = c.read(c.plain(source/'visuel.json'))
+    check(re.fullmatch(r'A75_B_\d{8}_\d{6}_\d{6}',saved['control'])
+          and saved['checker']==[FIRST_B[0],'02d901eb1afccbf98ff5976eac8d2c11af22ff521e51f3e0852e8d6e720ebe53']
+          and saved['capture']==c.digest(Path(helper[-1])),'Lanceur ou capture de référence inconnus')
+    prior,live,reference = prior_visual(a,c,repo,info,remaining,empty,c.plain(a.STORE/saved['control']))
+    work = c.plain(source/'B4_standalone')
+    base = repo/'B4'
+    spec = scenario('B4','standalone',empty,[],c.read(base/'package/runtime_rules.json')['id'])
+    check(saved['runs']==prior and c.read(work/'scenario.json')==spec,'Scénario de référence modifié')
+    pair,reports = review(a,c,work,base,'B4','standalone',spec,info,remaining)
+    run_id = pair[0]['config']['run']
+    check(run_id not in prior+info['runs'] and
+          c.read(work/'mesures.json')['reports']==json.loads(json.dumps(reports)) and
+          c.read(work/'relecture.json')==visual_stamp(c,work,run_id,prior),'Relecture B4 incohérente')
+    c.compare(live,pair)
+    check(reports[0]['signature']==reference['signature'],'Dégâts de référence différents')
+    check_publication(work)
+    frames = checked_frames(c,work)
+    a.record(f'B4 • Référence feu vérifiée • {run_id} • {len(frames)} images.')
+    return prior+[run_id],pair,reports[0]
+
+
+def pack_witness(a,c,work,stamp):
+    frames = checked_frames(c,work)
+    files = [work/f for f in ('relecture.json','mesures.json','gestes.json','pilot/diag.txt',
+                              'package/runtime_rules.json','images/images.json')]
+    files.extend(work/'images'/f['image'] for f in frames)
+    dest = c.plain(a.STORE.parent.parent/('Zelda_B4_Temoin_'+stamp['run'][:12]+'.zip'))
+    with zipfile.ZipFile(dest,'x',zipfile.ZIP_DEFLATED) as z:
+        for path in files:
+            z.write(c.plain(path),path.name,compress_type=zipfile.ZIP_STORED if path.suffix=='.png' else zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(dest) as z:
+        check(len(z.namelist())==len(files) and all(z.read(path.name)==path.read_bytes() for path in files),
+              'Archive du témoin incomplète')
+    return dest,len(frames)
+
+
+def run_witness(a,c,p,root,info,built,remaining,name):
+    check(re.fullmatch(r'A75_B_\d{8}_\d{6}_\d{6}',name),'Séance visuelle B4 inconnue')
+    check(not any(c.read(c.plain(path))['source']==name for path in a.STORE.glob('A75_B_*/temoin.json')),
+          'Ce témoin a déjà été lancé. Aucun rejeu.')
+    check(shutil.disk_usage(root).free>=3*2**30,'Espace insuffisant pour le témoin')
+    source = c.plain(a.STORE/name)
+    repo = fixtures(a,c,root,cached_only=True)
+    empty = a.a6_spec(c,a.STORE/'A75_Premier')['script']['sessions'][0][0]['message']['rules']
+    helper = camera_check()
+    runs,fire,reference = witness_source(a,c,repo,info,remaining,empty,source,helper)
+    base,trial = repo/'B4',root/'sans-feu'
+    model,envelope = without_fire(c,base)
+    dest = trial/'package'
+    dest.mkdir(parents=True)
+    c.write_new(trial/'modproject.json',model)
+    c.write_new(dest/'runtime_rules.json',envelope)
+    shutil.copyfile(base/'package/info.toml',dest/'info.toml')
+    a.show('B4 • Compilation du témoin','Laisse Visionary et Ryujinx fermés. La copie démarrera automatiquement.')
+    a.compile_package(c,trial,dest)
+    check_witness(a,c,base,trial)
+    a.record(f"B4 • Quatre zones finales en magie native. Son de feu et 12 autres zones inchangés. Révision {envelope['revision'][:12]}.")
+    work,pair,measures = run_one(a,c,p,root,repo,info,'B4','standalone',built,remaining,empty,runs,
+                                 visual=visual_guide(a,helper),witness_source_name=name)
+    plan,rows = pair
+    run_id = plan['config']['run']
+    check(run_id not in runs+info['runs'] and plan['config']==dict(fire[0]['config'],run=run_id)
+          and plan['project']!=fire[0]['project'] and plan['registered']==fire[0]['registered'],
+          'Séance témoin ou projet étranger')
+    check_witness(a,c,base,trial)
+    check_publication(work)
+    report = measures[0]
+    stamp = visual_stamp(c,work,run_id,runs)
+    stamp.update(build=a.REV,case='B4',role='native_collision_control',revision=envelope['revision'],
+                 package=c.digest(work/'package/plugin.nro'),manifest=c.digest(work/'package/runtime_rules.json'),
+                 project=plan['project'],fire_project=fire[0]['project'],fire_images=c.digest(source/'B4_standalone/images/images.json'),
+                 starts=[bowser_start(fire[1],reference),bowser_start(rows,report)],
+                 charges=[r['targets'][0]['charge'] for r in (reference,report)],
+                 same_signature=report['signature']==reference['signature'],travel=[reference['travel'],report['travel']])
+    c.write_new(work/'relecture.json',stamp)
+    dest,n = pack_witness(a,c,work,stamp)
+    a.record(f"B4 • {run_id} • {n} images • charges {stamp['charges']} • dégâts et cadence normalisés identiques {stamp['same_signature']}")
+    a.record('Témoin local vérifié • '+str(dest))
+    a.show('B4 • Copie restaurée','Envoie le bilan et le ZIP '+dest.name+' créé sur le Bureau. Aucune autre manipulation en jeu.')
+
+
 def run_visual(a,c,p,root,info,built,remaining,name):
     check(re.fullmatch(r'A75_B_\d{8}_\d{6}_\d{6}',name),'Nom du contrôle B4 invalide')
     control = c.plain(a.STORE/name)
@@ -1490,11 +1658,7 @@ def run_visual(a,c,p,root,info,built,remaining,name):
     repo = fixtures(a,c,root,cached_only=True)
     empty = a.a6_spec(c,a.STORE/'A75_Premier')['script']['sessions'][0][0]['message']['rules']
     runs,live,reference = prior_visual(a,c,repo,info,remaining,empty,control)
-    helper = [sys.executable,'-I','-B','-X','utf8',str(Path(__file__).with_name('bsd_image.py'))]
-    check(Path(helper[-1]).is_file(),'Module de capture manquant')
-    test = subprocess.run([*helper,'check'],timeout=20,capture_output=True)
-    check(test.returncode==0,'Capture Windows indisponible avant installation. '+
-          test.stderr.decode('utf-8','replace').strip()[-320:])
+    helper = camera_check()
     c.write_new(root/'visuel.json',dict(control=name,runs=runs,checker=engine(a,c),capture=c.digest(Path(helper[-1]))))
     work,pair,measures = run_one(a,c,p,root,repo,info,'B4','standalone',built,remaining,empty,runs,
                                  visual=visual_guide(a,helper))
@@ -1503,9 +1667,7 @@ def run_visual(a,c,p,root,info,built,remaining,name):
     c.compare(live,pair)
     check(measures[0]['signature']==reference['signature'],'Chronologie ou dégâts différents')
     page,n = gallery(c,work)
-    c.write_new(work/'relecture.json',dict(run=run_id,prior=runs,visual='remaining',
-                images=c.digest(page.parent/'images.json'),diag=c.digest(work/'pilot/diag.txt'),
-                gestures=c.digest(work/'gestes.json'),measures=c.digest(work/'mesures.json')))
+    c.write_new(work/'relecture.json',visual_stamp(c,work,run_id,runs))
     a.record(f'B4 • {run_id} • {n} images • {page}')
     a.show('B4 • Copie restaurée','Revois le dernier impact au ralenti. Indique si les flammes sont visibles, absentes ou indécidables.')
     os.startfile(str(page))
@@ -1533,6 +1695,8 @@ def run(a,folder,c,p):
     a.show('B • Vérifications','Relecture des neuf captures et du plugin. Garde les applications fermées.')
     built = c.plain(a.REPO/'plugins/slight_replica/target/aarch64-skyline-switch/release'/c.LIVE.name)
     info = audit_a(a,c,before,sd,built)
+    if 'VISIONARY_B_TEMOIN' in os.environ:
+        return run_witness(a,c,p,folder,info,built,remaining,os.environ['VISIONARY_B_TEMOIN'])
     if 'VISIONARY_B_VISUEL' in os.environ:
         return run_visual(a,c,p,folder,info,built,remaining,os.environ['VISIONARY_B_VISUEL'])
     archive = None
