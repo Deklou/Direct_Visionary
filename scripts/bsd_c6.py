@@ -2,6 +2,7 @@
 from copy import deepcopy
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import re
 import socket
@@ -23,7 +24,7 @@ c1,a,b,check=c5.c1,c5.a,c5.b,c5.check
 c2=c5.c4.c3.c2
 PLANT,MOVE=c2.PLANT,c2.MOVE
 # Valeurs de lua_const.rs de skyline-smash 258a5666, dépendance du candidat.
-WAIT,LAND,AIR,DEAD,REBIRTH=0,0x18,0x36,0xB5,0xB6
+WAIT,LAND_NORMAL,LAND,AIR,DEAD,REBIRTH,STANDBY=0,0x16,0x18,0x36,0xB5,0xB6,0x1D6
 SLOW=.25
 START=12
 ACTION='Grand saut sur place puis aérien haut en montant. Relâche tout.'
@@ -187,7 +188,7 @@ def ranges(player,condition):
     return spans
 
 
-def observed(span,bones,n,updates,commands,ids):
+def observed(span,bones,n,updates,commands,ids,following):
     modified=n<3
     first=span[0]
     start=first['data']['frame']
@@ -215,6 +216,15 @@ def observed(span,bones,n,updates,commands,ids):
         check(indices==ids,'Correspondance des os modifiée pendant la vie du combattant')
         values={**d,**{'bone:'+str(bone):v for bone,_,v in parts}}
         wanted=expected(bones,n,f)
+        # Le contact au sol peut précéder d'un passage le statut d'atterrissage.
+        # Ce dernier relevé du coup doit encore satisfaire tous les autres contrôles.
+        if not d['air']:
+            nxt=following['data']
+            check(i==len(span)-1 and n in (1,3) and following['tick']==r['tick']+1
+                  and b.actor(d)==b.actor(nxt) and not nxt['air']
+                  and nxt['status'] in (LAND,LAND_NORMAL),
+                  f"Coup {n} • contact au sol hors transition au passage {r['tick']}")
+            wanted['air']=False
         if f==1:
             wanted['locked']=False
         for field,v in wanted.items():
@@ -259,11 +269,17 @@ def verify(rows,raw,log,spec):
     check(len(moves)==3 and len(deaths)==len(spawns)==1,
           f'{len(moves)} aérien(s) haut, {len(deaths)} KO et {len(spawns)} réapparition(s)')
     (first,land),(second,ko),(third,end)=moves
-    dead,revive=deaths[0]
+    dead,after_dead=deaths[0]
     spawn,leave=spawns[0]
-    check(first>0 and land+1<second and ko==dead and revive==spawn and leave<third and end<len(player)
+    check(first>0 and land+1<second and ko==dead and after_dead<=spawn and leave<third and end<len(player)
           and player[land]['data']['status']==LAND and not player[land]['data']['air'],
           'Atterrissage ou passage direct du coup au KO puis à la réapparition non établi')
+    # Seul STANDBY peut séparer DEAD et REBIRTH. Ne jamais ignorer ces relevés.
+    waiting=player[after_dead:spawn]
+    check(all((r['data']['status']==STANDBY)==(after_dead<=i<spawn) for i,r in enumerate(player))
+          and all(not r['data']['air'] and not c5.active(r) and r['data']['whole']==3
+                  and not r['data']['attacks'] and r['generation']==4 for r in waiting),
+          'État intermédiaire inattendu entre le KO et la réapparition')
     # Un changement de segment seul ne prouve jamais un KO.
     life=player[first:spawn]
     next_life=player[spawn:end]
@@ -294,10 +310,10 @@ def verify(rows,raw,log,spec):
     for n,(lo,hi) in enumerate(moves,1):
         segment=player[lo:hi]
         check(all(r['tick'] in cpu_ticks for r in segment[1:-1]),f'Coup {n} • témoin CPU absent')
-        reports.append(observed(segment,spec['filter']['bones'],n,updates,commands,ids if n<3 else {}))
+        reports.append(observed(segment,spec['filter']['bones'],n,updates,commands,ids if n<3 else {},player[hi]))
     a.record(f"C6 • Fin des coups ralentis à {reports[0]['frame']} (atterrissage) et {reports[1]['frame']} (KO direct).")
     a.record('C6 • Retraits entre F4 et F5. Le second os et le verrou restent actifs jusqu’à chaque interruption.')
-    a.record(f"C6 • KO au passage {player[dead]['tick']}, réapparition à {player[spawn]['tick']}. Verrou effacé sous le même projet.")
+    a.record(f"C6 • KO au passage {player[dead]['tick']}, {len(waiting)} relevé(s) en attente, réapparition à {player[spawn]['tick']}. Verrou effacé sous le même projet.")
     a.record('C6 • Après réapparition, les cinq os et la zone suivent la fenêtre native F7–F9. Vitesse normale.')
     return dict(moves=reports,death=player[dead]['seq'],rebirth=player[spawn]['seq'])
 
@@ -332,7 +348,8 @@ def diagnose(c,work):
             changes[-1][2]=d['frame']
         last=state
     a.record('Plante • passage, frames début et fin, projet, segment, statut, mouvement, air, verrou, vitesse, corps, zone, os')
-    for item in changes[:72]:
+    # Garder aussi la fin du coup témoin si la préparation a généré beaucoup de lignes.
+    for item in (changes if len(changes)<=72 else changes[:12]+changes[-60:]):
         a.record(str(item))
 
 
@@ -369,3 +386,54 @@ class Return:
 
 def main(finish):
     c1.main(Return(finish))
+
+
+def reread(name,run,finish):
+    """Relire les seules archives sans relancer le jeu ni écrire de verdict."""
+    os.environ['GIT_OPTIONAL_LOCKS']='0'
+    a.logfile=None
+    c,_,_=a.load_code()
+    return review_saved(c,name,run,finish)
+
+
+def review_saved(c,name,run,finish,current=None):
+    check(re.fullmatch(r'A75_C6_[0-9]{8}_[0-9]{6}_[0-9]{6}',name)
+          and re.fullmatch(r'[0-9a-f]{32}',run),'Séance C6 invalide')
+    case=Return(finish)
+    work=c.plain(a.STORE/name/case.stage)
+    out=c.plain(work/'pilot')
+    plan=c.load_plan(out)
+    check(plan['config']['run']==run and plan['config']['build']==a.REV,'Autre capture ou révision')
+    a.record('C6 • Archives en lecture seule • '+name)
+    intent=c.read(c.plain(work/'intent.json'))
+    install=c.plain(work/'installation.json')
+    before=intent['before']
+    sd=Path(intent['sd'])
+    built=c.plain(work/'live.nro')
+    check(intent['build']==a.REV and intent['checker']==c.digest(Path(a.__file__))
+          and intent['expected']==c.digest(install) and c.PRIORITIES.as_posix() not in before
+          and c.read(install)==dict(mode='live',files=a.contents(c,built),inventory=plan['before']),
+          'Journal de préparation ou installation différente')
+    remaining={k:v for k,v in before.items() if not any(Path(k).is_relative_to(rel) for rel in a.targets(c))}
+    if current is None:
+        info=b.audit_a(a,c,before,sd,built)
+    else:
+        check(current['before']==before and current['sd']==str(sd) and current['candidate']==c.digest(built)
+              and current['build']==a.REV,'Copie ou Live différents de C6')
+        info=deepcopy(current)
+    spec,project=case.reference(c,info,remaining)
+    check(run not in info['runs'] and c.digest(c.plain(out/'modproject.json'))==c.digest(project),
+          'Capture réutilisée ou projet différent')
+    history=c.plain(work.parent/'suivi.txt').read_text('utf-8-sig')
+    status=c5.session_exit(history,case.stage)
+    try:
+        reports=c1.review(c,work,info,spec,project,remaining,case)
+    except ValueError as exc:
+        a.record('C6 • Non validé • '+str(exc))
+        if c.read(c.plain(out/'finish.json')).get('diag')==c.digest(c.plain(out/'diag.txt')):
+            diagnose(c,work)
+        raise
+    a.record(case.result+' • Restauration vérifiée.')
+    a.record('Sortie BSD après capture '+status+(' • anormale' if status!='0x00000000' else ''))
+    a.record('Empreinte de fin '+c.digest(out/'finish.json')+' • aucun fichier de séance modifié.')
+    return reports
