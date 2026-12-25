@@ -324,7 +324,7 @@ def verify(rows,raw,log,gravity):
     return full
 
 
-def review(c,work,info,spec,project,remaining):
+def review(c,work,info,spec,project,remaining,case=None):
     out=work/'pilot'
     plan,rows=c.verify(out,a.REV)
     a.check_recording(plan,rows)
@@ -343,6 +343,8 @@ def review(c,work,info,spec,project,remaining):
           and raw.count('NRO2 Live without autonomous rules')==1 and 'NRO2 refused' not in raw
           and 'NRO2 restore failed' not in raw and 'NRO2 late package refused' not in raw,
           'Séance, installation ou restauration non conforme')
+    if case is not None:
+        return case.verify(rows,raw,log,spec)
     return verify(rows,raw,log,spec['checks'][0]['frames']['5']['stall'])
 
 
@@ -389,7 +391,9 @@ def reread(name,run_id):
     return reports
 
 
-def run(c,p,root):
+def run(c,p,root,case=None):
+    stage='C1' if case is None else case.stage
+    check(stage in ('C1','C2'),'Cas de test inconnu')
     c.closed()
     first=c.plain(a.STORE/'A75_Premier')
     old=c.read(c.plain(first/'backup.json'))
@@ -398,31 +402,40 @@ def run(c,p,root):
     source,base,copy=a.isolated(c,sd)
     check(old['build']==a.PREVIOUS and root.parent==a.STORE and not {copy,base}.intersection(root.parents)
           and c.PRIORITIES.as_posix() not in before,'Cible ou référence différente')
-    previous=[c.plain(x.parent) for x in a.STORE.glob('A75_C1_*/C1/intent.json')
+    previous=[c.plain(x.parent) for x in a.STORE.glob(f'A75_{stage}_*/{stage}/intent.json')
               if not c.plain(x.parent/'restored.json').exists()]
     if previous:
         check(len(previous)==1 and c.read(previous[0]/'installation.json')['mode']=='live',
-              'Reprise C1 ambiguë')
+              'Reprise ambiguë')
         b.restore(a,c,previous[0],sd,before)
         check(c.inventory(source)==before,'Écart sur la source')
         a.show('Copie restaurée','Essai interrompu conservé. Envoie le bilan sans relancer.')
         return
     check(not any(not (f.parent/'restored.json').exists() for f in a.STORE.glob('A75_B_*/B*/intent.json')),
           'Une restauration B reste à vérifier')
+    if case is not None:
+        check(not any(not (f.parent/'restored.json').exists() for f in a.STORE.glob('A75_C1_*/C1/intent.json')),
+              'Une restauration C1 reste à vérifier')
     exe,remaining=a.check_pair(c,first,source,base,copy,sd,before)
     built=c.plain(a.REPO/'plugins/slight_replica/target/aarch64-skyline-switch/release'/c.LIVE.name)
     info=b.audit_a(a,c,before,sd,built)
-    spec,project=reference(c,info)
-    for f in a.STORE.glob('A75_C1_*/C1/conforme.json'):
+    if case is None:
+        spec,project=reference(c,info)
+    else:
+        spec,project=case.reference(c,info,remaining)
+    for f in a.STORE.glob(f'A75_{stage}_*/{stage}/conforme.json'):
         stamp=c.read(c.plain(f))
         if stamp['info']==info:
-            reports=review(c,f.parent,info,spec,project,remaining)
+            reports=review(c,f.parent,info,spec,project,remaining,case)
             check(stamp['reports']==reports and stamp['finish']==c.digest(f.parent/'pilot/finish.json'),
-                  'Ancien bilan C1 différent')
-            a.show('C1 déjà vérifié','Aucun rejeu. Envoie le bilan de '+str(f.parent))
+                  'Ancien bilan différent pour '+stage)
+            a.show(stage+' déjà vérifié','Aucun rejeu. Envoie le bilan de '+str(f.parent))
             return
+    if case is not None:
+        check(not any(a.STORE.glob(f'A75_{stage}_*/{stage}/intent.json')),
+              'Une séance existe déjà. Aucun nouveau lancement.')
     check(shutil.disk_usage(root).free>=512*2**20,'Espace libre insuffisant')
-    work=c.plain(root/'C1')
+    work=c.plain(root/stage)
     work.mkdir()
     c.write_new(work/'scenario.json',spec)
     diag=c.plain(sd/c.DIAG)
@@ -430,7 +443,7 @@ def run(c,p,root):
     check(c.digest(diag)==c.digest(work/'diag-precedent.txt'),'Diagnostic mal sauvegardé')
     a.load_code()
     c.closed()
-    a.show('C1 • Sauvegarde','La copie va démarrer. Laisse Visionary fermé.')
+    a.show(stage+' • Sauvegarde','La copie va démarrer. Laisse Visionary fermé.')
     try:
         inventory=b.install(a,c,work,sd,info,'live',remaining,None,built)
         plan=c.prepare(sd,work/'pilot',a.REV,'live',work/'scenario.json',project)
@@ -438,48 +451,53 @@ def run(c,p,root):
               plan['project']==c.digest(project),'Projet ou installation modifiés')
         text=('Dr. Mario J1 et un seul Mario CPU immobile, premiers costumes, à 0 %. '
               'Terrain d’entraînement. Reste loin de Mario et attends le vert.')
-        status=a.capture_live(c,p,work,sd,exe,plan,guide,text,reader=Trace)
+        play=guide if case is None else case.guide
+        if case is not None:
+            text=case.instructions
+        status=a.capture_live(c,p,work,sd,exe,plan,play,text,reader=Trace)
     finally:
         if (work/'intent.json').exists():
             b.restore(a,c,work,sd,before)
         check(c.inventory(source)==c.inventory(sd)==before,'Inventaire final différent')
         a.record('Inventaire de la source inchangé. Copie vérifiée.')
-    reports=review(c,work,info,spec,project,remaining)
+    reports=review(c,work,info,spec,project,remaining,case)
     check(status & 0xFFFFFFFF in (0,0xC0000374),'Sortie BSD différente à examiner')
     c.write_new(work/'conforme.json',dict(info=info,run=plan['config']['run'],reports=reports,
                 checker=c.digest(Path(__file__)),finish=c.digest(work/'pilot/finish.json'),exit_code=status))
     warning=' Sortie BSD anormale après capture.' if status else ''
-    a.show('C1 • Trois retours vérifiés','Copie restaurée.'+warning+' Envoie le bilan.',
+    a.show('C1 • Trois retours vérifiés' if case is None else case.result,'Copie restaurée.'+warning+' Envoie le bilan.',
            '#ffc891' if status else GREEN)
 
 
-def worker():
+def worker(case=None):
+    stage='C1' if case is None else case.stage
     try:
         import msvcrt
         c,_,p=a.load_code()
         with c.plain(a.STORE/'A75_Reprise.lock').open('a+b') as lock:
             lock.seek(0)
             msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
-            root=c.plain(a.STORE/('A75_C1_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')))
+            root=c.plain(a.STORE/(f'A75_{stage}_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')))
             root.mkdir()
             a.logfile=root/'suivi.txt'
             a.record('Résultats locaux '+str(root))
-            a.show('C1 • Vérifications','Laisse Ryujinx et Visionary fermés. Je relis la référence de la cape.')
-            run(c,p,root)
+            a.show(stage+' • Vérifications','Laisse Ryujinx et Visionary fermés pendant la relecture.')
+            run(c,p,root,case)
     except Exception as exc:
         a.record(traceback.format_exc())
-        a.show('C1 • Essai non validé',str(exc)+' • Envoie le bilan, sans relancer.','#ffb396')
+        a.show(stage+' • Essai non validé',str(exc)+' • Envoie le bilan, sans relancer.','#ffb396')
     finally:
         a.messages.put(None)
 
 
-def main():
+def main(case=None):
+    stage='C1' if case is None else case.stage
     os.environ["GIT_OPTIONAL_LOCKS"]="0"
     import tkinter as tk
     from tkinter import ttk
     check(os.name=='nt' and sys.version_info>=(3,10),'Windows et Python 3.10+ requis')
     win=tk.Tk()
-    win.title('Visionary 75   •   C1')
+    win.title('Visionary 75   •   '+stage)
     win.geometry('540x216+20+44')
     win.minsize(310,164)
     win.attributes('-topmost',True)
@@ -506,7 +524,7 @@ def main():
         button.configure(text='Bilan copié')
     button=ttk.Button(bar,text='Copier le bilan',command=copy)
     button.pack(side='left',padx=8,pady=6)
-    ttk.Button(bar,text='Voir le bilan',command=lambda:render('C1','\n'.join(a.history),'#a6cbff')).pack(side='left')
+    ttk.Button(bar,text='Voir le bilan',command=lambda:render(stage,'\n'.join(a.history),'#a6cbff')).pack(side='left')
     def refresh():
         try:
             while True:
@@ -518,8 +536,8 @@ def main():
                 render(*message)
         except queue.Empty:
             win.after(60,refresh)
-    render('C1 • Dr. Mario','Vérification de la copie en cours.','#a6cbff')
-    threading.Thread(target=worker,daemon=False).start()
+    render('C1 • Dr. Mario' if case is None else case.title,'Vérification de la copie en cours.','#a6cbff')
+    threading.Thread(target=worker,args=(case,),daemon=False).start()
     refresh()
     win.mainloop()
 
