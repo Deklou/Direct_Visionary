@@ -169,6 +169,7 @@ def verify(rows,raw,log,spec):
 
 class Pause:
     stage='C7P'
+    title='C7 • Pause en entraînement'
     instructions=('Plante J1, Mario CPU immobile, premiers costumes, à 0 %. Terrain d’entraînement. '
                   'Commence à 1x, menu fermé. Aucun coup à faire.')
     result='C7 • Coups relus, pause et reprise vérifiées séparément'
