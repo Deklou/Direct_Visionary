@@ -393,7 +393,7 @@ def reread(name,run_id):
 
 def run(c,p,root,case=None):
     stage='C1' if case is None else case.stage
-    check(stage in ('C1','C2','C3','C4'),'Cas de test inconnu')
+    check(stage in ('C1','C2','C3','C4','C5'),'Cas de test inconnu')
     c.closed()
     first=c.plain(a.STORE/'A75_Premier')
     old=c.read(c.plain(first/'backup.json'))
@@ -424,6 +424,11 @@ def run(c,p,root,case=None):
         spec,project=reference(c,info)
     else:
         spec,project=case.reference(c,info,remaining)
+    if isinstance(project,dict):
+        path=c.plain(root/'modproject.json')
+        c.write_new(path,project)
+        check(c.read(path)==project,'Projet de mesure différent')
+        project=path
     for f in a.STORE.glob(f'A75_{stage}_*/{stage}/conforme.json'):
         stamp=c.read(c.plain(f))
         if stamp['info']==info:
@@ -491,6 +496,8 @@ def worker(case=None):
             run(c,p,root,case)
     except Exception as exc:
         a.record(traceback.format_exc())
+        if hasattr(case,'interrupted') and 'root' in locals():
+            case.interrupted(root/stage)
         a.show(stage+' • Essai non validé',str(exc)+' • Envoie le bilan, sans relancer.','#ffb396')
     finally:
         a.messages.put(None)
