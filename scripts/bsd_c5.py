@@ -2,6 +2,7 @@
 from copy import deepcopy
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import re
 import socket
@@ -23,6 +24,7 @@ c1,a,b,check=c4.c1,c4.a,c4.b,c4.check
 C4_ENGINE='8ccf7b113a231d0536402fdee3b376c71ac9ce3426de618a2b1fad95fe878d3a'
 C4_READER='9ca566ccdc27cdb5181ed92b20d352a033eb5697547c3db97fb04bb7fa5925eb'
 JUMP=b.hash40('jump_f')
+SQUAT=b.hash40('jump_squat')
 JUMPS=(JUMP,)+tuple(b.hash40(name) for name in ('jump_b','jump_f_mini','jump_b_mini'))
 SPECIAL=b.hash40('fall_special')
 FALL=b.hash40('fall')
@@ -232,6 +234,24 @@ def active(r):
     return r['data']['locked'] or r['data']['timer'] is not None
 
 
+def takeoff(samples,start,end):
+    # La situation peut déjà être aérienne sur le dernier relevé de préparation.
+    # Conserver ce relevé pour la continuité, mais compter le verrou à partir du saut.
+    i=start
+    while i<end and samples[i]['data']['motion']==SQUAT:
+        i+=1
+    if i==start:
+        return start
+    prefix=samples[start:i]
+    check(i<end and start>0 and samples[i]['data']['motion'] in JUMPS and
+          samples[i]['data']['status']==11 and samples[i]['data']['frame']==0 and
+          not active(samples[i]) and samples[i]['tick']-prefix[0]['tick'] in (0,1) and
+          all(r['data']['status']==10 and not active(r) and
+              b.actor(r['data'])==b.actor(samples[i]['data']) for r in prefix),
+          f"Transition de saut ambiguë au passage {samples[start]['tick']}")
+    return i
+
+
 def countdown(span,slot):
     # Le CPU peut être observé deux fois sur le même passage de J1.
     timed=[i for i,r in enumerate(span) if r['data']['timer'] is not None]
@@ -260,12 +280,16 @@ def cpu_review(cpu,events):
     lo,hi=events[1]['seq'],events[BOTH]['seq']
     switches=[r['seq'] for r in events[2:BOTH]]
     proofs=[]
+    transitions=0
     for start,end in air_segments(cpu):
-        span=cpu[start:end]
-        if not (lo<span[0]['seq'] and cpu[end]['seq']<hi):
+        if not (lo<cpu[start]['seq'] and cpu[end]['seq']<hi):
             continue
-        if span[0]['data']['motion'] not in JUMPS:
-            continue
+        begin=takeoff(cpu,start,end)
+        transitions+=int(begin!=start)
+        span=cpu[begin:end]
+        check(start>0 and span[0]['data']['motion'] in JUMPS and
+              span[0]['data']['status']==11 and span[0]['data']['frame']==0 and not active(span[0]),
+              f"Départ du CPU non identifié au passage {span[0]['tick']}")
         check(len({b.actor(r['data']) for r in span})==1 and
               all(y['tick']-x['tick'] in (0,1) for x,y in zip(span,span[1:])),
               'Suivi du CPU interrompu pendant le saut témoin')
@@ -275,6 +299,11 @@ def cpu_review(cpu,events):
         check(end+1<len(cpu) and not active(cpu[end+1]),'Verrou du CPU après atterrissage')
         if cuts:
             proofs.append(dict(first=span[0]['seq'],last=span[-1]['seq'],changes=cuts))
+            for left,right in zip(readings,readings[1:]):
+                if any(left['seq']<s<right['seq'] for s in cuts):
+                    a.record(f"CPU • projets {left['generation']} → {right['generation']} • "
+                             f"compteur {left['data']['timer']} → {right['data']['timer']}")
+    a.record(f"CPU • {transitions} départ(s) avec préparation déjà en l’air.")
     check(proofs,'Aucun changement de J1 encadré par le compteur actif du CPU')
     disabled=[r for r in cpu if events[BOTH]['seq']<r['seq']<events[BOTH+1]['seq']]
     check(any(r['data']['motion'] in JUMPS and r['data']['frame']>=7 for r in disabled)
@@ -288,7 +317,8 @@ def player_review(samples,events,restored,cut):
     check(len(spans)==4,f'{len(spans)} sauts de J1 terminés sur quatre attendus')
     reports=[]
     for n,(start,end) in enumerate(spans,1):
-        span=samples[start:end]
+        begin=takeoff(samples,start,end)
+        span=samples[begin:end]
         check(start and end+1<len(samples) and span[0]['data']['motion']==JUMP and
               span[0]['data']['frame']<=1 and not active(span[0]) and
               all(y['tick']==x['tick']+1 for x,y in zip(span,span[1:])),
@@ -446,3 +476,79 @@ class Mirror:
 
 def main(run):
     c1.main(Mirror(run))
+
+
+def boundaries(rows):
+    for k,label in enumerate(('J1','CPU')):
+        samples=[r for r in rows if r['event']=='fighter' and r['data']['costume']==k]
+        def describe(r):
+            d=r['data']
+            return (r['tick'],r['generation'],d['serial'],d['status'],hex(d['motion']),
+                    round(d['frame'],2),int(d['air']),int(d['locked']),d['timer'])
+        a.record(label+' • tick, projet, segment, statut, mouvement, frame, air, verrou, compteur')
+        for start,end in air_segments(samples):
+            if samples[start]['generation']<2 and k:
+                continue
+            a.record(f"{label} • {samples[start]['tick']} à {samples[end]['tick']} • "+
+                     str([describe(r) for r in samples[max(0,start-1):min(end,start+3)]+samples[end-1:end+2]]))
+        if k:
+            for i,r in enumerate(samples[1:],1):
+                prev=samples[i-1]
+                if r['generation']!=prev['generation'] and (r['generation'] in (26,27,0)
+                        or prev['data']['timer'] is not None and r['data']['timer'] is not None):
+                    a.record(f'CPU • changement {describe(prev)} → {describe(r)}')
+    a.record('C5 • Garde la capture. Aucun rejeu.')
+
+
+def reread(name,run,previous):
+    """Contrôler les archives sans relancer le jeu ni écrire de verdict."""
+    os.environ['GIT_OPTIONAL_LOCKS']='0'
+    a.logfile=None
+    c,_,_=a.load_code()
+    return review_saved(c,name,run,previous)
+
+
+def review_saved(c,name,run,previous,current=None):
+    check(re.fullmatch(r'A75_C5_[0-9]{8}_[0-9]{6}_[0-9]{6}',name)
+          and re.fullmatch(r'[0-9a-f]{32}',run),'Séance C5 invalide')
+    case=Mirror(previous)
+    work=c.plain(a.STORE/name/'C5')
+    out=c.plain(work/'pilot')
+    plan=c.load_plan(out)
+    check(plan['config']['run']==run and run!=previous and plan['config']['build']==a.REV,
+          'Autre capture ou révision')
+    a.record('C5 • Archives en lecture seule • '+name)
+    intent=c.read(c.plain(work/'intent.json'))
+    install=c.plain(work/'installation.json')
+    before=intent['before']
+    sd=Path(intent['sd'])
+    built=c.plain(work/'live.nro')
+    check(intent['build']==a.REV and intent['checker']==c.digest(Path(a.__file__))
+          and intent['expected']==c.digest(install) and c.PRIORITIES.as_posix() not in before
+          and c.read(install)==dict(mode='live',files=a.contents(c,built),inventory=plan['before']),
+          'Journal de préparation ou installation différente')
+    remaining={k:v for k,v in before.items() if not any(Path(k).is_relative_to(rel) for rel in a.targets(c))}
+    if current is None:
+        info=b.audit_a(a,c,before,sd,built)
+    else:
+        check(current['before']==before and current['sd']==str(sd) and current['candidate']==c.digest(built)
+              and current['build']==a.REV,'Copie ou Live différents de C5')
+        info=deepcopy(current)
+    spec,expected=case.reference(c,info,remaining)
+    project=c.plain(work.parent/'modproject.json')
+    check(run not in info['runs'] and c.read(project)==expected,'Capture réutilisée ou projet différent')
+    history=c.plain(work.parent/'suivi.txt').read_text('utf-8-sig')
+    exits=re.findall(r'Sortie BSD (0x[0-9A-F]{8})',history)
+    check(exits in (['0x00000000'],['0xC0000374']) and
+          0<=history.find('Capture terminée.')<history.find('Sortie BSD '),'Fin de capture à vérifier')
+    try:
+        reports=c1.review(c,work,info,spec,project,remaining,case)
+    except ValueError as exc:
+        a.record('C5 • Non validé • '+str(exc))
+        _,rows=c.verify(out,a.REV)
+        boundaries(rows)
+        raise
+    a.record('C5 • Verrous et compteurs des deux Mario, reconnexion et restauration vérifiés.')
+    a.record('Sortie BSD après capture '+exits[0]+(' • anormale' if exits[0]!='0x00000000' else ''))
+    a.record('Empreinte de fin '+c.digest(out/'finish.json')+' • aucun fichier de séance modifié.')
+    return reports
