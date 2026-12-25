@@ -508,6 +508,23 @@ def reread(name,run,previous):
     return review_saved(c,name,run,previous)
 
 
+def session_exit(history,stage):
+    # Les relectures précédentes écrivent aussi « Sortie BSD après capture ».
+    # Seul le message direct du processus contient le code juste après « BSD ».
+    lines=[re.sub(r'^\d{2}:\d{2}:\d{2}  ', '',line) for line in history.splitlines()]
+    starts=[i for i,line in enumerate(lines) if line.startswith(stage+' • Sauvegarde | ')]
+    ends=[i for i,line in enumerate(lines) if line=='Ferme la copie de Ryujinx | Capture terminée. Garde le panneau ouvert.']
+    exits=[i for i,line in enumerate(lines) if line.startswith('Sortie BSD ')
+           and not line.startswith('Sortie BSD après capture ')]
+    check(len(starts)==len(ends)==len(exits)==1 and starts[0]<ends[0]<exits[0] and
+          not any(line.startswith('Mesure interrompue |') for line in lines[starts[0]:exits[0]]),
+          'Début, fin ou sortie de la séance à vérifier')
+    for code in (0,0xC0000374):
+        if lines[exits[0]]=='Sortie BSD '+a.exit_text(code):
+            return f'0x{code:08X}'
+    raise ValueError('Sortie BSD différente à examiner')
+
+
 def review_saved(c,name,run,previous,current=None):
     check(re.fullmatch(r'A75_C5_[0-9]{8}_[0-9]{6}_[0-9]{6}',name)
           and re.fullmatch(r'[0-9a-f]{32}',run),'Séance C5 invalide')
@@ -538,9 +555,7 @@ def review_saved(c,name,run,previous,current=None):
     project=c.plain(work.parent/'modproject.json')
     check(run not in info['runs'] and c.read(project)==expected,'Capture réutilisée ou projet différent')
     history=c.plain(work.parent/'suivi.txt').read_text('utf-8-sig')
-    exits=re.findall(r'Sortie BSD (0x[0-9A-F]{8})',history)
-    check(exits in (['0x00000000'],['0xC0000374']) and
-          0<=history.find('Capture terminée.')<history.find('Sortie BSD '),'Fin de capture à vérifier')
+    status=session_exit(history,case.stage)
     try:
         reports=c1.review(c,work,info,spec,project,remaining,case)
     except ValueError as exc:
@@ -549,6 +564,6 @@ def review_saved(c,name,run,previous,current=None):
         boundaries(rows)
         raise
     a.record('C5 • Verrous et compteurs des deux Mario, reconnexion et restauration vérifiés.')
-    a.record('Sortie BSD après capture '+exits[0]+(' • anormale' if exits[0]!='0x00000000' else ''))
+    a.record('Sortie BSD après capture '+status+(' • anormale' if status!='0x00000000' else ''))
     a.record('Empreinte de fin '+c.digest(out/'finish.json')+' • aucun fichier de séance modifié.')
     return reports
