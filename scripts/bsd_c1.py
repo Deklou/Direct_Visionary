@@ -393,7 +393,7 @@ def reread(name,run_id):
 
 def run(c,p,root,case=None):
     stage='C1' if case is None else case.stage
-    check(stage in ('C1','C2','C3','C4','C5'),'Cas de test inconnu')
+    check(stage in ('C1','C2','C3','C4','C5','C6'),'Cas de test inconnu')
     c.closed()
     first=c.plain(a.STORE/'A75_Premier')
     old=c.read(c.plain(first/'backup.json'))
