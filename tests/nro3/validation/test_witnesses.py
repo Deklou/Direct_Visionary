@@ -271,3 +271,102 @@ class Witnesses(unittest.TestCase):
         self.rows[3]["data"]["partial"]=False
         with self.assertRaises(ValueError):
             verify(raw)
+
+    def test_only_the_last_prepared_update_can_be_installed(self):
+        def event(name, generation, client=1):
+            row = actor(name, 0, client if name == "installed" else 0)
+            row["data"].update(client=client, generation=generation)
+            if name == "installed":
+                row["generation"] = generation
+            return row
+
+        def prepare(n):
+            return [event("received", n), event("prepared", n)]
+
+        def publish(n):
+            return event("installed", n)
+
+        first = prepare(1) + [publish(1)]
+        changes = prepare(2) + prepare(3)
+        latest = prepare(4) + [publish(4)]
+        self.assertEqual(w.editor_updates(first + changes + [publish(3)] + latest, 1), [(2, 3)])
+        self.assertEqual(w.editor_updates(first + prepare(3) + [publish(3)] + latest, 1), [])
+        for bad in (changes + [publish(2)], changes, prepare(2) + [publish(3)],
+                    prepare(2) + [publish(2), publish(2)], prepare(1) + [publish(1)],
+                    [event("received", 2)], [event("prepared", 2)], [event("received", 2, 7)],
+                    [event("received", 2), event("prepared", 2, 7)], [publish(3)]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                w.editor_updates(first + bad, 1)
+
+    def test_editor_reopens_after_intermediate_preparation(self):
+        rows = [actor("start", 1, 0)]
+        opens = []
+        for n in (1, 2):
+            start = len(rows)
+            active = (0, 0)
+            for gen in ([1, 2, 3, 4] if n == 1 else [1, 3, 4, 5]):
+                for ev in ("received", "prepared"):
+                    row = actor(ev, len(rows)+1, active[0])
+                    row.update(generation=active[1], data=dict(client=n, generation=gen))
+                    rows.append(row)
+                if gen == 2:
+                    continue
+                active = (n, gen)
+                row = actor("installed", len(rows)+1, n, partial=False)
+                row.update(generation=gen)
+                rows.append(row)
+            cue = len(rows)+1
+            rows.extend([dict(actor("fighter", cue, n), generation=active[1]),
+                         actor("restored", cue+1, 0), actor("fighter", cue+2, 0)])
+            opens.append(dict(start=start, cue=cue, restored=cue+1, after=cue+2, client=n,
+                              game=99, pid=n, forced=n==1, exit=int(n==1), project=self.plan["project"],
+                              sha="7"*64, port=7878, peer="127.0.0.1:12345"))
+        log = dict(opens=opens)
+        w.reopen(self.plan, rows, log)
+        for pos, change in [(7, dict(event="fighter")), (8, dict(generation=2)), (8, dict(event="fighter")),
+                            (4, dict(data=dict(client=2, generation=2))),
+                            (opens[0]["restored"], dict(client=1)), (-2, dict(event="fighter")),
+                            (-1, dict(event="received"))]:
+            altered = deepcopy(rows)
+            altered[pos].update(change)
+            with self.subTest(pos=pos), self.assertRaises(ValueError):
+                w.reopen(self.plan, altered, log)
+        for key, value in (("forced", True), ("client", 1)):
+            altered = deepcopy(log)
+            altered["opens"][1][key] = value
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                w.reopen(self.plan, rows, altered)
+        with self.assertRaises(ValueError):
+            w.reopen(self.plan, rows + [actor("received", len(rows)+1, 0)], log)
+
+    def test_queued_cancel_needs_actual_transition_on_the_next_tick(self):
+        expected = dict(trait=["packun", "weight", "Float(23)"], cancel=[81, 37, "Shield", 27])
+        self.rows[3]["data"]["partial"] = True
+        self.rows[4]["data"].update(frame=15., status=47)
+        self.rows[7]["data"]["status"] = 27
+        decision = ("CANCEL target=Shield kind=81 status=47 motion=0x25 frame=15.00 air=true "
+                    "native=true term=true granted=true after=47 queue=27")
+
+        def verify(rows, rule=decision):
+            text = ["V75 "+json.dumps(row) for row in rows]
+            text.insert(5, rule)
+            text.insert(3, "TRAITS packun weight +0x4: Float(22) -> Float(23)")
+            w.mixed(rows, "\n".join(text), expected)
+
+        verify(self.rows)
+        for old, new in (("after=47", "after=20"), ("queue=27", "queue=0"), ("term=true", "term=false"),
+                         ("granted=true","granted=false"), ("air=true","air=false"),
+                         ("frame=15.00","frame=15.25"), ("native=true","native=false"),
+                         ("queue=27","queue=0 queue=27")):
+            with self.subTest(rule=old), self.assertRaises(ValueError):
+                verify(self.rows, decision.replace(old, new))
+        for change in (dict(serial=9), dict(status=47), dict(costume=1), dict(kind=0), dict(object=42)):
+            rows = deepcopy(self.rows)
+            rows[7]["data"].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(rows)
+        for change in (dict(tick=2), dict(generation=3), dict(client=2)):
+            rows = deepcopy(self.rows)
+            rows[7].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(rows)

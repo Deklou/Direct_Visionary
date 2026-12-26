@@ -74,10 +74,37 @@ def silence(rows, log, raw):
             "Expiration absente ou déconnexion explicite")
 
 
+def editor_updates(span, client):
+    """Delivery keeps just one prepared update between publications."""
+    received = pending = None
+    active = (0, 0)
+    latest, replaced = 0, []
+    for row in span:
+        event = row["event"]
+        if event == "received":
+            key = pair(row["data"])
+            require(received is None and key[0] == client and key[1] > latest,
+                    "Réception d’un autre client ou ordre des mises à jour incohérent")
+            received, latest = key, key[1]
+        elif event == "prepared":
+            require(pair(row["data"]) == received, "Mise à jour préparée sans réception correspondante")
+            if pending is not None:
+                replaced.append((pending[1], received[1]))
+            pending, received = received, None
+        elif event == "installed":
+            require(pair(row) == pending, "Installation sans préparation ou mise à jour périmée")
+            active, pending = pending, None
+        elif event in ("fighter", "dispatch"):
+            require(pair(row) == active, "Projet observé sans installation correspondante")
+    require(received is None and pending is None, "Mise à jour sans suite à la fermeture")
+    return replaced
+
+
 def reopen(plan, rows, log):
     ops = log["opens"]
     require(len(ops) == 2 and len({x["pid"] for x in ops}) == 2 and ops[0]["game"] == ops[1]["game"]
-            and type(ops[0]["exit"]) is int and ops[0]["exit"] != 0 and ops[0]["forced"] is True and type(ops[1]["exit"]) is int and ops[1]["exit"] == 0
+            and type(ops[0]["exit"]) is int and ops[0]["exit"] != 0 and ops[0]["forced"] is True
+            and type(ops[1]["exit"]) is int and ops[1]["exit"] == 0 and ops[1]["forced"] is False
             and ops[0]["sha"] == ops[1]["sha"] and re.fullmatch("[0-9a-f]{64}", ops[0]["sha"])
             and plan["project"] and all(o["project"] == plan["project"] for o in ops)
             and all(re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]{0,4}", o["peer"])
@@ -95,16 +122,18 @@ def reopen(plan, rows, log):
                 and all(r["event"] == "installed" and not r["data"]["partial"] for r in events[:-1])
                 and pair(rows[start-1]) == (0,0) and pair(rows[cue-1]) == pair(events[-2]),
                 "Cycle installation et restauration incomplet")
-        ids = [pair(r) for r in events[:-1]]
-        require(ids[0][1] == 1 and len({i[0] for i in ids}) == 1
-                and all([pair(r["data"]) for r in span if r["event"] == ev] == ids
-                        for ev in ("received","prepared"))
-                and any(r["event"] == "fighter" and pair(r) == (0,0) for r in rows[end:after]),
-                "Client, génération ou retour au jeu incohérent")
-        clients.add(ids[0][0])
+        client, first = pair(events[0])
+        require(first == 1 and client > 0 and entry.get("client", client) == client,
+                "Client ou première installation incohérente")
+        editor_updates(span, client)
+        require(pair(events[-1]) == (0,0) and any(
+                r["event"] == "fighter" and pair(r) == (0,0) for r in rows[end:after]),
+                "Retour au jeu de base non observé")
+        clients.add(client)
         previous = after
     require(len(clients) == 2 and sum(e["event"]=="restored" for e in results(rows)) == 2
-            and all(any(o["start"] < e["seq"] <= o["restored"] for o in ops) for e in results(rows)),
+            and all(any(o["start"] < e["seq"] <= o["restored"] for o in ops)
+                    for e in rows if e["event"] in ("received","prepared","installed","restored","refused","superseded")),
             "Client réutilisé ou événement hors des deux ouvertures")
 
 
@@ -212,46 +241,63 @@ def native(folder, sources):
 
 
 def mixed(rows, raw, expected):
-    """Require a written trait and a native cancel response within the conflict scenario."""
-    writes, verified, attempts = set(), set(), set()
-    seen, key = 0, None
+    """Match a trait and a native decision to the next sample of its actual fighter."""
+    kind, motion, target, destination = expected["cancel"]
+    seen, key, written = 0, None, False
+    pending, verified = {}, []
     for line in raw.splitlines():
         if line.startswith("V75 "):
             row = rows[seen]
             seen += 1
-            if row["event"] in ("restored","installed"):
+            if row["event"] in ("restored", "installed"):
                 key = pair(row) if row["event"] == "installed" and row["data"]["partial"] else None
-                attempts.clear()
+                pending.clear()
                 if not pair(row)[0]:
-                    writes.clear()
-            if key and row["event"] == "fighter" and pair(row) == key:
+                    written = False
+            if row["event"] == "fighter":
                 d = row["data"]
-                if (d["kind"],d["object"],d["serial"],d["status"]) in attempts and writes:
-                    verified.add(key)
-                attempts = {a for a in attempts if a[:3] != (d["kind"],d["object"],d["serial"])}
+                origin = pending.pop(d["object"], None)
+                if origin is None or not written or not key or pair(row) != key:
+                    continue
+                prev = origin["data"]
+                if (d["status"] == destination and row["tick"] == origin["tick"] + 1
+                        and all(d[k] == prev[k] for k in ("kind", "serial", "costume"))):
+                    verified.append((origin, row))
             continue
-        write = re.fullmatch(r"TRAITS (\w+) (\w+) \+0x[0-9a-f]+: (.+) -> (.+)",line)
-        if write and [write[1],write[2]] == expected["trait"][:2]:
-            writes.clear()
-            if write[4]==expected["trait"][2] and write[3] != write[4]:
-                writes.add(write.groups()[:2])
+        write = re.fullmatch(r"TRAITS (\w+) (\w+) \+0x[0-9a-f]+: (.+) -> (.+)", line)
+        if write and [write[1], write[2]] == expected["trait"][:2]:
+            pending.clear()
+            written = write[4] == expected["trait"][2] and write[3] != write[4]
         if line.startswith("TRAITS table snapshot:") and not re.search(
                 r" restored=0 back_to_base=0 changed_elsewhere=0 skipped=0$", line):
-            writes.clear()
-        if key and writes and line.startswith("CANCEL target=") and " native=true " in line:
-            data = dict(re.findall(r"(\w+)=([^ ]+)",line))
-            after = int(data["after"])
-            if [int(data["kind"]),int(data["motion"],0),data["target"],after] != expected["cancel"]:
-                continue
-            who = {(d["kind"],d["object"],d["serial"],after)
-                   for row in rows[max(0,seen-8):seen] if row["event"]=="fighter" and pair(row)==key
-                   for d in [row["data"]] if d["kind"]==int(data["kind"])
-                   and d["motion"]==int(data["motion"],0) and d["status"]==int(data["status"])
-                   and d["status"] != after}
-            if len(who) == 1:
-                attempts.update(who)
-    require(seen==len(rows) and verified, "Trait et transition native sous conflit non démontrés")
-
+            written = False
+            pending.clear()
+        if not (key and written and line.startswith("CANCEL target=")):
+            continue
+        fields = re.findall(r"(\w+)=([^ ]+)", line)
+        data = dict(fields)
+        if (len(data) != len(fields) or data["native"] != "true" or data["target"] != target
+                or int(data["kind"]) != kind or int(data["motion"], 0) != motion):
+            continue
+        status, after = int(data["status"]), int(data["after"])
+        if status == destination:
+            continue
+        recent = [r for r in rows[max(0, seen-8):seen] if r["event"] == "fighter" and pair(r) == key]
+        candidates = {(d["object"], d["serial"]): r for r in recent for d in [r["data"]]
+                      if (d["kind"], d["motion"], d["status"]) == (kind, motion, status)}
+        if len(candidates) != 1:
+            continue
+        origin, = candidates.values()
+        d = origin["data"]
+        # The callback samples the fighter before the native helper can queue a status.
+        if after != destination and not (
+                after == status and int(data.get("queue", -1)) == destination
+                and data.get("term") == data.get("granted") == "true" and origin is recent[-1]
+                and data["air"] == str(d["air"]).lower() and abs(float(data["frame"])-d["frame"]) <= .005):
+            continue
+        pending[d["object"]] = origin
+    require(seen == len(rows) and verified, "Trait et transition native sous conflit non démontrés")
+    return verified
 
 
 def specific(folder, key, sources, names, trials, build):
