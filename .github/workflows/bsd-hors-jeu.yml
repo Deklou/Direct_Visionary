@@ -5,7 +5,7 @@ on:
     branches: [test/validation-bsd-75]
     paths:
       - .github/workflows/bsd-hors-jeu.yml
-      - scripts/bsd_hors_jeu.py
+      - scripts/bsd_relecture.py
 
 permissions:
   contents: read
@@ -18,11 +18,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: 1e194e7c2c6fcc0f3df2feb391b34bc19e5c3d89
+          ref: 1be485b00715c32311f30b1e097ef46f2245eb1d
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: scripts/bsd_hors_jeu.py
+          sparse-checkout: scripts/bsd_relecture.py
           sparse-checkout-cone-mode: false
           path: pilote
       - id: rust
@@ -39,4 +39,9 @@ jobs:
           restore-keys: |
             editor-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-
       - name: Cas synthétiques sur une copie de la révision testée
-        run: python -I -B -X utf8 pilote/scripts/bsd_hors_jeu.py
+        run: python -I -B -X utf8 pilote/scripts/bsd_relecture.py "$env:RUNNER_TEMP/controles-hote.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: controles-hote
+          path: ${{ runner.temp }}/controles-hote.txt
+          if-no-files-found: error
