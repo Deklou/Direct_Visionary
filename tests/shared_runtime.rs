@@ -6,6 +6,8 @@ mod regressions;
 mod compose;
 #[path = "../plugins/slight_replica/src/standalone_probe/live/state.rs"]
 mod live_state;
+#[path = "../plugins/slight_replica/src/slight/hitbox_viewer/work_flags.rs"]
+mod work_flags;
 use compose::Registry;
 use serde_json::{json, Value};
 
@@ -882,3 +884,52 @@ fn scripted_fighters_are_isolated_only_with_complete_ownership() {
 
 #[path = "nro3/coexistence.rs"]
 mod coexistence;
+
+#[allow(dead_code)]
+#[path = "../plugins/slight_replica/src/standalone_probe/validation/ledger.rs"]
+mod validation_ledger;
+
+#[allow(dead_code)]
+#[path = "../plugins/slight_replica/src/standalone_probe/validation/inbox.rs"]
+mod validation_inbox;
+
+#[test]
+fn work_on_flag_has_one_owner() {
+    // Skyline must never try to relocate a second hook over the first one's branch.
+    let hitbox = include_str!("../plugins/slight_replica/src/slight/hitbox_viewer/mod.rs");
+    let wavedash = include_str!("../plugins/slight_replica/src/slight/wavedash_edge.rs");
+    let targets = [hitbox, wavedash].iter().flat_map(|src| src.lines())
+        .filter(|s| !s.trim_start().starts_with("//"))
+        .filter(|s| s.contains("WorkModule::on_flag") && !s.contains('"')).count();
+    assert_eq!(targets, 1, "duplicate WorkModule::on_flag target");
+    assert_eq!(hitbox.matches("skyline::install_hooks!(hook_work_module_on_flag)").count(), 1);
+    let entry = include_str!("../plugins/slight_replica/src/lib.rs");
+    assert_eq!(entry.matches("hitbox_viewer::install_on_flag()").count(), 1);
+}
+
+#[test]
+fn work_on_flag_only_notifies_after_the_effective_write() {
+    use std::cell::RefCell;
+    for edits in [false, true] {
+        for landing in [false, true] {
+            let hook = work_flags::OnFlag { edits, landing };
+            assert_eq!(hook.enabled(), edits || landing);
+            if !hook.enabled() { continue; }
+            for change in [Some(7), Some(11), None] {
+                let calls = RefCell::new(Vec::new());
+                hook.apply(7,
+                    |id| { calls.borrow_mut().push(("edit", id)); change },
+                    |id| calls.borrow_mut().push(("native", id)),
+                    |id| calls.borrow_mut().push(("landing", id)),
+                );
+                let mut expected = Vec::new();
+                if edits { expected.push(("edit", 7)); }
+                if let Some(actual) = if edits { change } else { Some(7) } {
+                    expected.push(("native", actual));
+                    if landing { expected.push(("landing", actual)); }
+                }
+                assert_eq!(calls.into_inner(), expected, "edits={edits} landing={landing} change={change:?}");
+            }
+        }
+    }
+}

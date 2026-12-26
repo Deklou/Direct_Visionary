@@ -669,26 +669,36 @@ fn portable_component(value: &str) -> String {
     }
 }
 
-fn copy_asset(source: &Path, destination: &Path) -> Result<()> {
+// Never overwrite an asset referenced by the last published JSON.
+fn copy_asset(source: &Path, root: &Path, mut name: PathBuf) -> Result<PathBuf> {
+    use crate::mod_project::file_state as hash;
     if !source.is_file() {
         bail!("texture image does not exist: {}", source.display());
     }
-    if let (Ok(source), Ok(destination)) = (source.canonicalize(), destination.canonicalize()) {
-        if source == destination {
-            return Ok(());
+    let dest = root.join(&name);
+    let parent = dest.parent().context("missing asset folder")?;
+    std::fs::create_dir_all(parent)?;
+    if dest.try_exists()? && dest.canonicalize()? == source.canonicalize()? {
+        return Ok(name);
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut std::fs::File::open(source)?, &mut temp)
+        .with_context(|| format!("copying {}", source.display()))?;
+    temp.as_file().sync_all()?;
+    if dest.try_exists()? {
+        let checksum = hash(temp.path())?;
+        if hash(&dest)? == checksum { return Ok(name); }
+        let folder = name.parent().context("missing asset folder")?.join(&checksum);
+        name = folder.join(name.file_name().context("missing asset name")?);
+        std::fs::create_dir_all(root.join(&folder))?;
+        let variant = root.join(&name);
+        if variant.try_exists()? {
+            anyhow::ensure!(hash(&variant)? == checksum, "changed asset: {}", variant.display());
+            return Ok(name);
         }
     }
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::copy(source, destination).with_context(|| {
-        format!(
-            "copying texture image {} to {}",
-            source.display(),
-            destination.display()
-        )
-    })?;
-    Ok(())
+    temp.persist_noclobber(root.join(&name))?;
+    Ok(name)
 }
 
 fn valid_relative(path: &Path) -> bool {
@@ -740,7 +750,7 @@ pub fn make_portable_project(
                     relative.display()
                 );
             }
-            copy_asset(&source, &project_dir.join(&relative))?;
+            let relative = copy_asset(&source, project_dir, relative)?;
             texture.png_path = relative.to_string_lossy().replace('\\', "/");
         }
         for (index, texture) in eff.textures_added.iter_mut().enumerate() {
@@ -765,7 +775,7 @@ pub fn make_portable_project(
                     relative.display()
                 );
             }
-            copy_asset(&source, &project_dir.join(&relative))?;
+            let relative = copy_asset(&source, project_dir, relative)?;
             texture.png_path = relative.to_string_lossy().replace('\\', "/");
         }
     }
@@ -799,7 +809,7 @@ pub fn make_portable_project(
                     relative.display()
                 );
             }
-            copy_asset(&source, &project_dir.join(&relative))?;
+            let relative = copy_asset(&source, project_dir, relative)?;
             ov.png_path = relative.to_string_lossy().replace('\\', "/");
         }
     }
@@ -811,12 +821,24 @@ pub fn write_portable_project(
     path: &Path,
     asset_dir_name: &str,
 ) -> Result<()> {
+    crate::mod_project::finish_identity(path)?;
+    stage_project(project, path, asset_dir_name)?.persist(path)?;
+    Ok(())
+}
+
+pub(crate) fn stage_project(
+    project: &ModProjectFile, path: &Path, asset_dir_name: &str,
+) -> Result<tempfile::NamedTempFile> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let portable = make_portable_project(project, parent, asset_dir_name)?;
-    let json = serde_json::to_string_pretty(&portable)?;
-    std::fs::write(path, json).with_context(|| format!("writing {}", path.display()))
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut temp, &portable)
+        .with_context(|| format!("writing {}", path.display()))?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
 }
+
 
 /// Resolve portable texture paths against the loaded project's directory for all in-memory
 /// rebuild and live-send code, which expects readable filesystem paths.
@@ -1027,6 +1049,36 @@ mod tests {
             raw: false,
         });
         assert!(base_eff_has_content(&eff));
+    }
+
+
+    #[test]
+    fn hors_jeu_g08_ressource_suivante_absente() {
+        let temp = tempfile::tempdir().unwrap();
+        let input=temp.path().join("test.png");
+        let target=temp.path().join("bundle/projet.json");
+        std::fs::write(&input,b"premiere").unwrap();
+        let mut p=ModProjectFile{version:PROJECT_VERSION,name:"Un".into(),..Default::default()};
+        let mut eff=EffMod{source_rel:"effect/fighter/kirby/ef_kirby.eff".into(),..Default::default()};
+        eff.textures.push(TextureImport{texture_name:"texture".into(),png_path:input.to_string_lossy().to_string(),raw:false});
+        p.fighters.entry("kirby".into()).or_default().eff=Some(eff);
+        write_portable_project(&p,&target,"assets").unwrap();
+        let before=std::fs::read(&target).unwrap();
+        let saved:ModProjectFile=serde_json::from_slice(&before).unwrap();
+        let first=target.parent().unwrap().join(&saved.fighters["kirby"].eff.as_ref().unwrap().textures[0].png_path);
+        assert_eq!(std::fs::read(&first).unwrap(),b"premiere");
+        std::fs::write(&input,b"seconde").unwrap();
+        p.name="Deux".into();
+        let edits=&mut p.fighters.get_mut("kirby").unwrap().eff.as_mut().unwrap().textures;
+        edits.push(TextureImport{texture_name:"autre".into(),png_path:temp.path().join("absent.png").to_string_lossy().to_string(),raw:false});
+        assert!(write_portable_project(&p,&target,"assets").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(),before);
+        assert_eq!(std::fs::read(&first).unwrap(),b"premiere","G08_RESSOURCE_MODIFIEE");
+        p.fighters.get_mut("kirby").unwrap().eff.as_mut().unwrap().textures.pop();
+        write_portable_project(&p,&target,"assets").unwrap();
+        let updated:ModProjectFile=serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        let next=target.parent().unwrap().join(&updated.fighters["kirby"].eff.as_ref().unwrap().textures[0].png_path);
+        assert_eq!(std::fs::read(&next).unwrap(),b"seconde");
     }
 
     #[test]

@@ -59,6 +59,8 @@ pub fn smashline_install() {
         }
     }
 
+    // Resolve both consumers before installing the single WorkModule::on_flag hook.
+    slight::hitbox_viewer::install_on_flag();
     #[cfg(feature = "shared-runtime")]
     standalone_probe::shared::start();
     #[cfg(all(not(feature = "shared-runtime"), any(feature = "standalone-probe", feature = "standalone-runtime")))]

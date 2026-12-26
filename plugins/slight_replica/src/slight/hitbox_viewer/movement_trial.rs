@@ -530,7 +530,7 @@ pub(super) unsafe fn end(boma: *mut BattleObjectModuleAccessor) {
     TRACKING.store(!visits.is_empty(), Ordering::Release);
 }
 
-#[cfg(feature = "shared-live")]
+#[cfg(feature = "shared-runtime")]
 pub(crate) unsafe fn measure_stall(boma: *mut BattleObjectModuleAccessor) -> Option<(u32, f32, f32, f32)> {
     let target = rule_target(boma)?;
     let (start, original, applied, address) = {
