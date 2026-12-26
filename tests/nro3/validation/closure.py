@@ -7,8 +7,9 @@ import re
 import sys
 
 from campaign import ROOT, git, plain, verify, write_new
-from capture import compare, digest, read, require
+from capture import compare, digest, pair, read, require
 from endurance import compare_load
+from restoration import check_restoration
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_matrix
@@ -48,6 +49,23 @@ require({k for k in CONTRACT if k.startswith("A")} == {f"A{i:02}" for i in range
         "Périmètre des constats incomplet")
 BLOCKERS = {"CI","RESTORE"}
 
+# Tests du contrat et observations complémentaires, sans recopier une capture
+# dans chaque garantie. Le dépassement de capacité (G06) se teste sur hôte.
+GUARANTEE_TESTS = {
+    "G01": ("T10", "D01"),
+    "G02": ("T01", "T03", "T04"),
+    "G03": ("T02", "T04", "T08", "A12"),
+    "G04": ("T05", "T10", "A15"),
+    "G05": ("T07", "T09", "A11"),
+    "G06": ("T09", "A13"),
+    "G09": ("T02", "T06"),
+}
+LATE_ACK = "game_link::shared_live::tests::nro3_t06_late_installation_never_confirms_the_new_project"
+OBSERVATIONS = {
+    "G01": ("C10", "C13"), "G02": ("C13",), "G03": ("C23",),
+    "G04": ("C16", "C17"), "G05": ("C20",), "G09": ("C20", "C21"),
+}
+
 
 def template(build):
     return dict(build=build, items={k:dict(name=name, status="remaining", expected="", observed="",
@@ -62,12 +80,19 @@ def attachment(root, name):
     return path
 
 
-def ci(root, build, tree):
+def ci(root, build, tree, *, historical=False):
     meta = read(attachment(root,"editor-build.json"))
     report = attachment(root,"editor-tests.txt")
     require(meta["build"] == build and meta["tree"] == tree and digest(report) == meta["report"],
             "Rapport Windows d’un autre arbre ou modifié")
-    check_matrix.check(report.read_text(encoding="utf-8-sig"))
+    text = report.read_text(encoding="utf-8-sig")
+    if historical:
+        # Lire uniquement les données versionnées. Ne jamais importer l'ancien lecteur.
+        ref = build + ":tests/nro3/"
+        pins = check_matrix.check_recorded(text, git("show",ref+"coverage.md"),
+                                           json.loads(git("show",ref+"required.json")))
+    else:
+        pins = check_matrix.check(text)
     jobs = read(attachment(root,"workflows.json"))
     for name in ("Editor tests","Skyline builds","Live regressions"):
         job = jobs[name]
@@ -75,6 +100,44 @@ def ci(root, build, tree):
                 and job["name"] == name and job["event"] == "pull_request"
                 and job["html_url"] == f"https://github.com/Deklou/Direct_Visionary/actions/runs/{job['id']}",
                 f"Contrôle GitHub manquant pour {name}")
+    return pins
+
+
+def report_tests(key, pins):
+    names = [name for row in GUARANTEE_TESTS.get(key,(key,)) for name in pins[row]]
+    if key == "G09":
+        names.append(LATE_ACK)
+    return list(dict.fromkeys(names))
+
+
+def check_report(folder, key, item, note, sources, pins):
+    require(pins and not item["runs"] and sources == [folder.absolute()/"editor-tests.txt"],
+            "Rapport Windows vérifié et unique requis")
+    meta = read(attachment(folder,"editor-build.json"))
+    names = report_tests(key,pins)
+    require(note["tree"] == meta["tree"] and note["source_sha256"] == meta["report"]
+            and note["expected"] == CONTRACT[key] and note["limit"] == item["limit"]
+            and sorted(note["witness"].split(" • ")) == sorted(names),
+            "Arbre, constat ou tests différents du contrat")
+    if key == "G09":
+        results = [s for s in sources[0].read_text("utf-8-sig").splitlines()
+                   if s.startswith("test "+LATE_ACK+" ")]
+        require(results == ["test "+LATE_ACK+" ... ok"], "Accusé tardif non vérifié")
+
+
+def rejection_preserves_active(rows):
+    for i, row in enumerate(rows):
+        if row["event"] != "refused" or not row["client"]:
+            continue
+        client, generation = pair(row["data"])
+        if client != row["client"] or generation <= row["generation"]:
+            continue
+        for sample in rows[i+1:]:
+            if pair(sample) != pair(row):
+                break
+            if sample["event"] == "fighter":
+                return True
+    return False
 
 
 def exclusion(item, key, decisions, build):
@@ -86,7 +149,7 @@ def exclusion(item, key, decisions, build):
             and key in decision["quote"] and item["limit"].strip(), "Accord spécifique absent")
 
 
-def validate_item(folder, key, item, build, session):
+def validate_item(folder, key, item, build, session, pins=None):
     require(item["status"] == "verified" and all(item[k].strip() for k in ("expected","observed","limit"))
             and item["evidence"], "Résultat, limite ou preuve absent")
     sources = []
@@ -101,15 +164,26 @@ def validate_item(folder, key, item, build, session):
         sources.append(source)
         require(source != path and digest(source) == note["source_sha256"], "Source brute absente ou altérée")
     names = item["runs"]
-    require(len(names) == len(set(names)) and all(re.fullmatch("[a-zA-Z0-9_-]+", n) for n in names),
+    require(isinstance(names,list) and len(names) == len(set(names))
+            and all(re.fullmatch("[a-zA-Z0-9_-]+", n) for n in names),
             "Référence de session invalide")
+    if key.startswith("A") or key in GUARANTEE_TESTS:
+        check_report(folder,key,item,note,sources,pins)
+        return
     if key == "LOAD":
+        require(len(sources) == len(names) and
+                {digest(s) for s in sources} == {digest(plain(folder/n/"memory.json")) for n in names},
+                "Mesures mémoire des séances absentes")
         compare_load([folder/n for n in names], build)
         return
     if key == "RESTORE":
-        require(note["before"] and note["before"] == note["after"] and
-                all(re.fullmatch("[0-9a-f]{64}", s) for s in note["before"].values())
-                and note["backups_kept"] is True, "Restauration globale non prouvée")
+        require(names and len(sources) == 1, "Inventaire global des séances absent")
+        check_restoration(folder, names, build, note, read(sources[0]))
+        return
+    if key in {"C02","C03","C06","C18","C19","C20","C23","BSD-A","BSD-B","BSD-C"}:
+        require(len(sources) == len(names) and
+                {digest(s) for s in sources} == {digest(plain(folder/n/"diag.txt")) for n in names},
+                "Journaux des séances absents ou différents")
     trials = [session(n) for n in names]
     specific(folder,key,sources,names,trials,build)
     if (key.startswith("C") and key not in {"C01","C14","C24"}) or key.startswith("BSD-"):
@@ -129,7 +203,7 @@ def validate_item(folder, key, item, build, session):
     if key in {"C18","C19","C20","BSD-C"}:
         require(any(any(r["event"] == "restored" for r in rows) and
                     (key not in {"C19","BSD-C"} or len({r["client"] for r in rows if r["event"]=="installed"}) >= 2)
-                    and (key != "C20" or any(r["event"] == "refused" for r in rows))
+                    and (key != "C20" or rejection_preserves_active(rows))
                     for _,rows in trials), "Transition Live manquante")
     if key in {"C22","BSD-D"}:
         require(len(names) >= 2, "Redémarrage non établi")
@@ -145,37 +219,81 @@ def validate_item(folder, key, item, build, session):
 ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError)
 
 
-def audit(folder, build, tree, decisions=None):
+def audit(folder, build, tree, decisions=None, *, historical=False):
     spec = read(folder/"closure.json")
     items = spec["items"]
     require(spec["build"] == build and set(items) == set(CONTRACT), "Révision ou périmètre différent")
     decisions = decisions or {}
     require(set(decisions) == {k for k,item in items.items() if item["status"] == "excluded"},
             "Décisions et exclusions différentes")
-    remaining, excluded = {}, []
+    remaining, excluded, pending = {}, [], []
 
     @lru_cache(maxsize=4)
     def session(name):
         return verify(folder/name, build)
 
+    pins = None
     try:
-        ci(folder,build,tree)
+        pins = ci(folder,build,tree,historical=historical)
     except ERRORS as error:
         remaining["CI"] = str(error)
     for key, name in CONTRACT.items():
         item = items[key]
         try:
-            require(item["name"] == name, "Engagement modifié")
+            if not (historical and item["status"] == "remaining"):
+                require(item["name"] == name, "Engagement modifié")
             if item["status"] == "excluded":
                 exclusion(item,key,decisions,build)
                 excluded.append(key)
             elif item["status"] == "remaining":
                 remaining[key] = item["limit"] or "à établir"
+                pending.append(key)
             else:
-                validate_item(folder,key,item,build,session)
+                validate_item(folder,key,item,build,session,pins)
         except ERRORS as error:
             remaining[key] = str(error)
-    return dict(build=build, remaining=remaining, excluded=excluded, ready=not remaining)
+    waiting = {}
+    for key, dependencies in OBSERVATIONS.items():
+        if key in remaining or key in excluded:
+            continue
+        missing = [k for k in dependencies if k in remaining or k in excluded]
+        if missing:
+            remaining[key] = "Observation complémentaire requise • " + ", ".join(missing)
+            waiting[key] = missing
+    if "RESTORE" not in remaining:
+        used = {n for key,item in items.items() if key != "RESTORE" and key not in remaining
+                and key not in excluded for n in item["runs"]}
+        if not used or set(items["RESTORE"]["runs"]) != used:
+            remaining["RESTORE"] = "Restaurations différentes des séances retenues"
+    verified = [k for k in CONTRACT if k not in remaining and k not in excluded]
+    return dict(build=build, tree=tree, verified=verified, pending=pending, waiting=waiting,
+                rejected=[k for k in remaining if k not in pending and k not in waiting],
+                remaining=remaining, excluded=excluded, ready=not historical and not remaining)
+
+
+def history(result, folders):
+    """Les rapprochements guident la revue. Ils ne modifient jamais le verdict du candidat."""
+    past = {}
+    for folder in folders:
+        build = read(attachment(folder,"editor-build.json"))["build"]
+        require(re.fullmatch("[0-9a-f]{40}",build) and build != result["build"] and build not in past,
+                "Révision historique absente, courante ou répétée")
+        tree = git("rev-parse","--verify",build+"^{tree}")
+        old = audit(folder,build,tree,historical=True)
+        require("CI" not in old["remaining"], "CI historique non vérifiée • "+build)
+        same = tree == result["tree"]
+        changes = [] if same else git("diff","--name-only",tree,result["tree"],"--").splitlines()
+        reader_only = bool(changes) and all(f == "tests/nro3/check_matrix.py" or
+                  f.startswith("tests/nro3/validation/") for f in changes)
+        past[build] = dict(tree=tree, same_tree=same, validation_only=reader_only,
+                           verified=old["verified"], rejected=old["rejected"],
+                           waiting=old["waiting"], excluded=old["excluded"])
+    result["history"] = past
+    result["review"] = {}
+    for build, entry in past.items():
+        for key in entry["verified"]:
+            if key in result["remaining"]:
+                result["review"].setdefault(key,[]).append(build)
 
 
 if __name__ == "__main__":
@@ -183,12 +301,15 @@ if __name__ == "__main__":
     cli.add_argument("folder", type=Path)
     cli.add_argument("--init", action="store_true")
     cli.add_argument("--decisions", type=Path)
+    cli.add_argument("--history", action="append", type=Path, default=[],
+                     help="Dossier antérieur à comparer sans transférer ses validations (répétable)")
     cli.add_argument("--merged", help="Commit de fusion vérifié sur main")
     args = cli.parse_args()
     folder = plain(args.folder)
     require(ROOT != folder and ROOT not in folder.parents, "Dossier privé hors dépôt requis")
     build = git("rev-parse","HEAD")
     if args.init:
+        require(not args.history, "Relire les archives après initialisation")
         folder.mkdir(parents=True,exist_ok=True)
         write_new(folder/"closure.json",template(build))
     else:
@@ -200,5 +321,9 @@ if __name__ == "__main__":
                     and git("merge-base",args.merged,"origin/main") == args.merged,
                     "Arbre de fusion différent du candidat")
         result = audit(folder,build,tree,read(args.decisions) if args.decisions else None)
+        if args.history:
+            archives = [plain(p) for p in args.history]
+            require(all(p != ROOT and ROOT not in p.parents for p in archives), "Archives hors dépôt requises")
+            history(result,archives)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         sys.exit(0 if result["ready"] else 1)

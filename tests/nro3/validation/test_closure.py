@@ -3,8 +3,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import closure
+import test_capture as sample
+from campaign import LIVE, OFF
 from capture import digest, read
 from closure import check_matrix, template, audit, validate_item
 from endurance import profile
@@ -12,7 +15,7 @@ from endurance import profile
 BUILD, TREE = "a"*40, "b"*40
 PINS = read(check_matrix.HERE / "required.json")
 NAMES = sorted({name for names in PINS.values() for name in names})
-REPORT = "".join(f"test {name} ... ok\n" for name in NAMES)
+REPORT = "".join(f"test {name} ... ok\n" for name in NAMES + [closure.LATE_ACK])
 MATRIX = closure.MATRIX.read_text(encoding="utf-8")
 
 
@@ -57,13 +60,17 @@ class Closure(unittest.TestCase):
         self.save("closure.json", self.spec)
         return audit(self.root,BUILD,TREE,decisions)
 
-    def evidence(self,key):
+    def evidence(self,key,source=None,**changes):
         row = self.spec["items"][key]
-        note = dict(build=BUILD,id=key,outcome="confirmed",source=self.report.name,
-                    expected="A",observed="A",source_sha256=digest(self.report),witness="B")
-        sha = self.save("note.json",note)
-        row.update(status="verified",expected="A",observed="A",limit="host",
-                   evidence=[dict(file="note.json",sha256=sha)])
+        source = source or self.report
+        tests = closure.report_tests(key,PINS) if key in PINS or key in closure.GUARANTEE_TESTS else []
+        note = dict(build=BUILD,tree=TREE,id=key,outcome="confirmed",source=source.name,
+                    expected=row["name"],observed="A",limit="host",source_sha256=digest(source),
+                    witness=" • ".join(tests) or "B")
+        note.update(changes)
+        name = key+".json"
+        row.update(status="verified",expected=note["expected"],observed=note["observed"],limit=note["limit"],
+                   evidence=[dict(file=name,sha256=self.save(name,note))])
         return row
 
     def test_ci_is_not_closure(self):
@@ -96,11 +103,163 @@ class Closure(unittest.TestCase):
         self.report.write_text("changed")
         self.assertIn("A01",self.check()["remaining"])
 
+    def test_sealed_unrelated_source_and_substituted_tests(self):
+        icon = self.root/"icon.txt"
+        icon.write_text("32 x 32")
+        keys = [k for k in closure.CONTRACT if k.startswith("A")] + list(closure.GUARANTEE_TESTS)
+        self.assertEqual(len(keys),30)
+        for key in keys:
+            self.evidence(key)
+        good = self.check()
+        self.assertFalse(good["rejected"])
+        self.assertEqual(good["waiting"],{k:list(v) for k,v in closure.OBSERVATIONS.items()})
+        self.assertEqual(set(good["verified"]),set(keys)-set(good["waiting"]))
+        for source,fields in ((icon,{}),(self.report,dict(witness="texture::unrelated")),
+                              (self.report,dict(expected="icon")),(self.report,dict(tree="c"*40))):
+            for key in keys:
+                self.evidence(key, source, **fields)
+            self.assertEqual(set(self.check()["rejected"]),set(keys))
+
+    def test_missing_late_confirmation_and_excluded_observation(self):
+        self.spec["items"]["C13"].update(status="excluded",limit="unavailable")
+        record = dict(id="C13",approved=True,approved_by="utilisateur",reference="test only",
+                      reason="fixture",quote="C13 excluded",build=BUILD)
+        self.report.write_text(REPORT.replace(f"test {closure.LATE_ACK} ... ok\n",""))
+        self.save("editor-build.json",dict(build=BUILD,tree=TREE,report=digest(self.report)))
+        self.evidence("G09")
+        self.evidence("G02")
+        result = self.check({"C13":record})
+        self.assertEqual(result["rejected"],["G09"])
+        self.assertEqual(result["waiting"],{"G02":["C13"]})
+
+    def test_refusal_needs_the_previous_installation_in_play(self):
+        active = dict(client=1,generation=3)
+        refused = dict(active,event="refused",data=dict(client=1,generation=4))
+        observed = dict(active,event="fighter")
+        self.assertTrue(closure.rejection_preserves_active([refused,observed]))
+        for rows in ([refused],[dict(refused,client=0),observed],
+                     [refused,dict(observed,generation=4)],
+                     [refused,dict(observed,client=2),observed]):
+            self.assertFalse(closure.rejection_preserves_active(rows))
+
+    def test_history_does_not_change_the_candidate_even_on_the_same_tree(self):
+        self.evidence("A07")
+        self.evidence("A08",witness="other::test")
+        self.check()
+        current = dict(build="7"*40,tree=TREE,remaining={"A07":"missing","A08":"missing"},
+                       ready=False,verified=[],excluded=[])
+        original = deepcopy(current)
+        files = {"coverage.md":MATRIX,"required.json":json.dumps(PINS)}
+
+        def revision(action,*args):
+            if action == "rev-parse":
+                self.assertEqual(args,("--verify",BUILD+"^{tree}"))
+                return TREE
+            self.assertEqual(action,"show")
+            self.assertTrue(args[0].startswith(BUILD+":tests/nro3/"))
+            return files[args[0].rsplit("/",1)[1]]
+
+        with patch.object(closure,"git",revision):
+            closure.history(current,[self.root])
+            self.assertEqual(current["review"],{"A07":[BUILD]})
+            self.assertTrue(current["history"][BUILD]["same_tree"])
+            self.assertEqual(current["history"][BUILD]["rejected"],["A08"])
+            self.assertEqual({k:current[k] for k in original},original)
+            with self.assertRaises(ValueError):
+                closure.history(current,[self.root,self.root])
+            current["tree"] = "9"*40
+            for path,limited in (("tests/nro3/validation/closure.py",True),
+                                 ("tests/nro3/validation/closure.py\nsrc/lib.rs",False)):
+                def changed(action,*args):
+                    return path if action == "diff" else revision(action,*args)
+                with patch.object(closure,"git",changed):
+                    closure.history(current,[self.root])
+                self.assertEqual(current["history"][BUILD]["validation_only"],limited)
+                self.assertFalse(current["history"][BUILD]["same_tree"])
+            self.report.write_text("changed")
+            with self.assertRaises(ValueError):
+                closure.history(current,[self.root])
+
     def test_note_alone_never_confirms_gameplay(self):
         for key in ("BSD-A","BSD-B","BSD-C","BSD-D","C23","LOAD","RESTORE"):
             item = self.evidence(key)
             with self.subTest(key=key), self.assertRaises((ValueError,KeyError)):
                 validate_item(self.root,key,item,BUILD,None)
+
+    def pilot(self, name, moved=False):
+        work = self.root/name
+        work.mkdir()
+        backup = work/("sauvegarde/"+LIVE.name if moved else "original.nro")
+        backup.parent.mkdir(exist_ok=True)
+        backup.write_bytes(b"old plugin")
+        before = {OFF.as_posix():"1"*64,LIVE.as_posix():digest(backup)}
+        mounted = {**before,LIVE.as_posix():"3"*64}
+        log = dict(before=before,sd="copy",build=BUILD)
+        ack = dict(before=before,after=before)
+        if moved:
+            mod = backup.parent/"example"
+            mod.mkdir()
+            (mod/"data").write_bytes(b"mod")
+            before["ultimate/mods/example/data"] = digest(mod/"data")
+            log["files"] = {LIVE.name:{".":digest(backup)},"example":{".":None,"data":digest(mod/"data")}}
+            journal = self.save(work/"intent.json",log)
+            ack["intent"] = journal
+        else:
+            journal = self.save(work/"backup.json",dict(log,candidate="3"*64))
+            ack.update(build=BUILD,backups_kept=True)
+        plan = dict(sample.PLAN,project=None,sd="copy",before=mounted,previous=None,registered=[],
+                    script=None,config=dict(sample.CONFIG,run=name*32))
+        p = self.save(work/"plan.json",plan)
+        self.save(work/"start.json",dict(plan=p))
+        diag = sample.raw(sample.trace(plan)).encode()
+        (work/"diag.txt").write_bytes(diag)
+        source = self.root/(name+".txt")
+        source.write_bytes(diag)
+        finish = self.save(work/"finish.json",dict(removed=True,cancelled=False,after=mounted,plan=p,
+                                                    diag=digest(source),extra={}))
+        record = dict(run=name*32,finish=finish,journal=journal,restored=self.save(work/"restored.json",ack))
+        self.save("returns.json",dict(build=BUILD,sessions={name:record}))
+        self.evidence("C02",source)["runs"] = [name]
+        self.evidence("RESTORE",self.root/"returns.json",before=before,after=before,
+                      backups_kept=True)["runs"] = [name]
+        return work
+
+    def test_original_backup_and_moved_mod_are_checked_on_disk(self):
+        for name,moved in [("a",False),("b",True)]:
+            work = self.pilot(name,moved)
+            self.assertEqual(self.check()["verified"],["C02","RESTORE"])
+            backup = work/("sauvegarde/example/data" if moved else "original.nro")
+            backup.write_bytes(b"other")
+            self.assertEqual(self.check()["rejected"],["RESTORE"])
+
+    def test_restoration_matches_all_retained_runs_and_no_other(self):
+        self.pilot("a")
+        self.pilot("b")
+        item = self.spec["items"]["C02"]
+        item["runs"] = ["a","b"]
+        # A second note for the first session must point to its own journal.
+        original = read(self.root/"C02.json")
+        note = dict(original,source="a.txt",source_sha256=digest(self.root/"a.txt"))
+        item["evidence"].append(dict(file="a.json",sha256=self.save("a.json",note)))
+        self.assertEqual(self.check()["rejected"],["RESTORE"])
+        item["evidence"][1]["sha256"] = self.save("a.json",original)
+        self.assertIn("C02",self.check()["rejected"])
+
+    def test_resealed_unrelated_restore_and_wrong_session(self):
+        self.pilot("c")
+        inv = {"menu.txt":digest(self.report)}
+        self.evidence("RESTORE",before=inv,after=inv,backups_kept=True)["runs"] = ["c"]
+        self.assertEqual(self.check()["rejected"],["RESTORE"])
+        work = self.pilot("d")
+        before = read(work/"backup.json")["before"]
+        proof = read(self.root/"returns.json")
+        for field in ("run","finish","journal","restored"):
+            bad = deepcopy(proof)
+            bad["sessions"]["d"][field] = "0"*len(bad["sessions"]["d"][field])
+            self.save("returns.json",bad)
+            self.evidence("RESTORE",self.root/"returns.json",backups_kept=True,
+                          before=before,after=before)["runs"] = ["d"]
+            self.assertEqual(self.check()["rejected"],["RESTORE"])
 
     def test_no_generic_or_reused_exclusion(self):
         self.spec["items"]["C24"].update(status="excluded",limit="unavailable")
