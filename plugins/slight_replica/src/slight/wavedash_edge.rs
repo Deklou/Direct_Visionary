@@ -739,9 +739,7 @@ unsafe fn is_dodge(status: i32) -> bool {
     status == *FIGHTER_STATUS_KIND_ESCAPE_AIR || status == *FIGHTER_STATUS_KIND_ESCAPE_AIR_SLIDE
 }
 
-#[skyline::hook(replace = smash::app::lua_bind::WorkModule::on_flag)]
-unsafe fn visionary_wavedash_landing_flag(boma: *mut BattleObjectModuleAccessor, flag: i32) {
-    original!()(boma, flag);
+pub(super) unsafe fn after_on_flag(boma: *mut BattleObjectModuleAccessor, flag: i32) {
     if flag != *FIGHTER_INSTANCE_WORK_ID_FLAG_ENABLE_LANDING_CLIFF_STOP
         || boma.is_null()
         || smash::app::utility::get_category(&mut *boma) != *BATTLE_OBJECT_CATEGORY_FIGHTER
@@ -1129,7 +1127,7 @@ pub fn install() {
     if crate::slight::ver::is_13_0_5()
         && !crate::slight::smash_utils::subsystem_disabled("wavedash_edge")
     {
-        skyline::install_hooks!(visionary_wavedash_landing_flag, visionary_wavedash_landing_init, visionary_wavedash_motion_update, visionary_wavedash_stop_update, visionary_wavedash_dodge_params);
+        skyline::install_hooks!(visionary_wavedash_landing_init, visionary_wavedash_motion_update, visionary_wavedash_stop_update, visionary_wavedash_dodge_params);
         INSTALLED.store(true, Ordering::Release);
     }
 }

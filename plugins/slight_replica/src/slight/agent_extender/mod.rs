@@ -101,6 +101,8 @@ unsafe extern "C" fn fighter_line_main(agent: &mut L2CFighterBase) {
         crate::slight::collision_view::tick(boma);
         crate::slight::hitbox_viewer::self_damage_tick(boma);
         crate::slight::hitbox_viewer::movement_trial_tick(boma);
+        #[cfg(feature = "shared-runtime")]
+        crate::standalone_probe::validation::fighter(boma);
     }
     // End-of-motion watch: tells the editor when a captured move's script has finished, so
     // its auto "live fetch" adopts the WHOLE script instead of the first few frames.
@@ -232,6 +234,8 @@ fn run_one_frame() {
         unsafe { skyline::nn::os::GetSystemTick() }.wrapping_sub(frame_start),
     );
 
+    #[cfg(feature = "shared-runtime")]
+    crate::standalone_probe::validation::tick();
     let n = ROF_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if n % 30 == 0 {
         // Every SD-card poll in the plugin happens here, on this cadence. See `slight::sd_poll`

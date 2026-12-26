@@ -2,6 +2,8 @@
 
 Le [suivi des 23 constats](coverage.md#les-23-constats) distingue les preuves automatisées et les limites en jeu.
 
+Le [protocole BSD](validation/README.md) sépare collecte, comparaison et clôture.
+
 Les tests de caractérisation reproduisent un défaut connu. Quand une correction arrive, remplacer l’attente correspondante par la garantie visée et garder les témoins positifs. Une suite verte ne signifie donc pas que tous les problèmes sont corrigés.
 
 | Cas | Observation automatisée | Garantie à vérifier ensuite |

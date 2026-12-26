@@ -1,30 +1,57 @@
-"""Require a passing test result for every entry in the public coverage matrix."""
+"""Cross-check documented coverage, reviewed requirements and actual Rust results."""
+import argparse
+import hashlib
+import json
 from pathlib import Path
 import re
-import sys
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+REQUIRED = {f"{group}{i:02}" for group, n in (("D", 8), ("T", 10), ("A", 23))
+            for i in range(1, n + 1)}
 
 
-def check(report):
-    matrix = Path(__file__).with_name("coverage.md").read_text(encoding="utf-8")
+def check(report, matrix=None):
+    if matrix is None:
+        matrix = (HERE / "coverage.md").read_text(encoding="utf-8")
+    pins = json.loads((HERE / "required.json").read_text(encoding="utf-8"))
     rows = re.findall(r"^\| ([DTA]\d+) \| (.+)$", matrix, re.MULTILINE)
-    required = {f"D{i:02}" for i in range(1, 9)} | {f"T{i:02}" for i in range(1, 11)}
-    required.update(f"A{i:02}" for i in range(1, 24))
-    keys = [key for key, _ in rows]
-    if len(set(keys)) != len(keys):
-        raise SystemExit("Duplicate coverage ID in tests/nro3/coverage.md")
-    if missing_rows := sorted(required.difference(keys)):
-        raise SystemExit("Missing coverage rows: " + ", ".join(missing_rows))
-    passed = set(re.findall(r"^test ([\w:]+) \.\.\. ok$", report, re.MULTILINE))
-    missing = []
+    if len(rows) != len(REQUIRED) or set(dict(rows)) != REQUIRED or set(pins) != REQUIRED:
+        raise ValueError("ID absent, inattendu ou répété dans la matrice ou le contrat")
+    results = {}
+    for name, result in re.findall(r"^test ([\w:]+) \.\.\. (.*)$", report, re.MULTILINE):
+        results.setdefault(name, []).append(result)
+    if "test result: FAILED" in report or any("FAILED" in r for r in results.values()):
+        raise ValueError("Échec dans la suite")
     for key, row in rows:
         names = re.findall(r"`([\w:]+)`", row)
-        if not names:
-            raise SystemExit(f"{key}: no test specified")
-        missing.extend(f"{key}: {name}" for name in names if name not in passed)
-    if missing:
-        raise SystemExit("Required tests missing or skipped:\n" + "\n".join(missing))
-    print(f"Coverage verified for {len(rows)} rows")
+        if not names or sorted(names) != sorted(set(pins[key])):
+            raise ValueError(f"{key} : les témoins ne correspondent pas au contrat")
+        for name in names:
+            if results.get(name) != ["ok"]:
+                raise ValueError(f"{key} : résultat absent, ambigu ou ignoré pour {name}")
+    return pins
+
+
+def revision(ref):
+    return subprocess.check_output(["git", "rev-parse", "--verify", ref], text=True).strip()
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--build")
+    args = parser.parse_args()
+    pins = check(args.report.read_text(encoding="utf-8-sig"))
+    if args.evidence:
+        build = args.build or revision("HEAD")
+        if not re.fullmatch("[a-f0-9]{40}", build):
+            raise SystemExit("Révision invalide")
+        tree = revision("HEAD^{tree}")
+        if revision(build + "^{tree}") != tree:
+            raise SystemExit("La fusion de test diffère du candidat. Actualiser la branche.")
+        proof = dict(build=build, tree=tree, tested=revision("HEAD"),
+                     report=hashlib.sha256(args.report.read_bytes()).hexdigest())
+        args.evidence.write_text(json.dumps(proof, indent=2), encoding="utf-8")
+    print(f"Coverage verified for {len(pins)} rows")

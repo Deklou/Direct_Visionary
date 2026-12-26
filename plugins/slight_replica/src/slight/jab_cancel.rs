@@ -430,7 +430,7 @@ struct WhiffEntry {
 
 static WHIFF_HISTORY: parking_lot::Mutex<Vec<WhiffEntry>> = parking_lot::Mutex::new(Vec::new());
 
-#[cfg(feature = "shared-live")]
+#[cfg(feature = "shared-runtime")]
 pub(crate) fn measure_whiff(id: u32, address: usize, motion: u64, status: i32) -> Option<(bool, bool, bool)> {
     WHIFF_HISTORY.try_lock()?.iter().find(|e| e.id == id && e.address == address
         && e.motion == motion && e.status == status).map(|e| e.history.observations())

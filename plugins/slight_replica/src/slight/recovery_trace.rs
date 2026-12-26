@@ -492,7 +492,7 @@ pub(super) unsafe fn reuse_blocked(boma: *mut BattleObjectModuleAccessor, term: 
     }
 }
 
-#[cfg(feature = "shared-live")]
+#[cfg(feature = "shared-runtime")]
 pub(crate) fn measure_recovery(id: u32, address: usize) -> (bool, Option<u16>) {
     let same = |o: Owner| o.id == id && o.address == address;
     let locked = REUSE_LOCKS.with(|v| v.iter().any(|r| same(r.owner) && r.slot == Special::Up));

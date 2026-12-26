@@ -15,7 +15,93 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::{EditRecord, EffectCallEdit};
 
+pub(crate) fn write_id(project: &std::path::Path, id: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    let path = project.with_extension("visionary-id");
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("project directory")?)?;
+    writeln!(temp, "{id}")?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(&path)?;
+    Ok(())
+}
+
+pub(crate) fn file_state(path: &std::path::Path) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    if !path.try_exists()? { return Ok("-".into()); }
+    let mut hash = Sha256::new();
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = [0; 16384];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 { break; }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingIdentity {
+    id: String,
+    before: String,
+    after: String,
+}
+
+impl PendingIdentity {
+    pub(crate) fn begin(project: &std::path::Path, staged: &std::path::Path, id: &str) -> anyhow::Result<std::fs::File> {
+        let guard = Self { id: id.into(), before: file_state(project)?, after: file_state(staged)? };
+        let mut temp = tempfile::NamedTempFile::new_in(project.parent().unwrap_or(std::path::Path::new(".")))?;
+        serde_json::to_writer(&mut temp, &guard)?;
+        temp.as_file().sync_all()?;
+        temp.as_file().try_lock()?;
+        Ok(temp.persist_noclobber(project.with_extension("visionary-pending"))?)
+    }
+
+    fn load(project: &std::path::Path) -> anyhow::Result<Option<(Self, std::fs::File)>> {
+        let path = project.with_extension("visionary-pending");
+        if !path.try_exists()? { return Ok(None); }
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        file.try_lock()?;
+        let item: Self = serde_json::from_reader(&file)?;
+        let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        anyhow::ensure!(hex(&item.id,32) && hex(&item.after,64)
+            && (item.before == "-" || hex(&item.before,64)), "invalid identity recovery file");
+        Ok(Some((item, file)))
+    }
+}
+
+// Read-only, including after a crash. Only a subsequent write finishes the sidecar.
 pub(crate) fn read_mod_id(project: &std::path::Path) -> anyhow::Result<Option<String>> {
+    let Some((pending, _guard)) = PendingIdentity::load(project)? else { return read_sidecar(project) };
+    pending_id(project, pending)
+}
+
+fn pending_id(project: &std::path::Path, pending: PendingIdentity) -> anyhow::Result<Option<String>> {
+    let current = read_sidecar(project)?;
+    let state = file_state(project)?;
+    if state == pending.after {
+        anyhow::ensure!(current.as_ref().is_none_or(|id| id == &pending.id), "identity changed during save");
+        return Ok(Some(pending.id));
+    }
+    anyhow::ensure!(current.is_none() && state == pending.before, "project changed during save");
+    Ok(None)
+}
+
+pub(crate) fn finish_identity(project: &std::path::Path) -> anyhow::Result<()> {
+    let path = project.with_extension("visionary-pending");
+    let Some((pending, _guard)) = PendingIdentity::load(project)? else { return Ok(()) };
+    if let Some(id) = pending_id(project, pending)? {
+        if read_sidecar(project)?.is_none() {
+            write_id(project, &id)?;
+        }
+    }
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+fn read_sidecar(project: &std::path::Path) -> anyhow::Result<Option<String>> {
     let path = project.with_extension("visionary-id");
     if !path.try_exists()? { return Ok(None); }
     let id = std::fs::read_to_string(path)?.trim().to_owned();

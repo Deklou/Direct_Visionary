@@ -1,4 +1,4 @@
-use crate::mod_project::read_mod_id;
+use crate::mod_project::{finish_identity, read_mod_id, write_id, PendingIdentity};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -66,16 +66,8 @@ fn new_id() -> Result<String> {
     Ok(hex(&bytes))
 }
 
-fn write_id(project: &Path, id: &str) -> Result<()> {
-    use std::io::Write;
-    let path = project.with_extension("visionary-id");
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("project directory")?)?;
-    writeln!(temp, "{id}")?;
-    temp.persist_noclobber(&path)?;
-    Ok(())
-}
-
 fn identity(project: &Path) -> Result<String> {
+    finish_identity(project)?;
     if let Some(id) = read_mod_id(project)? { return Ok(id); }
     let id = new_id()?;
     write_id(project, &id)?;
@@ -98,13 +90,23 @@ pub(in crate::app) fn save_copy(
     } else {
         source.map(read_mod_id).transpose()?.flatten()
     };
+    finish_identity(dest)?;
     let existing = read_mod_id(dest)?;
     if existing.is_some() && existing != id {
         bail!("Destination belongs to another mod. Choose a new project file.");
     }
-    crate::mod_export::write_portable_project(project, dest, assets)?;
+    let temp = crate::mod_export::stage_project(project, dest, assets)?;
     if let (None, Some(id)) = (existing, id) {
-        write_id(dest, &id).context("Project written but its identity could not be saved")?;
+        if dest.try_exists()? && crate::mod_project::file_state(dest)? == crate::mod_project::file_state(temp.path())? {
+            // Le contenu est déjà publié. Seule l’identité reste à créer.
+            return write_id(dest, &id);
+        }
+        let guard = PendingIdentity::begin(dest, temp.path(), &id)?;
+        temp.persist(dest)?;
+        drop(guard);
+        finish_identity(dest).context("Project saved, identity recovery pending")?;
+    } else {
+        temp.persist(dest)?;
     }
     Ok(())
 }
@@ -382,5 +384,113 @@ pub(super) mod binary_tests {
         assert_ne!(a["files"]["fighter/param.prc"], b["files"]["fighter/param.prc"]);
         assert_ne!(a["revision"], b["revision"]);
         assert_eq!(std::fs::read_to_string(&project).unwrap(), "{}");
+    }
+}
+
+#[cfg(test)]
+mod interruptions {
+    use super::*;
+    use crate::mod_export::{stage_project, write_portable_project};
+    use crate::mod_project::ModProjectFile;
+    use std::fs;
+
+    #[test]
+    fn hors_jeu_g08_arret_du_processus() {
+        const VAR: &str = "V75_CHILD_INTERRUPTION";
+        const PREFIX: &str = "visionary-recovery-";
+        if let Ok(phase) = std::env::var(VAR) {
+            assert!(matches!(phase.as_str(), "before" | "after"));
+            let dir = std::env::current_dir().unwrap().canonicalize().unwrap();
+            assert_eq!(dir.parent().unwrap(), std::env::temp_dir().canonicalize().unwrap());
+            assert!(dir.file_name().unwrap().to_string_lossy().starts_with(PREFIX));
+            let path = dir.join("simulation.json");
+            let p = ModProjectFile { name: "apres".into(), ..Default::default() };
+            let staged = stage_project(&p, &path, "assets").unwrap();
+            let _guard = PendingIdentity::begin(&path, staged.path(), &"ef".repeat(16)).unwrap();
+            if phase == "after" {
+                staged.persist(&path).unwrap();
+            }
+            // Sortie sans dérouler la pile ni exécuter les destructeurs.
+            std::process::exit(19);
+        }
+        for published in [false, true] {
+            let dir = tempfile::Builder::new().prefix(PREFIX).tempdir().unwrap();
+            let path = dir.path().join("simulation.json");
+            let old = ModProjectFile { name: "avant".into(), ..Default::default() };
+            write_portable_project(&old, &path, "assets").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("hors_jeu_g08_arret_du_processus")
+                .current_dir(dir.path())
+                .env(VAR, if published { "after" } else { "before" })
+                .output().unwrap().status;
+            assert_eq!(status.code(), Some(19));
+            let expected = published.then(|| "ef".repeat(16));
+            assert_eq!(read_mod_id(&path).unwrap(), expected);
+            finish_identity(&path).unwrap();
+            let read: ModProjectFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(read.name, if published { "apres" } else { "avant" });
+            assert_eq!(read_mod_id(&path).unwrap(), expected);
+            assert!(!path.with_extension("visionary-pending").exists());
+        }
+    }
+
+    #[test]
+    fn hors_jeu_g08_reprise_entre_les_ecritures() {
+        for exists in [false, true] {
+            for cut in 0..=3 {
+                let folder = tempfile::tempdir().unwrap();
+                let path = folder.path().join("projet.json");
+                let pending = path.with_extension("visionary-pending");
+                let id = "ab".repeat(16);
+                let old = ModProjectFile { name: "avant".into(), ..Default::default() };
+                let new = ModProjectFile { name: "apres".into(), ..Default::default() };
+                if exists {write_portable_project(&old, &path, "assets").unwrap();}
+                let before = fs::read(&path).ok();
+                {
+                    let staged = stage_project(&new, &path, "assets").unwrap();
+                    if cut >= 1 {
+                        let guard = PendingIdentity::begin(&path, staged.path(), &id).unwrap();
+                        assert!(finish_identity(&path).is_err());
+                        if cut >= 2 {staged.persist(&path).unwrap();}
+                        drop(guard);
+                        if cut == 3 {write_id(&path, &id).unwrap();}
+                    }
+                }
+                let expected = if cut < 2 { None } else { Some(id.clone()) };
+                assert_eq!(read_mod_id(&path).unwrap(), expected);
+                assert_eq!(pending.exists(), cut >= 1);
+                for _ in 0..2 {
+                    finish_identity(&path).unwrap();
+                    assert!(!pending.exists());
+                    assert_eq!(read_mod_id(&path).unwrap(), expected);
+                    if cut < 2 {assert_eq!(fs::read(&path).ok(), before);}
+                    else {
+                        let p: ModProjectFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                        assert_eq!(p.name, "apres");
+                        assert_eq!(identity(&path).unwrap(), id);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hors_jeu_g08_journal_ou_destination_modifiee() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("projet.json");
+        let pending = path.with_extension("visionary-pending");
+        let id = "12".repeat(16);
+        let new = ModProjectFile { name: "apres".into(), ..Default::default() };
+        let staged = stage_project(&new, &path, "assets").unwrap();
+        drop(PendingIdentity::begin(&path, staged.path(), &id).unwrap());
+        fs::write(&path, b"autre").unwrap();
+        assert!(finish_identity(&path).is_err());
+        assert!(read_mod_id(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"autre");
+        assert!(pending.is_file());
+        fs::write(&pending, b"{").unwrap();
+        assert!(finish_identity(&path).is_err());
+        assert!(read_mod_id(&path).is_err());
+        assert_eq!(fs::read(&pending).unwrap(), b"{");
     }
 }

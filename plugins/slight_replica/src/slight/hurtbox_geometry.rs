@@ -167,7 +167,7 @@ pub(super) unsafe fn native_collision_volume(
 
 /// Read every matching part, including ambiguous bones. Never substitute
 /// the requested status or the overlay's cached markers for a native read.
-#[cfg(feature = "shared-live")]
+#[cfg(feature = "shared-runtime")]
 pub(crate) unsafe fn measure_parts(
     boma: *mut BattleObjectModuleAccessor, bones: &[u64],
 ) -> Option<Vec<(u64, i32, i32)>> {

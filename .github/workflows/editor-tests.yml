@@ -22,6 +22,11 @@ jobs:
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Validation evidence tests
+        run: python -B -m unittest discover -s tests/nro3/validation -v
       - name: Local sync tests (Windows PowerShell)
         run: python -m unittest discover -s tests -p test_sync.py -v
       - name: Local workflow tests (Windows PowerShell)
@@ -57,7 +62,14 @@ jobs:
           $report = Join-Path $env:RUNNER_TEMP 'editor-tests.txt'
           cargo +stable test --locked --no-fail-fast --color never | Tee-Object -FilePath $report
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/nro3/check_matrix.py $report
+          python tests/nro3/check_matrix.py $report --build '${{ github.event.pull_request.head.sha || github.sha }}' --evidence "$env:RUNNER_TEMP/editor-build.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: editor-evidence
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/editor-build.json
+            ${{ runner.temp }}/editor-tests.txt
       # Warm the shared cache only from validated main builds.
       - name: Save Rust build cache
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
