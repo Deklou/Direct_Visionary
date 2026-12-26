@@ -98,6 +98,16 @@ Le fichier `closure.json` part avec 23 constats, 11 garanties, 24 configurations
 
 Chaque ligne conservée en `remaining` indique sa limite. Pour `verified`, renseigner l’attendu, l’observation, la limite, les sous-dossiers de séance dans `runs` et les preuves `{"file":"note.json","sha256":"…"}`. Chaque note locale comporte `build`, `id`, `outcome` égal à `confirmed`, `expected`, `observed`, `witness`, `source` et `source_sha256`. Pour RESTORE ajouter les inventaires `before` et `after` et `backups_kept`. Les notes et les empreintes assurent la traçabilité. La pertinence des témoins, l’origine des fichiers et l’identité de l’auteur restent à contrôler humainement.
 
+Certains témoins demandent des pièces précises. Les contrôles automatiques vérifient leur cohérence. L’interprétation du geste, de l’image et du son reste humaine.
+
+- G08, G10, G11, C14 et le complément de C04 utilisent le rapport intégral des contrôles hors jeu sur la révision et l’arbre de la CI. Conserver son en-tête et les noms complets des tests. Le pilote de campagne est `scripts/bsd_relecture.py` sur `test/validation-bsd-75`.
+- C01 demande une référence externe sans Visionary, avec progression mesurée sur plusieurs images. Une image des dégâts ne mesure pas la vitesse.
+- G07 exige une connexion silencieuse encore ouverte jusqu’à expiration. C07 recoupe l’écriture d’un trait avec un accord natif et la transition de statut sous le conflit.
+- C08 rapproche la réouverture, l’identité, les commandes et les impacts en superposition et en remplacement. C21 suit deux processus de l’éditeur pour le même projet, avec arrêt forcé du premier et retour à la base après chacun.
+- C22 conserve `priorite.json`, `client.json` et `diag.txt` par lancement. Vérifier le choix réellement publié et son effet sur deux démarrages à inventaire et ordre identiques. C24 rattache à chaque séance son journal de chargement nommé d’après le dossier suivi de `.log`.
+
+Les exemples minimaux et leurs contre-exemples sont dans `test_witnesses.py`. Une capture antérieure reste identifiée par sa révision d’origine.
+
 Une ligne `excluded` exige une décision utilisateur explicite et distincte passée via `--decisions`, indexée par ID avec `id`, `build`, `approved_by` égal à `utilisateur`, `approved` vrai, `reason`, `reference` et `quote` identifiant l’engagement. Aucune exclusion implicite. La CI et la restauration restent obligatoires.
 
 ```powershell

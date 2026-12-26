@@ -12,6 +12,7 @@ from endurance import compare_load
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_matrix
+from witnesses import specific
 
 GUARANTEES = [
     "Première cible et effet attendu", "Conflit local et groupe cohérent",
@@ -88,6 +89,7 @@ def exclusion(item, key, decisions, build):
 def validate_item(folder, key, item, build, session):
     require(item["status"] == "verified" and all(item[k].strip() for k in ("expected","observed","limit"))
             and item["evidence"], "Résultat, limite ou preuve absent")
+    sources = []
     for proof in item["evidence"]:
         path = attachment(folder,proof["file"])
         require(digest(path) == proof["sha256"], "Empreinte de preuve différente")
@@ -96,6 +98,7 @@ def validate_item(folder, key, item, build, session):
                 and note["expected"] == item["expected"] and note["observed"] == item["observed"]
                 and note["source"].strip() and note["witness"].strip(), "Témoin étranger ou non concluant")
         source = attachment(folder,note["source"])
+        sources.append(source)
         require(source != path and digest(source) == note["source_sha256"], "Source brute absente ou altérée")
     names = item["runs"]
     require(len(names) == len(set(names)) and all(re.fullmatch("[a-zA-Z0-9_-]+", n) for n in names),
@@ -108,6 +111,7 @@ def validate_item(folder, key, item, build, session):
                 all(re.fullmatch("[0-9a-f]{64}", s) for s in note["before"].values())
                 and note["backups_kept"] is True, "Restauration globale non prouvée")
     trials = [session(n) for n in names]
+    specific(folder,key,sources,names,trials,build)
     if (key.startswith("C") and key not in {"C01","C14","C24"}) or key.startswith("BSD-"):
         require(trials and all(rows for _,rows in trials), "Capture en jeu absente")
         require(all(p["registered"] is not None for p,_ in trials), "Inscriptions non vérifiées")
