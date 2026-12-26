@@ -10,12 +10,12 @@ import sys
 
 
 BUILD = '1e194e7c2c6fcc0f3df2feb391b34bc19e5c3d89'
-READER = 'f4a634c5daf8fb1582e48a3a196e35bd76dfc29f'
+READER = '52be5db8e9f5c5532a2a7864f993b5d5b06a7366'
 FILES = {
     'capture.py': '290994a13c77db8260bb8498938d8f0260652ef31317f6133db8fe3e9022ef65',
     'campaign.py': '71b1eb1b1e76fd1ad9bbac38fac744086ead505e6575d2243025834c69a7b15f',
     'playback.py': '71bec211eb9f94c7d346a0026718272b61d52c8e03c0e00e6a5ac5dc7d109d47',
-    'scenarios.py': '98fb1189f681ff6f836b21e10d98b191531a2a6791be51a5fdbc72ac7ee5f746',
+    'scenarios.py': '6cb02ebbb6e76c0154c7ea418ce05bc8eb176991ee08e2298eb153f2a5625747',
     'endurance.py': '3b729765b07ee9ef1a6af81e8f2e182d36fbb86be51a56e2ce00a99c2df38fa0',
     'parity.py': '2caa6a28d44e56db35734113b40513686c448d8f64384de6834819ce177b00aa',
     'groups.py': '774c8248312f540ce2563ba8006a29794ee5d03647f8dbd9ba1dfc5ef6b9b5a3',
@@ -118,12 +118,46 @@ def trial_files(c, work, path, plan):
             shutil.copyfile(file,path/(identity+'.json'))
 
 
-def run(root, tmp, seal):
+def impacts(c, stage, path, rows):
+    log = c.read(path/'client.json')
+    for n,entry in enumerate(log['sent'],1):
+        if 'first' not in entry or 'stop' not in entry or stage == 'A5' and n <= 3:
+            continue
+        span = rows[entry['first']-1:entry['stop']-1]
+        cpu = [r for r in span if r['event']=='fighter' and r['data']['kind']==0]
+        hits = [r for r in span if r['event']=='fighter' and r['data']['kind']==6 and r['data']['hit']]
+        changes = [(a,b) for a,b in zip(cpu,cpu[1:]) if a['data']['damage']!=b['data']['damage']]
+        pauses = [r for r in cpu if r['data']['stopped']]
+        points = [(b['seq'],round(a['data']['damage'],3),round(b['data']['damage'],3),
+                   'même passage' if a['tick']==b['tick'] else 'passages distincts')
+                  for a,b in changes[:5]]
+        print(stage,n,'• Mario (relevé, avant, après, chronologie)',points,
+              '• début arrêt',pauses[0]['seq'] if pauses else None,
+              '• durée',len({r['tick'] for r in pauses}),'• contact Kirby',
+              round(hits[0]['data']['frame'],4) if hits else None)
+
+
+def flight(c, label, path, rows):
+    log = c.read(path/'client.json')
+    jump = [r['data'] for r in rows[log['jump']-1:log['shot']-1]
+            if r['event']=='fighter' and r['data']['costume']==1]
+    land = next((i for i,d in enumerate(jump) if not d['air']),len(jump))
+    print(label,'• relevés en vol',land,'• verrouillés en vol',sum(d['locked'] for d in jump[:land]),
+          '• compteur',[d['timer'] for d in jump if d['timer'] is not None][:16],
+          '• verrou aux trois premiers relevés au sol',[int(d['locked']) for d in jump[land:land+3]])
+
+
+def run(root, tmp, seal, targeted=False):
     import campaign as c
     import endurance, groups, parity, restoration, scenarios
     root = c.plain(root)
     folders = locate(c,root,seal)
     print('Version historique',BUILD[:12],'• 40 séances localisées. Relecture sans lancement.',flush=True)
+    if targeted:
+        folders = [(w,g) for w,g in folders if g in ('D1','D2 sans paquet','D2F')
+                   or (g=='A' and w.name in ('A5','E3','E4'))]
+        require(len(folders)==6,'Sélection des archives incomplète')
+        print('Relecture ciblée • A5, E3, E4, deux tirs D2 et archive du flash.',flush=True)
     failures = []
     def attempt(label, read):
         try:
@@ -143,17 +177,17 @@ def run(root, tmp, seal):
             original = backup(c,restoration,work,plan)
             require(before is None or before==original,'Inventaires initiaux différents')
             before = original
-    attempt('Sauvegardes et restaurations des 40 séances',verify_backups)
+    attempt(f'Sauvegardes et restaurations des {len(folders)} séances',verify_backups)
     def paths(label):
         return [work for work,group in folders if group==label]
     def trial(work):
         return c.verify(work/'pilot',BUILD)
-    for group in ('A','C'):
+    for group in (() if targeted else ('A','C')):
         attempt('Situations '+group,lambda:groups.verify_group('BSD-'+group,[trial(w) for w in paths(group)]))
 
     def cases(key, stages):
         chosen = {w.name:w for w in paths('A')}
-        require(len(chosen)==9 and all(name in chosen for name in stages),'Dossier de séance absent')
+        require(len(chosen)==(3 if targeted else 9) and all(name in chosen for name in stages),'Dossier de séance absent')
         runs = []
         for stage in stages:
             path = tmp/stage
@@ -162,6 +196,8 @@ def run(root, tmp, seal):
             runs.append((plan,rows))
             trial_files(c,work,path,plan)
             shutil.copyfile(c.plain(work/'pilot'/'diag.txt'),path/'diag.txt')
+            if stage in ('A5','E3','E4'):
+                impacts(c,stage,path,rows)
             if stage=='A3':
                 for mod in ('dr_mario','marth'):
                     file = c.plain(chosen['A5']/'sauvegarde'/mod/'runtime_rules.json')
@@ -171,13 +207,16 @@ def run(root, tmp, seal):
                     shutil.copyfile(file,path/(identity+'.json'))
         scenarios.verify_scenario(tmp,key,[tmp/n/'client.json' for n in stages],stages,runs,BUILD)
     for key,stages in [('C13',['A1']),('C09',['A3']),('C11',['A5']),('C05',['E3','E4'])]:
+        if targeted and key not in ('C11','C05'):
+            continue
         attempt(key+' • '+', '.join(stages),lambda:cases(key,stages))
 
     def load():
         sessions = [w/'pilot' for w in paths('Charge')]
         results = endurance.compare_load(sessions,BUILD)
         require(len(results)==7,'Comparaison des sept mesures incomplète')
-    attempt('Six mesures courtes et endurance',load)
+    if not targeted:
+        attempt('Six mesures courtes et endurance',load)
 
     def compare():
         chosen, others = {},[]
@@ -211,8 +250,9 @@ def run(root, tmp, seal):
                 if answer['confirmed'] is not True:
                     print(answer['case'],'• réponse de contrôle non confirmée conservée.')
     names = [f'B{i}_{mode}' for i in range(1,5) for mode in ('live','standalone')]
-    attempt('Quatre paires B et lecture des quatre compléments',compare)
-    print('B4 • feu non confirmé lors de la reprise. Aucun rendu ni son déduit des mesures.')
+    if not targeted:
+        attempt('Quatre paires B et lecture des quatre compléments',compare)
+        print('B4 • feu non confirmé lors de la reprise. Aucun rendu ni son déduit des mesures.')
 
     def restart():
         runs = []
@@ -222,10 +262,13 @@ def run(root, tmp, seal):
             runs.append(trial(work))
             trial_files(c,work,tmp/name,runs[-1][0])
             shutil.copyfile(c.plain(work/'pilot'/'diag.txt'),tmp/name/'diag.txt')
+            flight(c,name,tmp/name,runs[-1][1])
         scenarios.verify_scenario(tmp,'BSD-D',[tmp/n/'client.json' for n in labels],labels,runs,BUILD)
+    attempt('D2 avec et sans paquet',restart)
+    def complement():
         flash, = paths('D2F')
         trial(flash)
-    attempt('D2 avec et sans paquet et intégrité du complément flash',restart)
+    attempt('Intégrité du complément flash',complement)
     print('Lecture terminée • groupes à examiner',failures,'• aucune séance reclassée. Aucun verdict de clôture.')
     return not failures
 
@@ -235,7 +278,8 @@ if __name__ == '__main__':
         print('Archives seules • aucun lancement, déploiement ou envoi de données de test.',flush=True)
         with TemporaryDirectory() as d:
             readers(Path(d))
-            if not run(Path.home()/'Desktop/Visionary_Test/validation',Path(d),sys.argv[1]):
+            require(sys.argv[2:] in ([],['--cible']),'Option inconnue')
+            if not run(Path.home()/'Desktop/Visionary_Test/validation',Path(d),sys.argv[1],bool(sys.argv[2:])):
                 sys.exit(1)
     except Exception as error:
         print('Lecture interrompue •',type(error).__name__,str(error)[:155])
