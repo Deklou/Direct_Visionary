@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import closure
+import groups
 import test_capture as sample
 from campaign import LIVE, OFF
 from capture import digest, read
@@ -17,6 +18,99 @@ PINS = read(check_matrix.HERE / "required.json")
 NAMES = sorted({name for names in PINS.values() for name in names})
 REPORT = "".join(f"test {name} ... ok\n" for name in NAMES + [closure.LATE_ACK])
 MATRIX = closure.MATRIX.read_text(encoding="utf-8")
+
+
+class Groups(unittest.TestCase):
+    """Les traces élémentaires ci-dessous viennent après la lecture d'une capture."""
+    def trial(self, action, ids=()):
+        self.rows = []
+        self.kind,self.motion = action
+        plan = dict(mode="live",script=True,checks=[1],registered=ids,before={LIVE.as_posix():"a"},
+                    config=dict(kind=self.kind,motion=self.motion,stride=1,bones=list(range(5))))
+        self.trials.append((plan,self.rows))
+        return plan
+
+    def emit(self,event="fighter",client=1,generation=1,tick=None,time=0,**data):
+        i = len(self.rows)+1
+        if event == "fighter":
+            defaults = dict(kind=self.kind,motion=self.motion,object=0,serial=1,costume=0,status=0,
+                            air=False,frame=0,attacks=0,locked=False,timer=None,hit=False,stopped=False)
+            data = {**defaults,**data}
+        self.rows.append(dict(event=event,client=client,generation=generation,data=data,
+                              seq=i,tick=i if tick is None else tick,time=time))
+
+    def omit_each(self,key):
+        groups.verify_group(key,self.trials)
+        for i in range(len(self.trials)):
+            with self.subTest(case=i), self.assertRaises(ValueError):
+                groups.verify_group(key,self.trials[:i]+self.trials[i+1:])
+
+    def test_orders_conflict_and_rejection_are_distinct(self):
+        self.trials = []
+        for action in (groups.PLANT,groups.MARTH):
+            self.trial(action)
+            self.emit("installed",partial=True)
+            self.emit()
+        self.trial(groups.CAPE)
+        self.emit("refused")
+        self.rows[-1]["data"] = dict(client=1,generation=2)
+        self.emit()
+        for order in ["A","AB","BA","ABC","BA"]:
+            plan = self.trial(groups.KIRBY,list(order))
+            self.emit(attacks=1)
+        plan["before"][groups.PRIORITIES.as_posix()] = "b"
+        self.omit_each("BSD-A")
+        self.rows[-1]["data"]["attacks"] = 0
+        with self.assertRaises(ValueError):
+            groups.verify_group("BSD-A",self.trials)
+
+    def test_interruptions_need_each_observation(self):
+        self.trials = []
+        self.trial(groups.CAPE)
+        for client in (1,2):
+            self.emit(client=client,stall=[0,-.08,-.04,-.04])
+        self.trial(groups.PLANT)
+        for n in (1,2):
+            self.emit("installed",generation=n)
+            for f,m in [(3,n),(4,n+1)]:
+                self.emit(frame=f,generation=m,parts=[[i,i,2 if i>=m-1 and i<2 else 0] for i in range(5)])
+        self.emit("installed",generation=3)
+        self.trial(groups.PLANT)
+        for hit in [True,False]:
+            self.emit(frame=11.000096,whiff=[True,True,hit])
+        self.trial(groups.MARIO)
+        for n in range(1,4):
+            self.emit(frame=33,generation=n)
+            self.emit("installed",generation=n+1)
+            self.emit(frame=34,generation=n+1)
+        self.trial(groups.JUMP)
+        self.emit(tick=1,locked=True,air=True)
+        self.emit(tick=1,locked=True,air=True,object=1,costume=1)
+        self.trial(groups.PLANT)
+        self.emit(status=0x18,motion=0)
+        self.emit(locked=True)
+        self.emit(status=groups.DEAD,motion=0)
+        self.emit(status=groups.REBIRTH,motion=0,serial=2)
+        self.emit(attacks=1,serial=2)
+        self.trial(groups.PLANT)
+        self.emit(kind=0,object=1,stopped=True)
+        for c,g in ((1,1),(1,2),(0,0)):
+            self.emit(client=c,generation=g,hit=True,frame=8)
+        self.emit(kind=0,object=1,stopped=True)
+        self.trial(groups.JUMP)
+        for obj in [1,0]:
+            for timer in range(8,0,-1):
+                self.emit(time=(1-obj)*groups.CLOCK,object=obj,costume=1,locked=True,timer=timer)
+        self.trial(groups.PLANT)
+        self.emit(tick=1,time=1)
+        self.emit(tick=2,time=6*groups.CLOCK)
+        for event in ["received","prepared","restored","installed"]:
+            self.emit(event,tick=2,client=2 if event=="installed" else 0)
+            self.rows[-1]["data"] = dict(client=2,generation=1,worker_time=10)
+        self.omit_each("BSD-C")
+        self.rows[3]["data"]["worker_time"] = self.rows[1]["time"]
+        with self.assertRaisesRegex(ValueError,"pause"):
+            groups.verify_group("BSD-C",self.trials)
 
 
 class Matrix(unittest.TestCase):
@@ -96,7 +190,7 @@ class Closure(unittest.TestCase):
 
     def test_evidence_specific_to_commitment(self):
         item = self.evidence("A01")
-        self.assertNotIn("A01",self.check()["remaining"])
+        self.assertEqual(self.check()["waiting"]["A01"],["C13","C20"])
         copied = self.spec["items"]["A02"]
         copied.update(item,name=copied["name"])
         self.assertIn("A02",self.check()["remaining"])
@@ -114,6 +208,8 @@ class Closure(unittest.TestCase):
         self.assertFalse(good["rejected"])
         self.assertEqual(good["waiting"],{k:list(v) for k,v in closure.OBSERVATIONS.items()})
         self.assertEqual(set(good["verified"]),set(keys)-set(good["waiting"]))
+        self.assertEqual(set(good["verified"]),{"A07","A08","A11","A12","A13","A16","A17",
+                                                "A19","A21","A22","A23","G06"})
         for source,fields in ((icon,{}),(self.report,dict(witness="texture::unrelated")),
                               (self.report,dict(expected="icon")),(self.report,dict(tree="c"*40))):
             for key in keys:

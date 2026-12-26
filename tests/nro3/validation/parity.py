@@ -59,11 +59,14 @@ def charge_before(events, start):
     raise ValueError("Début du smash absent")
 
 
-def zelda(window, rules, step, charge):
+def zelda_rules(rules, step):
     changes = [r["overrides"] for r in rules if r.get("overrides")]
     require(len(changes) == 16 and sum(c.get("ground_or_air") == 8 for c in changes) == (12 if step == 8 else 0)
             and sum(c.get("sound_attr") == 8 and c.get("collision_attr") == FIRE for c in changes) == 4,
             "Rehit, effet ou son absent des règles de Zelda")
+
+
+def zelda(window, step, charge):
     source, target, deltas = [], [], []
     for row in window:
         if row["event"] != "fighter":
@@ -98,9 +101,16 @@ def zelda(window, rules, step, charge):
 
 
 def verify_pairs(folder, names, trials, sources):
-    require(len(trials) == len(sources) == 8 and len({p["project"] for p,_ in trials}) == 4,
+    require(len(trials) == 8 and len({p["project"] for p,_ in trials}) == 4
+            and len({p["before"].get(LIVE.as_posix()) for p,_ in trials[::2]}) == 1,
             "Quatre projets distincts, chacun en Live et en autonome, sont nécessaires")
+    for path in sources:
+        answer = read(path)
+        if answer.get("confirmed") is not True:
+            reason = "négative" if answer.get("confirmed") is False else "incertaine ou absente"
+            raise ValueError(f"{answer.get('case','?')} • {answer.get('mode','?')} • observation {reason}")
     answers = {digest(p) for p in sources}
+    require(len(sources) == len(answers) == 8, "Huit observations distinctes requises")
     for i in range(0,8,2):
         live, solo = trials[i:i+2]
         compare(live,solo)
@@ -118,9 +128,8 @@ def verify_pairs(folder, names, trials, sources):
                 and all((r["fighter_kind"],r["motion"]) == action for r in rules),
                 "Règles des deux voies différentes")
         log = read(plain(folder/names[i]/"client.json"))
-        if action == MARIO:
-            phases(folder/names[i],plan,rows,log,[msg],i == 2)
-            mario(solo[1],(0,0),i == 2)
+        if action == ZELDA:
+            zelda_rules(rules,4 if i == 4 else 8)
         for j,(p,events) in enumerate((live,solo)):
             path = folder/names[i+j]
             key = (0,0) if j else pair(log["sent"][0])
@@ -130,8 +139,8 @@ def verify_pairs(folder, names, trials, sources):
             witness = "shield" if action == MARIO else "fire_effect_and_sound"
             signature = digest(file)
             require(signature in answers and answer["run"] == run and answer["mode"] == p["mode"]
-                    and answer["case"] == f"B{i//2+1}" and answer["witness"] == witness
-                    and answer["confirmed"] is True, "Observation absente, négative ou incertaine")
+                    and answer["case"] == f"B{i//2+1}" and answer["witness"] == witness,
+                    "Observation étrangère à la séance")
             answers.remove(signature)
             gestures = read(plain(path/"gestes.json"))
             attempts = gestures["attempts"]
@@ -143,6 +152,13 @@ def verify_pairs(folder, names, trials, sources):
             window = events[start-1:end]
             require(all(pair(r) == key for r in window), "Génération différente pendant le geste")
             if action == MARIO:
+                a,b = attempts[0]
+                attack = events[a-1:b]
+                require(all(pair(r) == key for r in attack), "Génération différente pendant le premier geste")
+                if j:
+                    mario(attack,key,i == 2)
+                else:
+                    phases(path,plan,attack,log,[msg],i == 2)
                 shield(window,i == 2)
             else:
-                zelda(window[:-1],rules,4 if i == 4 else 8,charge_before(events,start))
+                zelda(window[:-1],4 if i == 4 else 8,charge_before(events,start))

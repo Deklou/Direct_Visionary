@@ -240,6 +240,18 @@ class Scenarios(unittest.TestCase):
         next(x for x in r.rows if x["event"]=="dispatch")["data"]["object"] = 99
         self.reject("C10",*runs)
 
+    def test_mario_accepts_fixed_callback_offset_only(self):
+        runs = self.marios()
+        targets = [row for row in runs[0].rows if row["event"]=="fighter" and row["data"]["costume"]]
+        for row in targets:
+            row["tick"] += 1
+        runs[0].tick += 1
+        self.accept("C10",*runs)
+        targets[0]["tick"] -= 1
+        self.reject("C10",*runs)
+        targets[0]["tick"] += 1
+        self.accept("C10",*runs)
+
     def pairs(self):
         runs = self.marios()
         for n,r in enumerate(runs,1):
@@ -296,10 +308,16 @@ class Scenarios(unittest.TestCase):
         self.reject("BSD-B",*pairs[:2])
         self.reject("BSD-B",*pairs,foreign=True)
         self.reject("BSD-B",*(pairs[2:4]+pairs[:2]+pairs[4:]))
+        for value,meaning in [(None,"incertaine"),(False,"négative")]:
+            path = pairs[-1].path/"observation.json"
+            answer = campaign.read(path)
+            save(path,{**answer,"confirmed":value})
+            self.assertIn(meaning,self.check("BSD-B",pairs)["BSD-B"])
+            save(path,answer)
         for i in [1,6,7]:
             path = pairs[i].path/"observation.json"
             answer = campaign.read(path)
-            for field,value in (("confirmed",False),("confirmed",None),("run","f"*32),("case","B0")):
+            for field,value in (("confirmed",False),("run","f"*32),("case","B0")):
                 save(path,{**answer,field:value})
                 self.reject("BSD-B",*pairs)
             save(path,answer)

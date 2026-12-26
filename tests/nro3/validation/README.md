@@ -98,7 +98,7 @@ Le fichier `closure.json` part avec 23 constats, 11 garanties, 24 configurations
 
 Chaque ligne conservée en `remaining` indique sa limite. Pour `verified`, renseigner l’attendu, l’observation, la limite, les sous-dossiers de séance dans `runs` et les preuves `{"file":"note.json","sha256":"…"}`. Chaque note locale comporte `build`, `id`, `outcome` égal à `confirmed`, `expected`, `observed`, `witness`, `source` et `source_sha256`. Les notes et les empreintes assurent la traçabilité. La pertinence des témoins, l’origine des fichiers et l’identité de l’auteur restent à contrôler humainement.
 
-Pour A01 à A23 et les sept garanties ci-dessous, fournir une seule note liée à `editor-tests.txt`, sans séance dans `runs`. Reprendre l’arbre Git dans `tree`, le nom de la ligne dans `expected`, sa limite dans `limit` et les noms complets des tests obligatoires dans `witness`, séparés par ` • ` sans doublon. Le résultat des constats porte sur ces tests. Les observations en jeu restent distinctes.
+Pour A01 à A23 et les sept garanties ci-dessous, fournir une seule note liée à `editor-tests.txt`, sans séance dans `runs`. Reprendre l’arbre Git dans `tree`, le nom de la ligne dans `expected`, sa limite dans `limit` et les noms complets des tests obligatoires dans `witness`, séparés par ` • ` sans doublon. Pour les constats mixtes, `waiting` énumère les configurations ou campagnes à compléter même quand les tests Windows réussissent.
 
 | Garantie | Tests du contrat | Observations également requises |
 | --- | --- | --- |
@@ -111,6 +111,10 @@ Pour A01 à A23 et les sept garanties ci-dessous, fournir une seule note liée �
 | G09 | T02, T06 et `game_link::shared_live::tests::nro3_t06_late_installation_never_confirms_the_new_project` | C20, C21 |
 
 Pour C02, C03, C06, C18 à C20, C23, BSD-A et BSD-C, joindre une copie du `diag.txt` de chaque séance comme source, avec un nom distinct à la racine du dossier privé. Pour LOAD, utiliser les sept `memory.json`.
+
+BSD-A recoupe la cape, la Plante, Marth et Kirby avec les inscriptions et la priorité. Inclure les séances retenues pour C04, C05, C09, C13, C15, C20 et C23. C01 reste un témoin externe.
+
+BSD-C vérifie les situations de C1 à C8, y compris l’envoi pendant la pause, les verrous simultanés et le changement de combat. La pause peut provenir d’une séance complémentaire. Les deux campagnes exigent le même Live à l’intérieur de chaque groupe. Conserver les analyses détaillées des trajectoires et des interruptions pour la revue.
 
 Pour BSD-B, fournir les quatre paires B1 à B4 dans cet ordre, Live puis autonome, avec `gestes.json` et `observation.json` près de chaque `finish.json` et le manifeste `<id>.json` côté autonome. Joindre chaque observation comme source. Le lecteur vérifie les deux cibles et le bouclier de Mario, puis la charge et la cadence de Zelda. Le son et l’effet exigent une confirmation humaine. Conserver les témoins et les reprises contradictoires pour la revue, même si les huit séances principales concordent.
 

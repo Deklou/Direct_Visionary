@@ -9,6 +9,7 @@ import sys
 from campaign import ROOT, git, plain, verify, write_new
 from capture import digest, pair, read, require
 from endurance import compare_load
+from groups import rejection_preserves_active, verify_group
 from parity import verify_pairs
 from restoration import check_restoration
 
@@ -63,6 +64,10 @@ GUARANTEE_TESTS = {
 }
 LATE_ACK = "game_link::shared_live::tests::nro3_t06_late_installation_never_confirms_the_new_project"
 OBSERVATIONS = {
+    "A01": ("C13","C20"), "A02": ("C09","C11"), "A03": ("C10","BSD-C"),
+    "A04": ("BSD-C",), "A05": ("C13","BSD-C"), "A06": ("C20",),
+    "A09": ("BSD-C",), "A10": ("BSD-C",), "A14": ("C19","C21"),
+    "A15": ("C17",), "A18": ("C07","C08"), "A20": ("BSD-D",),
     "G01": ("C10", "C13"), "G02": ("C13",), "G03": ("C23",),
     "G04": ("C16", "C17"), "G05": ("C20",), "G09": ("C20", "C21"),
 }
@@ -124,21 +129,6 @@ def check_report(folder, key, item, note, sources, pins):
         results = [s for s in sources[0].read_text("utf-8-sig").splitlines()
                    if s.startswith("test "+LATE_ACK+" ")]
         require(results == ["test "+LATE_ACK+" ... ok"], "Accusé tardif non vérifié")
-
-
-def rejection_preserves_active(rows):
-    for i, row in enumerate(rows):
-        if row["event"] != "refused" or not row["client"]:
-            continue
-        client, generation = pair(row["data"])
-        if client != row["client"] or generation <= row["generation"]:
-            continue
-        for sample in rows[i+1:]:
-            if pair(sample) != pair(row):
-                break
-            if sample["event"] == "fighter":
-                return True
-    return False
 
 
 def exclusion(item, key, decisions, build):
@@ -209,12 +199,12 @@ def validate_item(folder, key, item, build, session, pins=None):
     if key in {"C22","BSD-D"}:
         require(len(names) >= 2, "Redémarrage non établi")
     if key in {"BSD-A","BSD-C"}:
-        require(any(p["checks"] and p["script"] for p,_ in trials), "Témoins programmés absents")
+        verify_group(key,trials)
     if key == "BSD-B":
         verify_pairs(folder,names,trials,sources)
 
 
-ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError)
+ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError, ArithmeticError)
 
 
 def audit(folder, build, tree, decisions=None, *, historical=False):
@@ -251,6 +241,14 @@ def audit(folder, build, tree, decisions=None, *, historical=False):
         except ERRORS as error:
             remaining[key] = str(error)
     waiting = {}
+    if "BSD-A" not in remaining and "BSD-A" not in excluded:
+        # La campagne doit contenir les séances qui établissent chaque résultat.
+        used = set(items["BSD-A"]["runs"])
+        needed = ("C01","C04","C05","C09","C13","C15","C20","C23")
+        missing = [k for k in needed if k in remaining or k in excluded or not used.issuperset(items[k]["runs"])]
+        if missing:
+            waiting["BSD-A"] = missing
+            remaining["BSD-A"] = "Témoins de campagne absents • " + ", ".join(missing)
     for key, dependencies in OBSERVATIONS.items():
         if key in remaining or key in excluded:
             continue
@@ -285,7 +283,7 @@ def history(result, folders):
                   f.startswith("tests/nro3/validation/") for f in changes)
         past[build] = dict(tree=tree, same_tree=same, validation_only=reader_only,
                            verified=old["verified"], rejected=old["rejected"],
-                           waiting=old["waiting"], excluded=old["excluded"])
+                           pending=old["pending"], waiting=old["waiting"], excluded=old["excluded"])
     result["history"] = past
     result["review"] = {}
     for build, entry in past.items():

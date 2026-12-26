@@ -259,10 +259,13 @@ def impacts(observed, targets, lo, hi, new):
     if [r["data"]["attacks"] for r in src[:lo-start]] != [0]+[3]*(lo-start-1):
         return False
     tracks = defaultdict(list)
+    offsets = defaultdict(set)
     for t in ticks:
         for r in targets[t]:
+            offsets[actor(r)].add(r["tick"]-t)
             tracks[actor(r)].append((t,r["data"]["damage"]))
-    if len({k[0] for k in tracks}) != 2 or len(tracks) != 2:
+    if (len({k[0] for k in tracks}) != 2 or len(tracks) != 2
+            or any(timing not in ({0},{1}) for timing in offsets.values())):
         return False
     deltas = []
     for track in tracks.values():
@@ -283,11 +286,19 @@ def mario(rows, key, new):
     commands = [r for r in active if r["event"] == "dispatch"]
     observed = defaultdict(list)
     targets = defaultdict(list)
+    # Un CPU peut porter le numéro du passage suivant. L'ordre des callbacks
+    # l'associe au relevé de J1 qui le précède, avec un décalage fixe par cible.
+    tick = None
     for r in rows:
-        if r["event"] == "fighter" and pair(r) == key and r["data"]["kind"] == 0 and r["data"]["costume"] != 0:
-            targets[r["tick"]].append(r)
-    for r in series(active, MARIO):
-        observed[r["tick"]].append(r)
+        if pair(r) != key:
+            tick = None
+        elif r["event"] == "fighter" and r["data"]["kind"] == 0:
+            if r["data"]["costume"] == 0:
+                tick = r["tick"] if move(r["data"]) == MARIO else None
+                if tick is not None:
+                    observed[tick].append(r)
+            elif tick is not None:
+                targets[tick].append(r)
     count = len(names) + 1
     require(commands and len(commands) % count == 0, "Séquence de Mario absente ou tronquée")
     confirmed = False
