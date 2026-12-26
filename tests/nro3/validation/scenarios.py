@@ -11,6 +11,8 @@ MARTH = (21, 49064254701)  # attack_dash
 PLANT = (81, 59565922613)  # attack_air_hi
 MARIO = (0, 49267883474)   # attack_s4_s
 FIRE = (0, 39019994690)    # special_n
+JUMPS = {26538418264, 26486891585, 48197380936, 49985153374}  # jump_f, jump_b et sauts courts
+FALL, SPECIAL = 21396250380, 51563581894  # fall, fall_special
 CAPE = (18, 56559821323)   # special_air_s
 RATES = [(1, 1.2), (11, 1.), (20, 1.3), (31, 1.)]
 HITS = "hitbox_rules_scoped"
@@ -118,7 +120,7 @@ def package(path, plan, identity):
     return root.as_posix() + "/", package
 
 
-def kirby(rows, entry, speed, late, *, removed=False, damage=None):
+def kirby(rows, entry, speed, late, *, removed=False, damage=None, zero_start=False):
     start, stop = entry["first"], entry["stop"]
     require(1 < start < stop <= len(rows), "Bornes de frappe invalides")
     window = rows[start-1:stop-1]
@@ -170,11 +172,17 @@ def kirby(rows, entry, speed, late, *, removed=False, damage=None):
     if not expected:
         require(not stops and hit is None, "Contact pendant le témoin à vide")
     else:
+        # Mario peut être observé avant et après le choc au même tick de Kirby.
+        # target_changes a déjà établi une hausse unique sur la même cible.
+        target = [t["data"] for r in sources for t in following[r["seq"]]]
+        base = target[0]["damage"]
+        require(base >= 0 and (not zero_start or base == 0), "Dégâts initiaux de Mario incompatibles")
         require(len(held) > 1 and hit in held and stops and abs(stops[0]-held[0]) <= 1
-                and abs(stops[-1]-held[-1]) <= 1 and stops == list(range(stops[0], stops[-1]+1))
-                and all(abs(t["data"]["damage"] - (expected[0] if i >= stops[0] else 0)) < .001
-                        for i,r in enumerate(sources) for t in following[r["seq"]]),
-                "Contact, arrêt et dégâts incohérents")
+                and abs(stops[-1]-held[-1]) <= 1, "Contact ou arrêt hors de la fenêtre d’impact")
+        change = next(i for i,d in enumerate(target) if d["damage"] != base)
+        frozen = [i for i,d in enumerate(target) if d["stopped"]]
+        require(frozen == list(range(change,frozen[-1]+1)),
+                "La hausse de dégâts doit ouvrir un seul arrêt continu de Mario")
     return jump, len(stops), len(held)
 
 
@@ -234,7 +242,7 @@ def priority(path, plan, rows, log, messages, raw, selected):
     require(PRIORITIES.as_posix() not in before and "Ignoring unreadable priorities" not in raw
             and all(x in choice for x in (first,second,"ID 0 · c00 · 8.5 · damage "))
             and choice.endswith(" selected=" + suffix), "Priorité non appliquée ou retrait absent")
-    jump, _, _ = kirby(rows, log["sent"][0], 1, 1, damage=0 if selected else 1)
+    jump, _, _ = kirby(rows, log["sent"][0], 1, 1, damage=0 if selected else 1, zero_start=True)
     return before, plan["registered"], jump
 
 
@@ -259,10 +267,13 @@ def impacts(observed, targets, lo, hi, new):
     if [r["data"]["attacks"] for r in src[:lo-start]] != [0]+[3]*(lo-start-1):
         return False
     tracks = defaultdict(list)
+    offsets = defaultdict(set)
     for t in ticks:
         for r in targets[t]:
+            offsets[actor(r)].add(r["tick"]-t)
             tracks[actor(r)].append((t,r["data"]["damage"]))
-    if len({k[0] for k in tracks}) != 2 or len(tracks) != 2:
+    if (len({k[0] for k in tracks}) != 2 or len(tracks) != 2
+            or any(timing not in ({0},{1}) for timing in offsets.values())):
         return False
     deltas = []
     for track in tracks.values():
@@ -283,11 +294,19 @@ def mario(rows, key, new):
     commands = [r for r in active if r["event"] == "dispatch"]
     observed = defaultdict(list)
     targets = defaultdict(list)
+    # Un CPU peut porter le numéro du passage suivant. L'ordre des callbacks
+    # l'associe au relevé de J1 qui le précède, avec un décalage fixe par cible.
+    tick = None
     for r in rows:
-        if r["event"] == "fighter" and pair(r) == key and r["data"]["kind"] == 0 and r["data"]["costume"] != 0:
-            targets[r["tick"]].append(r)
-    for r in series(active, MARIO):
-        observed[r["tick"]].append(r)
+        if pair(r) != key:
+            tick = None
+        elif r["event"] == "fighter" and r["data"]["kind"] == 0:
+            if r["data"]["costume"] == 0:
+                tick = r["tick"] if move(r["data"]) == MARIO else None
+                if tick is not None:
+                    observed[tick].append(r)
+            elif tick is not None:
+                targets[tick].append(r)
     count = len(names) + 1
     require(commands and len(commands) % count == 0, "Séquence de Mario absente ou tronquée")
     confirmed = False
@@ -332,6 +351,40 @@ def phases(path, plan, rows, log, messages, new):
     mario(rows, pair(log["sent"][0]), new)
 
 
+def jump_effect(j1, cpu, lo, end, enabled):
+    def active(d):
+        return d["locked"] or d["timer"] is not None or d["motion"] == SPECIAL
+
+    jump = [r["data"] for r in j1[lo:end]]
+    require(jump[0]["motion"] in JUMPS and not active(jump[0])
+            and not any(active(r["data"]) for r in cpu+j1[:lo]),
+            "Verrou ou compteur avant le saut ou sur le CPU")
+    # Le premier relevé au sol peut précéder la libération du verrou.
+    landing = j1[end]["data"]
+    require(landing["timer"] is None and landing["motion"] != SPECIAL
+            and not any(active(r["data"]) or r["data"]["air"] for r in j1[end+1:]),
+            "Effet persistant ou nouveau saut après l’atterrissage")
+    if not enabled:
+        require(not active(landing) and not any(active(d) for d in jump)
+                and any(d["motion"] in JUMPS and d["frame"] >= 7 for d in jump),
+                "Saut sans paquet différent du témoin")
+        return
+
+    # Le verrou couvre le saut et la chute normale. Seul le compteur est limité à fall_special.
+    require(all(d["locked"] for d in jump[1:]), "Verrou interrompu avant l’atterrissage")
+    timed = [i for i,d in enumerate(jump) if d["timer"] is not None]
+    require(timed and timed == list(range(timed[0], timed[-1]+1)), "Compteur absent ou interrompu")
+    timer = {}
+    for i in timed:
+        d = jump[i]
+        tick = j1[lo+i]["tick"]
+        require(d["motion"] == SPECIAL and timer.setdefault(tick,d["timer"]) == d["timer"],
+                "Compteur hors chute spéciale ou ambigu")
+    require(list(timer.values()) == list(range(8,0,-1)) and max(timer)-min(timer) == 7
+            and any(d["motion"] == FALL for d in jump[timed[-1]+1:]),
+            "Huit passages et retour à la chute normale non démontrés")
+
+
 def fireball(rows, log, enabled):
     key = pair(log["sent"][0])
     active = [r for r in rows if pair(r) == key and r["event"] == "fighter"]
@@ -350,17 +403,11 @@ def fireball(rows, log, enabled):
             and j1[lo]["data"]["frame"] == 0 and len({actor(r) for r in jump}) == 1
             and j1[end]["tick"] >= start+135 and all(0 <= b["tick"]-a["tick"] <= 1
             for a,b in zip(j1,j1[1:])), "Saut ou suivi de J1 incomplet")
-    timer = {}
-    for r in j1:
-        d = r["data"]
-        if d["locked"] or d["timer"] is not None or d["motion"] == 51563581894:
-            require(r in jump and d["locked"] and d["motion"] == 51563581894
-                    and timer.setdefault(r["tick"], d["timer"]) == d["timer"], "Verrou étranger au saut")
+    jump_effect(j1,cpu,lo,air_end,enabled)
     shot = series(j1, FIRE, 1)
-    require(list(timer.values()) == (list(range(8,0,-1)) if enabled else []) and shot
-            and shot == j1[at:at+len(shot)] and len(shot) >= 17 and shot[0]["data"]["frame"] <= 1
+    require(shot and shot == j1[at:at+len(shot)] and len(shot) >= 17 and shot[0]["data"]["frame"] <= 1
             and shot[-1]["data"]["frame"] >= 17 and not any(r["data"]["air"] for r in shot),
-            "Compteur ou tir au sol non conforme")
+            "Tir au sol non conforme")
     window = [r for r in cpu if start-10 <= r["tick"] <= start+130]
     require(window and window[0]["tick"] <= start-8 and window[-1]["tick"] >= start+128
             and all(0 <= b["tick"]-a["tick"] <= 2 for a,b in zip(window,window[1:]))
@@ -368,7 +415,9 @@ def fireball(rows, log, enabled):
             "Suivi de la cible insuffisant")
     changes = [(b["tick"]-start,b["data"]["damage"]-a["data"]["damage"])
                for a,b in zip(window,window[1:]) if b["data"]["damage"] != a["data"]["damage"]]
-    gap = window[0]["data"]["x"] - shot[0]["data"]["x"]
+    prior = [r for r in window if r["seq"] < shot[0]["seq"]]
+    require(prior and abs(start-prior[-1]["tick"]) <= 2, "Mario absent au départ du tir")
+    gap = prior[-1]["data"]["x"] - shot[0]["data"]["x"]
     require(26 <= gap <= 58 and abs(gap-log["gap"]) < .01 and (not changes if enabled else
             len(changes)==1 and 12 <= changes[0][0] <= 100 and abs(changes[0][1]-6) < .001),
             "Distance ou effet du projectile non établi")

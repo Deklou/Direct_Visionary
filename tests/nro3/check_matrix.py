@@ -15,6 +15,10 @@ def check(report, matrix=None):
     if matrix is None:
         matrix = (HERE / "coverage.md").read_text(encoding="utf-8")
     pins = json.loads((HERE / "required.json").read_text(encoding="utf-8"))
+    return check_recorded(report, matrix, pins)
+
+
+def check_recorded(report, matrix, pins):
     rows = re.findall(r"^\| ([DTA]\d+) \| (.+)$", matrix, re.MULTILINE)
     if len(rows) != len(REQUIRED) or set(dict(rows)) != REQUIRED or set(pins) != REQUIRED:
         raise ValueError("ID absent, inattendu ou répété dans la matrice ou le contrat")

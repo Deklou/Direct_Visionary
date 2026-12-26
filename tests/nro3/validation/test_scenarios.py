@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import campaign
+import parity
 import scenarios as sc
 import test_closure
 from capture import digest
@@ -114,7 +115,8 @@ class Scenarios(unittest.TestCase):
         for r in runs:
             r.archive()
             source = self.root/(r.path.name + ".txt")
-            source.write_bytes((r.path/("diag.txt" if foreign else "client.json")).read_bytes())
+            expected = "observation.json" if key == "BSD-B" else "client.json"
+            source.write_bytes((r.path/("diag.txt" if foreign else expected)).read_bytes())
             proof = key+r.path.name+".json"
             sha = save(self.root/proof,dict(build=BUILD,id=key,outcome="confirmed",source=source.name,
                        expected="A",observed="B",source_sha256=digest(source),witness="test"))
@@ -190,7 +192,7 @@ class Scenarios(unittest.TestCase):
         self.reject("C13",r)
 
 
-    def test_mario_id_part_and_commands_on_one_fighter(self):
+    def marios(self):
         runs = []
         for n in (1,2):
             r = Run(self.root,n,sc.MARIO)
@@ -216,6 +218,12 @@ class Scenarios(unittest.TestCase):
                 r.fighter(f+.0001,attacks=3 if 14<=f<=20 else int(21<=f<30),hit=f>14)
                 r.fighter(f,cpu=True,costume=1,damage=4*int(f>=15)+2*int(f>=22 and n==2))
                 r.fighter(f,cpu=True,object=2,serial=3,costume=2,damage=2*int(f>=22))
+        return runs
+
+    def test_mario_id_part_and_commands_on_one_fighter(self):
+        runs = self.marios()
+        r = runs[-1]
+        hits = r.project["fighters"]["mario"]["scoped_acmd"][0]["edits"]["acmd"]["attack_s4_s"]["hitboxes"]
         self.accept("C10",*runs)
         self.reject("C10",*runs[::-1])
         hits[-1]["part"] = 1
@@ -232,25 +240,145 @@ class Scenarios(unittest.TestCase):
         next(x for x in r.rows if x["event"]=="dispatch")["data"]["object"] = 99
         self.reject("C10",*runs)
 
+    def test_mario_accepts_fixed_callback_offset_only(self):
+        runs = self.marios()
+        targets = [row for row in runs[0].rows if row["event"]=="fighter" and row["data"]["costume"]]
+        for row in targets:
+            row["tick"] += 1
+        runs[0].tick += 1
+        self.accept("C10",*runs)
+        targets[0]["tick"] -= 1
+        self.reject("C10",*runs)
+        targets[0]["tick"] += 1
+        self.accept("C10",*runs)
+
+    def pairs(self):
+        runs = self.marios()
+        for n,r in enumerate(runs,1):
+            guard = len(r.rows)+1
+            for f in range(13,31):
+                contact = f == 14 or (n == 2 and f == 21)
+                r.fighter(f,motion=parity.GUARD_DAMAGE,stopped=contact)
+                r.fighter(f,cpu=True,motion=sc.MARIO[1],costume=1,stopped=contact,shield=contact)
+            r.attempts = [[5,guard-1],[guard,len(r.rows)]]
+        for n,step in [(3,4),(4,8)]:
+            r = Run(self.root,n,parity.ZELDA)
+            runs.append(r)
+            r.project = dict(rehit=step)
+            hits = [rule(parity.ZELDA,overrides=dict(ground_or_air=step)) for _ in range(12)]
+            hits += [rule(parity.ZELDA,overrides=dict(sound_attr=8,collision_attr=parity.FIRE)) for _ in range(4)]
+            r.install(hits)
+            damage = 0
+            for f in range(7):
+                r.fighter(f)
+            for f in range(8,36):
+                if f in [*range(9,24,step),*range(25,33,step),34]:
+                    damage += 2.4 if f<25 else .96 if f<34 else 6
+                mask = 63 if 9<=f<=23 or 25<=f<=32 else 15 if f==34 else 0
+                r.fighter(f-1,attacks=mask,hit=f>=9)
+                r.fighter(f,cpu=True,kind=15,damage=damage)
+            r.attempts = [[12,r.fighter(35)]]
+        pairs = []
+        for i,r in enumerate(runs,1):
+            first,mask = (14,3) if i<3 else (8,63)
+            r.plan["checks"] = [dict(install=1,costume=0,control=[first],
+                                     frames={str(first):dict(attacks=0),str(first+1):dict(attacks=mask)})]
+            solo = Run(self.root,i+4,sc.move(r.config))
+            solo.rows[0]["data"]["live"] = False
+            del solo.before[campaign.LIVE.as_posix()]
+            solo.plan.update(mode="standalone",script=None,checks=r.plan["checks"])
+            solo.project = r.project
+            solo.mod(str(i)*32,r.steps[0]["message"]["rules"][sc.HITS])
+            for event in r.rows[4:]:
+                solo.tick = event["tick"]
+                solo.emit(event["event"],**event["data"])
+            solo.tick = 540
+            solo.emit("end",lost=0,cost_ticks=1,samples=sum(t["event"]=="fighter" for t in solo.rows))
+            for entry,offset in [(r,0),(solo,3)]:
+                pairs.append(entry)
+                save(entry.path/"gestes.json",dict(run=entry.config["run"],key=[int(not offset)]*2,
+                     attempts=[[a-offset,b-offset] for a,b in r.attempts]))
+                save(entry.path/"observation.json",dict(run=entry.config["run"],confirmed=True,
+                     case=f"B{i}",mode=entry.plan["mode"],witness="shield" if i<3 else "fire_effect_and_sound"))
+        return pairs
+
+    def test_parity_requires_four_distinct_pairs_and_actual_observations(self):
+        pairs = self.pairs()
+        self.accept("BSD-B",*pairs)
+        self.reject("BSD-B",*pairs[:2])
+        self.reject("BSD-B",*pairs,foreign=True)
+        self.reject("BSD-B",*(pairs[2:4]+pairs[:2]+pairs[4:]))
+        for value,meaning in [(None,"incertaine"),(False,"négative")]:
+            path = pairs[-1].path/"observation.json"
+            answer = campaign.read(path)
+            save(path,{**answer,"confirmed":value})
+            self.assertIn(meaning,self.check("BSD-B",pairs)["BSD-B"])
+            save(path,answer)
+        for i in [1,6,7]:
+            path = pairs[i].path/"observation.json"
+            answer = campaign.read(path)
+            for field,value in (("confirmed",False),("run","f"*32),("case","B0")):
+                save(path,{**answer,field:value})
+                self.reject("BSD-B",*pairs)
+            save(path,answer)
+        pairs[-1].rows[-3]["data"]["damage"] += 1
+        self.reject("BSD-B",*pairs)
+        pairs[-1].rows[-3]["data"]["damage"] -= 1
+        self.accept("BSD-B",*pairs)
+        bowser = [x["data"] for x in pairs[-1].rows if x["event"]=="fighter" and x["data"]["kind"]==15]
+        for data in bowser:
+            data["damage"] *= 1+.4/60
+        self.reject("BSD-B",*pairs)
+        for data in bowser:
+            data["damage"] /= 1+.4/60
+        self.accept("BSD-B",*pairs)
+        for row in pairs[0].rows:
+            row["data"]["shield"] = False
+        self.reject("BSD-B",*pairs)
+
     @staticmethod
     def strike(**fields):
         return rule(sc.KIRBY,func="ATTACK",suppress=False,frame_start=8.5,frame_end=9.499999046325684,
                     hitbox_id=0,overrides=dict(source_attack=[10,46,117,0,35],**fields))
 
     @staticmethod
-    def gesture(r, entry, speed=1, late=1, amount=0, stops=3, suppress=False):
+    def gesture(r, entry, speed=1, late=1, amount=0, stops=3, suppress=False, baseline=0, split=False):
         r.fighter(1,motion=0x62DD02058,air=True,status=11)
         entry["first"] = len(r.rows)+1
         f = 0
         while f < 15.01:
             hold = stops if f==9 and amount else 1
             for i in range(hold):
-                r.fighter(f+i/hold,air=True,hit=bool(amount and f>=9),attacks=int(f >= (11 if suppress else 9)))
-                r.fighter(f,cpu=True,damage=amount if f>=9 else 0,stopped=hold>1)
+                impact = split and f == 9 and i == 0
+                r.fighter(f+i/hold,air=True,hit=bool(amount and f>=9 and not impact),
+                          attacks=int(f >= (11 if suppress else 9)))
+                if impact:
+                    r.fighter(f,cpu=True,damage=baseline)
+                r.fighter(f,cpu=True,damage=baseline+(amount if f>=9 else 0),stopped=hold>1)
             f = round(f+(speed if f<7.99 else late),6)
             if abs(f-8)<.001:
                 f = 8
         entry["stop"] = r.fighter(0,motion=2)
+
+    def test_kirby_target_can_be_measured_twice_on_the_impact_tick(self):
+        r = Run(self.root,1,sc.KIRBY)
+        entry = r.install([])
+        self.gesture(r,entry,amount=3.6,split=True)
+        def verify():
+            return sc.kirby(r.rows,entry,1,1,damage=0)
+        self.assertEqual(verify()[1:],(3,3))
+        target = [x for x in r.rows if x["event"]=="fighter" and x["data"]["kind"]==0]
+        before,after = target[9:11]
+        self.assertEqual(before["tick"],after["tick"])
+        for sample,field,value in ((before,"stopped",True),(after,"stopped",False),
+                                   (before,"damage",.5),(after,"serial",55),(after,"damage",0),
+                                   (target[11],"stopped",False),(target[-1],"damage",7.2)):
+            with self.subTest(field=field,value=value),patch.dict(sample["data"],{field:value}):
+                with self.assertRaises(ValueError):
+                    verify()
+        after["tick"] += 1
+        with self.assertRaises(ValueError):
+            verify()
 
     def test_same_field_neighbour_suppression_native_and_temporary_replacement(self):
         def rate(v,start=-.5):
@@ -264,9 +392,9 @@ class Scenarios(unittest.TestCase):
         self.gesture(r,r.install([rate(.5)]),speed=2)
         combined = [rate(.75),self.strike(size=35)]
         native = [self.strike(size=35,damage=None,hitlag=2)]
-        self.gesture(r,r.install(combined),speed=4/3,amount=3.6)
-        self.gesture(r,r.install(native),amount=12,stops=5)
-        self.gesture(r,r.install([self.strike(size=35)],replace=A),speed=4/3,amount=12)
+        self.gesture(r,r.install(combined),speed=4/3,amount=3.6,split=True)
+        self.gesture(r,r.install(native),amount=12,stops=5,baseline=3.6,split=True)
+        self.gesture(r,r.install([self.strike(size=35)],replace=A),speed=4/3,amount=12,baseline=15.6)
         r.install(combined)
         r.install(native)
         for key in ("C11","C12","C15","C16","C17"):
@@ -306,10 +434,16 @@ class Scenarios(unittest.TestCase):
                 r.before[campaign.PRIORITIES.as_posix()] = save(r.path/"priorite.json",{key:A})
             choice = f'Some("{A}")' if n==1 else "None"
             r.extra.append(f"NRO2 choice ID 0 · c00 · 8.5 · damage {A} {B} selected={choice}")
-            self.gesture(r,r.install([]),amount=3.6 if n==1 else 12)
+            self.gesture(r,r.install([]),amount=3.6 if n==1 else 12,split=True)
         with patch.object(sc, "MODS", PureWindowsPath("ultimate/mods")):
             self.accept("C05",*runs)
         self.reject("C05",*runs[::-1])
+        targets = [row["data"] for row in r.rows if row["event"]=="fighter" and row["data"]["kind"]==0]
+        for data in targets:
+            data["damage"] += 4
+        self.reject("C05",*runs)
+        for data in targets:
+            data["damage"] -= 4
         r.extra[0] = runs[0].extra[0]
         self.reject("C05",*runs)
         r.extra[0] = r.extra[0].split(" selected=")[0]+" selected=None"
@@ -327,10 +461,12 @@ class Scenarios(unittest.TestCase):
                 r.before[prefix+resource] = "6"*64
             r.install([])
             for t in range(166):
-                timer = 9-t if n==1 and 1<=t<=8 else None
-                motion = 51563581894 if timer else sc.FIRE[1] if 25<=t<=48 else 2
-                seq = r.fighter(t-25 if 25<=t<=48 else t,costume=1,status=11 if t<12 else 0,
-                                air=t<12,timer=timer,locked=timer is not None,motion=motion)
+                timer = 12-t if n==1 and 4<=t<=11 else None
+                motion = sc.FIRE[1] if 25<=t<=48 else 2
+                if t<14:
+                    motion = 0x62DD02058 if n==2 or t<3 else 51563581894 if t<12 else 21396250380
+                seq = r.fighter(t-25 if 25<=t<=48 else t,costume=1,status=11 if t<14 else 0,
+                                air=t<14,timer=timer,locked=n==1 and 1<=t<=14,motion=motion)
                 if t in (0,25,165):
                     r.log[{0:"jump",25:"shot",165:"last"}[t]] = seq
                 r.fighter(t,cpu=True,damage=6 if t>=66 and n==2 else 0,x=46)
@@ -344,6 +480,20 @@ class Scenarios(unittest.TestCase):
             save(r.path/"session.json",session)
         self.accept("BSD-D",*runs)
         self.reject("BSD-D",*runs[::-1])
+        for index,t,change in ((0,0,{"locked":True}),(0,1,{"locked":False}),(0,12,{"locked":False}),
+                               (0,15,{"locked":True}),(0,6,{"timer":None}),(0,5,{"timer":8}),
+                               (0,7,{"motion":21396250380}),(0,14,{"timer":1}),
+                               (1,5,{"locked":True}),(1,8,{"timer":2}),(1,14,{"locked":True})):
+            test = runs[index]
+            row = test.rows[test.log["jump"]-1+2*t]
+            with self.subTest(index=index,t=t,change=change),patch.dict(row["data"],change):
+                with self.assertRaises(ValueError):
+                    sc.fireball(test.rows,test.log,index==0)
+        for seq,change in ((r.log["jump"]+1,{"locked":True}), (r.log["shot"]-1,{"x":30}),
+                           (r.log["shot"]+83,{"damage":5.1})):
+            with self.subTest(seq=seq),patch.dict(r.rows[seq-1]["data"],change):
+                with self.assertRaises(ValueError):
+                    sc.fireball(r.rows,r.log,False)
         files["observation.json"] = save(r.path/"observation.json",dict(run=r.log["run"],toward=True,menu=False))
         save(r.path/"session.json",session)
         self.reject("BSD-D",*runs)

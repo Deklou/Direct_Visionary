@@ -96,7 +96,27 @@ python -B tests/nro3/validation/closure.py $dossier --init
 
 Le fichier `closure.json` part avec 23 constats, 11 garanties, 24 configurations, les quatre groupes, la charge et la restauration en attente. La matrice D/T/A est un prérequis commun. Ajouter les deux fichiers de l’artefact Windows `editor-evidence` et `workflows.json` avec les objets GitHub des trois exécutions indexés par leur nom. Vérifier leurs liens et leur SHA sur GitHub.
 
-Chaque ligne conservée en `remaining` indique sa limite. Pour `verified`, renseigner l’attendu, l’observation, la limite, les sous-dossiers de séance dans `runs` et les preuves `{"file":"note.json","sha256":"…"}`. Chaque note locale comporte `build`, `id`, `outcome` égal à `confirmed`, `expected`, `observed`, `witness`, `source` et `source_sha256`. Pour RESTORE ajouter les inventaires `before` et `after` et `backups_kept`. Les notes et les empreintes assurent la traçabilité. La pertinence des témoins, l’origine des fichiers et l’identité de l’auteur restent à contrôler humainement.
+Chaque ligne conservée en `remaining` indique sa limite. Pour `verified`, renseigner l’attendu, l’observation, la limite, les sous-dossiers de séance dans `runs` et les preuves `{"file":"note.json","sha256":"…"}`. Chaque note locale comporte `build`, `id`, `outcome` égal à `confirmed`, `expected`, `observed`, `witness`, `source` et `source_sha256`. Les notes et les empreintes assurent la traçabilité. La pertinence des témoins, l’origine des fichiers et l’identité de l’auteur restent à contrôler humainement.
+
+Pour A01 à A23 et les sept garanties ci-dessous, fournir une seule note liée à `editor-tests.txt`, sans séance dans `runs`. Reprendre l’arbre Git dans `tree`, le nom de la ligne dans `expected`, sa limite dans `limit` et les noms complets des tests obligatoires dans `witness`, séparés par ` • ` sans doublon. Pour les constats mixtes, `waiting` énumère les configurations ou campagnes à compléter même quand les tests Windows réussissent.
+
+| Garantie | Tests du contrat | Observations également requises |
+| --- | --- | --- |
+| G01 | T10, D01 | C10, C13 |
+| G02 | T01, T03, T04 | C13 |
+| G03 | T02, T04, T08, A12 | C23 |
+| G04 | T05, T10, A15 | C16, C17 |
+| G05 | T07, T09, A11 | C20, y compris le maintien de la génération active après refus |
+| G06 | T09, A13 | Capacité sur hôte. La charge se vérifie séparément. |
+| G09 | T02, T06 et `game_link::shared_live::tests::nro3_t06_late_installation_never_confirms_the_new_project` | C20, C21 |
+
+Pour C02, C03, C06, C18 à C20, C23, BSD-A et BSD-C, joindre une copie du `diag.txt` de chaque séance comme source, avec un nom distinct à la racine du dossier privé. Pour LOAD, utiliser les sept `memory.json`.
+
+BSD-A recoupe la cape, la Plante, Marth et Kirby avec les inscriptions et la priorité. Inclure les séances retenues pour C04, C05, C09, C13, C15, C20 et C23. C01 reste un témoin externe.
+
+BSD-C vérifie les situations de C1 à C8, y compris l’envoi pendant la pause, les verrous simultanés et le changement de combat. La pause peut provenir d’une séance complémentaire. Les deux campagnes exigent le même Live à l’intérieur de chaque groupe. Conserver les analyses détaillées des trajectoires et des interruptions pour la revue.
+
+Pour BSD-B, fournir les quatre paires B1 à B4 dans cet ordre, Live puis autonome, avec `gestes.json` et `observation.json` près de chaque `finish.json` et le manifeste `<id>.json` côté autonome. Joindre chaque observation comme source. Le lecteur vérifie les deux cibles et le bouclier de Mario, puis la charge et la cadence de Zelda. Le son et l’effet exigent une confirmation humaine. Conserver les témoins et les reprises contradictoires pour la revue, même si les huit séances principales concordent.
 
 Certains témoins demandent des pièces précises. Les contrôles automatiques vérifient leur cohérence. L’interprétation du geste, de l’image et du son reste humaine.
 
@@ -121,6 +141,10 @@ Pour les lignes ci-dessous, chaque dossier de `runs` contient la capture du pilo
 
 Les tests de `test_scenarios.py` et `test_witnesses.py` utilisent des données synthétiques. Le lecteur contrôle ces scénarios précis. Une autre configuration ou une pièce absente laisse la ligne en attente. Le journal de commande ne mesure directement ni le Part moteur ni le rendu visuel. Le retour menu reste une observation humaine. Conserver les réponses négatives et les sorties anormales dans le bilan. Une capture antérieure garde sa révision d’origine.
 
+### Restauration et historique
+
+RESTORE reprend une fois chaque dossier de séance retenu, y compris les témoins sans mesure. Ajouter à la note les inventaires d’origine `before` et `after` et `backups_kept` vrai. Sa source JSON contient `build` et `sessions`, un objet indexé par nom de dossier. Chaque valeur contient l’identifiant `run` et les empreintes SHA-256 `finish`, `journal` et `restored` de `finish.json`, du journal et de `restored.json`. Placer près du plan les copies privées du journal et du retour, avec `original.nro` pour `backup.json` ou le dossier `sauvegarde` pour `intent.json`. Le lecteur relit les fichiers sauvegardés sans accéder à l’installation. Vérifier séparément les interruptions non retenues, les préférences du Hub et l’inventaire actuel.
+
 Une ligne `excluded` exige une décision utilisateur explicite et distincte passée via `--decisions`, indexée par ID avec `id`, `build`, `approved_by` égal à `utilisateur`, `approved` vrai, `reason`, `reference` et `quote` identifiant l’engagement. Aucune exclusion implicite. La CI et la restauration restent obligatoires.
 
 ```powershell
@@ -128,3 +152,11 @@ python -B tests/nro3/validation/closure.py $dossier
 ```
 
 Un résultat incomplet renvoie un code non nul. Après fusion manuelle, depuis la révision testée et avec `origin/main` actualisé, ajouter `--merged` suivi du SHA de fusion pour vérifier l’arbre.
+
+Pour comparer des dossiers complets ou partiels dont les révisions sont présentes dans Git, ajouter une fois `--history` par dossier antérieur.
+
+```powershell
+python -B -X utf8 tests/nro3/validation/closure.py $dossier --history $archive
+```
+
+`pending` désigne les lignes sans demande de validation, `rejected` les contrôles refusés, `waiting` les observations complémentaires manquantes. `verified` et `excluded` restent distincts. `history` utilise le contrat de tests de chaque révision et le lecteur actuel. Il signale les arbres identiques et les différences limitées aux fichiers de validation. `review` rapproche les preuves antérieures des lignes ouvertes, sans changer `ready`. La comparaison des sources ne certifie ni les binaires ni les conditions de jeu.
