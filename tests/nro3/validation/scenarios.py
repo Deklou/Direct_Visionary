@@ -113,7 +113,8 @@ def package(path, plan, identity):
     require(len(names) == 1 and package["id"] == identity and package["rules"]["game_version"] == "13.0.5",
             "Manifeste absent de cette installation")
     root = PurePosixPath(names[0]).parent
-    require(root.parent == MODS and (root/"plugin.nro").as_posix() in inventory, "Paquet incomplet")
+    require(root.parent.as_posix() == MODS.as_posix() and (root/"plugin.nro").as_posix() in inventory,
+            "Paquet incomplet")
     return root.as_posix() + "/", package
 
 

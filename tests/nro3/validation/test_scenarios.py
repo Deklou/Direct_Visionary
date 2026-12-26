@@ -1,6 +1,8 @@
 """Synthetic archives. No emulator, editor, real projects or installation paths."""
 import json
+from pathlib import PureWindowsPath
 import unittest
+from unittest.mock import patch
 
 import campaign
 import scenarios as sc
@@ -305,7 +307,8 @@ class Scenarios(unittest.TestCase):
             choice = f'Some("{A}")' if n==1 else "None"
             r.extra.append(f"NRO2 choice ID 0 · c00 · 8.5 · damage {A} {B} selected={choice}")
             self.gesture(r,r.install([]),amount=3.6 if n==1 else 12)
-        self.accept("C05",*runs)
+        with patch.object(sc, "MODS", PureWindowsPath("ultimate/mods")):
+            self.accept("C05",*runs)
         self.reject("C05",*runs[::-1])
         r.extra[0] = runs[0].extra[0]
         self.reject("C05",*runs)
