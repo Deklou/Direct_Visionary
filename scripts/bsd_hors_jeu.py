@@ -94,33 +94,52 @@ fn hors_jeu_c04_trois_contributions_exactes() {
     }
 }
 
+
 #[test]
 fn hors_jeu_c22_priorite_relue_au_redemarrage() {
     let a = fixture(1,21,123,1,7.);
     let b = fixture(2,21,123,1,9.);
     let folder=tempfile::tempdir().unwrap();
-    let path=folder.path().join("priorite.json");
+    let child=std::env::var_os("V75_PRIORITY_PROBE");
+    let path=child.clone().map(std::path::PathBuf::from).unwrap_or_else(||folder.path().join("priorite.json"));
     let boot=|| {
         let mut r=Registry::default();
         for m in [&b,&a] { r.insert(m.clone(),m.to_string().len()).unwrap(); }
         r.priorities = compose::priorities::read(&path).unwrap();
         r.plan_report().unwrap()
     };
-    let (initial,_,choices)=boot();
-    assert_eq!(choices.len(),1);
-    assert!(choices[0].applied.is_none());
-    let mut keys=compose::priorities::Priorities::new();
     let winner=a["id"].as_str().unwrap();
-    keys.insert(choices[0].key.clone(),winner.into());
+    if child.is_some() {
+        let (snapshot,_,picked)=boot();
+        assert_eq!(picked.len(),8);
+        assert!(picked.iter().all(|c|c.applied.as_deref()==Some(winner)));
+        let mut slots=Vec::new();
+        for row in snapshot[H].as_array().unwrap() {
+            assert_eq!(row["overrides"]["damage"],7.0);
+            for slot in row["costume_slots"].as_array().unwrap(){slots.push(slot.as_u64().unwrap());}
+        }
+        slots.sort_unstable();
+        assert_eq!(slots,(0..8).collect::<Vec<u64>>());
+        println!("SNAPSHOT={snapshot}");
+        return;
+    }
+    let (initial,_,choices)=boot();
+    assert_eq!(choices.len(),8);
+    assert!(choices.iter().all(|c|c.applied.is_none()));
+    let mut keys=compose::priorities::Priorities::new();
+    for choice in choices {keys.insert(choice.key,winner.into());}
+    assert_eq!(keys.len(),8);
     let bytes=serde_json::to_vec(&keys).unwrap();
     std::fs::write(&path,&bytes).unwrap();
     let mut first=None;
     for _ in 0..2 {
-        let (snapshot,_,picked)=boot();
-        assert_eq!(picked.len(),1);
-        assert_eq!(picked[0].applied.as_deref(),Some(winner));
-        assert_eq!(snapshot[H][0]["overrides"]["damage"],7.0);
-        assert_eq!(snapshot[H].as_array().unwrap().len(),1);
+        let reply=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["hors_jeu_c22_priorite_relue_au_redemarrage","--nocapture"])
+            .env("V75_PRIORITY_PROBE",&path).output().unwrap();
+        assert!(reply.status.success(),"{}",String::from_utf8_lossy(&reply.stderr));
+        let out=String::from_utf8(reply.stdout).unwrap();
+        let data=out.split_once("SNAPSHOT=").unwrap().1.lines().next().unwrap();
+        let snapshot:Value=serde_json::from_str(data).unwrap();
         if let Some(old)=first {assert_eq!(snapshot,old);}
         first=Some(snapshot);
         assert_eq!(std::fs::read(&path).unwrap(),bytes);
@@ -128,7 +147,8 @@ fn hors_jeu_c22_priorite_relue_au_redemarrage() {
     std::fs::remove_file(&path).unwrap();
     let (after,_,choices)=boot();
     assert_eq!(after,initial);
-    assert!(choices[0].applied.is_none());
+    assert_eq!(choices.len(),8);
+    assert!(choices.iter().all(|c|c.applied.is_none()));
 }
 
 #[test]
@@ -575,7 +595,88 @@ ASSETS = r'''
 '''
 
 
+LEGACY = r'''
+    #[test]
+    fn hors_jeu_c14_banques_et_historique_inactif() {
+        use crate::cancel_rules::{CancelRule, CancelTarget, resolved_wires};
+        use crate::mod_project::ModProjectFile;
+        use std::{fs,collections::HashMap};
+        let folder=tempfile::tempdir().unwrap();
+        for v in [24,25] {
+            let path=folder.path().join(format!("legacy{v}.json"));
+            let mut project=ModProjectFile{version:v,name:"Temoin".into(),..Default::default()};
+            let edits=project.fighters.entry("mario".into()).or_default();
+            for name in ["attack_11","attack_12","attack_air_n","throw_f","throw_hi"] {
+                edits.acmd.insert(name.into(),crate::data::EditRecord{
+                    fighter:"mario".into(),fighter_display:"Mario".into(),move_name:name.into(),
+                    script:crate::acmd::parse_acmd_script("frame(lua_state, 8.0);"),
+                    hitboxes_pristine:Vec::new(),hitboxes:Vec::new(),slot_scope:None,slot_scopes:Vec::new()
+                });
+            }
+            let unowned=CancelRule{enabled:true,targets:vec![CancelTarget::Grab],..Default::default()};
+            let mut rules=vec![unowned;9];
+            rules.extend(vec![CancelRule::default();7]);
+            rules.push(CancelRule{enabled:true,targets:vec![CancelTarget::Jump],binding:Some(binding()),
+                ..Default::default()});
+            edits.cancel_rules.insert("attack_air_n".into(),rules);
+            let original=json!(project);
+            fs::write(&path,serde_json::to_vec(&project).unwrap()).unwrap();
+            for _ in 0..2 {
+                let mut p:ModProjectFile=serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                p.migrate().unwrap();
+                crate::mod_export::validate_project(&p).unwrap();
+                assert_eq!(json!(p)["fighters"],original["fighters"]);
+                let store=HashMap::from([("mario".to_owned(),p.fighters["mario"].cancel_rules.clone())]);
+                let sent=resolved_wires(&store,|_,_|Some(binding()));
+                assert_eq!(sent.len(),1);
+                assert_eq!(sent[0].target,CancelTarget::Jump);
+                let mut active=p.clone();
+                let notes=exclude_inactive_legacy(&mut active);
+                assert_eq!(notes.iter().filter(|n|n.contains("unassigned legacy ACMD edits")).count(),5);
+                assert_eq!(notes.iter().filter(|n|n.contains("unassigned cancel")).count(),9);
+                assert!(active.fighters["mario"].acmd.is_empty());
+                let out=build_snapshot(&active,|_|true,Vec::new()).unwrap();
+                assert_eq!(out["cancel_rules_scoped"],json!(sent));
+                assert_eq!(out["hitbox_rules_scoped"],json!([]));
+                crate::mod_export::write_portable_project(&p,&path,"assets").unwrap();
+            }
+            let file:serde_json::Value=serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(file["version"],25);
+            assert_eq!(file["fighters"],original["fighters"]);
+        }
+    }
+'''
+
+LINKS = r'''
+    #[test]
+    fn hors_jeu_g11_changements_de_moteur() {
+        let link = GameLink::default();
+        link.shared.lock().unwrap().status = LinkStatus::Connected;
+        for mask in (0u32..128).rev().chain([127,0,127]) {
+            let opt=|index:u32|mask & (1u32<<index) != 0;
+            let mut caps=serde_json::json!({"client_id":9});
+            for (i,key) in ["nro2_live_v1","nro3_partial_attacks_v1","nro3_status_v1",
+                "scoped_cancels","general_cancels_v3","scoped_acmd","scoped_hurtbox_ranges_v2"].iter().enumerate(){
+                if opt(i as u32){caps[*key]=serde_json::json!(true);}
+            }
+            feed(&link,&[plugin_frame("GiveClientId",&serde_json::json!({"GiveClientId":caps}))]);
+            let state=link.shared.lock().unwrap();
+            assert_eq!(state.client_id,Some(9));
+            assert_eq!(state.live.enabled,opt(0));
+            assert_eq!(state.live.partial_attacks,opt(1));
+            assert_eq!(state.live.status_supported,opt(2));
+            assert_eq!(state.scoped_cancels_supported,opt(3));
+            assert_eq!(state.general_cancels_supported,opt(3)&&opt(4));
+            assert_eq!(state.scoped_acmd_supported,opt(5));
+            assert_eq!(state.scoped_hurtbox_ranges_supported,opt(5)&&opt(6));
+        }
+    }
+'''
+
+
 def extend(root):
+    anchor="    #[test]\n    fn ledge_hogging_capability_and_legacy_snapshot()"
+    change(root,"src/game_link.rs",anchor,LINKS+"\n"+anchor)
     add(root,'tests/nro3/planner.rs',MIXED)
     for path, anchor, tests in [
         ('src/mod_export.rs','    #[test]\n    fn portable_project_copies_and_resolves_texture_assets()',ASSETS),
@@ -796,6 +897,41 @@ mod interruptions {
     use crate::mod_export::{stage_project,write_portable_project};
     use std::fs;
 
+
+    #[test]
+    fn hors_jeu_g08_arret_du_processus() {
+        const VAR:&str="V75_CHILD_INTERRUPTION";
+        if let Some(name)=std::env::var_os(VAR) {
+            let path=std::path::PathBuf::from(name);
+            let p=ModProjectFile{name:"apres".into(),..Default::default()};
+            let staged=stage_project(&p,&path,"assets").unwrap();
+            let _guard=PendingIdentity::begin(&path,staged.path(),&"ef".repeat(16)).unwrap();
+            if std::env::var("V75_POST_RENAME").unwrap()=="oui" {
+                staged.persist(&path).unwrap();
+            }
+            // Sortie sans dérouler la pile ni exécuter les destructeurs.
+            std::process::exit(19);
+        }
+        for published in [false,true] {
+            let dir=tempfile::tempdir().unwrap();
+            let path=dir.path().join("simulation.json");
+            let old=ModProjectFile{name:"avant".into(),..Default::default()};
+            write_portable_project(&old,&path,"assets").unwrap();
+            let status=std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("hors_jeu_g08_arret_du_processus").env(VAR,&path)
+                .env("V75_POST_RENAME",if published {"oui"}else{"non"})
+                .output().unwrap().status;
+            assert_eq!(status.code(),Some(19));
+            let expected=published.then(||"ef".repeat(16));
+            assert_eq!(read_mod_id(&path).unwrap(),expected);
+            finish_identity(&path).unwrap();
+            let read:ModProjectFile=serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(read.name,if published {"apres"}else{"avant"});
+            assert_eq!(read_mod_id(&path).unwrap(),expected);
+            assert!(!path.with_extension("visionary-pending").exists());
+        }
+    }
+
     #[test]
     fn hors_jeu_g08_reprise_entre_les_ecritures() {
         for exists in [false,true] {
@@ -903,7 +1039,7 @@ fn hors_jeu_g08_deploiement_avant_renommage() {
 
 
 
-def prepare(root):
+def prepare(root,trial=True):
     anchor='        std::fs::rename(staging.path(), &dest)?;'
     change(root,'src/emulator.rs',anchor,
            '        #[cfg(test)]\n        if staging.path().join("interruption.test").exists() {anyhow::bail!("PANNE_RENOMMAGE");}\n'+anchor)
@@ -911,11 +1047,14 @@ def prepare(root):
     extend(root)
     runtime = 'src/app/standalone_runtime.rs'
     anchor = '    #[test]\n    fn inactive_history_is_excluded_only_from_the_export_copy()'
-    change(root, runtime, anchor, VERSIONS+'\n'+anchor)
+    change(root, runtime, anchor, VERSIONS+LEGACY+'\n'+anchor)
     shared = 'src/app/standalone_runtime/shared_export.rs'
-    entry = 'pub(crate) fn write_id(project: &std::path::Path, id: &str) -> anyhow::Result<()> {'
-    add(root,shared,BARRIERS)
-    change(root, 'src/mod_project.rs', entry, entry+'''
+    if trial:
+        entry = 'pub(crate) fn write_id(project: &std::path::Path, id: &str) -> anyhow::Result<()> {'
+        add(root,shared,BARRIERS)
+    else:
+        entry = 'fn write_id(project: &Path, id: &str) -> Result<()> {'
+    change(root,'src/mod_project.rs' if trial else shared, entry, entry+'''
     #[cfg(test)]
     if project.file_name() == Some(std::ffi::OsStr::new("interruption.json")) {
         anyhow::bail!("PANNE_SIMULEE");
@@ -940,33 +1079,55 @@ def run():
         folder = Path(tmp)
         archive = folder/'src.zip'
         subprocess.run(['git','archive','--format=zip','-o',str(archive),BUILD],check=True)
-        root = folder/'source'
-        with zipfile.ZipFile(archive) as files:
-            files.extractall(root)
-        simulate(root)
-        prepare(root)
-        print('Simulation de sauvegarde sur copie temporaire, hors du candidat',BUILD,TREE,flush=True)
         env = dict(os.environ,CARGO_TARGET_DIR=str(Path.cwd()/'target'),CARGO_INCREMENTAL='0')
-        expected = set(re.findall(r'^\s*fn (hors_jeu_\w+)\(', '\n'.join([VERSIONS,PLANNER,RECEIPTS,FILES,HOOKS,MIXED,EDITOR,ROTATIONS,TCP,ASSETS,ADDITIONAL,BARRIERS,PUBLICATION,"fn hors_jeu_g11_contrats_editeur("]),re.M))
-        test = subprocess.run(['cargo','+stable','--config','profile.dev.package."*".opt-level=0',
-                               '--config','profile.dev.opt-level=0','--config','profile.dev.debug=0',
-                               'test','--locked' ,'--no-fail-fast','--color','never',
-                               'hors_jeu_', '--','--test-threads=1'],cwd=root,env=env,
-                              stdout=subprocess.PIPE, text=True,encoding='utf-8',errors='replace')
-        print(test.stdout,flush=True)
-        found = re.findall(r'^test [\w:]*(hors_jeu_\w+) \.\.\. ok$',test.stdout,re.M)
-        if test.returncode or set(found)!=expected or len(found)!=len(expected):
-            raise SystemExit('À examiner : '+str(sorted(expected-set(found))))
-        print(len(expected),'contrôles sur la variante expérimentale. Le candidat reste distinct.')
-        regression = subprocess.run(['cargo','+stable','--config','profile.dev.package."*".opt-level=0',
-                               '--config','profile.dev.opt-level=0','--config','profile.dev.debug=0',
-                               'test','--locked','--no-fail-fast','--color','never','--','--test-threads=1'],
-                              cwd=root,env=env,stdout=subprocess.PIPE,text=True,encoding='utf-8',errors='replace')
-        lines=regression.stdout.splitlines()
-        print('\n'.join(l for l in lines if l.startswith(('test result:', 'failures:', '---- ')) or l.endswith('FAILED')),flush=True)
-        if regression.returncode:
-            print(regression.stdout[-3600:],flush=True)
-        regression.check_returncode()
+        options = ['cargo','+stable','--config','profile.dev.package."*".opt-level=0',
+                   '--config','profile.dev.opt-level=0','--config','profile.dev.debug=0',
+                   'test','--locked','--no-fail-fast','--color','never']
+        def cargo(args):
+            return subprocess.run(options+args,cwd=root,env=env,stdout=subprocess.PIPE,text=True,
+                                  encoding='utf-8',errors='replace')
+        errors=[]
+        for trial in [False, True]:
+            root = folder/('simulation' if trial else 'source')
+            with zipfile.ZipFile(archive) as files:
+                files.extractall(root)
+            if trial:
+                simulate(root)
+            prepare(root,trial)
+            print('Simulation de sauvegarde sur copie temporaire, hors du candidat' if trial
+                  else 'Tests sur copie temporaire',BUILD,TREE,flush=True)
+            codes=[VERSIONS,PLANNER,RECEIPTS,FILES,HOOKS,MIXED,EDITOR,ROTATIONS,TCP,ASSETS,
+                   ADDITIONAL,PUBLICATION,LEGACY,LINKS,'fn hors_jeu_g11_contrats_editeur(']
+            if trial:
+                codes.append(BARRIERS)
+            expected=set(re.findall(r'^\s*fn (hors_jeu_\w+)\(', '\n'.join(codes),re.M))
+            test=cargo(['hors_jeu_', '--','--test-threads=1'])
+            print(test.stdout,flush=True)
+            parts=re.findall(r'^test [\w:]*(hors_jeu_\w+) \.\.\. (\w+)$', test.stdout,re.M)
+            failures={case for case,result in parts if result!='ok'}
+            if len(parts)!=len(expected) or {n for n,_ in parts}!=expected:
+                errors.append('Résultats absents ou répétés')
+            if not trial:
+                if failures!={'hors_jeu_g08_identite_et_ecriture_interrompue',
+                             'hors_jeu_g08_ressource_suivante_absente'} or test.returncode!=101 or not all(
+                        marker in test.stdout for marker in ('G08_PROJET_SANS_IDENTITE','G08_RESSOURCE_MODIFIEE')):
+                    errors.append('Diagnostic du candidat différent de celui attendu')
+                else:
+                    print('Candidat • deux défauts G08 reproduits. Clôture bloquée.',flush=True)
+                continue
+            if test.returncode or failures:
+                errors.append('Échecs sur la proposition • '+str(sorted(failures)))
+                continue
+            print(len(expected),'contrôles sur la variante expérimentale. Le candidat reste distinct.')
+            regression=cargo(['--','--test-threads=1'])
+            print('\n'.join(l for l in regression.stdout.splitlines()
+                            if l.startswith(('test result:', 'failures:', '---- ')) or l.endswith('FAILED')),flush=True)
+            if regression.returncode:
+                print(regression.stdout[-3600:],flush=True)
+                errors.append('Régression à vérifier')
+        if errors:
+            raise SystemExit('\n'.join(errors))
+        print("Comparaison terminée. Aucun verdict de fusion.")
 
 
 if __name__ == '__main__':
