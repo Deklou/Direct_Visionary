@@ -158,32 +158,6 @@ fn hors_jeu_g11_contrats_des_paquets() {
 
 RECEIPTS = r'''
 #[test]
-fn hors_jeu_g10_refus_sans_perdre_la_generation() {
-    fn check(hooks: bool) -> Result<(), String> {
-        struct Input { hitbox_rules_scoped: bool }
-        mod hitbox_viewer {
-            pub fn verified_runtime_hooks(available: &bool) -> bool { *available }
-        }
-        let checked = Input { hitbox_rules_scoped: hooks };
-        // REFUS_DU_LIVE
-        Ok(())
-    }
-    let mut q = Delivery::default();
-    q.connect(1);
-    q.submit(1,check(true).and_then(|_|next(1)));
-    assert_eq!(q.publish(|_|Ok(())),Some((1,None)));
-    q.submit(2,check(false).and_then(|_|next(2)));
-    assert!(q.publish(|_|panic!()).is_none());
-    let (state,detail)=q.receipt();
-    assert_eq!(state.active,1);
-    assert_eq!(state.requested,2);
-    assert_eq!(state.rejection.as_deref(),Some("unavailable Live ATTACK hooks"));
-    assert_eq!(detail.overrides,["edit 1"]);
-    q.submit(3,check(true).and_then(|_|next(3)));
-    assert_eq!(q.publish(|_|Ok(())),Some((3,None)));
-}
-
-#[test]
 fn hors_jeu_g07_silence_et_reprise() {
     let expired=|delay:u64, len:usize| {
         let last_input=10_u64;
@@ -238,6 +212,410 @@ fn hors_jeu_g08_identite_et_ecriture_interrompue() {
 '''
 
 
+MIXED = r'''
+#[test]
+fn hors_jeu_c07_cape_en_conflit_temoin_avec_trait_et_annulation() {
+    let mut doctor = fixture(1,18,56559821323,1,8.);
+    doctor["rules"][H][0]["costume_slots"]=json!([1,3,7]);
+    let cancel=json!({"fighter":"mariod","motion":56559821323_u64,
+        "costume_slots":[0,1],"enabled":true,"condition":"anytime","target":"grab",
+        "start_frame":4,"end_frame":10,"sync_combo":false});
+    doctor["rules"][C]=json!([cancel]);
+    let mut marth=fixture(2,21,41277334910,1,6.);
+    marth["requires"]=json!(["runtime-v1","traits-v1"]);
+    let weight=json!({"fighter":"marth","fields":{"weight":{"Float":100.0}}});
+    marth["rules"]["trait_rules"]=json!([weight]);
+    let mut edit = fixture(3,18,56559821323,1,10.)["rules"][H][0].clone();
+    edit["frame_start"]=json!(10.5);
+    edit["frame_end"]=json!(11.499999);
+    let plant=fixture(4,81,59565922613,1,9.)["rules"][H][0].clone();
+    let mut rows = doctor_side_b()["rules"][H].as_array().unwrap()[2..].to_vec();
+    for row in &mut rows {
+        row["costume_slots"]=edit["costume_slots"].clone();
+        if row["hitbox_id"].is_u64() {row["hitbox_id"]=json!(0);}
+        if row["inject"]["command"]=="ATTACK" {row["inject"]["args"][0]["v"]=json!(0);}
+    }
+    rows.push(edit);
+    rows.push(plant.clone());
+    let mut witness = live_rules();
+    witness[H]=json!([plant]);
+    for mods in [[doctor.clone(),marth.clone()],[marth.clone(),doctor.clone()]] {
+        let (base,notes)=plan(&mods).unwrap();
+        assert!(notes.is_empty());
+        assert_eq!(base[C],json!([cancel]));
+        assert_eq!(base["trait_rules"],json!([weight]));
+        let clean=partial(&base,&witness).unwrap();
+        assert!(clean.2.is_empty());
+        for _ in 0..2 {
+            rows.reverse();
+            let mut live=live_rules();
+            live[H]=json!(rows);
+            assert!(preview(&base,&live).unwrap_err().starts_with("ambiguous Live ATTACK "));
+            let (out,masks,conflicts)=partial(&base,&live).unwrap();
+            assert!(masks.is_empty());
+            assert_eq!(conflicts,vec![json!({"fighter_kind":18,"motion":56559821323_u64,
+                "slots":[1,3,7],"ids":[0],"reason":"ambiguous"})]);
+            assert_eq!(out[C],json!([cancel]));
+            assert_eq!(out["trait_rules"],json!([weight]));
+            let kept=out[H].as_array().unwrap();
+            assert_eq!(kept.len(),rows.len()+2);
+            for row in clean.0[H].as_array().unwrap() {
+                assert_eq!(kept.iter().filter(|x|*x==row).count(),1,"{row}");
+            }
+            assert_eq!(preview(&base,&live_rules()).unwrap()[H],base[H]);
+        }
+    }
+}
+
+#[test]
+fn hors_jeu_c08_remplacement_et_superposition_sans_doublon() {
+    let package=doctor_side_b();
+    let ref_id=package["id"].as_str().unwrap();
+    let neighbor=fixture(2,21,41277334910,1,6.);
+    let mut registry=Registry::default();
+    for p in [&package,&neighbor] {registry.insert(p.clone(),p.to_string().len()).unwrap();}
+    let base=registry.plan().unwrap().0;
+    for replace in [false,true] {
+        let mut live=live_rules();
+        live[H]=package["rules"][H].clone();
+        let original=if replace {registry.without(ref_id).unwrap()} else {base.clone()};
+        let result=preview(&original,&live).unwrap();
+        let seen=result[H].as_array().unwrap();
+        assert_eq!(seen.len(),base[H].as_array().unwrap().len());
+        for row in base[H].as_array().unwrap() {
+            assert_eq!(seen.iter().filter(|x|*x==row).count(),1,"{row}");
+        }
+        assert_eq!(registry.plan().unwrap().0,base);
+    }
+}
+'''
+
+EDITOR = r'''
+#[test]
+fn hors_jeu_c08_identite_du_projet_rouvert() {
+    use crate::mod_project::{ModProjectFile,read_mod_id,PROJECT_VERSION};
+    let project=ModProjectFile{version:PROJECT_VERSION,name:"Temoin".into(),..Default::default()};
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("test.json");
+    let id="ab".repeat(16);
+    crate::mod_export::write_portable_project(&project,&path,"assets").unwrap();
+    std::fs::write(path.with_extension("visionary-id"),&id).unwrap();
+    for client in [1,2] {
+        let mut fresh:ModProjectFile=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        fresh.migrate().unwrap();
+        crate::mod_export::validate_project(&fresh).unwrap();
+        assert_eq!(fresh.name,"Temoin");
+        let link=GameLink::default();
+        for replace in [false,true] {
+            {
+                let mut s=link.shared.lock().unwrap();
+                s.client_id=Some(client);
+                let live=&mut s.live;
+                live.enabled=true;
+                live.installed=vec![id.clone()];
+                live.id=read_mod_id(&path).unwrap();
+                assert_eq!(live.id.as_ref(),Some(&id));
+                live.replace=replace;
+                live.dirty=true;
+                for key in KEYS {live.rules[key]=json!([]);}
+            }
+            link.flush_shared_live(Some(&path));
+            let message=link.shared.lock().unwrap().live.pending.take().unwrap();
+            let body:serde_json::Value=serde_json::from_str(message.strip_prefix("<TCP_MESSAGE>").unwrap()
+                .strip_suffix("</TCP_MESSAGE>").unwrap()).unwrap();
+            let msg=&body["nro2_live"];
+            assert_eq!(msg["client"],client);
+            assert_eq!(msg["generation"],if replace {2}else{1});
+            assert_eq!(msg["replace"],if replace {json!(id)}else{serde_json::Value::Null});
+            link.flush_shared_live(Some(&path));
+            assert!(link.shared.lock().unwrap().live.pending.is_none());
+        }
+    }
+}
+'''
+
+HOOKS = r'''
+#[test]
+fn hors_jeu_g10_refus_sans_perdre_la_generation() {
+    use std::cell::Cell;
+    thread_local! { static ABSENT: Cell<u8> = const { Cell::new(0) }; }
+    mod sound_hooks {pub fn installed()->bool{ABSENT.with(|x|x.get()!=8)}}
+    mod rate_hooks {pub fn installed()->bool{ABSENT.with(|x|x.get()!=9)}}
+    mod attacker_hitlag {pub fn signatures_verified()->bool{ABSENT.with(|x|x.get()!=43)}}
+    mod additional_hitstun {pub fn verified_text()->Option<()>{ABSENT.with(|x|(x.get()!=44).then_some(()))}}
+    struct HitboxRule { category: u8, motion: u64 }
+    // CATEGORIES_VERIFIEES
+    // HOOKS_VERIFIES
+    fn check(category: u8) -> Result<(), String> {
+        let hits=&[HitboxRule{category:0,motion:123},HitboxRule{category,motion:123}];
+        // REFUS_DU_LIVE
+        Ok(())
+    }
+    for (c,subsystem) in [(8,8),(9,9),(29,9),(30,9),(31,9),(36,9),(43,43),(44,44)] {
+        let mut q = Delivery::default();
+        q.connect(1);
+        ABSENT.with(|x|x.set(subsystem));
+        assert!(check(0).is_ok());
+        q.submit(1,check(c).and_then(|_|next(1)));
+        assert!(q.publish(|_|panic!()).is_none());
+        let (state,detail)=q.receipt();
+        assert_eq!(state.active,0);
+        assert!(detail.overrides.is_empty());
+        assert_eq!(state.rejection.as_deref(),Some("invalid rules or unavailable hooks"));
+        q.submit(2,check(0).and_then(|_|next(2)));
+        assert_eq!(q.publish(|_|Ok(())),Some((2,None)));
+        q.submit(3,check(c).and_then(|_|next(3)));
+        assert!(q.publish(|_|panic!()).is_none());
+        let (state,detail)=q.receipt();
+        assert_eq!(state.active,2);
+        assert_eq!(state.requested,3);
+        assert_eq!(state.rejection.as_deref(),Some("invalid rules or unavailable hooks"));
+        assert_eq!(detail.overrides,["edit 2"]);
+        ABSENT.with(|x|x.set(0));
+        q.submit(4,check(c).and_then(|_|next(4)));
+        assert_eq!(q.publish(|_|Ok(())),Some((4,None)));
+    }
+}
+'''
+
+ROTATIONS = r'''
+    #[test]
+    fn hors_jeu_g11_migration_non_vide_et_idempotente() {
+        for v in 1..=25 {
+            let mut call=fixture_effect_call("sys_attack_arc");
+            call.rotation=[80.0,15.0,0.0];
+            let mut fighter=FighterMod::default();
+            fighter.effect_calls.insert("attack_hi3".into(),vec![
+                EffectCallEdit{index:0,op:EffectCallOp::Modify(call.clone()),pristine:Some(call.clone())}
+            ]);
+            fighter.effect_calls_full.insert("attack_hi3".into(),vec![call]);
+            let p=ModProjectFile{version:v,name:"Temoin".into(),
+                fighters:HashMap::from([("pit".to_string(),fighter)]),roster:Default::default()};
+            let mut bytes=serde_json::to_vec(&p).unwrap();
+            let expected=if v<4 {[0.0,15.0,80.0]}else{[80.0,15.0,0.0]};
+            for _ in 0..2 {
+                let mut loaded:ModProjectFile=serde_json::from_slice(&bytes).unwrap();
+                loaded.migrate().unwrap();
+                assert_eq!(loaded.version,25);
+                let fighter=&loaded.fighters["pit"];
+                let edit=&fighter.effect_calls["attack_hi3"][0];
+                let EffectCallOp::Modify(value)=&edit.op else {panic!()};
+                assert_eq!(value.rotation,expected);
+                assert_eq!(edit.pristine.as_ref().unwrap().rotation,expected);
+                assert_eq!(fighter.effect_calls_full["attack_hi3"][0].rotation,expected);
+                bytes=serde_json::to_vec(&loaded).unwrap();
+            }
+        }
+    }
+'''
+
+TCP = r'''
+mod boucle_locale {
+    use super::{Delivery,next};
+    use std::{io::{Read,Write,ErrorKind},net::{TcpListener,TcpStream},
+              sync::{OnceLock,atomic::{AtomicI32,AtomicU64,AtomicUsize,Ordering}},
+              time::{Instant,Duration}};
+    static CLIENT_FD: AtomicI32=AtomicI32::new(1);
+    static CLIENT_ID: AtomicU64=AtomicU64::new(1);
+    static NOTICES: AtomicUsize=AtomicUsize::new(0);
+    static RECEIVED: AtomicUsize=AtomicUsize::new(0);
+    static SOCKET: OnceLock<TcpStream>=OnceLock::new();
+    static START: OnceLock<Instant>=OnceLock::new();
+    static APPLIED: AtomicU64=AtomicU64::new(71);
+    struct TxBatch;
+    impl TxBatch {
+        fn requeue(self){panic!()}
+        fn write_step(&mut self,_:i32,_:bool,_:i32)->Result<bool,()>{panic!()}
+    }
+    fn take_batch()->Option<TxBatch>{None}
+    fn elapsed_ms(ms:u64)->f64{ms as f64}
+    fn tick_now()->u64{START.get_or_init(Instant::now).elapsed().as_millis() as u64}
+    fn sleep_ms(ms:u64){
+        assert!(tick_now()<30_000,"pas d'expiration");
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    fn recv_once(_:i32,buf:&mut String,_:&mut Vec<u8>,chunk:&mut [u8],_:i32)->Result<bool,()>{
+        match SOCKET.get().unwrap().read(chunk) {
+            Ok(0)=>panic!("fin de connexion inattendue"),
+            Ok(n)=>{buf.push_str(std::str::from_utf8(&chunk[..n]).unwrap());Ok(true)}
+            Err(e) if e.kind()==ErrorKind::WouldBlock=>Ok(false),
+            Err(e)=>panic!("{e}"),
+        }
+    }
+    fn inbound_push(p:String){panic!("{p}")}
+    #[derive(Default)]
+    struct Receiver;
+    impl Receiver {
+        fn receive(&mut self,p:&str){
+            assert_eq!(p,r#"{"nro2_live":{"client":1,"generation":1}}"#);
+            RECEIVED.fetch_add(1,Ordering::SeqCst);
+        }
+        fn service(&mut self){}
+    }
+    fn note(text:&str){
+        assert_eq!(text,"NRO2 Live timeout or oversized frame");
+        NOTICES.fetch_add(1,Ordering::SeqCst);
+    }
+    // EXTRAIT_SERVEUR
+    struct Base{snapshot:u64}
+    #[derive(Default)]
+    struct Extras;
+    fn install(_: &Base,value:u64,_:Extras,_:Option<u8>)->Result<(),String>{
+        APPLIED.store(value,Ordering::SeqCst);
+        Ok(())
+    }
+    mod diag{pub fn note(s:impl AsRef<str>){assert_eq!(s.as_ref(),"NRO2 Live restored base")}}
+    mod measure{pub fn set(c:u64,g:u64,_:Option<u8>){assert_eq!((c,g),(0,0));}}
+    mod events{pub fn update(s:&str,c:u64,g:u64,b:bool){assert_eq!((s,c,g,b),("restored",0,0,false));}}
+    fn restore(base:&Base,queue:&mut Delivery<u64>){
+        // EXTRAIT_TICK
+    }
+    #[test]
+    fn hors_jeu_g07_socket_ouverte_et_retour_au_prochain_tick(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server,_)=listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        SOCKET.set(server).unwrap();
+        let mut q=Delivery::default();
+        q.connect(1);
+        q.submit(1,next(71));
+        assert_eq!(q.publish(|_|Ok(())),Some((1,None)));
+        q.submit(2,next(72));
+        peer.write_all(br#"<TCP_MESSAGE>{"nro2_live":{"client":1,"generation":1}}</TCP_MESSAGE>"#).unwrap();
+        let started=tick_now();
+        unsafe {serve_client(1,0)};
+        let duration=tick_now()-started;
+        assert!(duration>20_000 && duration<30_000,"{duration} ms");
+        assert_eq!(RECEIVED.load(Ordering::SeqCst),1);
+        assert!(peer.peer_addr().is_ok());
+        assert_eq!(NOTICES.load(Ordering::SeqCst),1);
+        assert!(!has_client());
+        restore(&Base{snapshot:8},&mut q);
+        assert_eq!(APPLIED.load(Ordering::SeqCst),8);
+        assert!(q.pending().is_none() && !q.restoring());
+        assert_eq!(q.receipt().0.active,0);
+        q.connect(2);
+        q.submit(1,next(73));
+        assert_eq!(q.publish(|v|{assert_eq!(v,73);Ok(())}),Some((1,None)));
+    }
+}
+'''
+
+def socket_test(root, tcp, live):
+    def extract(pattern):
+        found,=re.findall(pattern,tcp,re.M|re.S)
+        return found
+    parts='\n'.join([extract('^const '+name+r': [^\n]+') for name in ('RECV_CHUNK_BYTES','FRAME_OPEN','FRAME_CLOSE')]+[
+        extract(r'^unsafe fn serve_client\(.*?^}'),extract(r'^fn extract_payloads\(.*?^}'),
+        extract(r'^pub fn has_client\(.*?^}'),extract(r'^pub fn client_id\(.*?^}')])
+    parts=(parts.replace('#[cfg(feature = "shared-live")]','')
+           .replace('crate::standalone_probe::live::Receiver','Receiver')
+           .replace('crate::slight::diag::note','note'))
+    body=live[live.index('    let current = if tcp::has_client()'):live.index('    if current == 0 || !tcp::has_client()')]
+    body=body.replace('tcp::','').replace('super::validation::update','events::update')
+    add(root,'tests/nro3/session.rs',TCP.replace('// EXTRAIT_SERVEUR',parts).replace('// EXTRAIT_TICK',body))
+
+
+
+ADDITIONAL = r'''
+#[test]
+fn hors_jeu_g08_meme_identite_et_refus_etranger() {
+    use crate::mod_project::ModProjectFile;
+    let folder=tempfile::tempdir().unwrap();
+    let src=folder.path().join("a.json");
+    let dst=folder.path().join("b.json");
+    let alt=folder.path().join("c.json");
+    let mut p=ModProjectFile{name:"a".into(),..Default::default()};
+    save_copy(&p,None,&src,"assets",false).unwrap();
+    let id=identity(&src).unwrap();
+    save_copy(&p,Some(&src),&dst,"assets",false).unwrap();
+    p.name="b".into();
+    save_copy(&p,Some(&src),&dst,"assets",false).unwrap();
+    let bytes=std::fs::read(&dst).unwrap();
+    assert_eq!(serde_json::from_slice::<ModProjectFile>(&bytes).unwrap().name,"b");
+    let other=identity(&alt).unwrap();
+    assert_ne!(other,id);
+    p.name="c".into();
+    assert!(save_copy(&p,Some(&alt),&dst,"assets",false).is_err());
+    assert_eq!(std::fs::read(&dst).unwrap(),bytes);
+    assert_eq!(identity(&dst).unwrap(),id);
+}
+'''
+
+ASSETS = r'''
+    #[test]
+    fn hors_jeu_g08_ressource_suivante_absente() {
+        let temp = tempfile::tempdir().unwrap();
+        let input=temp.path().join("test.png");
+        let target=temp.path().join("bundle/projet.json");
+        std::fs::write(&input,b"premiere").unwrap();
+        let mut p=ModProjectFile{version:PROJECT_VERSION,name:"Un".into(),..Default::default()};
+        let mut eff=EffMod{source_rel:"effect/fighter/kirby/ef_kirby.eff".into(),..Default::default()};
+        eff.textures.push(TextureImport{texture_name:"texture".into(),png_path:input.to_string_lossy().to_string(),raw:false});
+        p.fighters.entry("kirby".into()).or_default().eff=Some(eff);
+        write_portable_project(&p,&target,"assets").unwrap();
+        let before=std::fs::read(&target).unwrap();
+        let saved:ModProjectFile=serde_json::from_slice(&before).unwrap();
+        let first=target.parent().unwrap().join(&saved.fighters["kirby"].eff.as_ref().unwrap().textures[0].png_path);
+        assert_eq!(std::fs::read(&first).unwrap(),b"premiere");
+        std::fs::write(&input,b"seconde").unwrap();
+        p.name="Deux".into();
+        let edits=&mut p.fighters.get_mut("kirby").unwrap().eff.as_mut().unwrap().textures;
+        edits.push(TextureImport{texture_name:"autre".into(),png_path:temp.path().join("absent.png").to_string_lossy().to_string(),raw:false});
+        assert!(write_portable_project(&p,&target,"assets").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(),before);
+        assert_eq!(std::fs::read(&first).unwrap(),b"premiere","G08_RESSOURCE_MODIFIEE");
+        p.fighters.get_mut("kirby").unwrap().eff.as_mut().unwrap().textures.pop();
+        write_portable_project(&p,&target,"assets").unwrap();
+        let updated:ModProjectFile=serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        let next=target.parent().unwrap().join(&updated.fighters["kirby"].eff.as_ref().unwrap().textures[0].png_path);
+        assert_eq!(std::fs::read(&next).unwrap(),b"seconde");
+    }
+'''
+
+
+def extend(root):
+    add(root,'tests/nro3/planner.rs',MIXED)
+    for path, anchor, tests in [
+        ('src/mod_export.rs','    #[test]\n    fn portable_project_copies_and_resolves_texture_assets()',ASSETS),
+        ('src/game_link/shared_live.rs','    #[test]\n    fn replacement_never_follows_a_changed_or_missing_identity()',EDITOR),
+        ('src/mod_project.rs','    #[test]\n    fn an_older_project_has_its_stored_effect_rotations_put_in_slot_order()',ROTATIONS),
+    ]:
+        change(root,path,anchor,tests+'\n'+anchor)
+    base='plugins/slight_replica/src/'
+    viewer=source(root,base+'slight/hitbox_viewer/mod.rs')
+    live=source(root,base+'standalone_probe/live.rs')
+    probe=source(root,base+'standalone_probe.rs')
+    hooks,=re.findall(r'fn verified_runtime_hooks\([^\n]+(?:\n.+?)*?\n}',viewer)
+    motion,=re.findall(r'fn valid_motion\([^\n]+\n[^\n]+\n}',probe)
+    categories=set(re.findall(r'\bCAT_\w+',hooks))
+    declarations=[s for s in viewer.splitlines() if s.startswith('pub const CAT_') and s.split(':')[0].split()[-1] in categories]
+    if len(declarations)!=len(categories) or len(categories)!=8:
+        raise ValueError('Catégories inattendues')
+    guard=live[live.index("    if hits\n"):live.index('    if !extras.effect_control_rules_scoped')]
+    guard=guard.replace('super::valid_motion','valid_motion').replace('hitbox_viewer::verified_runtime_hooks','verified_runtime_hooks')
+    types="""struct Effect{fighter_kind:Option<i32>,costume_slots:Option<Vec<u8>>}
+        struct Extras{effect_control_rules_scoped:Vec<Effect>}
+        let extras=Extras{effect_control_rules_scoped:Vec::new()};"""
+    scope,=re.findall(r'fn valid_scope\([^\n]+[\s\S]*?\n}',probe)
+    guard=guard.replace('super::valid_scope','valid_scope')
+    params='\n'.join(declarations+[motion,scope])
+    prefix,rest=HOOKS.split('    use std::cell::Cell;')
+    env,body=rest.split('    fn check(category: u8)')
+    fixture=('mod disponibles {\n    use super::{Delivery,next};\n    use std::cell::Cell;'
+        +env.replace('{ABSENT.with','{super::ABSENT.with').replace('// CATEGORIES_VERIFIEES',params)
+        .replace('// HOOKS_VERIFIES',hooks)+'    fn check(category: u8)'+body.split('    for (c,subsystem)')[0]
+        .replace('// REFUS_DU_LIVE',types+guard)+prefix+'    for (c,subsystem)'+body.split('    for (c,subsystem)')[1]+'}\n')
+    add(root,'tests/nro3/session.rs',fixture)
+    matrix=PLANNER[PLANNER.index('#[test]\nfn hors_jeu_g11_contrats_des_paquets'):].replace(
+        'hors_jeu_g11_contrats_des_paquets','hors_jeu_g11_contrats_editeur').replace(
+        'let mut p=fixture(1,21,123,1,7.);','let mut p=json!({"id":"a".repeat(32),"rules":{}});').replace(
+        'let mut registry=Registry::default();','').replace('registry.insert(p.clone(),p.to_string().len()).is_ok()','supported(&p)')
+    add(root,'src/app/standalone_runtime/installation/packages.rs','#[cfg(test)]\n'+matrix)
+
+
+
 def source(root, name):
     return (root/name).read_text(encoding="utf-8")
 
@@ -255,6 +633,7 @@ def add(root, name, text):
 
 
 def prepare(root):
+    extend(root)
     runtime = 'src/app/standalone_runtime.rs'
     anchor = '    #[test]\n    fn inactive_history_is_excluded_only_from_the_export_copy()'
     change(root, runtime, anchor, VERSIONS+'\n'+anchor)
@@ -265,15 +644,14 @@ def prepare(root):
     if project.file_name() == Some(std::ffi::OsStr::new("interruption.json")) {
         anyhow::bail!("PANNE_SIMULEE");
     }''')
-    add(root, shared, '#[cfg(test)]\n'+FILES)
+    add(root, shared, '#[cfg(test)]\n'+FILES+'\n#[cfg(test)]\n'+ADDITIONAL)
     add(root, 'tests/shared_runtime.rs', PLANNER)
     # Ne pas réécrire en Python les conditions de refus et d'expiration.
     base = 'plugins/slight_replica/src/'
-    live = source(root, base+'standalone_probe/live.rs')
     tcp = source(root, base+'rust_extender/net/simple_server.rs')
-    hook, = re.findall(r'if !hitbox_viewer::verified_runtime_hooks\(&checked.hitbox_rules_scoped\) \{[^}]+\}', live)
+    socket_test(root,tcp,source(root,base+'standalone_probe/live.rs'))
     deadline, = re.findall(r'if (elapsed_ms\(tick_now\(\)\.saturating_sub\(last_input\)\).*) \{', tcp)
-    add(root, 'tests/nro3/session.rs', RECEIPTS.replace('// REFUS_DU_LIVE',hook)
+    add(root, 'tests/nro3/session.rs', RECEIPTS
         .replace('/* DELAI_DU_SERVEUR */',deadline))
 
 
@@ -292,7 +670,7 @@ def run():
         prepare(root)
         print('Tests sur copie temporaire',BUILD,TREE,flush=True)
         env = dict(os.environ,CARGO_TARGET_DIR=str(Path.cwd()/'target'),CARGO_INCREMENTAL='0')
-        expected = set(re.findall(r'^fn (hors_jeu_\w+)\(', '\n'.join([VERSIONS,PLANNER,RECEIPTS,FILES]),re.M))
+        expected = set(re.findall(r'^\s*fn (hors_jeu_\w+)\(', '\n'.join([VERSIONS,PLANNER,RECEIPTS,FILES,HOOKS,MIXED,EDITOR,ROTATIONS,TCP,ASSETS,ADDITIONAL,"fn hors_jeu_g11_contrats_editeur("]),re.M))
         test = subprocess.run(['cargo','+stable','test','--locked','--no-fail-fast','--color','never',
                                'hors_jeu_', '--','--test-threads=1'],cwd=root,env=env,
                               stdout=subprocess.PIPE, text=True,encoding='utf-8',errors='replace')
