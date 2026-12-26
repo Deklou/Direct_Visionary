@@ -89,6 +89,51 @@ def compare(first, second, before, after):
     return total == 0 and p == q
 
 
+def describe_diff(first, second, before, after):
+    """Classer les différences d’un NRO sans toucher aux fichiers produits."""
+    from struct import unpack_from
+    from collections import Counter
+    check(len(first) == len(second) and first[16:20] == second[16:20] == b"NRO0", "Formats différents")
+    header = first[16:64]
+    check(second[16:64] == header and unpack_from("<I", first, 24)[0] == len(first), "Segments différents")
+    text, size, const, length = unpack_from("<IIII", first, 32)
+    check(text == 0 and size == const and const+length <= len(first), "Bornes inattendues")
+    # Dans l’en-tête écrit par linkle, l’identifiant de compilation suit les champs BSS et réservé.
+    differences = {i for i, (x, y) in enumerate(zip(first, second)) if x != y}
+    build_id = differences.intersection(range(64, 96))
+    print("Identifiants de compilation", first[64:96].hex(), second[64:96].hex())
+    p = positions(first, before)
+    check(p == positions(second, after) and len(p) == 2, "Emplacements de révision différents")
+    check(all(const <= i <= const+length-40 for i in p), "Marquage en dehors des constantes")
+    literals = differences.intersection(i for start in p for i in range(start, start+40))
+    todo = differences - build_id - literals
+    # MOVZ et MOVK contiennent chacun deux octets de données. Le registre, le décalage
+    # et l’opération doivent rester strictement égaux. Retrouver les 20 paires du SHA.
+    expected = Counter((before.encode()[i:i+2], after.encode()[i:i+2]) for i in range(0,40,2))
+    moves, operands = [], Counter()
+    for pos in sorted({i & ~3 for i in todo if 128 <= i < size}):
+        a, b = [unpack_from("<I", blob, pos)[0] for blob in (first, second)]
+        if (a ^ b) & ~(0xffff << 5) or (a & 0x7f800000) not in (0x52800000, 0x72800000):
+            continue
+        chunk = tuple(((word >> 5) & 0xffff).to_bytes(2, "little") for word in (a, b))
+        if chunk not in expected:
+            continue
+        operands[chunk] += 1
+        moves.append((pos,a & 31,16*((a>>21)&3),chunk[0].decode(),chunk[1].decode()))
+    unchanged = Counter({k:v for k,v in expected.items() if k[0] == k[1]})
+    exact = operands + unchanged == expected
+    explained = todo.intersection(i for move in moves for i in range(move[0],move[0]+4))
+    residual = sorted(todo - explained)
+    print("Constantes de révision", moves, "paires complètes", exact)
+    print("Écarts par catégorie", len(differences), "identifiant",len(build_id),
+          "chaînes",len(literals),"instructions",len(explained),"autres",len(residual))
+    if residual:
+        print("Positions non classées", residual[:80])
+    return exact and not residual
+
+
+
+
 def main():
     store = Path(os.environ["RUNNER_TEMP"]) / "impact-visionary"
     store.mkdir(exist_ok=True)
@@ -101,7 +146,9 @@ def main():
     for mode in MODES:
         print("Comparaison", mode)
         same = compare((store/before/mode).read_bytes(), (store/after/mode).read_bytes(), before, after)
-        print("Identique hors révision", mode, same)
+        print("Identique hors révision littérale", mode, same)
+        known = describe_diff((store/before/mode).read_bytes(), (store/after/mode).read_bytes(), before, after)
+        print("Classification complète", mode, known)
     print("Comparaison CI sur entrées communes. Les binaires locaux et les séances restent distincts.")
 
 
