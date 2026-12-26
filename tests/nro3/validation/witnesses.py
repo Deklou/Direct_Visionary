@@ -6,6 +6,7 @@ from collections import Counter
 from pathlib import Path
 from campaign import PLUGINS, PRIORITIES, plain
 from capture import digest, natural, pair, read, require
+from scenarios import SCENARIOS, verify_scenario
 
 SHARED = "app::standalone_runtime::shared_export::"
 EXPORT_TESTS = "app::standalone_runtime::tests::"
@@ -301,6 +302,8 @@ def mixed(rows, raw, expected):
 
 
 def specific(folder, key, sources, names, trials, build):
+    if key in SCENARIOS:
+        return verify_scenario(folder,key,sources,names,trials,build)
     if key == "C01":
         require(not names, "Un témoin natif ne peut pas provenir de la capture Visionary")
         return native(folder,sources)

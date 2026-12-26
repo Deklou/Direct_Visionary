@@ -284,6 +284,18 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_cannot_be_removed_from_the_live_base() {
+        use super::super::nro3::compose;
+        let mut registry = compose::Registry::default();
+        let id = "a".repeat(32);
+        let package = json!({"abi":1, "id":id, "rules":compose::empty(),
+            "requires":["runtime-v1"], "scripts":"compiled"});
+        registry.insert(package, 500).unwrap();
+        assert!(registry.replaceable().is_empty());
+        assert!(registry.without(&id).is_err());
+    }
+
+    #[test]
     fn a_single_hybrid_export_gets_the_same_script_checks_as_the_engine() {
         use super::super::nro3::compose;
         let group = json!({"agent":91,"slots":[0],"scripts":[1]});

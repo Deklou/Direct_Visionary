@@ -29,6 +29,8 @@
     "game_link::shared_live::tests::replacement_never_follows_a_changed_or_missing_identity"
   ],
   "D07": [
+    "app::edit_consistency_tests::live_damage_edit_undo_and_redo_preserve_the_other_hitbox",
+    "game_link::shared_live::tests::nro3_partial_requires_negotiation_and_follows_the_confirmed_generation",
     "game_link::shared_live::tests::switching_project_never_reuses_a_missing_or_blocked_family",
     "regressions::every_family_restores_after_failed_and_repeated_updates",
     "nro3::session::repeated_sessions_never_publish_a_rejected_or_stale_generation",
@@ -127,6 +129,7 @@
     "game_link::shared_live::tests::native_field_survives_sibling_edits_but_not_a_new_value_or_site"
   ],
   "A16": [
+    "app::standalone_runtime::installation::tests::hybrid_cannot_be_removed_from_the_live_base",
     "coexistence::hybrid_report_identifies_the_actual_clash_and_the_collateral_suspension",
     "coexistence::config_still_distinguishes_revisions_and_legacy_scope_is_unknown"
   ],
