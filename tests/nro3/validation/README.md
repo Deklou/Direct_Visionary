@@ -110,7 +110,9 @@ Pour A01 à A23 et les sept garanties ci-dessous, fournir une seule note liée �
 | G06 | T09, A13 | Capacité sur hôte. La charge se vérifie séparément. |
 | G09 | T02, T06 et `game_link::shared_live::tests::nro3_t06_late_installation_never_confirms_the_new_project` | C20, C21 |
 
-Pour C02, C03, C06, C18 à C20, C23 et BSD-A à BSD-C, joindre une copie du `diag.txt` de chaque séance comme source, avec un nom distinct à la racine du dossier privé. Pour LOAD, utiliser les sept `memory.json`. Les contrôles de contenu restent obligatoires.
+Pour C02, C03, C06, C18 à C20, C23, BSD-A et BSD-C, joindre une copie du `diag.txt` de chaque séance comme source, avec un nom distinct à la racine du dossier privé. Pour LOAD, utiliser les sept `memory.json`.
+
+Pour BSD-B, fournir les quatre paires B1 à B4 dans cet ordre, Live puis autonome, avec `gestes.json` et `observation.json` près de chaque `finish.json` et le manifeste `<id>.json` côté autonome. Joindre chaque observation comme source. Le lecteur vérifie les deux cibles et le bouclier de Mario, puis la charge et la cadence de Zelda. Le son et l’effet exigent une confirmation humaine. Conserver les témoins et les reprises contradictoires pour la revue, même si les huit séances principales concordent.
 
 Certains témoins demandent des pièces précises. Les contrôles automatiques vérifient leur cohérence. L’interprétation du geste, de l’image et du son reste humaine.
 

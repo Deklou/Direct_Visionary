@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import campaign
+import parity
 import scenarios as sc
 import test_closure
 from capture import digest
@@ -114,7 +115,8 @@ class Scenarios(unittest.TestCase):
         for r in runs:
             r.archive()
             source = self.root/(r.path.name + ".txt")
-            source.write_bytes((r.path/("diag.txt" if foreign else "client.json")).read_bytes())
+            expected = "observation.json" if key == "BSD-B" else "client.json"
+            source.write_bytes((r.path/("diag.txt" if foreign else expected)).read_bytes())
             proof = key+r.path.name+".json"
             sha = save(self.root/proof,dict(build=BUILD,id=key,outcome="confirmed",source=source.name,
                        expected="A",observed="B",source_sha256=digest(source),witness="test"))
@@ -190,7 +192,7 @@ class Scenarios(unittest.TestCase):
         self.reject("C13",r)
 
 
-    def test_mario_id_part_and_commands_on_one_fighter(self):
+    def marios(self):
         runs = []
         for n in (1,2):
             r = Run(self.root,n,sc.MARIO)
@@ -216,6 +218,12 @@ class Scenarios(unittest.TestCase):
                 r.fighter(f+.0001,attacks=3 if 14<=f<=20 else int(21<=f<30),hit=f>14)
                 r.fighter(f,cpu=True,costume=1,damage=4*int(f>=15)+2*int(f>=22 and n==2))
                 r.fighter(f,cpu=True,object=2,serial=3,costume=2,damage=2*int(f>=22))
+        return runs
+
+    def test_mario_id_part_and_commands_on_one_fighter(self):
+        runs = self.marios()
+        r = runs[-1]
+        hits = r.project["fighters"]["mario"]["scoped_acmd"][0]["edits"]["acmd"]["attack_s4_s"]["hitboxes"]
         self.accept("C10",*runs)
         self.reject("C10",*runs[::-1])
         hits[-1]["part"] = 1
@@ -231,6 +239,84 @@ class Scenarios(unittest.TestCase):
         self.accept("C10",*runs)
         next(x for x in r.rows if x["event"]=="dispatch")["data"]["object"] = 99
         self.reject("C10",*runs)
+
+    def pairs(self):
+        runs = self.marios()
+        for n,r in enumerate(runs,1):
+            guard = len(r.rows)+1
+            for f in range(13,31):
+                contact = f == 14 or (n == 2 and f == 21)
+                r.fighter(f,motion=parity.GUARD_DAMAGE,stopped=contact)
+                r.fighter(f,cpu=True,motion=sc.MARIO[1],costume=1,stopped=contact,shield=contact)
+            r.attempts = [[5,guard-1],[guard,len(r.rows)]]
+        for n,step in [(3,4),(4,8)]:
+            r = Run(self.root,n,parity.ZELDA)
+            runs.append(r)
+            r.project = dict(rehit=step)
+            hits = [rule(parity.ZELDA,overrides=dict(ground_or_air=step)) for _ in range(12)]
+            hits += [rule(parity.ZELDA,overrides=dict(sound_attr=8,collision_attr=parity.FIRE)) for _ in range(4)]
+            r.install(hits)
+            damage = 0
+            for f in range(7):
+                r.fighter(f)
+            for f in range(8,36):
+                if f in [*range(9,24,step),*range(25,33,step),34]:
+                    damage += 2.4 if f<25 else .96 if f<34 else 6
+                mask = 63 if 9<=f<=23 or 25<=f<=32 else 15 if f==34 else 0
+                r.fighter(f-1,attacks=mask,hit=f>=9)
+                r.fighter(f,cpu=True,kind=15,damage=damage)
+            r.attempts = [[12,r.fighter(35)]]
+        pairs = []
+        for i,r in enumerate(runs,1):
+            first,mask = (14,3) if i<3 else (8,63)
+            r.plan["checks"] = [dict(install=1,costume=0,control=[first],
+                                     frames={str(first):dict(attacks=0),str(first+1):dict(attacks=mask)})]
+            solo = Run(self.root,i+4,sc.move(r.config))
+            solo.rows[0]["data"]["live"] = False
+            del solo.before[campaign.LIVE.as_posix()]
+            solo.plan.update(mode="standalone",script=None,checks=r.plan["checks"])
+            solo.project = r.project
+            solo.mod(str(i)*32,r.steps[0]["message"]["rules"][sc.HITS])
+            for event in r.rows[4:]:
+                solo.tick = event["tick"]
+                solo.emit(event["event"],**event["data"])
+            solo.tick = 540
+            solo.emit("end",lost=0,cost_ticks=1,samples=sum(t["event"]=="fighter" for t in solo.rows))
+            for entry,offset in [(r,0),(solo,3)]:
+                pairs.append(entry)
+                save(entry.path/"gestes.json",dict(run=entry.config["run"],key=[int(not offset)]*2,
+                     attempts=[[a-offset,b-offset] for a,b in r.attempts]))
+                save(entry.path/"observation.json",dict(run=entry.config["run"],confirmed=True,
+                     case=f"B{i}",mode=entry.plan["mode"],witness="shield" if i<3 else "fire_effect_and_sound"))
+        return pairs
+
+    def test_parity_requires_four_distinct_pairs_and_actual_observations(self):
+        pairs = self.pairs()
+        self.accept("BSD-B",*pairs)
+        self.reject("BSD-B",*pairs[:2])
+        self.reject("BSD-B",*pairs,foreign=True)
+        self.reject("BSD-B",*(pairs[2:4]+pairs[:2]+pairs[4:]))
+        for i in [1,6,7]:
+            path = pairs[i].path/"observation.json"
+            answer = campaign.read(path)
+            for field,value in (("confirmed",False),("confirmed",None),("run","f"*32),("case","B0")):
+                save(path,{**answer,field:value})
+                self.reject("BSD-B",*pairs)
+            save(path,answer)
+        pairs[-1].rows[-3]["data"]["damage"] += 1
+        self.reject("BSD-B",*pairs)
+        pairs[-1].rows[-3]["data"]["damage"] -= 1
+        self.accept("BSD-B",*pairs)
+        bowser = [x["data"] for x in pairs[-1].rows if x["event"]=="fighter" and x["data"]["kind"]==15]
+        for data in bowser:
+            data["damage"] *= 1+.4/60
+        self.reject("BSD-B",*pairs)
+        for data in bowser:
+            data["damage"] /= 1+.4/60
+        self.accept("BSD-B",*pairs)
+        for row in pairs[0].rows:
+            row["data"]["shield"] = False
+        self.reject("BSD-B",*pairs)
 
     @staticmethod
     def strike(**fields):

@@ -7,8 +7,9 @@ import re
 import sys
 
 from campaign import ROOT, git, plain, verify, write_new
-from capture import compare, digest, pair, read, require
+from capture import digest, pair, read, require
 from endurance import compare_load
+from parity import verify_pairs
 from restoration import check_restoration
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -180,7 +181,7 @@ def validate_item(folder, key, item, build, session, pins=None):
         require(names and len(sources) == 1, "Inventaire global des séances absent")
         check_restoration(folder, names, build, note, read(sources[0]))
         return
-    if key in {"C02","C03","C06","C18","C19","C20","C23","BSD-A","BSD-B","BSD-C"}:
+    if key in {"C02","C03","C06","C18","C19","C20","C23","BSD-A","BSD-C"}:
         require(len(sources) == len(names) and
                 {digest(s) for s in sources} == {digest(plain(folder/n/"diag.txt")) for n in names},
                 "Journaux des séances absents ou différents")
@@ -210,10 +211,7 @@ def validate_item(folder, key, item, build, session, pins=None):
     if key in {"BSD-A","BSD-C"}:
         require(any(p["checks"] and p["script"] for p,_ in trials), "Témoins programmés absents")
     if key == "BSD-B":
-        require(len(trials) >= 2 and len(trials)%2 == 0, "Paire de captures manquante")
-        for a,b in zip(trials[::2],trials[1::2]):
-            require(a[0]["script"] and b[0]["registered"], "Origine Live ou autonome non établie")
-            compare(a,b)
+        verify_pairs(folder,names,trials,sources)
 
 
 ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError)
