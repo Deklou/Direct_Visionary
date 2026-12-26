@@ -1,0 +1,42 @@
+name: Validation hors jeu de la PR 75
+
+on:
+  push:
+    branches: [test/validation-bsd-75]
+    paths:
+      - .github/workflows/bsd-hors-jeu.yml
+      - scripts/bsd_hors_jeu.py
+
+permissions:
+  contents: read
+
+jobs:
+  validation:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 1e194e7c2c6fcc0f3df2feb391b34bc19e5c3d89
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/bsd_hors_jeu.py
+          sparse-checkout-cone-mode: false
+          path: pilote
+      - id: rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          "version=$(rustc +stable --version)" >> $env:GITHUB_OUTPUT
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug
+          key: editor-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            editor-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Cas synthétiques sur une copie de la révision testée
+        run: python -I -B -X utf8 pilote/scripts/bsd_hors_jeu.py
