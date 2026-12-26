@@ -1,0 +1,51 @@
+name: Reproductibilité du Live selon le dossier de compilation
+
+on:
+  push:
+    branches: [test/validation-bsd-75]
+    paths:
+      - .github/workflows/bsd-chemins.yml
+      - scripts/bsd_chemins.py
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: pilote
+          sparse-checkout: |
+            scripts/bsd_impact_local.py
+            scripts/bsd_chemins.py
+          sparse-checkout-cone-mode: false
+      - name: Install Skyline
+        run: |
+          # Match cargo-skyline's base nightly without an anonymous GitHub API request.
+          src="$RUNNER_TEMP/rust-src"
+          git clone --branch skyline --single-branch --depth 64 --filter=blob:none --sparse https://github.com/skyline-rs/rust-src "$src"
+          git -C "$src" sparse-checkout set library
+          git -C "$src" submodule update --init --recursive --depth 1 -- library
+          date=$(git -C "$src" log -1 --author=bors --format=%as)
+          test -n "$date"
+          test "$(git -C "$src" rev-parse HEAD)" = fabcf8e5bebc0d31e33717778a89df97d2b0e443
+          rustup toolchain install "nightly-$date" --profile minimal
+          toolchain="$RUNNER_TEMP/skyline"
+          cp -a "$(rustc "+nightly-$date" --print sysroot)" "$toolchain"
+          mkdir -p "$toolchain/lib/rustlib/src"
+          ln -s "$src" "$toolchain/lib/rustlib/src/rust"
+          rustup toolchain link skyline-v3 "$toolchain"
+          cargo install cargo-skyline --locked --version 3.5.0
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 1e194e7c2c6fcc0f3df2feb391b34bc19e5c3d89
+          path: candidat
+          clean: true
+      - name: Contrôle du chemin sur la même révision
+        working-directory: candidat
+        run: python3 -B ../pilote/scripts/bsd_chemins.py
