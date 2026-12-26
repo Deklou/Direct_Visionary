@@ -1153,3 +1153,59 @@ fn standalone_runtime_combat_uses_the_same_live_rules_and_refuses_omissions() {
     let project = app.build_project();
     assert!(app.checked_runtime_combat_rules(&project).is_err());
 }
+
+#[test]
+fn live_damage_edit_undo_and_redo_preserve_the_other_hitbox() {
+    use std::time::{Duration, Instant};
+
+    let mut app = editor();
+    let ctx = egui::Context::default();
+    let now = Instant::now();
+    app.game_link.connect_test_live(7);
+    let first = Hitbox { damage: 4.0, ..app.state.hitboxes[0].clone() };
+    let other = Hitbox { id: 1, damage: 3.0, ..first.clone() };
+    app.state.hitboxes_pristine = vec![first, other];
+    app.state.hitboxes = app.state.hitboxes_pristine.clone();
+    app.state.hitboxes[0].damage = 12.0;
+    app.state.hitboxes[1].damage = 9.0;
+    app.push_hitbox_rules();
+    app.publish_live_rule_union();
+    app.game_link.send_trait_rules(&app.live_trait_rules());
+    app.poll_live_hitboxes(&ctx, now);
+
+    let sent = |app: &VisionaryApp, generation: u64, damage: f64| {
+        app.game_link.flush_shared_live(None);
+        let update = app.game_link.take_test_live().expect("complete Live update");
+        assert_eq!(update["client"], 7);
+        assert_eq!(update["generation"], generation);
+        assert_eq!(update["partial_attacks_v1"], true);
+        let hits = update["rules"]["hitbox_rules_scoped"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        for (id, value) in [(0, damage), (1, 9.0)] {
+            let rule = hits.iter().find(|row| row["hitbox_id"] == id).unwrap();
+            assert_eq!(rule["fighter_kind"], 0);
+            assert_eq!(rule["costume_slots"], serde_json::json!([0]));
+            assert_eq!(rule["motion"], MOTION);
+            assert_eq!(rule["overrides"]["damage"].as_f64(), Some(value));
+        }
+    };
+    sent(&app, 1, 12.0);
+
+    // In-place slider edit. No explicit resend or project reload.
+    app.begin_history_frame();
+    app.state.hitboxes[0].damage = 6.0;
+    app.poll_live_hitboxes(&ctx, now);
+    app.finish_history_frame();
+    app.game_link.flush_shared_live(None);
+    assert!(app.game_link.take_test_live().is_none());
+    app.poll_live_hitboxes(&ctx, now + Duration::from_millis(301));
+    sent(&app, 2, 6.0);
+
+    app.apply_history_action(HistoryAction::Undo);
+    sent(&app, 3, 12.0);
+    app.apply_history_action(HistoryAction::Redo);
+    sent(&app, 4, 6.0);
+    app.poll_live_hitboxes(&ctx, now + Duration::from_secs(1));
+    app.game_link.flush_shared_live(None);
+    assert!(app.game_link.take_test_live().is_none());
+}

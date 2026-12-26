@@ -4865,7 +4865,16 @@ impl VisionaryApp {
         if ui.button("Check installed mods…").clicked() {
             standalone_runtime::show_inventory();
         }
-        self.game_link.shared_live_menu(ui, self.project_path.as_deref());
+        self.game_link.shared_live_menu(ui, self.project_path.as_deref(), |kind, motion| {
+            self.capture_motion_names.get(&(kind, motion))
+                .or_else(|| self.state.labels.get(&motion))
+                .cloned()
+                .or_else(|| self.move_source_cache.keys().find_map(|key| {
+                    let (owner, name) = key.split_once('/')?;
+                    (fighter_kind_id(owner) == Some(kind) && Self::motion_hash_from_name(name) == motion)
+                        .then(|| name.to_owned())
+                }))
+        });
         egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
             ui.add(egui::Label::new(&self.state.status).wrap().selectable(true));
             if !self.state.acmd_source.is_empty() {
@@ -25942,6 +25951,36 @@ If you step every basis for a                          type and NONE of them mat
         (rules, missing_donor, lifetime_error, refused_retime)
     }
 
+    // Sliders mutate in place. Switching moves establishes a baseline without editing it.
+    fn poll_live_hitboxes(&mut self, ctx: &egui::Context, now: std::time::Instant) {
+        if let Some(mv) = self.current_move_key() {
+            let same = self
+                .hitbox_watch
+                .as_ref()
+                .map(|(k, v)| *k == mv && *v == self.state.hitboxes)
+                .unwrap_or(false);
+            if !same {
+                let same_move = self
+                    .hitbox_watch
+                    .as_ref()
+                    .map(|(k, _)| *k == mv)
+                    .unwrap_or(false);
+                self.hitbox_watch = Some((mv, self.state.hitboxes.clone()));
+                if same_move {
+                    self.hitbox_dirty_at = Some(now);
+                }
+            }
+        }
+        if let Some(t) = self.hitbox_dirty_at {
+            if now.saturating_duration_since(t).as_millis() > 300 {
+                self.hitbox_dirty_at = None;
+                self.push_hitbox_rules();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
     fn push_hitbox_rules(&mut self) {
         let Some(mv_key) = self.current_move_key() else {
             return;
@@ -37485,34 +37524,7 @@ impl eframe::App for VisionaryApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
 
-        // Live hitbox rules: watch the hitbox list for edits (sliders mutate in place) and
-        // push the derived rule set debounced. Move switches reset the watch, not the rules.
-        if let Some(mv) = self.current_move_key() {
-            let same = self
-                .hitbox_watch
-                .as_ref()
-                .map(|(k, v)| *k == mv && *v == self.state.hitboxes)
-                .unwrap_or(false);
-            if !same {
-                let same_move = self
-                    .hitbox_watch
-                    .as_ref()
-                    .map(|(k, _)| *k == mv)
-                    .unwrap_or(false);
-                self.hitbox_watch = Some((mv, self.state.hitboxes.clone()));
-                if same_move {
-                    self.hitbox_dirty_at = Some(std::time::Instant::now());
-                }
-            }
-        }
-        if let Some(t) = self.hitbox_dirty_at {
-            if t.elapsed().as_millis() > 300 {
-                self.hitbox_dirty_at = None;
-                self.push_hitbox_rules();
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
-        }
+        self.poll_live_hitboxes(&ctx, std::time::Instant::now());
 
         // Project autosave: every edit lands on disk without a keybind or button.
         self.poll_project_autosave(&ctx);

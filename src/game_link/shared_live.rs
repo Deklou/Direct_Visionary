@@ -51,7 +51,7 @@ pub(super) struct Live {
     last_query: Option<std::time::Instant>,
     refresh: bool,
     project_after: u64,
-    conflicts: Vec<String>,
+    conflicts: Vec<Value>,
     blocked: std::collections::BTreeSet<String>,
     rules: Value,
     dirty: bool,
@@ -278,7 +278,7 @@ impl Live {
         }
         self.confirmed = active;
         self.conflicts = body["attack_conflicts"].as_array().into_iter().flatten()
-            .map(attack_conflict).collect();
+            .cloned().collect();
         self.overrides = serde_json::from_value(body["overrides"].clone()).unwrap_or_default();
         self.read_base(body);
     }
@@ -290,7 +290,7 @@ impl Live {
     }
 }
 
-fn attack_conflict(group: &Value) -> String {
+fn attack_conflict(group: &Value, motion_name: impl Fn(i32, u64) -> Option<String>) -> String {
     if let Some(n) = group["omitted"].as_u64() {
         return format!("{n} more conflicts not shown");
     }
@@ -304,8 +304,16 @@ fn attack_conflict(group: &Value) -> String {
     };
     let slots = group["slots"].as_array().into_iter().flatten().filter_map(Value::as_u64)
         .map(|slot| format!("c{slot:02}")).collect::<Vec<_>>().join(", ");
-    format!("{reason} · fighter {} · motion {} · IDs {} · {slots}",
-        group["fighter_kind"], group["motion"], group["ids"])
+    let kind = group["fighter_kind"].as_i64().and_then(|n| i32::try_from(n).ok());
+    let fighter = kind.and_then(|id| crate::data::VANILLA_FIGHTERS.iter().copied()
+        .find(|name| crate::app::fighter_kind_id(name) == Some(id)))
+        .map(crate::data::fighter_display_name)
+        .unwrap_or_else(|| format!("Fighter {}", group["fighter_kind"]));
+    let motion = kind.zip(group["motion"].as_u64())
+        .and_then(|(id, hash)| motion_name(id, hash))
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| format!("motion {}", group["motion"]));
+    format!("{fighter} · {motion} · {slots} · IDs {} · {reason}", group["ids"])
 }
 
 impl Shared {
@@ -372,7 +380,8 @@ impl GameLink {
         s.live.flush(client, project);
     }
 
-    pub fn shared_live_menu(&self, ui: &mut egui::Ui, project: Option<&Path>) {
+    pub fn shared_live_menu(&self, ui: &mut egui::Ui, project: Option<&Path>,
+                            motion_name: impl Fn(i32, u64) -> Option<String>) {
         let Ok(mut s) = self.shared.lock() else {
             return;
         };
@@ -383,6 +392,12 @@ impl GameLink {
             return;
         }
         let live = &mut s.live;
+        if !live.partial_attacks {
+            ui.colored_label(ui.visuals().warn_fg_color,
+                "This Live plugin cannot isolate attack conflicts. One conflict can block the whole update. Update the plugin and restart the game.");
+        } else if live.replace {
+            ui.weak("Replacement applies the whole project. An unresolved conflict can block this update.");
+        }
         if live.status_supported {
             if ui.small_button("Refresh Live status").on_hover_text("Read the game state without sending the project again.").clicked() {
                 live.refresh = true;
@@ -410,9 +425,9 @@ impl GameLink {
                 ui.label(format!("Last confirmed Live update #{generation}"));
             } else {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("Live update #{generation} partially applied"));
-                ui.weak("These attacks kept their installed settings. Other changes were applied.");
+                ui.weak("These attacks kept their installed settings. Check the listed attacks and costumes in your project.");
                 egui::ScrollArea::vertical().id_salt("live_conflicts").max_height(136.).show(ui, |ui| {
-                    for line in &live.conflicts { ui.label(line); }
+                    for group in &live.conflicts { ui.label(attack_conflict(group, &motion_name)); }
                 });
             }
             if !live.overrides.is_empty() {
@@ -582,7 +597,27 @@ impl GameLink {
 
     pub fn mod_warnings(&self) -> bool {
         self.shared.lock().is_ok_and(|s| s.live.delayed() || !s.live.warnings.is_empty()
-            || (s.client_id.is_some() && !s.live.enabled))
+            || (s.client_id.is_some() && (!s.live.enabled || !s.live.partial_attacks)))
+    }
+}
+
+#[cfg(test)]
+impl GameLink {
+    pub(crate) fn connect_test_live(&self, client: u64) {
+        self.shared.lock().unwrap().status = super::LinkStatus::Connected;
+        super::handle_frame(&self.shared, &json!({"header":"GiveClientId","body":{"GiveClientId":{
+            "client_id":client, "nro2_live_v1":true, "nro3_partial_attacks_v1":true,
+            "scoped_acmd":true, "scoped_cancels":true, "general_cancels_v3":true,
+            "scoped_recovery_v1":true, "wavedash_mechanics_v1":true
+        }}}).to_string());
+    }
+
+    pub(crate) fn take_test_live(&self) -> Option<Value> {
+        let mut shared = self.shared.lock().unwrap();
+        let client = shared.client_id;
+        let frame = shared.live.outgoing(client)?;
+        let body = frame.strip_prefix("<TCP_MESSAGE>").unwrap().strip_suffix("</TCP_MESSAGE>").unwrap();
+        Some(serde_json::from_str::<Value>(body).unwrap()["nro2_live"].take())
     }
 }
 
@@ -844,16 +879,27 @@ mod tests {
             live.flush(client,None);
             live.pending.take().unwrap()
         };
+        assert!(!link.mod_warnings());
         handshake(6,false);
+        assert!(link.mod_warnings());
         assert!(!submit(6).contains("partial_attacks_v1"));
         handshake(7,true);
+        assert!(!link.mod_warnings());
         assert!(submit(7).contains(r#""partial_attacks_v1":true"#));
         let ack = |body: Value| link.shared.lock().unwrap().live.acknowledge(Some(7),&body);
         let partial = json!({"client":7,"generation":1,"attack_conflicts":[
             {"reason":"linked","fighter_kind":1,"motion":123,"slots":[0,7],"ids":[2,3]}]});
         ack(partial.clone());
         assert!(link.live_partial() && !link.live_rejected());
-        assert!(link.shared.lock().unwrap().live.conflicts[0].contains("c00, c07"));
+        {
+            let s = link.shared.lock().unwrap();
+            let line = attack_conflict(&s.live.conflicts[0], |kind, motion| {
+                assert_eq!((kind, motion), (1, 123));
+                Some("attack_air_hi".into())
+            });
+            assert!(line.contains("Donkey Kong") && line.contains("attack_air_hi") && line.contains("c00, c07"), "{line}");
+            assert!(attack_conflict(&s.live.conflicts[0], |_, _| None).contains("motion 123"));
+        }
         submit(7);
         ack(json!({"client":7,"generation":2,"error":"invalid"}));
         assert!(link.live_rejected() && link.live_partial());
@@ -870,6 +916,7 @@ mod tests {
         let replace = submit(7);
         assert!(replace.contains(r#""replace":"one""#) && !replace.contains("partial_attacks_v1"));
         handshake(8,false);
+        assert!(link.mod_warnings());
         assert!(!submit(8).contains("partial_attacks_v1"));
     }
 
