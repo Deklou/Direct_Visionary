@@ -616,6 +616,249 @@ def extend(root):
 
 
 
+# Le second passage modifie uniquement le dossier éphémère, jamais le dépôt testé.
+ASSET_TRIAL=r'''// Never overwrite an asset referenced by the last published JSON.
+fn copy_asset(source: &Path, root: &Path, mut name: PathBuf) -> Result<PathBuf> {
+    use crate::mod_project::file_state as hash;
+    if !source.is_file() {
+        bail!("texture image does not exist: {}", source.display());
+    }
+    let dest = root.join(&name);
+    let parent = dest.parent().context("missing asset folder")?;
+    std::fs::create_dir_all(parent)?;
+    if dest.try_exists()? && dest.canonicalize()? == source.canonicalize()? {
+        return Ok(name);
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut std::fs::File::open(source)?, &mut temp)
+        .with_context(|| format!("copying {}", source.display()))?;
+    temp.as_file().sync_all()?;
+    if dest.try_exists()? {
+        let checksum = hash(temp.path())?;
+        if hash(&dest)? == checksum { return Ok(name); }
+        let folder = name.parent().context("missing asset folder")?.join(&checksum);
+        name = folder.join(name.file_name().context("missing asset name")?);
+        std::fs::create_dir_all(root.join(&folder))?;
+        let variant = root.join(&name);
+        if variant.try_exists()? {
+            anyhow::ensure!(hash(&variant)? == checksum, "changed asset: {}", variant.display());
+            return Ok(name);
+        }
+    }
+    temp.persist_noclobber(root.join(&name))?;
+    Ok(name)
+}
+
+'''
+
+WRITE_TRIAL=r'''    finish_identity(path)?;
+    stage_project(project, path, asset_dir_name)?.persist(path)?;
+    Ok(())
+}
+
+pub(crate) fn stage_project(
+    project: &ModProjectFile, path: &Path, asset_dir_name: &str,
+) -> Result<tempfile::NamedTempFile> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let portable = make_portable_project(project, parent, asset_dir_name)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut temp, &portable)
+        .with_context(|| format!("writing {}", path.display()))?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
+'''
+
+JOURNAL_TRIAL=r'''pub(crate) fn file_state(path: &std::path::Path) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    if !path.try_exists()? { return Ok("-".into()); }
+    let mut hash = Sha256::new();
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = [0; 16384];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 { break; }
+        hash.update(&buffer[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingIdentity {
+    id: String,
+    before: String,
+    after: String,
+}
+
+impl PendingIdentity {
+    pub(crate) fn begin(project: &std::path::Path, staged: &std::path::Path, id: &str) -> anyhow::Result<std::fs::File> {
+        let guard = Self { id: id.into(), before: file_state(project)?, after: file_state(staged)? };
+        let mut temp = tempfile::NamedTempFile::new_in(project.parent().unwrap_or(std::path::Path::new(".")))?;
+        serde_json::to_writer(&mut temp, &guard)?;
+        temp.as_file().sync_all()?;
+        temp.as_file().try_lock()?;
+        Ok(temp.persist_noclobber(project.with_extension("visionary-pending"))?)
+    }
+
+    fn load(project: &std::path::Path) -> anyhow::Result<Option<(Self, std::fs::File)>> {
+        let path = project.with_extension("visionary-pending");
+        if !path.try_exists()? { return Ok(None); }
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        file.try_lock()?;
+        let item: Self = serde_json::from_reader(&file)?;
+        let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        anyhow::ensure!(hex(&item.id,32) && hex(&item.after,64)
+            && (item.before == "-" || hex(&item.before,64)), "invalid identity recovery file");
+        Ok(Some((item, file)))
+    }
+}
+
+// Read-only, including after a crash. Only a subsequent write finishes the sidecar.
+pub(crate) fn read_mod_id(project: &std::path::Path) -> anyhow::Result<Option<String>> {
+    let Some((pending, _guard)) = PendingIdentity::load(project)? else { return read_sidecar(project) };
+    pending_id(project, pending)
+}
+
+fn pending_id(project: &std::path::Path, pending: PendingIdentity) -> anyhow::Result<Option<String>> {
+    let current = read_sidecar(project)?;
+    let state = file_state(project)?;
+    if state == pending.after {
+        anyhow::ensure!(current.as_ref().is_none_or(|id| id == &pending.id), "identity changed during save");
+        return Ok(Some(pending.id));
+    }
+    anyhow::ensure!(current.is_none() && state == pending.before, "project changed during save");
+    Ok(None)
+}
+
+pub(crate) fn finish_identity(project: &std::path::Path) -> anyhow::Result<()> {
+    let path = project.with_extension("visionary-pending");
+    let Some((pending, _guard)) = PendingIdentity::load(project)? else { return Ok(()) };
+    if let Some(id) = pending_id(project, pending)? {
+        if read_sidecar(project)?.is_none() {
+            write_id(project, &id)?;
+        }
+    }
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+'''
+
+def simulate(root):
+    export=root/'src/mod_export.rs'
+    old=export.read_text(encoding='utf-8')
+    out=old[:old.index('fn copy_asset(')]+ASSET_TRIAL+old[old.index('fn valid_relative'):]
+    out=out.replace('copy_asset(&source, &project_dir.join(&relative))?;', 'let relative = copy_asset(&source, project_dir, relative)?;')
+    assert out.count('let relative = copy_asset(')==3
+    a=out.index('    let parent = path.parent()',out.index('pub fn write_portable_project('))
+    b=out.index('\n}',a)+3
+    export.write_text(out[:a]+WRITE_TRIAL.replace('    finish_identity(path)?;', '    crate::mod_project::finish_identity(path)?;')+out[b:])
+    shared=root/'src/app/standalone_runtime/shared_export.rs'
+    out=shared.read_text(encoding='utf-8')
+    a=out.index('fn write_id(')
+    b=out.index('fn identity(')
+    orig=out[a:b]
+    ident=orig.replace('fn write_id(project: &Path, id: &str) -> Result<()> {', 'pub(crate) fn write_id(project: &std::path::Path, id: &str) -> anyhow::Result<()> {\n    use anyhow::Context;')
+    ident=ident.replace('    temp.persist_noclobber', '    temp.as_file().sync_all()?;\n    temp.persist_noclobber')
+    out=out[:a]+out[b:]
+    out=out.replace('use crate::mod_project::read_mod_id;', 'use crate::mod_project::{finish_identity, read_mod_id, write_id, PendingIdentity};')
+    out=out.replace('    if let Some(id) = read_mod_id(project)?', '    finish_identity(project)?;\n    if let Some(id) = read_mod_id(project)?')
+    out=out.replace('    let existing = read_mod_id(dest)?;', '    finish_identity(dest)?;\n    let existing = read_mod_id(dest)?;')
+    a=out.index('    crate::mod_export::write_portable_project(project, dest, assets)?;')
+    b=out.index('\n}',a)
+    out=out[:a]+'''    let temp = crate::mod_export::stage_project(project, dest, assets)?;
+    if let (None, Some(id)) = (existing, id) {
+        let guard = PendingIdentity::begin(dest, temp.path(), &id)?;
+        temp.persist(dest)?;
+        drop(guard);
+        finish_identity(dest).context("Project saved, identity recovery pending")?;
+    } else {
+        temp.persist(dest)?;
+    }
+    Ok(())'''+out[b:]
+    shared.write_text(out)
+    mod=root/'src/mod_project.rs'
+    x=mod.read_text(encoding='utf-8')
+    assert x.count('pub(crate) fn read_mod_id(')==1
+    mod.write_text(x.replace('pub(crate) fn read_mod_id(',ident+JOURNAL_TRIAL+'fn read_sidecar('))
+
+
+
+BARRIERS = r'''
+#[cfg(test)]
+mod interruptions {
+    use super::*;
+    use crate::mod_project::ModProjectFile;
+    use crate::mod_export::{stage_project,write_portable_project};
+    use std::fs;
+
+    #[test]
+    fn hors_jeu_g08_reprise_entre_les_ecritures() {
+        for exists in [false,true] {
+            for cut in 0..=3 {
+                let folder=tempfile::tempdir().unwrap();
+                let path=folder.path().join("projet.json");
+                let pending=path.with_extension("visionary-pending");
+                let id="ab".repeat(16);
+                let old=ModProjectFile{name:"avant".into(),..Default::default()};
+                let new=ModProjectFile{name:"apres".into(),..Default::default()};
+                if exists {write_portable_project(&old,&path,"assets").unwrap();}
+                let before=fs::read(&path).ok();
+                {
+                    let staged=stage_project(&new,&path,"assets").unwrap();
+                    if cut>=1 {
+                        let guard=PendingIdentity::begin(&path,staged.path(),&id).unwrap();
+                        assert!(finish_identity(&path).is_err());
+                        if cut>=2 {staged.persist(&path).unwrap();}
+                        drop(guard);
+                        if cut==3 {write_id(&path,&id).unwrap();}
+                    }
+                }
+                let expected=if cut<2 {None}else{Some(id.clone())};
+                assert_eq!(read_mod_id(&path).unwrap(),expected);
+                assert_eq!(pending.exists(),cut>=1);
+                for _ in 0..2 {
+                    finish_identity(&path).unwrap();
+                    assert!(!pending.exists());
+                    assert_eq!(read_mod_id(&path).unwrap(),expected);
+                    if cut<2 {assert_eq!(fs::read(&path).ok(),before);}
+                    else {
+                        let p:ModProjectFile=serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                        assert_eq!(p.name,"apres");
+                        assert_eq!(identity(&path).unwrap(),id);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hors_jeu_g08_journal_ou_destination_modifiee() {
+        let folder=tempfile::tempdir().unwrap();
+        let path=folder.path().join("projet.json");
+        let pending=path.with_extension("visionary-pending");
+        let id="12".repeat(16);
+        let new=ModProjectFile{name:"apres".into(),..Default::default()};
+        let staged=stage_project(&new,&path,"assets").unwrap();
+        drop(PendingIdentity::begin(&path,staged.path(),&id).unwrap());
+        fs::write(&path,b"autre").unwrap();
+        assert!(finish_identity(&path).is_err());
+        assert!(read_mod_id(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(),b"autre");
+        assert!(pending.is_file());
+        fs::write(&pending,b"{").unwrap();
+        assert!(finish_identity(&path).is_err());
+        assert!(read_mod_id(&path).is_err());
+        assert_eq!(fs::read(&pending).unwrap(),b"{");
+    }
+}
+'''
+
+
 def source(root, name):
     return (root/name).read_text(encoding="utf-8")
 
@@ -632,14 +875,47 @@ def add(root, name, text):
         file.write('\n'+text+'\n')
 
 
+PUBLICATION = r'''
+#[cfg(test)]
+#[test]
+fn hors_jeu_g08_deploiement_avant_renommage() {
+    let tmp=tempfile::tempdir().unwrap();
+    let sd=tmp.path();
+    let current=active(sd);
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::write(current.join("modproject.json"),b"ancien").unwrap();
+    std::fs::write(current.join("modproject.visionary-id"),b"1234").unwrap();
+    let result=publish(sd,|path|{
+        std::fs::write(path.join("interruption.test"),b"nouveau")?;
+        Ok(())
+    },||Ok(()));
+    assert!(result.unwrap_err().to_string().contains("PANNE_RENOMMAGE"));
+    assert!(!current.exists());
+    let saved:Vec<_>=std::fs::read_dir(storage(sd)).unwrap().map(|x|x.unwrap().path().join(DEV_MOD_NAME)).filter(|x|x.is_dir()).collect();
+    assert_eq!(saved.len(),1);
+    assert_eq!(std::fs::read(saved[0].join("modproject.json")).unwrap(),b"ancien");
+    assert_eq!(std::fs::read(saved[0].join("modproject.visionary-id")).unwrap(),b"1234");
+    std::fs::rename(&saved[0],&current).unwrap();
+    assert_eq!(std::fs::read(current.join("modproject.json")).unwrap(),b"ancien");
+    assert!(!current.join("interruption.test").exists());
+}
+'''
+
+
+
 def prepare(root):
+    anchor='        std::fs::rename(staging.path(), &dest)?;'
+    change(root,'src/emulator.rs',anchor,
+           '        #[cfg(test)]\n        if staging.path().join("interruption.test").exists() {anyhow::bail!("PANNE_RENOMMAGE");}\n'+anchor)
+    add(root,'src/emulator.rs',PUBLICATION)
     extend(root)
     runtime = 'src/app/standalone_runtime.rs'
     anchor = '    #[test]\n    fn inactive_history_is_excluded_only_from_the_export_copy()'
     change(root, runtime, anchor, VERSIONS+'\n'+anchor)
     shared = 'src/app/standalone_runtime/shared_export.rs'
-    entry = 'fn write_id(project: &Path, id: &str) -> Result<()> {'
-    change(root, shared, entry, entry+'''
+    entry = 'pub(crate) fn write_id(project: &std::path::Path, id: &str) -> anyhow::Result<()> {'
+    add(root,shared,BARRIERS)
+    change(root, 'src/mod_project.rs', entry, entry+'''
     #[cfg(test)]
     if project.file_name() == Some(std::ffi::OsStr::new("interruption.json")) {
         anyhow::bail!("PANNE_SIMULEE");
@@ -667,18 +943,30 @@ def run():
         root = folder/'source'
         with zipfile.ZipFile(archive) as files:
             files.extractall(root)
+        simulate(root)
         prepare(root)
-        print('Tests sur copie temporaire',BUILD,TREE,flush=True)
+        print('Simulation de sauvegarde sur copie temporaire, hors du candidat',BUILD,TREE,flush=True)
         env = dict(os.environ,CARGO_TARGET_DIR=str(Path.cwd()/'target'),CARGO_INCREMENTAL='0')
-        expected = set(re.findall(r'^\s*fn (hors_jeu_\w+)\(', '\n'.join([VERSIONS,PLANNER,RECEIPTS,FILES,HOOKS,MIXED,EDITOR,ROTATIONS,TCP,ASSETS,ADDITIONAL,"fn hors_jeu_g11_contrats_editeur("]),re.M))
-        test = subprocess.run(['cargo','+stable','test','--locked','--no-fail-fast','--color','never',
+        expected = set(re.findall(r'^\s*fn (hors_jeu_\w+)\(', '\n'.join([VERSIONS,PLANNER,RECEIPTS,FILES,HOOKS,MIXED,EDITOR,ROTATIONS,TCP,ASSETS,ADDITIONAL,BARRIERS,PUBLICATION,"fn hors_jeu_g11_contrats_editeur("]),re.M))
+        test = subprocess.run(['cargo','+stable','--config','profile.dev.package."*".opt-level=0',
+                               '--config','profile.dev.opt-level=0','--config','profile.dev.debug=0',
+                               'test','--locked' ,'--no-fail-fast','--color','never',
                                'hors_jeu_', '--','--test-threads=1'],cwd=root,env=env,
                               stdout=subprocess.PIPE, text=True,encoding='utf-8',errors='replace')
         print(test.stdout,flush=True)
         found = re.findall(r'^test [\w:]*(hors_jeu_\w+) \.\.\. ok$',test.stdout,re.M)
         if test.returncode or set(found)!=expected or len(found)!=len(expected):
             raise SystemExit('À examiner : '+str(sorted(expected-set(found))))
-        print(len(expected),'contrôles hors jeu conformes')
+        print(len(expected),'contrôles sur la variante expérimentale. Le candidat reste distinct.')
+        regression = subprocess.run(['cargo','+stable','--config','profile.dev.package."*".opt-level=0',
+                               '--config','profile.dev.opt-level=0','--config','profile.dev.debug=0',
+                               'test','--locked','--no-fail-fast','--color','never','--','--test-threads=1'],
+                              cwd=root,env=env,stdout=subprocess.PIPE,text=True,encoding='utf-8',errors='replace')
+        lines=regression.stdout.splitlines()
+        print('\n'.join(l for l in lines if l.startswith(('test result:', 'failures:', '---- ')) or l.endswith('FAILED')),flush=True)
+        if regression.returncode:
+            print(regression.stdout[-3600:],flush=True)
+        regression.check_returncode()
 
 
 if __name__ == '__main__':
