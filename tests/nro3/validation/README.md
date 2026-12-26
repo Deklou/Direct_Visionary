@@ -106,7 +106,20 @@ Certains témoins demandent des pièces précises. Les contrôles automatiques v
 - C08 rapproche la réouverture, l’identité, les commandes et les impacts en superposition et en remplacement. C21 suit deux processus de l’éditeur pour le même projet, avec arrêt forcé du premier et retour à la base après chacun.
 - C22 conserve `priorite.json`, `client.json` et `diag.txt` par lancement. Vérifier le choix réellement publié et son effet sur deux démarrages à inventaire et ordre identiques. C24 rattache à chaque séance son journal de chargement nommé d’après le dossier suivi de `.log`.
 
-Les exemples minimaux et leurs contre-exemples sont dans `test_witnesses.py`. Une capture antérieure reste identifiée par sa révision d’origine.
+### Contrôles liés aux scénarios
+
+Pour les lignes ci-dessous, chaque dossier de `runs` contient la capture du pilote et son `client.json`. Chaque note pointe vers une copie à l’identique de ce fichier à la racine du dossier de clôture. Les noms peuvent changer, les empreintes doivent correspondre. Pour C05, C09, A5 et le premier démarrage de D2, joindre dans chaque dossier de séance le manifeste `runtime_rules.json` de chaque mod enregistré, nommé `<id>.json`. Le lecteur le rapproche de l’inventaire initial. Ces pièces restent locales.
+
+| Ligne | Séances dans l’ordre | Contrôles |
+| --- | --- | --- |
+| C05 | A6 avec priorité puis retrait | Même ordre et mêmes paquets, `priorite.json` au premier démarrage, choix publié, même type de saut et dégâts distincts. |
+| C09 | A3 | Quatre changements de vitesse de Marth hérités du mod. Vérifier les commandes et la progression avant, pendant et après le conflit de cape. |
+| C10 | B1 puis B2 en Live | Projet V25, ID et Part de la commande prévue, exécution de la continuation puis de la nouvelle frappe, masque des zones et variations des dégâts sur les deux cibles au cours du même coup. |
+| C13 | A1 | Conflit de cape dans le journal et le client. Sur la Plante, comparer les zones et les cinq os au témoin avant et après. |
+| C11, C12, C15, C16 et C17 | A5 | Six gestes et deux confirmations supplémentaires. Vérifier ensemble vitesse, dégâts, suppression, retour natif explicite, arrêt de la cible et remplacement temporaire. C15 exige aussi le refus du remplacement hybride dans les tests Windows. |
+| BSD-D | D2 avec puis sans hybride | Ajouter `session.json`, `console-ryujinx.log` et `observation.json` de chaque lancement près du `finish.json` correspondant. Vérifier inventaires, fichier PRC, deux démarrages, compteur de J1, tir et réponse sur le retour au menu. |
+
+Les tests de `test_scenarios.py` et `test_witnesses.py` utilisent des données synthétiques. Le lecteur contrôle ces scénarios précis. Une autre configuration ou une pièce absente laisse la ligne en attente. Le journal de commande ne mesure directement ni le Part moteur ni le rendu visuel. Le retour menu reste une observation humaine. Conserver les réponses négatives et les sorties anormales dans le bilan. Une capture antérieure garde sa révision d’origine.
 
 Une ligne `excluded` exige une décision utilisateur explicite et distincte passée via `--decisions`, indexée par ID avec `id`, `build`, `approved_by` égal à `utilisateur`, `approved` vrai, `reason`, `reference` et `quote` identifiant l’engagement. Aucune exclusion implicite. La CI et la restauration restent obligatoires.
 

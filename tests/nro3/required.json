@@ -129,6 +129,7 @@
     "game_link::shared_live::tests::native_field_survives_sibling_edits_but_not_a_new_value_or_site"
   ],
   "A16": [
+    "app::standalone_runtime::installation::tests::hybrid_cannot_be_removed_from_the_live_base",
     "coexistence::hybrid_report_identifies_the_actual_clash_and_the_collateral_suspension",
     "coexistence::config_still_distinguishes_revisions_and_legacy_scope_is_unknown"
   ],
