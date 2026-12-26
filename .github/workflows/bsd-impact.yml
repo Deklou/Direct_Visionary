@@ -1,0 +1,60 @@
+name: Impact des changements sur les NRO
+
+on:
+  push:
+    branches: [test/validation-bsd-75]
+    paths:
+      - .github/workflows/bsd-impact.yml
+      - scripts/bsd_impact.py
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: pilote
+          sparse-checkout: scripts/bsd_impact.py
+          sparse-checkout-cone-mode: false
+      - name: Install Skyline
+        run: |
+          # Match cargo-skyline's base nightly without an anonymous GitHub API request.
+          src="$RUNNER_TEMP/rust-src"
+          git clone --branch skyline --single-branch --depth 64 --filter=blob:none --sparse https://github.com/skyline-rs/rust-src "$src"
+          git -C "$src" sparse-checkout set library
+          git -C "$src" submodule update --init --recursive --depth 1 -- library
+          date=$(git -C "$src" log -1 --author=bors --format=%as)
+          test -n "$date"
+          git -C "$src" rev-parse HEAD
+          rustup toolchain install "nightly-$date" --profile minimal
+          toolchain="$RUNNER_TEMP/skyline"
+          cp -a "$(rustc "+nightly-$date" --print sysroot)" "$toolchain"
+          mkdir -p "$toolchain/lib/rustlib/src"
+          ln -s "$src" "$toolchain/lib/rustlib/src/rust"
+          rustup toolchain link skyline-v3 "$toolchain"
+          cargo install cargo-skyline --locked --version 3.5.0
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 1e194e7c2c6fcc0f3df2feb391b34bc19e5c3d89
+          path: candidat
+          clean: true
+      - name: Compilation 1e194e7c2c6f
+        working-directory: candidat
+        run: python3 ../pilote/scripts/bsd_impact.py 1e194e7c2c6fcc0f3df2feb391b34bc19e5c3d89
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 1be485b00715c32311f30b1e097ef46f2245eb1d
+          path: candidat
+          clean: true
+      - name: Compilation 1be485b00715
+        working-directory: candidat
+        run: python3 ../pilote/scripts/bsd_impact.py 1be485b00715c32311f30b1e097ef46f2245eb1d
+      - name: Comparaison des trois profils
+        run: python3 pilote/scripts/bsd_impact.py 1e194e7c2c6fcc0f3df2feb391b34bc19e5c3d89 1be485b00715c32311f30b1e097ef46f2245eb1d
