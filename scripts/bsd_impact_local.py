@@ -115,16 +115,22 @@ def compile_live(repo):
         check(re.fullmatch('[A-Za-z]:/[^\r\n]+',value), 'Lecteur Windows non reconnu')
         return shlex.quote('/mnt/'+value[0].lower()+value[2:])
     root = repo/'plugins/slight_replica'
-    target = root/'target'
-    check(not target.exists(), 'Répertoire de compilation non vide')
-    cmd = (f'cd {linux(root)} && test "$(git rev-parse HEAD)" = {AFTER} && '
+    targets = (root/'target', repo/'target')
+    check(not any(os.path.lexists(t) for t in targets), 'Répertoire de compilation déjà présent')
+    cmd = (f'cd {linux(root)} && git rev-parse HEAD | grep -Fxq {AFTER} && '
            'unset VISIONARY_RUNTIME_RULES VISIONARY_STANDALONE_SOURCE && '
-           'export CARGO_TARGET_DIR="$PWD/target" && '
+           'CARGO_TERM_COLOR=never CARGO_TARGET_DIR=target '
            f'python3 tools/build_plugin.py --debug-off {linux(off)}')
-    subprocess.run(['wsl.exe','--','bash','-lc',cmd], cwd=repo, check=True, stdin=subprocess.DEVNULL)
+    subprocess.run(['wsl.exe','--','bash','-lc',cmd], cwd=root, check=True, stdin=subprocess.DEVNULL)
     subprocess.run(['git','diff','--exit-code','--quiet','HEAD','--'],cwd=repo,check=True)
-    image = plain(target/'aarch64-skyline-switch/release/lib_effect_viewer.nro').read_bytes()
+    release = Path('aarch64-skyline-switch/release/lib_effect_viewer.nro')
+    found = [t for t in targets if (t/release).is_file()]
+    check(len(found) == 1, 'Sortie Live absente ou ambiguë dans les deux dossiers de compilation')
+    target, = found
+    image = plain(target/release).read_bytes()
+    check(image == plain(target/'output'/release.name).read_bytes(), 'Les deux sorties du compilateur diffèrent')
     check(('nro3-'+AFTER).encode() in image and b'visionary_register_v1' in image, 'Nouveau Live non identifié')
+    print('Sortie vérifiée •', (target/release).relative_to(repo).as_posix(),flush=True)
     return image
 
 
