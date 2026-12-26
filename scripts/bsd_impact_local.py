@@ -1,4 +1,4 @@
-"""Comparer le Live de la charge à une compilation locale isolée, sans déploiement."""
+"""Comparer les Live hors jeu. Garder un témoin compilé au même endroit en cas d’écart."""
 from ast import literal_eval
 from contextlib import redirect_stdout
 from hashlib import sha256
@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import stat
+from struct import unpack_from
 import subprocess
 import sys
 import tempfile
@@ -96,7 +97,7 @@ def checkout(repo):
     def git(*args):
         return subprocess.check_output(['git', *args], cwd=repo, text=True, timeout=240,
                                        env=dict(os.environ,GIT_TERMINAL_PROMPT='0')).strip()
-    check(repo.name == 'source' and repo.parent.name.startswith('Visionary75-') and not any(repo.iterdir()), 'Espace temporaire non vide')
+    check(repo.name == 's' and not any(plain(repo).iterdir()), 'Espace temporaire non vide')
     git('init','--quiet')
     git('config','--local','core.longpaths','true')
     git('fetch','--quiet','--no-tags','--depth=2','https://github.com/Deklou/Direct_Visionary.git', AFTER)
@@ -105,11 +106,16 @@ def checkout(repo):
     check(set(git('diff','--name-only',BEFORE,AFTER).splitlines()) == CHANGES, 'Autres changements détectés')
     git('checkout','--quiet','--detach',AFTER)
     check(git('rev-parse','HEAD') == AFTER and not git('status','--porcelain'), 'Copie Git inattendue')
+    return git
 
 
-def compile_live(repo):
+def compile_live(repo, revision):
+    check(revision in (BEFORE,AFTER), 'Révision imprévue')
     off = repo.parent/'off.txt'
-    off.write_text('acmd\n', encoding='ascii')
+    if revision == AFTER:
+        with off.open('x',encoding='ascii') as f:
+            f.write('acmd\n')
+    check(plain(off).read_text('ascii') == 'acmd\n', 'Profil de compilation modifié')
     def linux(path):
         value = plain(path).as_posix()
         check(re.fullmatch('[A-Za-z]:/[^\r\n]+',value), 'Lecteur Windows non reconnu')
@@ -117,7 +123,7 @@ def compile_live(repo):
     root = repo/'plugins/slight_replica'
     targets = (root/'target', repo/'target')
     check(not any(os.path.lexists(t) for t in targets), 'Répertoire de compilation déjà présent')
-    cmd = (f'cd {linux(root)} && git rev-parse HEAD | grep -Fxq {AFTER} && '
+    cmd = (f'cd {linux(root)} && git rev-parse HEAD | grep -Fxq {revision} && '
            'unset VISIONARY_RUNTIME_RULES VISIONARY_STANDALONE_SOURCE && '
            'CARGO_TERM_COLOR=never CARGO_TARGET_DIR=target '
            f'python3 tools/build_plugin.py --debug-off {linux(off)}')
@@ -129,9 +135,11 @@ def compile_live(repo):
     target, = found
     image = plain(target/release).read_bytes()
     check(image == plain(target/'output'/release.name).read_bytes(), 'Les deux sorties du compilateur diffèrent')
-    check(('nro3-'+AFTER).encode() in image and b'visionary_register_v1' in image, 'Nouveau Live non identifié')
+    other = BEFORE if revision == AFTER else AFTER
+    check(('nro3-'+revision).encode() in image and other.encode() not in image
+          and b'visionary_register_v1' in image, 'Live non identifié ou révisions mélangées')
     print('Sortie vérifiée •', (target/release).relative_to(repo).as_posix(),flush=True)
-    return image
+    return image, target
 
 
 def order(lines):
@@ -141,6 +149,120 @@ def order(lines):
     moves = literal_eval(match[len(marker):].split(' paires complètes ',1)[0])
     return (len(moves) == 20 and ''.join(m[3] for m in moves) == BEFORE
             and ''.join(m[4] for m in moves) == AFTER and [m[2] for m in moves] == [0,16,32,48]*5)
+
+
+def info(blob, rev):
+    return dict(sha256=digest(blob), taille=len(blob),
+                positions=[m.start() for m in re.finditer(rev.encode(),blob)],
+                marqueurs=[m.start() for m in re.finditer(('nro3-'+rev).encode(),blob)])
+
+
+def layout(image):
+    if len(image) < 128 or image[16:20] != b'NRO0':
+        return None
+    start, size, const, length = unpack_from('<IIII',image,32)
+    if start == 0 and 128 <= size == const <= const+length <= len(image):
+        return const, const+length
+
+
+def delta(a,b):
+    # Ces nombres situent les différences, sans en accepter aucune par défaut.
+    bounds = layout(a)
+    if not bounds or bounds != layout(b) or len(a) != len(b):
+        return {'structure':'différente ou illisible'}
+    cuts = [0,64,96,128,*bounds,len(a)]
+    names = ('début','identifiant','en-tête','code','constantes','suite')
+    return {key:sum(x != y for x,y in zip(a[i:j],b[i:j])) for key,i,j in zip(names,cuts,cuts[1:])}
+
+
+def evaluate(compare, a, b):
+    with redirect_stdout(io.StringIO()) as log:
+        try:
+            ok = compare(a,b,BEFORE,AFTER)
+            ok = ok and order(log.getvalue().splitlines())
+            check(a.count(('nro3-'+BEFORE).encode()) == b.count(('nro3-'+AFTER).encode()) == 1,
+                  'Nombre de marqueurs inattendu')
+            reason = '' if ok else 'Écarts non attribués ou révisions dans un ordre inattendu'
+        except (ValueError,SyntaxError,IndexError) as err:
+            ok, reason = False, str(err)
+    return dict(strict=ok, raison=reason, ecarts=delta(a,b), details=log.getvalue().splitlines())
+
+
+def paths_in_constants(a,b,repo):
+    # Indice descriptif seulement. Le verdict strict utilise toujours les originaux.
+    bounds = layout(a)
+    if not bounds or bounds != layout(b) or len(a) != len(b):
+        return {}
+    def prefix(path):
+        value = path.as_posix()
+        return ('/mnt/'+value[0].lower()+value[2:]+'/').encode()
+    origin = prefix(Path.home()/'Desktop/Direct_Visionary_Test')
+    temp = prefix(repo)
+    start, end = bounds
+    def offsets(blob, pattern):
+        return [start+m.start() for m in re.finditer(re.escape(pattern),blob[start:end])]
+    old, new = offsets(a,origin), offsets(b,temp)
+    same = set(old).intersection(new) if len(origin)==len(temp) else set()
+    changed = sum(x!=y for x,y in zip(origin,temp))
+    return dict(origine=len(old), temporaire=len(new), positions_communes=len(same),
+                octets_chemins=len(same)*changed)
+
+
+def save(out,name,blob):
+    path = out/name
+    with path.open('xb') as f:
+        f.write(blob)
+    check(plain(path).read_bytes() == blob, 'Copie locale non confirmée')
+
+
+def brief(label, result):
+    print(label,'•', 'écarts attribués' if result['strict'] else result['raison'], '•',result['ecarts'])
+    for line in result['details']:
+        if line.startswith(('Écarts par catégorie','Positions non classées')):
+            print(line[:200])
+
+
+def run_pair(repo,git,out,ref,compare,seal):
+    report = dict(avant=BEFORE, apres=AFTER, bilan_charge=seal, archive=info(ref,BEFORE))
+    candidate, target = compile_live(repo, AFTER)
+    save(out, 'candidat.nro', candidate)
+    report['candidat'] = info(candidate,AFTER)
+    result = report['direct'] = evaluate(compare,ref,candidate)
+    if not result['strict']:
+        print('Comparaison directe •',result['raison'],flush=True)
+        print('Contrôle automatique • compilation de la révision précédente au même endroit.',flush=True)
+        # Seule la sortie neuve de cette compilation temporaire est écartée.
+        with tempfile.TemporaryDirectory(dir=repo.parent) as tmp:
+            plain(target).rename(Path(tmp)/'target')
+        check(not git('status','--porcelain','--ignored'), 'Résidu de la première compilation')
+        git('checkout','--quiet','--detach',BEFORE)
+        check(git('rev-parse','HEAD') == BEFORE and not git('status','--porcelain','--ignored'),
+              'Révision témoin modifiée')
+        control, location = compile_live(repo,BEFORE)
+        check(location == target, 'Répertoires de compilation différents')
+        save(out,'temoin.nro',control)
+        report['temoin'] = info(control,BEFORE)
+        report['archive_identique'] = ref == control
+        report['reproduction'] = delta(ref,control)
+        report['chemins'] = paths_in_constants(ref,control,repo)
+        report['paire'] = evaluate(compare,control,candidate)
+    return report
+
+
+def summary(report):
+    for name in ('archive','candidat','temoin'):
+        if name in report:
+            item = report[name]
+            print(name,'•',item['sha256'],'•',item['taille'],'octets • révision',item['positions'],
+                  '• marqueurs',item['marqueurs'])
+    brief('Archive et candidat',report['direct'])
+    if 'paire' in report:
+        print('Archive identique au témoin •',report['archive_identique'],'•',report['reproduction'])
+        print('Chemins dans les constantes •',report['chemins'])
+        brief('Deux compilations au même endroit', report['paire'])
+    print('Comparaison directe •', 'écarts attribués' if report['direct']['strict'] else 'non établie',
+          '• Aucune séance reclassée.')
+
 
 
 def main(seal):
@@ -154,27 +276,28 @@ def main(seal):
     print('Hors jeu • lecture des archives de charge. Aucune installation.',flush=True)
     ref, paths, metrics = campaign(store, seal)
     compare = reader()
-    with tempfile.TemporaryDirectory(dir=base, prefix='Visionary75-') as tmp:
-        repo = Path(tmp)/'source'
+    # Chemin court pour limiter les variations de longueur des chaînes de compilation.
+    with tempfile.TemporaryDirectory(dir=base, prefix='') as tmp:
+        repo = Path(tmp)/'s'
         repo.mkdir()
         print('Téléchargement de la révision vérifiée dans un dossier temporaire.',flush=True)
-        checkout(repo)
+        git = checkout(repo)
         directory = repo/'tests/nro3/validation'
         sys.path.insert(0,str(directory))
         import endurance
         check(Path(endurance.__file__).resolve().parent == directory, 'Lecteur de charge inattendu')
         check(endurance.compare_load(paths, BEFORE) == metrics, 'Anciennes mesures différentes')
         print('Sept séances relues sur leur révision. Compilation du Live uniquement.',flush=True)
-        candidate = compile_live(repo)
-        print('Live archivé',digest(ref),'• nouveau',digest(candidate),flush=True)
-        with redirect_stdout(io.StringIO()) as log:
-            known = compare(ref,candidate,BEFORE,AFTER)
-        for line in log.getvalue().splitlines():
-            if line.startswith(('Écarts par catégorie','Positions non classées')):
-                print(line)
-        check(known and order(log.getvalue().splitlines()),'Écarts non attribués, conserver le bilan')
-        check(campaign(store,seal)[0] == ref, 'Référence modifiée')
-    print('Seules les révisions et les identifiants de compilation diffèrent. Aucune séance reclassée.')
+        out = Path(tempfile.mkdtemp(dir=store,prefix='A75_Comparaison_'))
+        print('Dossier local •',out,flush=True)
+        report = run_pair(repo,git,out,ref,compare,seal)
+        check(campaign(store,seal) == (ref,paths,metrics), 'Référence modifiée')
+    data = json.dumps(report,ensure_ascii=False,indent=2).encode('utf-8')
+    save(out,'bilan.json',data)
+    print('Bilan local •',out.name,'•',digest(data))
+    summary(report)
+    if not report['direct']['strict']:
+        raise SystemExit(1)
 
 
 if __name__ == '__main__':
