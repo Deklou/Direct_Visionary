@@ -62,6 +62,19 @@ def markers(rows, raw):
         if cancel and int(cancel[1],0) > 0:
             counts['annulations'] += 1
             counts['ouvertes'] += int(bool(partial))
+        # Le moteur ne consigne que le premier succès par cible d’annulation.
+        if line.startswith('CANCEL target=') and ' native=true ' in line:
+            counts['accords'] += 1
+            if partial:
+                counts['accords_partiels'] += 1
+                fields = dict(re.findall(r'(\w+)=([^ ]+)',line))
+                kind = int(fields["kind"])
+                previous = int(fields["status"])
+                after = int(fields["after"])
+                if after != previous and any(r["event"] == "fighter" and
+                        (r["client"],r["generation"]) == partial and r["data"]["kind"] == kind
+                        and r["data"]["status"] == after for r in rows[seen:seen+12]):
+                    counts['transition'] += 1
         if partial and line.startswith('CANCEL '):
             target = re.search(r'\bkind=(\d+)\b',line)
             if target:
@@ -111,6 +124,8 @@ def review(c, store):
               f"pendant ces projets • annulations permises {m['annulations']} dont {m['ouvertes']} "
               f"pendant ces projets • traces d’annulation pendant le conflit {m['traces']} • "
               f"types observés pendant le conflit {sorted(kinds)}")
+        print(f"{case} • accords natifs journalisés {m['accords']} dont {m['accords_partiels']} pendant "
+              f"le conflit • statut différent retrouvé dans les relevés suivants {m['transition']}")
         for tag in sorted(m):
             if tag.startswith(('trait ', 'annulation type ')):
                 print(f'{case} • {tag} • {m[tag]}')
@@ -122,7 +137,7 @@ def review(c, store):
             if group:
                 print(name,len(group),'dont actives',sum(r.get('enabled',True) is True for r in group))
     print("C07 • les compteurs repèrent des indices. Une écriture antérieure peut rester active. "
-          "Une fenêtre ouverte ne démontre pas à elle seule une annulation exécutée.")
+          "Les traces de succès sont limitées. Un zéro ne suffit pas à exclure une exécution.")
 
 
 def main():
