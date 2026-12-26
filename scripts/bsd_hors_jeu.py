@@ -683,7 +683,7 @@ JOURNAL_TRIAL=r'''pub(crate) fn file_state(path: &std::path::Path) -> anyhow::Re
         if n == 0 { break; }
         hash.update(&buffer[..n]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[derive(Serialize, Deserialize)]
