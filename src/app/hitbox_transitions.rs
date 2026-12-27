@@ -83,26 +83,62 @@ pub(super) fn phase_ids(rows: &[Hitbox]) -> Result<BTreeSet<u32>, &'static str> 
     Ok(ids)
 }
 
-/// The existing hook can preserve slots across clear_all only. Do not publish
-/// a continuation that a native, single-slot clear would silently interrupt.
-pub(super) fn check_source(rows: &[Hitbox], source: &crate::data::AcmdScript) -> Result<(), &'static str> {
+/// Only clear_all is hooked. Return the ordinary phases that need protection
+/// from their start, including a spawn followed by clear_all in the same tick.
+pub(super) fn check_source(
+    rows: &[Hitbox], source: &crate::data::AcmdScript,
+) -> Result<BTreeSet<(u32, u32)>, String> {
+    use crate::data::ClearTarget;
     let ids = phase_ids(rows)?;
-    if ids.is_empty() { return Ok(()); }
-    for (id, frame) in source.individual_attack_clears() {
-        if ids.contains(&id) && rows.iter().any(|h| attack(h) && h.id == id
-            && h.active_start <= frame && (h.active_end >= frame ||
-                (h.active_end + 1 == frame && end_event(h, rows) != End::Clear)))
-        {
-            return Err("A native clear(id) intersects this phase. Its collision history cannot be preserved.");
+    let (native, clears) = source.attack_clear_timeline();
+    let mut protect = BTreeSet::new();
+    for clear in clears {
+        let frame = clear.frame;
+        for h in rows.iter().filter(|h| attack(h) && h.active_start <= frame) {
+            let id = h.id;
+            if matches!(clear.target, ClearTarget::Slot(slot) if slot != id) { continue; }
+            let linked = ids.contains(&id);
+            let handoff = linked && h.active_end.checked_add(1) == Some(frame)
+                && end_event(h, rows) != End::Clear;
+            if frame > h.active_end && !handoff { continue; }
+            let retained = native.iter().enumerate().find(|(_, p)|
+                attack(p) && p.id == id && p.active_start == h.active_start);
+            if !linked && retained.is_some_and(|(index, p)| {
+                let end = if p.active_end == u32::MAX { 9999 } else { p.active_end };
+                end == h.active_end || (frame == h.active_start && index >= clear.before)
+            }) {
+                continue;
+            }
+            match clear.target {
+                ClearTarget::All => {
+                    if linked { continue; }
+                    // Extensions already protect from native end + 1. Starting
+                    // earlier without a clear could link unrelated slots in the NRO.
+                    let original = retained.map(|(_, p)| p).or_else(|| {
+                        let mut same = native.iter().filter(|p| attack(p) && p.id == id);
+                        let only = same.next()?;
+                        same.next().is_none().then_some(only)
+                    });
+                    if !original.is_some_and(|p| p.active_end < frame) {
+                        protect.insert((id, h.active_start));
+                    }
+                }
+                ClearTarget::Slot(_) => return Err(format!("ATTACK id {id}: native clear({id}) at F{frame} interrupts the edited phase.")),
+                ClearTarget::UnknownSlot => return Err(format!("ATTACK id {id}: cannot identify the target of native clear at F{frame}.")),
+            }
         }
     }
-    Ok(())
+    Ok(protect)
 }
 
 impl VisionaryApp {
-    pub(super) fn live_phase_error(rows: &[Hitbox], body: &str) -> Option<&'static str> {
-        if !rows.iter().any(|h| h.transition.explicit()) { return None; }
-        check_source(rows, &crate::acmd::parse_acmd_script(body)).err()
+    pub(super) fn live_clear_protections(
+        rows: &[Hitbox], body: &str,
+    ) -> Result<BTreeSet<(u32, u32)>, String> {
+        if !rows.iter().any(|h| h.transition.explicit()) && !(body.contains("AttackModule") && body.contains("clear")) {
+            return Ok(BTreeSet::new());
+        }
+        check_source(rows, &crate::acmd::parse_acmd_script(body))
     }
 
     /// Claim linked slots together before the ordinary retiming planner processes the rest.

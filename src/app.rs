@@ -25714,11 +25714,19 @@ If you step every basis for a                          type and NONE of them mat
         }
     }
 
+    #[cfg(test)]
     fn collision_rules_for(
         motion: u64,
         pristine: &[crate::data::Hitbox],
         current: &[crate::data::Hitbox],
         captures: &[crate::game_link::CaptureLine],
+    ) -> (Vec<crate::game_link::HitboxRuleWire>, bool, Option<&'static str>, bool) {
+        Self::collision_rules_with_clears(motion, pristine, current, captures, &BTreeSet::new())
+    }
+
+    fn collision_rules_with_clears(
+        motion: u64, pristine: &[Hitbox], current: &[Hitbox],
+        captures: &[crate::game_link::CaptureLine], protect: &BTreeSet<(u32, u32)>,
     ) -> (Vec<crate::game_link::HitboxRuleWire>, bool, Option<&'static str>, bool) {
         // Donor capture (for injecting added/retimed collisions) matched by family + id.
         let fam_prefix = |cat: u8| match cat {
@@ -25830,7 +25838,8 @@ If you step every basis for a                          type and NONE of them mat
                             func,
                         });
                         if p.category == 0 {
-                            match Self::attack_lifetime_rules(motion, p, h, current) {
+                            match Self::attack_lifetime_with_clears(motion, p, h, current,
+                                protect.contains(&(h.id, h.active_start))) {
                                 Ok(extra) => rules.extend(extra),
                                 Err(error) => lifetime_error = Some(error),
                             }
@@ -25842,7 +25851,7 @@ If you step every basis for a                          type and NONE of them mat
 
         // Re-injected ATTACKs need the same lifetime rules as edits at a fixed start.
         let mut retimed = Self::plan_retimed_attack_lifetimes(
-            motion, pristine, &pri_used, current, &cur_used,
+            motion, pristine, &pri_used, current, &cur_used, protect,
         );
         if let Some(error) = retimed.error {
             lifetime_error = Some(error);
@@ -25991,13 +26000,13 @@ If you step every basis for a                          type and NONE of them mat
         let captures = self.captures_for_selected_fighter(motion);
         let body = self.move_source_cache.get(&mv_key)
             .map_or(self.state.loaded_body.as_str(), |source| source.body.as_str());
+        let protections = Self::live_clear_protections(&self.state.hitboxes, body);
         let (rules, missing_donor, lifetime_error, refused_retime) =
-            if let Some(error) = Self::live_phase_error(&self.state.hitboxes, body) {
-                (Vec::new(), false, Some(error), false)
-            } else {
-                Self::collision_rules_for(
-                    motion, &self.state.hitboxes_pristine, &self.state.hitboxes, &captures,
-                )
+            match &protections {
+                Err(error) => (Vec::new(), false, Some(error.as_str()), false),
+                Ok(protect) => Self::collision_rules_with_clears(
+                    motion, &self.state.hitboxes_pristine, &self.state.hitboxes, &captures, protect,
+                ),
             };
 
         if rules.is_empty() {
@@ -29827,11 +29836,14 @@ If you step every basis for a                          type and NONE of them mat
         for (fighter, move_name, record) in records {
             let key = Self::move_key(&fighter, &move_name);
             let body = self.move_source_cache.get(&key).map_or("", |s| s.body.as_str());
-            if let Some(error) = Self::live_phase_error(&record.hitboxes, body) {
-                self.hitbox_rules_store.remove(&key);
-                incomplete.insert(format!("{key} ({error})"));
-                continue;
-            }
+            let protect = match Self::live_clear_protections(&record.hitboxes, body) {
+                Ok(protect) => protect,
+                Err(error) => {
+                    self.hitbox_rules_store.remove(&key);
+                    incomplete.insert(format!("{key} ({error})"));
+                    continue;
+                }
+            };
             if record.hitboxes_pristine.is_empty() && !(record.hitboxes.iter().any(|h| h.transition.explicit())
                 && !body.is_empty() && crate::acmd::parse_acmd_script(body).to_hitboxes().is_empty())
             {
@@ -29854,8 +29866,8 @@ If you step every basis for a                          type and NONE of them mat
                         Vec::new()
                     }
                 });
-            let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_for(
-                motion, &record.hitboxes_pristine, &record.hitboxes, &captures,
+            let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_with_clears(
+                motion, &record.hitboxes_pristine, &record.hitboxes, &captures, &protect,
             );
             if missing_donor || lifetime_error.is_some() || refused_retime {
                 incomplete.insert(key.clone());

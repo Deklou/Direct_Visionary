@@ -956,6 +956,45 @@ fn can_replace_attack_script(error: &anyhow::Error, hits: &[crate::data::Hitbox]
     error.is::<AmbiguousAttack>() && !hits.iter().any(|h| h.transition.explicit())
 }
 
+// A tick can cross both starts. Only a signed suppression skips the injected
+// ATTACK in the hook, regardless of the distance between the two frames.
+fn verify_moved_attack(
+    rules: &[HitboxRuleWire], from: &crate::data::Hitbox, to: &crate::data::Hitbox,
+    protect_spawn: bool,
+) -> Result<()> {
+    use crate::game_link::{LuaArgWire, CAT_ATTACK_LIFETIME};
+    let id = from.id;
+    let slot = Some(u64::from(id));
+    let window = VisionaryApp::rule_frame_window(from.active_start);
+    let mut native = rules.iter().filter(|r| r.category == 0 && r.hitbox_id == slot);
+    let signed = native.next().is_some_and(|r| r.suppress && r.func.as_deref() == Some("ATTACK")
+        && (r.frame_start, r.frame_end) == window
+        && r.overrides.as_ref().and_then(|o| o.source_attack)
+            == Some(VisionaryApp::attack_source_signature(from)));
+    let mut spawns = rules.iter().filter(|r| r.category == 0).filter_map(|r| r.inject.as_ref())
+        .filter(|inj| inj.args.first() == Some(&LuaArgWire::Int(i64::from(id))));
+    let spawned = spawns.next().is_some_and(|inj| inj.command.as_deref() == Some("ATTACK")
+        && inj.frame == VisionaryApp::script_to_motion_frame(to.active_start) && inj.args.len() == 36);
+    let lifetime = rules.iter().filter(|r| r.category == CAT_ATTACK_LIFETIME && r.hitbox_id == slot);
+    let mut guards = lifetime.clone().filter(|r| r.inject.is_none());
+    let protected = if let Some(first) = VisionaryApp::attack_protection_start(from, to, protect_spawn) {
+        guards.next().is_some_and(|r| {
+            r.frame_start == Some((VisionaryApp::script_to_motion_frame(first) - 0.5).max(0.0))
+                && r.frame_end == Some(VisionaryApp::script_to_motion_frame(to.active_end) + 0.5)
+        })
+    } else { true };
+    let mut clears = lifetime.filter_map(|r| r.inject.as_ref());
+    let cleared = clears.next().is_some_and(|inj| inj.command.as_deref() == Some("ATTACK_CLEAR_ID")
+        && inj.frame == VisionaryApp::script_to_motion_frame(to.active_end + 1)
+        && inj.args == [LuaArgWire::Int(i64::from(id))]);
+    if !signed || native.next().is_some() || !spawned || spawns.next().is_some()
+        || !protected || guards.next().is_some() || !cleared || clears.next().is_some()
+    {
+        bail!("ATTACK id {id}: incomplete or ambiguous retiming F{} to F{}", from.active_start, to.active_start);
+    }
+    Ok(())
+}
+
 fn collision_rules(
     record: &EditRecord, source: &MoveSourceSnapshot, motion: u64,
     captures: &[crate::game_link::CaptureLine],
@@ -980,7 +1019,6 @@ fn collision_rules(
             bail!("saved hitbox baseline differs from source");
         }
     }
-    super::hitbox_transitions::check_source(current, &original).map_err(anyhow::Error::msg)?;
     let mut script = record.script.clone();
     let rate_rules = motion_rate_edits(&original, &mut script, motion)?;
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
@@ -1061,6 +1099,7 @@ fn collision_rules(
     };
     let (specialized_count, wind_count) = validate_specialized_edits(pristine, current)?;
     let phases = super::hitbox_transitions::phase_ids(current).map_err(anyhow::Error::msg)?;
+    let mut moved = Vec::new();
     for id in 0..8 {
         let mut old: Vec<_> = pristine.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
         let mut new: Vec<_> = current.iter().filter(|h| ordinary_attack(h) && h.id == id).collect();
@@ -1132,17 +1171,22 @@ fn collision_rules(
         for p in &old {
             if !new.iter().any(|h| h.active_start == p.active_start) {
                 validate_attack_fields(p)?;
-                // Never re-inject a moved source with an overlapping spawn window.
-                if new.iter().any(|h| p.active_start.abs_diff(h.active_start) <= 1) {
-                    bail!("ATTACK id {id}: retiming too close to the native spawn");
-                }
             }
         }
+        if old.len() == 1 && new.len() == 1 && !same_starts {
+            moved.push((old[0], new[0]));
+        }
     }
+    // A verified full script replacement rebuilds its clears. Runtime rules
+    // operate on the original timeline and must respect its individual clears.
+    let protect = super::hitbox_transitions::check_source(current, &original).map_err(anyhow::Error::msg)?;
     let (rules, missing, lifetime, refused) =
-        VisionaryApp::collision_rules_for(motion, pristine, current, captures);
+        VisionaryApp::collision_rules_with_clears(motion, pristine, current, captures, &protect);
     if missing || refused || lifetime.is_some() {
         bail!("collision planner refused a change: {}", lifetime.unwrap_or("missing or unsupported donor"));
+    }
+    for (from, to) in moved {
+        verify_moved_attack(&rules, from, to, protect.contains(&(to.id, to.active_start)))?;
     }
     // Each supported native specialized edit must have exactly one sparse override.
     let specialized = |category| matches!(category, 1 | crate::game_link::CAT_ABS | crate::game_link::CAT_SEARCH | crate::game_link::CAT_ATTACK_FP);
@@ -2802,6 +2846,9 @@ impl VisionaryApp {
         };
     }
 }
+
+#[cfg(test)]
+mod attack_timing_tests;
 
 #[cfg(test)]
 mod nro3;

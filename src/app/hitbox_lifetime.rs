@@ -225,6 +225,7 @@ impl VisionaryApp {
         pristine_used: &[bool],
         current: &[Hitbox],
         current_used: &[bool],
+        protect: &BTreeSet<(u32, u32)>,
     ) -> RetimedAttackPlan {
         let mut plan = RetimedAttackPlan {
             rules_by_index: vec![Vec::new(); current.len()],
@@ -288,7 +289,8 @@ impl VisionaryApp {
             {
                 Err("Live ATTACK retiming requires ID 0-7 and a finite end frame.")
             } else {
-                Self::attack_lifetime_rules(motion, sources[0], edited, current)
+                Self::attack_lifetime_with_clears(motion, sources[0], edited, current,
+                    protect.contains(&(edited.id, edited.active_start)))
             };
             match lifetime {
                 Ok(mut rules) => {
@@ -307,6 +309,18 @@ impl VisionaryApp {
         plan
     }
 
+    // An earlier injection can cross a clear_all before the original even spawned.
+    // Never protect a previous occupant of the slot before the new attack starts.
+    pub(super) fn attack_protection_start(original: &Hitbox, edited: &Hitbox, protect_spawn: bool) -> Option<u32> {
+        if protect_spawn {
+            Some(edited.active_start)
+        } else if edited.active_end > original.active_end {
+            Some(edited.active_start.max(original.active_end.saturating_add(1)))
+        } else {
+            None
+        }
+    }
+
     /// Keep a box through its original clear_all, or clear it earlier, by ID.
     /// Reused IDs cannot overlap the scheduled clear: the game has only one slot per ID.
     pub(super) fn attack_lifetime_rules(
@@ -315,7 +329,16 @@ impl VisionaryApp {
         edited: &Hitbox,
         siblings: &[Hitbox],
     ) -> Result<Vec<HitboxRuleWire>, &'static str> {
-        if original.category != 0 || edited.category != 0 || original.active_end == edited.active_end {
+        Self::attack_lifetime_with_clears(motion, original, edited, siblings, false)
+    }
+
+    pub(super) fn attack_lifetime_with_clears(
+        motion: u64, original: &Hitbox, edited: &Hitbox, siblings: &[Hitbox], protect_spawn: bool,
+    ) -> Result<Vec<HitboxRuleWire>, &'static str> {
+        let protect_from = Self::attack_protection_start(original, edited, protect_spawn);
+        if original.category != 0 || edited.category != 0
+            || (protect_from.is_none() && original.active_end == edited.active_end)
+        {
             return Ok(Vec::new());
         }
         if edited.id > 7 || edited.active_end < edited.active_start || edited.active_end >= 9999 {
@@ -331,9 +354,8 @@ impl VisionaryApp {
         }
 
         let mut rules = Vec::new();
-        if edited.active_end > original.active_end {
-            // A real clear_all may run more than once. Preserve only this ID until its new end.
-            let begin = Self::script_to_motion_frame(original.active_end.saturating_add(1)) - 0.5;
+        if let Some(first) = protect_from {
+            let begin = (Self::script_to_motion_frame(first) - 0.5).max(0.0);
             let end = Self::script_to_motion_frame(edited.active_end) + 0.5;
             rules.push(HitboxRuleWire {
                 motion,
@@ -414,7 +436,7 @@ mod tests {
         let original = box_at(0, 10, 12);
         let edited = box_at(0, 14, 18);
         let plan = VisionaryApp::plan_retimed_attack_lifetimes(
-            123, &[original], &[false], &[edited], &[false],
+            123, &[original], &[false], &[edited], &[false], &BTreeSet::new(),
         );
         assert!(plan.skipped_ids.is_empty());
         assert!(plan.error.is_none());
@@ -431,7 +453,7 @@ mod tests {
         let original = box_at(0, 10, 18);
         let edited = box_at(0, 13, 18);
         let plan = VisionaryApp::plan_retimed_attack_lifetimes(
-            123, &[original], &[false], &[edited], &[false],
+            123, &[original], &[false], &[edited], &[false], &BTreeSet::new(),
         );
         assert!(plan.skipped_ids.is_empty());
         assert_eq!(plan.rules_by_index[0].len(), 1);
@@ -446,7 +468,7 @@ mod tests {
         let pristine = [box_at(0, 4, 6), box_at(0, 11, 13)];
         let edited = [box_at(0, 5, 7), box_at(0, 12, 14)];
         let plan = VisionaryApp::plan_retimed_attack_lifetimes(
-            123, &pristine, &[false, false], &edited, &[false, false],
+            123, &pristine, &[false, false], &edited, &[false, false], &BTreeSet::new(),
         );
         assert!(plan.skipped_ids.contains(&0));
         assert!(plan.rules_by_index.iter().all(Vec::is_empty));
@@ -458,7 +480,7 @@ mod tests {
         let pristine = [box_at(3, 6, 52), box_at(3, 60, 61), box_at(3, 62, 63)];
         let edited = [box_at(3, 6, 52), box_at(3, 65, 66), box_at(3, 67, 68)];
         let mut plan = VisionaryApp::plan_retimed_attack_lifetimes(
-            123, &pristine, &[true, false, false], &edited, &[true, false, false],
+            123, &pristine, &[true, false, false], &edited, &[true, false, false], &BTreeSet::new(),
         );
         assert!(plan.error.is_none());
         assert!(plan.skipped_ids.is_empty());
@@ -479,7 +501,7 @@ mod tests {
         let pristine = [box_at(3, 60, 61), box_at(3, 62, 63)];
         let edited = [box_at(3, 65, 67), box_at(3, 68, 69)];
         let plan = VisionaryApp::plan_retimed_attack_lifetimes(
-            123, &pristine, &[false, false], &edited, &[false, false],
+            123, &pristine, &[false, false], &edited, &[false, false], &BTreeSet::new(),
         );
         assert!(plan.skipped_ids.contains(&3));
         assert!(plan.rules_by_index.iter().all(Vec::is_empty));
@@ -501,7 +523,7 @@ mod tests {
         let pristine = [box_at(0, 4, 6), box_at(0, 10, 12)];
         let edited = [box_at(0, 5, 10), box_at(0, 10, 12)];
         let plan = VisionaryApp::plan_retimed_attack_lifetimes(
-            123, &pristine, &[false, true], &edited, &[false, true],
+            123, &pristine, &[false, true], &edited, &[false, true], &BTreeSet::new(),
         );
         assert!(plan.skipped_ids.contains(&0));
         assert!(plan.rules_by_index.iter().all(Vec::is_empty));
@@ -513,7 +535,7 @@ mod tests {
         let original = box_at(0, 7, 10);
         let edited = box_at(0, 5, 13);
         let mut plan = VisionaryApp::plan_retimed_attack_lifetimes(
-            123, &[original], &[false], &[edited.clone()], &[false],
+            123, &[original], &[false], &[edited.clone()], &[false], &BTreeSet::new(),
         );
         assert!(!plan.rules_by_index[0].is_empty());
         assert!(plan.block_missing_retimed_donors(&[edited], |_| false));
@@ -526,7 +548,7 @@ mod tests {
         let original = box_at(0, 7, 10);
         let edited = box_at(0, 5, 13);
         let mut plan = VisionaryApp::plan_retimed_attack_lifetimes(
-            123, &[original], &[false], &[edited.clone()], &[false],
+            123, &[original], &[false], &[edited.clone()], &[false], &BTreeSet::new(),
         );
         assert!(!plan.block_missing_retimed_donors(&[edited], |_| true));
         assert!(!plan.skipped_ids.contains(&0));
@@ -537,7 +559,7 @@ mod tests {
     fn missing_capture_on_added_attack_does_not_block_deletions() {
         let added = box_at(1, 5, 13);
         let mut plan = VisionaryApp::plan_retimed_attack_lifetimes(
-            123, &[], &[], &[added.clone()], &[false],
+            123, &[], &[], &[added.clone()], &[false], &BTreeSet::new(),
         );
         assert!(!plan.block_missing_retimed_donors(&[added], |_| false));
         assert!(plan.skipped_ids.is_empty());
