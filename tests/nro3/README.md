@@ -1,12 +1,30 @@
 # NRO 3 — suivi des scénarios, lots 1 à 7
 
-Le [suivi des 23 constats](coverage.md#les-23-constats) distingue les preuves automatisées et les limites en jeu.
+## Clôture du 27 décembre 2026
 
-Le [protocole BSD](validation/README.md) sépare collecte, comparaison et clôture.
+Chantier clos après revue des essais de plusieurs versions sur Windows, Ryujinx 1.1.1403 BSD et Smash 13.0.5 (profil Live `acmd`). Chaque mesure conserve sa révision et ses paquets d’origine.
+
+La validation automatique des 64 engagements sur une seule révision reste incomplète. Le [vérificateur de la #77](https://github.com/Deklou/Direct_Visionary/pull/77) présente les résultats de `--history` séparément, sans modifier `ready`.
+
+- [Campagnes A à D et charge (#75)](https://github.com/Deklou/Direct_Visionary/pull/75). La revue retient 40 séances de `1e194e7` et les essais complémentaires sur `1be485b`, dont la réouverture du projet et le retour à la base. Avec deux combattants au repos sur `1e194e7`, le pilote a enregistré 1 696 installations et 106 retours à la base en un peu plus d’une heure.
+- **Zelda B4** sur `1e194e7`. Au dernier impact du smash haut sur Bowser, les éclats orange apparaissent en Live et en autonome à +33 et +67 ms après le changement du compteur. Ils sont absents du témoin en magie native. Le joueur a confirmé séparément le son d’explosion. La première observation négative reste consignée.
+- [Édition Live et annulation (#76)](https://github.com/Deklou/Direct_Visionary/pull/76) sur `52c9c4b`. Sur l’aérien haut de la Plante, **Damage** est passé de 10 à 5 puis à 10 avec **Undo**. Dans le même entraînement, Mario a pris 12, 6 puis 12 points.
+
+Certaines fermetures de Ryujinx après capture ont renvoyé `0xC0000374`, y compris sans Visionary. La cause reste indéterminée. Cet incident a été mis de côté pour la clôture.
+
+## En cas de régression
+
+1. Relever la révision, le profil, les empreintes des binaires et les mods actifs.
+2. Pour une édition Live sans effet, vérifier les conflits dans **Status**. Dans le journal de validation, retrouver le client et la génération installée au moment du coup. Vérifier ensuite le combattant, le costume, le mouvement et l’effet sur la cible.
+3. Rejouer le scénario concerné selon le [protocole BSD](validation/README.md). Conserver les journaux et les sauvegardes hors dépôt.
+
+## Scénarios de référence
+
+Le [suivi des 23 constats](coverage.md#les-23-constats) distingue les preuves automatisées et les limites en jeu.
 
 Les tests de caractérisation reproduisent un défaut connu. Quand une correction arrive, remplacer l’attente correspondante par la garantie visée et garder les témoins positifs. Une suite verte ne signifie donc pas que tous les problèmes sont corrigés.
 
-| Cas | Observation automatisée | Garantie à vérifier ensuite |
+| Cas | Observation automatisée | Contrôle complémentaire |
 | --- | --- | --- |
 | T01 | Une édition native ambiguë laisse le groupe installé intact. Le Live négocié conserve le combattant témoin, les autres ID et les costumes indépendants. | Vérifier le résultat en jeu et la génération réellement active après perte de confirmation. |
 | T02 | Le mouvement seulement consulté conserve la vitesse installée de 1,5, avec ou sans édition ailleurs. Une vraie modification ne publie que son site. Deux appels natifs disjoints coexistent, y compris sur une partie des costumes. | Vérifier les vitesses observées en jeu et les interactions avec les autres commandes de temps. |
