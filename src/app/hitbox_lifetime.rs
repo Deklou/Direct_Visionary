@@ -307,6 +307,18 @@ impl VisionaryApp {
         plan
     }
 
+    // An earlier injection can cross a clear_all before the original even spawned.
+    // Never protect a previous occupant of the slot before the new attack starts.
+    pub(super) fn attack_protection_start(original: &Hitbox, edited: &Hitbox) -> Option<u32> {
+        if edited.func == "ATTACK" && edited.active_start < original.active_start {
+            Some(edited.active_start)
+        } else if edited.active_end > original.active_end {
+            Some(edited.active_start.max(original.active_end.saturating_add(1)))
+        } else {
+            None
+        }
+    }
+
     /// Keep a box through its original clear_all, or clear it earlier, by ID.
     /// Reused IDs cannot overlap the scheduled clear: the game has only one slot per ID.
     pub(super) fn attack_lifetime_rules(
@@ -315,7 +327,10 @@ impl VisionaryApp {
         edited: &Hitbox,
         siblings: &[Hitbox],
     ) -> Result<Vec<HitboxRuleWire>, &'static str> {
-        if original.category != 0 || edited.category != 0 || original.active_end == edited.active_end {
+        let protect_from = Self::attack_protection_start(original, edited);
+        if original.category != 0 || edited.category != 0
+            || (protect_from.is_none() && original.active_end == edited.active_end)
+        {
             return Ok(Vec::new());
         }
         if edited.id > 7 || edited.active_end < edited.active_start || edited.active_end >= 9999 {
@@ -331,9 +346,8 @@ impl VisionaryApp {
         }
 
         let mut rules = Vec::new();
-        if edited.active_end > original.active_end {
-            // A real clear_all may run more than once. Preserve only this ID until its new end.
-            let begin = Self::script_to_motion_frame(original.active_end.saturating_add(1)) - 0.5;
+        if let Some(first) = protect_from {
+            let begin = Self::script_to_motion_frame(first) - 0.5;
             let end = Self::script_to_motion_frame(edited.active_end) + 0.5;
             rules.push(HitboxRuleWire {
                 motion,

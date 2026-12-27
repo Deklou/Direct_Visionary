@@ -83,25 +83,38 @@ pub(super) fn phase_ids(rows: &[Hitbox]) -> Result<BTreeSet<u32>, &'static str> 
     Ok(ids)
 }
 
-/// The existing hook can preserve slots across clear_all only. Do not publish
-/// a continuation that a native, single-slot clear would silently interrupt.
-pub(super) fn check_source(rows: &[Hitbox], source: &crate::data::AcmdScript) -> Result<(), &'static str> {
+/// Only clear_all is hooked. A native clear(id) can cut short either a
+/// scheduled handoff or an ordinary attack moved across the clear.
+pub(super) fn check_source(rows: &[Hitbox], source: &crate::data::AcmdScript) -> Result<(), String> {
     let ids = phase_ids(rows)?;
-    if ids.is_empty() { return Ok(()); }
-    for (id, frame) in source.individual_attack_clears() {
-        if ids.contains(&id) && rows.iter().any(|h| attack(h) && h.id == id
-            && h.active_start <= frame && (h.active_end >= frame ||
-                (h.active_end + 1 == frame && end_event(h, rows) != End::Clear)))
-        {
-            return Err("A native clear(id) intersects this phase. Its collision history cannot be preserved.");
+    let clears = source.individual_attack_clears();
+    if clears.is_empty() { return Ok(()); }
+    let native = source.to_hitboxes();
+    for (id, frame) in clears {
+        for h in rows.iter().filter(|h| attack(h) && h.id == id && h.active_start <= frame) {
+            let linked = ids.contains(&id);
+            let handoff = linked && h.active_end.checked_add(1) == Some(frame)
+                && end_event(h, rows) != End::Clear;
+            if frame > h.active_end && !handoff { continue; }
+            // A retained native spawn can follow a clear on the same frame.
+            // A one-frame native window alone cannot prove that order for an extension.
+            if !linked && native.iter().any(|p| attack(p) && p.id == id
+                && p.active_start == h.active_start && p.active_start == frame
+                && (p.active_end > frame || p.active_end == h.active_end))
+            {
+                continue;
+            }
+            return Err(format!("ATTACK id {id}: native clear({id}) at F{frame} interrupts the edited phase."));
         }
     }
     Ok(())
 }
 
 impl VisionaryApp {
-    pub(super) fn live_phase_error(rows: &[Hitbox], body: &str) -> Option<&'static str> {
-        if !rows.iter().any(|h| h.transition.explicit()) { return None; }
+    pub(super) fn live_phase_error(rows: &[Hitbox], body: &str) -> Option<String> {
+        if !rows.iter().any(|h| h.transition.explicit()) && !body.contains("AttackModule::clear(") {
+            return None;
+        }
         check_source(rows, &crate::acmd::parse_acmd_script(body)).err()
     }
 

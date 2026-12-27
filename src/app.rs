@@ -25991,8 +25991,9 @@ If you step every basis for a                          type and NONE of them mat
         let captures = self.captures_for_selected_fighter(motion);
         let body = self.move_source_cache.get(&mv_key)
             .map_or(self.state.loaded_body.as_str(), |source| source.body.as_str());
+        let phase_error = Self::live_phase_error(&self.state.hitboxes, body);
         let (rules, missing_donor, lifetime_error, refused_retime) =
-            if let Some(error) = Self::live_phase_error(&self.state.hitboxes, body) {
+            if let Some(error) = phase_error.as_deref() {
                 (Vec::new(), false, Some(error), false)
             } else {
                 Self::collision_rules_for(

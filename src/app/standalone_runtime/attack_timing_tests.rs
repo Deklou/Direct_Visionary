@@ -151,4 +151,113 @@ fn advancing_across_an_earlier_global_clear_protects_only_the_new_window() {
     assert_eq!(preserved(&rules, 5., 0), [0]);
     assert!(preserved(&rules, 3., 0).is_empty());
     assert!(preserved(&rules, 9., 0).is_empty());
+
+    let late = edit(&src, |hits| {
+        hits[0].active_start = 12;
+        hits[0].active_end = 13;
+    });
+    let rules = collision_rules(&late, &src, 123, &[]).unwrap();
+    assert!(preserved(&rules, 9., 0).is_empty()); // no occupant at the native clear
+    assert_eq!(preserved(&rules, 11., 0), [0]);
+    assert!(preserved(&rules, 13., 0).is_empty());
+}
+
+#[test]
+fn missing_or_duplicate_parts_never_validate_as_a_move() {
+    let src = source(&[(7, ATTACK), (10, CLEAR_ALL)]);
+    let rec = edit(&src, |hits| hits[0].active_start = 6);
+    let rules = collision_rules(&rec, &src, 123, &[]).unwrap();
+    let validate = |plan: &[HitboxRuleWire]| {
+        verify_moved_attack(plan, &rec.hitboxes_pristine[0], &rec.hitboxes[0])
+    };
+    assert_eq!(rules.len(), 4);
+    validate(&rules).unwrap();
+    for i in 0..rules.len() {
+        let mut bad = rules.clone();
+        bad.remove(i);
+        assert!(validate(&bad).is_err());
+        let mut duplicate = rules.clone();
+        duplicate.push(rules[i].clone());
+        assert!(validate(&duplicate).is_err());
+    }
+    let mut unsigned = rules.clone();
+    unsigned.iter_mut().find(|r| r.suppress).unwrap().overrides = None;
+    assert!(validate(&unsigned).is_err());
+    let missing = MoveSourceSnapshot { body: String::new(), captures: vec![] };
+    assert!(collision_rules(&rec, &missing, 123, &[]).unwrap_err().to_string().contains("missing original"));
+}
+
+#[test]
+fn native_clear_at_a_boundary_distinguishes_a_retained_spawn_from_an_injection() {
+    let src = source(&[(7, &format!("{CLEAR_ZERO}\n{ATTACK}")), (10, CLEAR_ALL)]);
+    let kept = edit(&src, |hits| hits[0].damage += 1.);
+    assert!(collision_rules(&kept, &src, 123, &[]).is_ok());
+    let moved = edit(&src, |hits| hits[0].active_start = 6);
+    let err = collision_rules(&moved, &src, 123, &[]).unwrap_err().to_string();
+    assert!(err.contains("clear(0) at F7"), "{err}");
+
+    let same_frame = source(&[(7, &format!("{ATTACK}\n{CLEAR_ZERO}"))]);
+    let longer = edit(&same_frame, |hits| hits[0].active_end = 9);
+    assert!(VisionaryApp::live_phase_error(&longer.hitboxes, &same_frame.body)
+        .unwrap().contains("clear(0) at F7"));
+
+    let src = source(&[(7, ATTACK), (10, CLEAR_ZERO)]);
+    let valid = edit(&src, |hits| hits[0].active_start = 6);
+    assert!(collision_rules(&valid, &src, 123, &[]).is_ok()); // clear at end + 1
+    let moved = edit(&src, |hits| {
+        hits[0].active_start = 10;
+        hits[0].active_end = 12;
+    });
+    let err = collision_rules(&moved, &src, 123, &[]).unwrap_err().to_string();
+    assert!(err.contains("clear(0) at F10"), "{err}");
+}
+
+#[test]
+fn live_reopened_bank_and_standalone_agree_on_native_clears() {
+    use super::super::edit_consistency_tests::editor;
+    for clear in [CLEAR_ALL, CLEAR_ZERO] {
+        let src = source(&[(7, ATTACK), (10, clear)]);
+        let mut app = editor();
+        let name = "attack_air_hi";
+        let selected = app.state.selected_move.as_mut().unwrap();
+        selected.name = name.into();
+        selected.hash = VisionaryApp::motion_hash_from_name(name);
+        let key = app.current_move_key().unwrap();
+        app.state.script = crate::acmd::parse_acmd_script(&src.body);
+        app.state.hitboxes_pristine = app.state.script.editor_hitboxes();
+        app.state.hitboxes = app.state.hitboxes_pristine.clone();
+        app.state.hitboxes[0].active_start = 6;
+        app.state.hitboxes[0].active_end = 11;
+        app.move_source_cache.insert(key.clone(), src);
+        app.push_hitbox_rules();
+
+        let mut saved: ModProjectFile = serde_json::from_value(json!(app.build_project())).unwrap();
+        let snapshot = build_snapshot(&saved, |_| true, Vec::new());
+        let mut reopened = editor();
+        reopened.active_acmd_binding = None;
+        reopened.state.selected_move = None;
+        reopened.state.selected_fighter = None;
+        let banks = saved.fighters.remove("mario").unwrap().scoped_acmd;
+        assert_eq!(banks[0].edits.acmd[name].hitboxes[0].active_start, 6);
+        reopened.scoped_acmd_banks.insert("mario".into(), banks);
+        reopened.open_acmd_workspace("mario", 0);
+        reopened.rebuilding_project_live = true;
+        let errors = reopened.push_all_saved_hitbox_rules();
+        if clear == CLEAR_ALL {
+            assert!(errors.is_empty(), "{errors:?}");
+            let live = &app.hitbox_rules_store[&key];
+            assert_eq!(live.len(), 4);
+            assert_eq!(json!(reopened.hitbox_rules_store[&key]), json!(live));
+            let mut scoped: Vec<_> = live.iter().map(|r| scoped_wire(0, &[0], r).unwrap()).collect();
+            crate::rule_identity::order_hits(&mut scoped);
+            assert_eq!(snapshot.unwrap()["hitbox_rules_scoped"], json!(scoped));
+        } else {
+            let reason = "clear(0) at F10";
+            assert!(app.state.status.contains(reason));
+            assert!(errors.iter().any(|e| e.contains(reason)));
+            assert!(format!("{:#}", snapshot.unwrap_err()).contains(reason));
+            assert!(!app.hitbox_rules_store.contains_key(&key));
+            assert!(!reopened.hitbox_rules_store.contains_key(&key));
+        }
+    }
 }
