@@ -220,7 +220,7 @@ impl AdditionalHitstunControls {
             && self.unique_current && self.source.is_some() && self.context.is_some();
         self.changed |= ui.add_enabled(available || self.enabled,
             egui::Checkbox::new(&mut self.enabled, "Override additional hitstun"),
-        ).on_hover_text("Set native additional reaction frames at attack creation. Unchecked preserves the game's behavior on the next replay. Later native reaction commands can override this value. Live only.").changed();
+        ).on_hover_text("Set additional reaction frames at attack creation. Export mod… includes verified edits. Uncheck to restore native behavior on replay. Later reaction commands can override this value.").changed();
         if self.enabled {
             self.changed |= ui.add_enabled(available,
                 egui::Slider::new(&mut self.frames, -40.0..=60.0).step_by(0.5).text("Additional Hitstun"),

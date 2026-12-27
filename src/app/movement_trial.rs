@@ -664,7 +664,7 @@ impl VisionaryApp {
             ui.horizontal_wrapped(|ui| {
                 ui.weak(format!("{} · {} costume(s)", binding.scope.key, binding.scope.slots.len()))
                     .on_hover_text(binding.scope.slots.iter().map(|s| format!("c{s:02}")).collect::<Vec<_>>().join(", "));
-                ui.weak("Live / project").on_hover_text("Saved with the project after Apply. Standalone export is not supported. Ground and air impulses; gravity ranges only in air.");
+                ui.weak("Live and Export mod…").on_hover_text("Choose Apply to save these events for export. Impulses work on the ground and in the air. Gravity ranges apply only in the air.");
             });
             ui.horizontal_wrapped(|ui| {
                 let room = draft.points.len() < model::MAX_EVENTS;

@@ -161,7 +161,7 @@ impl AttackerHitlagControls {
         self.changed |= ui.add_enabled(
             (self.context.is_some() && supported) || self.enabled,
             egui::Checkbox::new(&mut self.enabled, "Independent attacker hitlag"),
-        ).on_hover_text("Use a separate absolute hitlag multiplier for the attacker on direct fighter hits. Live only.").changed();
+        ).on_hover_text("Set a separate absolute hitlag multiplier for the attacker on direct fighter hits. Export mod… includes this setting for verified attack phases.").changed();
         if self.enabled {
             self.changed |= ui.add_enabled(supported && self.context.is_some(),
                 egui::DragValue::new(&mut self.multiplier).range(0.0..=5.0)

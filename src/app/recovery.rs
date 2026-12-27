@@ -295,7 +295,7 @@ impl VisionaryApp {
                 .on_hover_text("Separate reuse lock until ground, ledge or damage. Also blocks custom Up B permission while active.");
         }
         if forced { ui.weak("Remove exits on the first active tick. Limit exits after the selected ticks. Landing, ledge and queued transitions take priority."); }
-        ui.weak("Live only · native landing").on_hover_text("Landing behavior remains native; replay the move after editing.");
+        ui.weak("Special fall · Live and Export mod…").on_hover_text("Landing behavior stays native. Replay the move to try your changes in Live.");
 
         let replacement = (edit.freefall != Freefall::Native).then_some(edit);
         if replacement == original { return; }
