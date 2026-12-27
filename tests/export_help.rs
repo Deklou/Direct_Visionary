@@ -1,0 +1,27 @@
+//! Classic ACMD and the complete mod folder have different export capabilities.
+use std::path::Path;
+
+#[test]
+fn export_help_does_not_describe_supported_edits_as_live_only() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stale = Vec::new();
+    for file in [
+        "app.rs", "app/cancels.rs", "app/movement_trial.rs", "app/recovery.rs",
+        "app/self_damage.rs", "app/attacker_hitlag.rs", "app/additional_hitstun.rs",
+        "app/acmd_banks.rs", "mod_export.rs",
+    ] {
+        let source = std::fs::read_to_string(root.join(file)).unwrap();
+        for (index, line) in source.lines().enumerate() {
+            if line.trim_start().starts_with("//") || !line.contains('"') {
+                continue;
+            }
+            if ["Live only", "live-only in this build", "Standalone export is not supported",
+                "Not exported to a standalone mod", "and standalone export are not supported",
+                "standalone mod export does not install", "is not installed by standalone mod export",
+            ].iter().any(|phrase| line.contains(*phrase)) {
+                stale.push(format!("{file}:{}", index + 1));
+            }
+        }
+    }
+    assert!(stale.is_empty(), "Outdated export guidance in {stale:?}");
+}
