@@ -2804,6 +2804,9 @@ impl VisionaryApp {
 }
 
 #[cfg(test)]
+mod attack_timing_tests;
+
+#[cfg(test)]
 mod nro3;
 
 #[cfg(test)]
