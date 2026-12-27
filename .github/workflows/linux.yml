@@ -1,0 +1,81 @@
+name: Visionary Linux x64
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [tests, release]
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Dépendances Linux et Rust stable
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libasound2-dev libwayland-dev libxkbcommon-dev libssl-dev libudev-dev libx11-dev libxi6 libxcursor1 libxrandr2 pkg-config mesa-vulkan-drivers libvulkan1 xvfb xauth x11-utils fonts-dejavu-core
+          rustup toolchain install stable --profile minimal
+          rustc +stable --version
+      - name: Tests de l'éditeur et du profil de compilation
+        if: matrix.task == 'tests'
+        run: |
+          python3 -m unittest discover -s tests -p test_build_plugin.py -v
+          cargo +stable test --locked --no-fail-fast --config 'profile.dev.package."*".opt-level=0' --config profile.dev.opt-level=0
+      - name: Compiler et emballer l'éditeur
+        if: matrix.task == 'release'
+        run: |
+          mkdir -p Visionary/{Data,Cache,Projects,lib}
+          # winit loads these at runtime. Test the shipped copies on the runner.
+          mkdir xkb
+          (
+            cd xkb
+            apt-get download libxkbcommon-x11-0 libxcb-xkb1
+            for pkg in *.deb; do dpkg-deb -x "$pkg" unpacked; done
+          )
+          libs=xkb/unpacked/usr/lib/x86_64-linux-gnu
+          install -m644 "$libs/libxkbcommon-x11.so.0" "$libs/libxcb-xkb.so.1" Visionary/lib/
+          for pair in libxkbcommon-x11-0:libxkbcommon0 libxcb-xkb1:libxcb1; do
+            license="xkb/unpacked/usr/share/doc/${pair%:*}/copyright"
+            if [[ ! -f "$license" ]]; then license="/usr/share/doc/${pair#*:}/copyright"; fi
+            install -m644 "$license" "Visionary/lib/${pair%:*}.copyright"
+          done
+          cargo +stable build --release --locked
+          install -m755 target/release/visionary scripts/Visionary.sh Visionary/
+          install -m644 scripts/check_pack.py Visionary/
+          tar -czf Visionary-linux-x64.tar.gz Visionary
+          sha256sum Visionary-linux-x64.tar.gz > Visionary-linux-x64.tar.gz.sha256
+      - name: Démarrage sous X11 et Vulkan logiciel, Live simulé
+        if: matrix.task == 'release'
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
+          test -f "$VK_ICD_FILENAMES"
+          mkdir "$RUNNER_TEMP/Pack Linux"
+          tar -xzf Visionary-linux-x64.tar.gz -C "$RUNNER_TEMP/Pack Linux"
+          xvfb-run -a -s '-screen 0 1680x1050x24' python3 tests/linux_portable.py "$RUNNER_TEMP/Pack Linux/Visionary"
+      - uses: actions/upload-artifact@v7
+        if: matrix.task == 'release'
+        with:
+          name: Visionary-linux-x64
+          path: Visionary-linux-x64.tar.gz*
+          if-no-files-found: error
+          compression-level: 0

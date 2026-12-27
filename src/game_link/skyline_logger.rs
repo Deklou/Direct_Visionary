@@ -29,7 +29,10 @@ fn is_ryujinx_sd(root: &Path) -> bool {
     let Some(parent) = root.parent() else { return false };
     named(parent, "Ryujinx")
         || (named(parent, "portable")
-            && parent.parent().is_some_and(|install| install.join("Ryujinx.exe").is_file()))
+            && parent.parent().is_some_and(|install| {
+                install.join("Ryujinx.exe").is_file()
+                    || (cfg!(target_os = "linux") && install.join("Ryujinx").is_file())
+            }))
 }
 
 // Skyline's idle logger can monopolize Ryujinx's shared BSD service.
@@ -93,6 +96,20 @@ mod tests {
         assert!(is_ryujinx_sd(&sd));
         assert!(is_ryujinx_sd(&temp.path().join("Ryujinx").join("sdcard")));
         assert!(!is_ryujinx_sd(&temp.path().join("eden").join("sdmc")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn logger_recognizes_native_portable_ryujinx() {
+        let temp = tempfile::tempdir().unwrap();
+        let sd = temp.path().join("portable").join("sdcard");
+        let binary = temp.path().join("Ryujinx");
+        std::fs::create_dir_all(&sd).unwrap();
+        std::fs::create_dir(&binary).unwrap();
+        assert!(!is_ryujinx_sd(&sd));
+        std::fs::remove_dir(&binary).unwrap();
+        std::fs::write(binary, []).unwrap();
+        assert!(is_ryujinx_sd(&sd));
     }
 
     #[test]
