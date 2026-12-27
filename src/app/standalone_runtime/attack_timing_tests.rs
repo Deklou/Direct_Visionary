@@ -261,3 +261,84 @@ fn live_reopened_bank_and_standalone_agree_on_native_clears() {
         }
     }
 }
+
+#[test]
+fn raw_single_slot_clears_are_checked_without_rewriting_the_source() {
+    for call in [
+        "AttackModule::clear(agent.module_accessor, 0x0, false);",
+        "AttackModule::clear (agent.module_accessor, 0, false);",
+        "AttackModule::clear(agent.module_accessor, index, false);",
+        CLEAR_ZERO,
+    ] {
+        let mut src = source(&[(7, ATTACK), (8, call), (10, CLEAR_ALL)]);
+        if call == CLEAR_ZERO {
+            src.body = src.body.replace(&format!("if macros::is_excute(agent) {{\n{call}\n}}"), call);
+        }
+        let rec = edit(&src, |hits| hits[0].active_start = 6);
+        let err = collision_rules(&rec, &src, 123, &[]).unwrap_err();
+        assert!(err.to_string().contains("F8"), "{err}");
+        assert!(VisionaryApp::live_phase_error(&rec.hitboxes, &src.body).unwrap().contains("F8"));
+        let untouched = edit(&src, |hits| hits[0].damage += 1.);
+        assert!(collision_rules(&untouched, &src, 123, &[]).is_ok());
+    }
+    let other = "AttackModule::clear (agent.module_accessor, 0x1, false);";
+    let src = source(&[(7, ATTACK), (8, other), (10, CLEAR_ALL)]);
+    let rec = edit(&src, |hits| hits[0].active_start = 6);
+    assert!(collision_rules(&rec, &src, 123, &[]).is_ok());
+}
+
+#[test]
+fn same_frame_global_clear_obeys_native_call_order() {
+    for after in [true, false] {
+        let calls = if after { format!("{ATTACK}\n{CLEAR_ALL}") } else { format!("{CLEAR_ALL}\n{ATTACK}") };
+        let src = source(&[(7, &calls), (8, CLEAR_ALL)]);
+        let rec = edit(&src, |hits| hits[0].active_end = 9);
+        let rules = collision_rules(&rec, &src, 123, &[]).unwrap();
+        assert_eq!(preserved(&rules, 6., 0), if after { vec![0] } else { vec![] });
+        assert_eq!(preserved(&rules, 7., 0), [0]);
+        assert!(preserved(&rules, 9., 0).is_empty());
+    }
+}
+
+#[test]
+fn a_move_with_no_intervening_global_clear_needs_no_protection() {
+    let src = source(&[(7, ATTACK), (10, CLEAR_ALL)]);
+    let rec = edit(&src, |hits| hits[0].active_start = 6);
+    let rules = collision_rules(&rec, &src, 123, &[]).unwrap();
+    assert_eq!(rules.len(), 3); // suppression, spawn, clear
+    assert!(preserved(&rules, 5., 0).is_empty());
+}
+
+#[test]
+fn first_frame_conflict_does_not_link_different_parts() {
+    use super::nro3::compose;
+    let second = ATTACK.replace("agent, 0, 0,", "agent, 1, 1,");
+    let src = source(&[(1, CLEAR_ALL), (2, &format!("{ATTACK}\n{second}")), (5, CLEAR_ALL)]);
+    let moved = edit(&src, |hits| {
+        for h in hits { h.active_start = 1; }
+    });
+    let other = edit(&src, |hits| hits[0].damage += 1.);
+    let mut registry = compose::Registry::default();
+    let mut expected = Vec::new();
+    for (id, rec) in [(1, moved), (2, other)] {
+        let mut snapshot = compose::empty();
+        let rules = collision_rules(&rec, &src, 123, &[]).unwrap();
+        let mut rows = Vec::new();
+        for r in &rules {
+            let wire = scoped_wire(0, &[0], r).unwrap();
+            let slot = r.hitbox_id.or_else(|| r.inject.as_ref()?.args.first()?.as_i64().map(|n| n as u64));
+            if id == 1 && slot == Some(1) { expected.push(wire.clone()); }
+            rows.push(wire);
+        }
+        snapshot["hitbox_rules_scoped"] = json!(rows);
+        let package = json!({"abi":1,"id":format!("{id:032x}"),"requires":["runtime-v1"],"rules":snapshot});
+        let len = package.to_string().len();
+        registry.insert(package, len).unwrap();
+    }
+    let (out, notes) = registry.plan().unwrap();
+    assert!(!notes.is_empty());
+    let remaining = out["hitbox_rules_scoped"].as_array().unwrap();
+    assert_eq!(expected.len(), 4);
+    assert_eq!(remaining.len(), expected.len());
+    assert!(expected.iter().all(|r| remaining.contains(r)));
+}
