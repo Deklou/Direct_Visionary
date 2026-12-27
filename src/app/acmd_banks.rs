@@ -97,23 +97,23 @@ impl VisionaryApp {
 
     pub(super) fn validate_acmd_export_bindings(&mut self, project: &ModProjectFile) -> bool {
         if project.fighters.values().any(|fighter| !fighter.additional_hitstun.is_empty()) {
-            self.state.status = "Additional hitstun is live-only in this build; standalone export is not implemented.".into();
+            self.state.status = "Use Export mod… to include Additional hitstun. ACMD source export cannot include this setting.".into();
             return false;
         }
         if project.fighters.values().any(|fighter| !fighter.attacker_hitlag.is_empty()) {
-            self.state.status = "Independent attacker hitlag is live-only in this build; standalone export is not implemented.".into();
+            self.state.status = "Use Export mod… to include Independent attacker hitlag. ACMD source export cannot include this setting.".into();
             return false;
         }
         if project.fighters.values().any(|fighter| !fighter.shield_pushback.is_empty()) {
-            self.state.status = "Shield pushback is live-only in this build; standalone export is not implemented.".into();
+            self.state.status = "Use Export mod… to include Shield pushback. ACMD source export cannot include this setting.".into();
             return false;
         }
         if project.fighters.values().any(|fighter| !fighter.shieldstun.is_empty()) {
-            self.state.status = "Shieldstun is live-only in this build; standalone export is not implemented.".into();
+            self.state.status = "Use Export mod… to include Shieldstun. ACMD source export cannot include this setting.".into();
             return false;
         }
         if project.fighters.values().any(|fighter| !fighter.self_damage.is_empty()) {
-            self.state.status = "Self Damage is live-only in this build; standalone export is not implemented.".into();
+            self.state.status = "Use Export mod… to include Self Damage. ACMD source export cannot include this setting.".into();
             return false;
         }
         for bank in project.fighters.values().flat_map(|fighter| &fighter.scoped_acmd) {

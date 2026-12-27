@@ -16212,8 +16212,8 @@ impl VisionaryApp {
             .is_some_and(|(_, rule)| rule.disabled);
         let mut geometry_action: Option<u8> = None; // 0: apply, 1: restore, 2: disable, 3: enable
         ui.group(|ui| {
-            ui.label("Live capsule geometry (experimental)");
-            ui.small("Saved in the project JSON; live geometry on Smash 13.0.5. Not exported to a standalone mod.");
+            ui.label("Capsule geometry (experimental)");
+            ui.small("Live geometry requires Smash 13.0.5. Export mod… requires an enabled capsule with Normal status and a verified, unshared fighter parameter file. If disabled, choose Enable joint globally.");
             if let Some(edit) = self.hurtbox_volumes.get_mut(index) {
                 ui.horizontal(|ui| {
                     ui.label("Radius");
@@ -22024,14 +22024,14 @@ If you step every basis for a                          type and NONE of them mat
             has_source,
         } = outcome;
         if project.fighters.values().any(|f| !f.hurtbox_geometry.is_empty()) {
-            warnings.push("Hurtbox geometry is saved in modproject.json but is not installed by standalone mod export.".into());
+            warnings.push("This source export omits hurtbox geometry. Use Export mod… for supported capsule edits.".into());
         }
         if project.fighters.values().any(|f| !f.recovery_rules.is_empty()) {
-            warnings.push("Special fall settings are saved in modproject.json but require the live plugin; standalone mod export does not install them.".into());
+            warnings.push("This source export omits special fall settings. Use Export mod… to include them.".into());
         }
 
         if !project.roster.mechanics.is_empty() {
-            warnings.push("Gameplay mechanics are saved in modproject.json but require the live plugin; standalone mod export does not install them.".into());
+            warnings.push("This source export omits gameplay mechanics. Use Export mod… to include them.".into());
         }
 
         // `run_export` has no generated source to create the destination for an overlay-only

@@ -254,12 +254,12 @@ impl VisionaryApp {
             rules.push(CancelRule { binding: Some(binding.clone()), ..Default::default() });
         }
         ui.separator();
-        ui.weak("Live only · Cancel help").on_hover_text(
+        ui.weak("Cancel help").on_hover_text(
             "Actions depend on the ground/air situation. Jump and specials work in either.\n\
              Dash Attack / Dash Grab: forward dash + attack / grab, or input during dash/run.\n\
              Pivot Grab: turn dash + grab. Platform Drop: down flick on a passable platform.\n\
              Protected or unknown source statuses remain unavailable.\n\
-             Standalone Smashline export is not implemented."
+             Live and Export mod… use enabled cancels assigned to a verified character and costumes. Classic ACMD export… omits cancels."
         );
 
         if rules != original || reassigned {

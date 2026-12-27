@@ -101,25 +101,25 @@ fn automatic_rumble_exports(project: &mut ModProjectFile) {
 
 pub fn source_project(project: &ModProjectFile) -> Result<Option<GeneratedSource>> {
     if project.fighters.values().any(|fighter| !fighter.movement.is_empty()) {
-        anyhow::bail!("Movement edits are live-only in this build; standalone source export is not implemented.");
+        anyhow::bail!("Use Export mod… to include Movement. ACMD source export cannot include this setting.");
     }
     if project.fighters.values().any(|fighter| !fighter.animation_speed.is_empty()) {
-        anyhow::bail!("Animation speed ranges are live-only in this build; standalone source export is not implemented.");
+        anyhow::bail!("Use Export mod… to include Animation speed. ACMD source export cannot include this setting.");
     }
     if project.fighters.values().any(|fighter| !fighter.additional_hitstun.is_empty()) {
-        anyhow::bail!("Additional hitstun is live-only in this build; standalone source export is not implemented.");
+        anyhow::bail!("Use Export mod… to include Additional hitstun. ACMD source export cannot include this setting.");
     }
     if project.fighters.values().any(|fighter| !fighter.attacker_hitlag.is_empty()) {
-        anyhow::bail!("Independent attacker hitlag is live-only in this build; standalone source export is not implemented.");
+        anyhow::bail!("Use Export mod… to include Independent attacker hitlag. ACMD source export cannot include this setting.");
     }
     if project.fighters.values().any(|fighter| !fighter.shield_pushback.is_empty()) {
-        anyhow::bail!("Shield pushback edits are live-only in this build; standalone source export is not implemented.");
+        anyhow::bail!("Use Export mod… to include Shield pushback. ACMD source export cannot include this setting.");
     }
     if project.fighters.values().any(|fighter| !fighter.shieldstun.is_empty()) {
-        anyhow::bail!("Shieldstun edits are live-only in this build; standalone source export is not implemented.");
+        anyhow::bail!("Use Export mod… to include Shieldstun. ACMD source export cannot include this setting.");
     }
     if project.fighters.values().any(|fighter| !fighter.self_damage.is_empty()) {
-        anyhow::bail!("Self Damage edits are live-only in this build; standalone source export is not implemented.");
+        anyhow::bail!("Use Export mod… to include Self Damage. ACMD source export cannot include this setting.");
     }
     let mut effective = project.clone();
     automatic_rumble_exports(&mut effective);

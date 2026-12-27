@@ -148,6 +148,6 @@ impl VisionaryApp {
             self.self_damage_edits.retain(|e| !(e.binding==binding && e.motion==motion));
             self.send_live_hitbox_rules();
         }
-        ui.weak("Native triggers keep the game's conditions. Added events use effective damage; their first supported frame is 2. Contact/shield triggers and standalone export are not supported yet.");
+        ui.weak("Live and Export mod… support native triggers with their original conditions. Added events use effective damage and can start on frame 2. Contact and shield triggers are unavailable.");
     }
 }
