@@ -16213,7 +16213,7 @@ impl VisionaryApp {
         let mut geometry_action: Option<u8> = None; // 0: apply, 1: restore, 2: disable, 3: enable
         ui.group(|ui| {
             ui.label("Capsule geometry (experimental)");
-            ui.small("Live geometry requires Smash 13.0.5. Export mod… writes saved geometry to a verified, unshared fighter parameter file. Enable the capsule before exporting.");
+            ui.small("Live geometry requires Smash 13.0.5. Export mod… requires an enabled capsule with Normal status and a verified, unshared fighter parameter file. If disabled, choose Enable joint globally.");
             if let Some(edit) = self.hurtbox_volumes.get_mut(index) {
                 ui.horizontal(|ui| {
                     ui.label("Radius");

@@ -5,10 +5,16 @@ use std::path::Path;
 fn export_help_does_not_describe_supported_edits_as_live_only() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut stale = Vec::new();
-    for file in [
-        "app.rs", "app/cancels.rs", "app/movement_trial.rs", "app/recovery.rs",
-        "app/self_damage.rs", "app/attacker_hitlag.rs", "app/additional_hitstun.rs",
-        "app/acmd_banks.rs", "mod_export.rs",
+    for (file, guidance) in [
+        ("app.rs", "Export mod… requires an enabled capsule with Normal status"),
+        ("app/cancels.rs", "Export mod… use enabled cancels"),
+        ("app/movement_trial.rs", "Choose Apply to save these events for export"),
+        ("app/recovery.rs", "Special fall · Live and Export mod…"),
+        ("app/self_damage.rs", "Export mod… support native triggers"),
+        ("app/attacker_hitlag.rs", "Export mod… includes this setting for verified attack phases"),
+        ("app/additional_hitstun.rs", "Export mod… includes verified edits"),
+        ("app/acmd_banks.rs", "ACMD source export cannot include this setting"),
+        ("mod_export.rs", "ACMD source export cannot include this setting"),
     ] {
         let source = std::fs::read_to_string(root.join(file)).unwrap();
         let mut mentions_full_export = false;
@@ -16,7 +22,7 @@ fn export_help_does_not_describe_supported_edits_as_live_only() {
             if line.trim_start().starts_with("//") || !line.contains('"') {
                 continue;
             }
-            mentions_full_export |= line.contains("Export mod…");
+            mentions_full_export |= line.contains("Export mod…") && line.contains(guidance);
             if ["Live only · Cancel help", "Live only · native landing",
                 "direct fighter hits. Live only.", "override this value. Live only.",
                 "Standalone Smashline export is not implemented",

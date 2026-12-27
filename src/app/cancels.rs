@@ -259,7 +259,7 @@ impl VisionaryApp {
              Dash Attack / Dash Grab: forward dash + attack / grab, or input during dash/run.\n\
              Pivot Grab: turn dash + grab. Platform Drop: down flick on a passable platform.\n\
              Protected or unknown source statuses remain unavailable.\n\
-             Live and Export mod… use enabled cancels assigned to a verified character and costumes."
+             Live and Export mod… use enabled cancels assigned to a verified character and costumes. Classic ACMD export… omits cancels."
         );
 
         if rules != original || reassigned {
