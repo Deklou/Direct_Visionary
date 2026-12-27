@@ -3007,10 +3007,11 @@ impl AcmdScript {
         self.flatten_hitboxes(true)
     }
 
-    pub(crate) fn individual_attack_clears(&self) -> Vec<(u32, u32)> {
-        let mut acc = WalkAccum { individual_clears: Some(Vec::new()), ..Default::default() };
-        eval_stmts(&self.stmts, 0.0, &mut Vec::new(), &mut acc);
-        acc.individual_clears.unwrap_or_default()
+    pub(crate) fn attack_clear_timeline(&self) -> (Vec<Hitbox>, Vec<AttackClear>) {
+        let mut acc = WalkAccum { attack_clears: Some(Vec::new()), ..Default::default() };
+        let mut rows = Vec::new();
+        eval_stmts(&self.stmts, 0.0, &mut rows, &mut acc);
+        (rows, acc.attack_clears.unwrap_or_default())
     }
 
     fn flatten_hitboxes(&self, remember_replacements: bool) -> Vec<Hitbox> {
@@ -5445,6 +5446,20 @@ impl AcmdScript {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ClearTarget {
+    All,
+    Slot(u32),
+    UnknownSlot,
+}
+
+pub(crate) struct AttackClear {
+    pub target: ClearTarget,
+    pub frame: u32,
+    // Number of rows already spawned at the call, including on this frame.
+    pub before: usize,
+}
+
 /// Everything but hitboxes that one walk of a script resolves.
 ///
 /// Named for the walk rather than for hurtboxes because it carries two independent families now.
@@ -5453,7 +5468,7 @@ impl AcmdScript {
 #[derive(Default)]
 struct WalkAccum {
     remember_replacements: bool,
-    individual_clears: Option<Vec<(u32, u32)>>,
+    attack_clears: Option<Vec<AttackClear>>,
     states: Vec<HurtboxState>,
     conditions: Vec<HurtboxConditionState>,
     pris: Vec<ColPriState>,
@@ -6389,7 +6404,24 @@ impl WalkAccum {
     }
 }
 
-fn record_raw_partial_frame(line: &str, frame: f32, hurt: &mut WalkAccum) {
+fn record_raw_partial_frame(line: &str, frame: f32, before: usize, hurt: &mut WalkAccum) {
+    // Raw calls must remain raw for existing projects. Only inspect the target
+    // for lifetime validation, never reinterpret an expression as a known ID.
+    if let Some(clears) = &mut hurt.attack_clears {
+        let code = line.split("//").next().unwrap_or("").split_whitespace().collect::<String>();
+        if let Some((_, args)) = code.split_once("AttackModule::clear(") {
+            let id = args.strip_prefix("agent.module_accessor,")
+                .and_then(|s| s.split_once(','))
+                .and_then(|(id, _)| match id.strip_prefix("0x") {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => id.parse::<u32>().ok(),
+                });
+            let target = id.map_or(ClearTarget::UnknownSlot, ClearTarget::Slot);
+            clears.push(AttackClear { target, frame: script_frame(frame), before });
+        } else if code.contains("AttackModule::clear_all(") {
+            clears.push(AttackClear { target: ClearTarget::All, frame: script_frame(frame), before });
+        }
+    }
     // Preserve the original source text; only recognize the exact numeric macro shape.
     if let Some(value) = line.trim().strip_prefix("macros::FT_ADD_DAMAGE(")
         .and_then(|s| s.strip_suffix(");"))
@@ -6479,8 +6511,8 @@ fn eval_excute_stmt(s: &ExcuteStmt, frame: f32, hitboxes: &mut Vec<Hitbox>, hurt
         // AttackModule clears attack hitboxes only — a grab box survives it and
         // is ended by GrabModule::clear_all instead.
         ExcuteStmt::Clear(id) => {
-            if let Some(clears) = &mut hurt.individual_clears {
-                clears.push((*id, script_frame(frame)));
+            if let Some(clears) = &mut hurt.attack_clears {
+                clears.push(AttackClear { target: ClearTarget::Slot(*id), frame: script_frame(frame), before: hitboxes.len() });
             }
             let end = script_frame(frame).saturating_sub(1);
             for hitbox in hitboxes.iter_mut().filter(|hitbox| {
@@ -6497,6 +6529,9 @@ fn eval_excute_stmt(s: &ExcuteStmt, frame: f32, hitboxes: &mut Vec<Hitbox>, hurt
         // before any `frame()` call ends up ending the frame before it starts,
         // and the timeline draws nothing at all.
         ExcuteStmt::ClearAll => {
+            if let Some(clears) = &mut hurt.attack_clears {
+                clears.push(AttackClear { target: ClearTarget::All, frame: script_frame(frame), before: hitboxes.len() });
+            }
             let end = script_frame(frame).saturating_sub(1);
             for hb in hitboxes
                 .iter_mut()
@@ -6801,7 +6836,7 @@ fn eval_excute_stmt(s: &ExcuteStmt, frame: f32, hitboxes: &mut Vec<Hitbox>, hurt
             });
         }
         ExcuteStmt::Raw(line) => {
-            record_raw_partial_frame(line, frame, hurt);
+            record_raw_partial_frame(line, frame, hitboxes.len(), hurt);
             // The vanilla Mario up smash restores every joint with this native call.
             // Keep it raw for exact source round-tripping and do not allocate a macro site.
             // Other statuses or final arguments are not interpreted here.
@@ -6838,7 +6873,7 @@ fn eval_stmts(
             // see [`game_frame_spans`] — and applying it here would move every hitbox to a
             // frame its own source does not mention.
             AcmdStmt::WaitLoopClear | AcmdStmt::MotionRate(_) => {}
-            AcmdStmt::Raw(line) => record_raw_partial_frame(line, frame, hurt),
+            AcmdStmt::Raw(line) => record_raw_partial_frame(line, frame, hitboxes.len(), hurt),
             AcmdStmt::Excute(stmts) => {
                 for s in stmts {
                     eval_excute_stmt(s, frame, hitboxes, hurt);

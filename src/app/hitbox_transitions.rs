@@ -83,39 +83,62 @@ pub(super) fn phase_ids(rows: &[Hitbox]) -> Result<BTreeSet<u32>, &'static str> 
     Ok(ids)
 }
 
-/// Only clear_all is hooked. A native clear(id) can cut short either a
-/// scheduled handoff or an ordinary attack moved across the clear.
-pub(super) fn check_source(rows: &[Hitbox], source: &crate::data::AcmdScript) -> Result<(), String> {
+/// Only clear_all is hooked. Return the ordinary phases that need protection
+/// from their start, including a spawn followed by clear_all in the same tick.
+pub(super) fn check_source(
+    rows: &[Hitbox], source: &crate::data::AcmdScript,
+) -> Result<BTreeSet<(u32, u32)>, String> {
+    use crate::data::ClearTarget;
     let ids = phase_ids(rows)?;
-    let clears = source.individual_attack_clears();
-    if clears.is_empty() { return Ok(()); }
-    let native = source.to_hitboxes();
-    for (id, frame) in clears {
-        for h in rows.iter().filter(|h| attack(h) && h.id == id && h.active_start <= frame) {
+    let (native, clears) = source.attack_clear_timeline();
+    let mut protect = BTreeSet::new();
+    for clear in clears {
+        let frame = clear.frame;
+        for h in rows.iter().filter(|h| attack(h) && h.active_start <= frame) {
+            let id = h.id;
+            if matches!(clear.target, ClearTarget::Slot(slot) if slot != id) { continue; }
             let linked = ids.contains(&id);
             let handoff = linked && h.active_end.checked_add(1) == Some(frame)
                 && end_event(h, rows) != End::Clear;
             if frame > h.active_end && !handoff { continue; }
-            // A retained native spawn can follow a clear on the same frame.
-            // A one-frame native window alone cannot prove that order for an extension.
-            if !linked && native.iter().any(|p| attack(p) && p.id == id
-                && p.active_start == h.active_start && p.active_start == frame
-                && (p.active_end > frame || p.active_end == h.active_end))
-            {
+            let retained = native.iter().enumerate().find(|(_, p)|
+                attack(p) && p.id == id && p.active_start == h.active_start);
+            if !linked && retained.is_some_and(|(index, p)| {
+                let end = if p.active_end == u32::MAX { 9999 } else { p.active_end };
+                end == h.active_end || (frame == h.active_start && index >= clear.before)
+            }) {
                 continue;
             }
-            return Err(format!("ATTACK id {id}: native clear({id}) at F{frame} interrupts the edited phase."));
+            match clear.target {
+                ClearTarget::All => {
+                    if linked { continue; }
+                    // Extensions already protect from native end + 1. Starting
+                    // earlier without a clear could link unrelated slots in the NRO.
+                    let original = retained.map(|(_, p)| p).or_else(|| {
+                        let mut same = native.iter().filter(|p| attack(p) && p.id == id);
+                        let only = same.next()?;
+                        same.next().is_none().then_some(only)
+                    });
+                    if !original.is_some_and(|p| p.active_end < frame) {
+                        protect.insert((id, h.active_start));
+                    }
+                }
+                ClearTarget::Slot(_) => return Err(format!("ATTACK id {id}: native clear({id}) at F{frame} interrupts the edited phase.")),
+                ClearTarget::UnknownSlot => return Err(format!("ATTACK id {id}: cannot identify the target of native clear at F{frame}.")),
+            }
         }
     }
-    Ok(())
+    Ok(protect)
 }
 
 impl VisionaryApp {
-    pub(super) fn live_phase_error(rows: &[Hitbox], body: &str) -> Option<String> {
-        if !rows.iter().any(|h| h.transition.explicit()) && !body.contains("AttackModule::clear(") {
-            return None;
+    pub(super) fn live_clear_protections(
+        rows: &[Hitbox], body: &str,
+    ) -> Result<BTreeSet<(u32, u32)>, String> {
+        if !rows.iter().any(|h| h.transition.explicit()) && !(body.contains("AttackModule") && body.contains("clear")) {
+            return Ok(BTreeSet::new());
         }
-        check_source(rows, &crate::acmd::parse_acmd_script(body)).err()
+        check_source(rows, &crate::acmd::parse_acmd_script(body))
     }
 
     /// Claim linked slots together before the ordinary retiming planner processes the rest.

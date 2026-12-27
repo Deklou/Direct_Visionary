@@ -960,6 +960,7 @@ fn can_replace_attack_script(error: &anyhow::Error, hits: &[crate::data::Hitbox]
 // ATTACK in the hook, regardless of the distance between the two frames.
 fn verify_moved_attack(
     rules: &[HitboxRuleWire], from: &crate::data::Hitbox, to: &crate::data::Hitbox,
+    protect_spawn: bool,
 ) -> Result<()> {
     use crate::game_link::{LuaArgWire, CAT_ATTACK_LIFETIME};
     let id = from.id;
@@ -976,9 +977,9 @@ fn verify_moved_attack(
         && inj.frame == VisionaryApp::script_to_motion_frame(to.active_start) && inj.args.len() == 36);
     let lifetime = rules.iter().filter(|r| r.category == CAT_ATTACK_LIFETIME && r.hitbox_id == slot);
     let mut guards = lifetime.clone().filter(|r| r.inject.is_none());
-    let protected = if let Some(first) = VisionaryApp::attack_protection_start(from, to) {
+    let protected = if let Some(first) = VisionaryApp::attack_protection_start(from, to, protect_spawn) {
         guards.next().is_some_and(|r| {
-            r.frame_start == Some(VisionaryApp::script_to_motion_frame(first) - 0.5)
+            r.frame_start == Some((VisionaryApp::script_to_motion_frame(first) - 0.5).max(0.0))
                 && r.frame_end == Some(VisionaryApp::script_to_motion_frame(to.active_end) + 0.5)
         })
     } else { true };
@@ -1178,14 +1179,14 @@ fn collision_rules(
     }
     // A verified full script replacement rebuilds its clears. Runtime rules
     // operate on the original timeline and must respect its individual clears.
-    super::hitbox_transitions::check_source(current, &original).map_err(anyhow::Error::msg)?;
+    let protect = super::hitbox_transitions::check_source(current, &original).map_err(anyhow::Error::msg)?;
     let (rules, missing, lifetime, refused) =
-        VisionaryApp::collision_rules_for(motion, pristine, current, captures);
+        VisionaryApp::collision_rules_with_clears(motion, pristine, current, captures, &protect);
     if missing || refused || lifetime.is_some() {
         bail!("collision planner refused a change: {}", lifetime.unwrap_or("missing or unsupported donor"));
     }
     for (from, to) in moved {
-        verify_moved_attack(&rules, from, to)?;
+        verify_moved_attack(&rules, from, to, protect.contains(&(to.id, to.active_start)))?;
     }
     // Each supported native specialized edit must have exactly one sparse override.
     let specialized = |category| matches!(category, 1 | crate::game_link::CAT_ABS | crate::game_link::CAT_SEARCH | crate::game_link::CAT_ATTACK_FP);

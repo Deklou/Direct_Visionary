@@ -59,6 +59,7 @@ fn one_frame_advance_keeps_the_five_native_node_ranges_after_reload() {
     let rules = collision_rules(&saved, &src, 123, &[]).unwrap();
     assert_eq!(json!(rules), json!(collision_rules(&record, &src, 123, &[]).unwrap()));
     assert_eq!(rules.len(), 9);
+    assert!(preserved(&rules, 8.0, 0).is_empty()); // no guard needed before F10
     assert_eq!(preserved(&rules, 9.0, 0), [0]); // native clear_all at F10
     assert!(preserved(&rules, 9.0, 1).is_empty());
     assert!(preserved(&rules, 11.0, 0).is_empty());
@@ -71,6 +72,49 @@ fn one_frame_advance_keeps_the_five_native_node_ranges_after_reload() {
         assert_eq!(inj.frame, 5.);
         assert_eq!(inj.args[2], crate::game_link::LuaArgWire::Num(11.));
     }
+    check_package_round_trip(saved, src);
+}
+
+fn check_package_round_trip(record: EditRecord, source: MoveSourceSnapshot) {
+    use crate::mod_project::{AcmdEdits, ScopedAcmdEdits};
+    use crate::roster::{edit_scope::EditScope, RosterKey};
+    let binding = CancelBinding {
+        scope: EditScope { key: RosterKey::fighter("packun"), fighter: "packun".into(), slots: vec![0] },
+        authored_name_id: None,
+    };
+    let mut edits = AcmdEdits::default();
+    edits.move_sources.insert(record.move_name.clone(), source);
+    edits.acmd.insert(record.move_name.clone(), record);
+    let mut project = ModProjectFile {
+        version: 25, name: "Timing".into(), fighters: Default::default(), roster: Default::default(),
+    };
+    project.fighters.entry("packun".into()).or_default().scoped_acmd.push(
+        ScopedAcmdEdits { binding: binding.clone(), edits },
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("modproject.json");
+    let mut registry = super::nro3::compose::Registry::default();
+    let mut previous = None;
+    for version in [24, 25] {
+        project.version = version;
+        let input = serde_json::to_vec(&project).unwrap();
+        std::fs::write(&path, &input).unwrap();
+        let mut loaded: ModProjectFile = serde_json::from_slice(&input).unwrap();
+        loaded.migrate().unwrap();
+        let snapshot = build_snapshot(&loaded, |owner| owner == &binding, Vec::new()).unwrap();
+        assert_eq!(snapshot["hitbox_rules_scoped"].as_array().unwrap().len(), 9);
+        let root = temp.path().join(version.to_string());
+        std::fs::create_dir(&root).unwrap();
+        let (package, _) = shared_export::package(&path, &root, snapshot, None, &loaded).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), input);
+        let bytes = serde_json::to_vec_pretty(&package).unwrap();
+        if let Some(first) = &previous { assert_eq!(first, &bytes); }
+        let message = registry.insert(package, bytes.len()).unwrap();
+        assert!(message.starts_with(if version == 24 { "registered " } else { "duplicate " }));
+        previous = Some(bytes);
+    }
+    let (active, _) = registry.plan().unwrap();
+    assert_eq!(active["hitbox_rules_scoped"].as_array().unwrap().len(), 9);
 }
 
 #[test]
@@ -133,14 +177,14 @@ fn ordinary_extension_cannot_cross_a_native_clear_of_its_own_id() {
         let error = collision_rules(&rec, &src, 123, &[]).unwrap_err();
         assert!(error.to_string().contains("clear(0)"), "{error}");
         assert!(!can_replace_attack_script(&error, &rec.hitboxes));
-        assert!(VisionaryApp::live_phase_error(&rec.hitboxes, &src.body).is_some());
+        assert!(VisionaryApp::live_clear_protections(&rec.hitboxes, &src.body).is_err());
     }
     let rec = edit(&src, |hits| hits[0].damage += 1.);
     assert_eq!(collision_rules(&rec, &src, 123, &[]).unwrap().len(), 1);
     let other = source(&[(7, ATTACK), (9, "AttackModule::clear(agent.module_accessor, 1, false);"), (10, CLEAR_ALL)]);
     let rec = edit(&other, |hits| hits[0].active_end = 11);
     assert!(collision_rules(&rec, &other, 123, &[]).is_ok());
-    assert!(VisionaryApp::live_phase_error(&rec.hitboxes, &other.body).is_none());
+    assert!(VisionaryApp::live_clear_protections(&rec.hitboxes, &other.body).is_ok());
 }
 
 #[test]
@@ -164,11 +208,11 @@ fn advancing_across_an_earlier_global_clear_protects_only_the_new_window() {
 
 #[test]
 fn missing_or_duplicate_parts_never_validate_as_a_move() {
-    let src = source(&[(7, ATTACK), (10, CLEAR_ALL)]);
+    let src = source(&[(6, CLEAR_ALL), (7, ATTACK), (10, CLEAR_ALL)]);
     let rec = edit(&src, |hits| hits[0].active_start = 6);
     let rules = collision_rules(&rec, &src, 123, &[]).unwrap();
     let validate = |plan: &[HitboxRuleWire]| {
-        verify_moved_attack(plan, &rec.hitboxes_pristine[0], &rec.hitboxes[0])
+        verify_moved_attack(plan, &rec.hitboxes_pristine[0], &rec.hitboxes[0], true)
     };
     assert_eq!(rules.len(), 4);
     validate(&rules).unwrap();
@@ -198,8 +242,8 @@ fn native_clear_at_a_boundary_distinguishes_a_retained_spawn_from_an_injection()
 
     let same_frame = source(&[(7, &format!("{ATTACK}\n{CLEAR_ZERO}"))]);
     let longer = edit(&same_frame, |hits| hits[0].active_end = 9);
-    assert!(VisionaryApp::live_phase_error(&longer.hitboxes, &same_frame.body)
-        .unwrap().contains("clear(0) at F7"));
+    assert!(VisionaryApp::live_clear_protections(&longer.hitboxes, &same_frame.body)
+        .unwrap_err().contains("clear(0) at F7"));
 
     let src = source(&[(7, ATTACK), (10, CLEAR_ZERO)]);
     let valid = edit(&src, |hits| hits[0].active_start = 6);
@@ -277,7 +321,7 @@ fn raw_single_slot_clears_are_checked_without_rewriting_the_source() {
         let rec = edit(&src, |hits| hits[0].active_start = 6);
         let err = collision_rules(&rec, &src, 123, &[]).unwrap_err();
         assert!(err.to_string().contains("F8"), "{err}");
-        assert!(VisionaryApp::live_phase_error(&rec.hitboxes, &src.body).unwrap().contains("F8"));
+        assert!(VisionaryApp::live_clear_protections(&rec.hitboxes, &src.body).unwrap_err().contains("F8"));
         let untouched = edit(&src, |hits| hits[0].damage += 1.);
         assert!(collision_rules(&untouched, &src, 123, &[]).is_ok());
     }
