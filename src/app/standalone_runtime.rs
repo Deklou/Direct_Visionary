@@ -198,7 +198,13 @@ fn native_hurtbox_changes(
     let mut expected = base.clone();
     let mut count = 0;
     for (before, after) in expected.stmts.iter_mut().zip(&edited.stmts) {
-        if let (AcmdStmt::Excute(old), AcmdStmt::Excute(new)) = (before, after) {
+        let calls = match (before, after) {
+            (AcmdStmt::Excute(old), AcmdStmt::Excute(new)) => Some((old.as_mut_slice(), new.as_slice())),
+            (AcmdStmt::Bare(old), AcmdStmt::Bare(new)) =>
+                Some((std::slice::from_mut(old.as_mut()), std::slice::from_ref(new.as_ref()))),
+            _ => None,
+        };
+        if let Some((old, new)) = calls {
             for (p, h) in old.iter_mut().zip(new) {
                 if serde_json::to_value(&*p)? == serde_json::to_value(h)? { continue; }
                 match (&*p, h) {
@@ -230,8 +236,14 @@ fn native_hurtbox_changes(
     if serde_json::to_value(&expected)? != serde_json::to_value(edited)? {
         bail!("non-hitbox script changes, retiming or mismatched source");
     }
-    if count > 0 && base.stmts.iter().any(|stmt|
-        matches!(stmt, AcmdStmt::Loop { .. } | AcmdStmt::RawBlock { .. } | AcmdStmt::WaitLoopClear))
+    if count > 0 && base.stmts.iter().any(|stmt| match stmt {
+        AcmdStmt::Loop { .. } | AcmdStmt::WaitLoopClear => true,
+        AcmdStmt::RawBlock { body, .. } => {
+            // A speed-only condition beside a top-level HIT_NODE does not own its site.
+            !body.iter().all(|s| matches!(s, AcmdStmt::Raw(line) if line.starts_with("macros::SET_SPEED_EX(")))
+        }
+        _ => false,
+    })
     {
         bail!("conditional or repeated native hurtbox edits are not supported");
     }
@@ -1021,7 +1033,16 @@ fn collision_rules(
     }
     let mut script = record.script.clone();
     let rate_rules = motion_rate_edits(&original, &mut script, motion)?;
-    let rebuilt = rebuild_script_from_hitboxes(&original, current);
+    let mut rebuilt = rebuild_script_from_hitboxes(&original, current);
+    if original.stmts.iter().any(|s| matches!(s, crate::data::AcmdStmt::Bare(call)
+        if matches!(call.as_ref(), crate::data::ExcuteStmt::Attack(_))))
+        && serde_json::to_value(&rebuilt)? != serde_json::to_value(&script)?
+    {
+        let timed = super::rebuild_collision_timeline(&original, current, false);
+        if serde_json::to_value(&timed)? == serde_json::to_value(&script)? {
+            rebuilt = timed;
+        }
+    }
     let (structural_rules, structural_changed) =
         structural_point_edits(&original, &rebuilt, &script, motion, current == pristine, captures)?;
     if structural_changed {

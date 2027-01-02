@@ -3348,6 +3348,12 @@ impl AcmdScript {
                             *seen += 1;
                         }
                     }
+                    AcmdStmt::Bare(call) if is_hurt_stmt(call) => {
+                        if *seen == site {
+                            return Some(call);
+                        }
+                        *seen += 1;
+                    }
                     AcmdStmt::Loop { body, .. } | AcmdStmt::RawBlock { body, .. } => {
                         if let Some(found) = walk(body, site, seen) {
                             return Some(found);

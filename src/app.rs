@@ -20235,6 +20235,25 @@ If you step every basis for a                          type and NONE of them mat
         else {
             return false;
         };
+        let mut record = record;
+        if record.hitboxes_pristine.is_empty() && record.hitboxes.is_empty()
+            && !self.state.hitboxes_pristine.is_empty()
+            && record.script.stmts.iter().any(|s| matches!(s,
+                crate::data::AcmdStmt::Raw(line) if line.trim_start().starts_with("macros::ATTACK(")))
+            && self.state.script.stmts.iter().any(|s| matches!(s,
+                crate::data::AcmdStmt::Bare(call) if matches!(call.as_ref(), crate::data::ExcuteStmt::Attack(_))))
+        {
+            // Before bare ATTACKs were parsed, an unrelated command edit saved zero rows.
+            // Retain the native collisions and the other edits, never synthesize deletions.
+            record.hitboxes = self.state.hitboxes_pristine.clone();
+            for stmt in &mut record.script.stmts {
+                if let crate::data::AcmdStmt::Raw(line) = stmt {
+                    if let Some(bare) = crate::acmd::bare_collision(line) {
+                        *stmt = bare;
+                    }
+                }
+            }
+        }
         if self.state.hitboxes_pristine.is_empty() && !record.hitboxes_pristine.is_empty() {
             self.state.hitboxes_pristine = record.hitboxes_pristine;
         }
@@ -39229,6 +39248,14 @@ fn rebuild_script_from_hitboxes(
     original: &crate::data::AcmdScript,
     hitboxes: &[crate::data::Hitbox],
 ) -> crate::data::AcmdScript {
+    rebuild_collision_timeline(original, hitboxes, true)
+}
+
+fn rebuild_collision_timeline(
+    original: &crate::data::AcmdScript,
+    hitboxes: &[crate::data::Hitbox],
+    preserve_calls: bool,
+) -> crate::data::AcmdScript {
     use crate::data::{AcmdScript, AcmdStmt, ExcuteStmt};
     use std::collections::BTreeMap;
 
@@ -39237,7 +39264,7 @@ fn rebuild_script_from_hitboxes(
     let bare_count = original.stmts.iter().filter(|stmt| {
         matches!(stmt, AcmdStmt::Bare(call) if matches!(call.as_ref(), ExcuteStmt::Attack(_)))
     }).count();
-    if bare_count > 0 && bare_count == hitboxes.len() {
+    if preserve_calls && bare_count > 0 && bare_count == hitboxes.len() {
         let native = original.editor_hitboxes();
         if native.len() == bare_count && native.iter().zip(hitboxes).all(|(p, h)| {
             p.category == 0 && h.category == 0 && p.func == h.func && p.id == h.id
@@ -39508,12 +39535,44 @@ fn rebuild_script_from_hitboxes(
 
     let mut timed = Vec::new();
     retain_non_collisions(&original.stmts, 0.0, &mut timed);
+    let bare_ids: BTreeSet<_> = original.stmts.iter().filter_map(|s| match s {
+        AcmdStmt::Bare(call) => match call.as_ref() {
+            ExcuteStmt::Attack(a) => Some(a.id),
+            _ => None,
+        },
+        _ => None,
+    }).collect();
+    if !bare_ids.is_empty() {
+        let mut at = 0.;
+        let mut prefix = 0;
+        for stmt in &original.stmts {
+            match stmt {
+                AcmdStmt::Frame(f) => at = *f,
+                AcmdStmt::Wait(f) => at += *f,
+                AcmdStmt::Bare(call) if matches!(call.as_ref(), ExcuteStmt::Attack(_)) => break,
+                AcmdStmt::Excute(calls) if matches!(calls.as_slice(), [ExcuteStmt::ClearAll]) => {
+                    timed.insert(prefix, (at, stmt.clone()));
+                    prefix += 1;
+                }
+                _ => prefix = (prefix + 1).min(timed.len()),
+            }
+        }
+    }
     let mut event_frames: Vec<u32> = ends.keys().chain(spawns.keys()).copied().collect();
     event_frames.sort_unstable();
     event_frames.dedup();
     for frame in event_frames {
         let mut events = ends.remove(&frame).unwrap_or_default();
-        events.extend(spawns.remove(&frame).unwrap_or_default());
+        for call in spawns.remove(&frame).unwrap_or_default() {
+            if matches!(&call, ExcuteStmt::Attack(hit) if bare_ids.contains(&hit.id)) {
+                if !events.is_empty() {
+                    timed.push((frame as f32, AcmdStmt::Excute(std::mem::take(&mut events))));
+                }
+                timed.push((frame as f32, AcmdStmt::Bare(Box::new(call))));
+            } else {
+                events.push(call);
+            }
+        }
         events.extend(after.remove(&frame).unwrap_or_default());
         if !events.is_empty() {
             timed.push((frame as f32, AcmdStmt::Excute(events)));

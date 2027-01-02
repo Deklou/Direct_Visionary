@@ -442,3 +442,126 @@ fn ivysaur_bare_reader_rejects_truncated_or_commented_out_calls() {
     let guarded = source(&[(8, ATTACK), (10, CLEAR_ALL)]);
     assert_eq!(crate::acmd::parse_acmd_script(&guarded.body).editor_hitboxes().len(), 1);
 }
+
+fn bare_aerial() -> MoveSourceSnapshot {
+    let second = ATTACK.replacen("agent, 0,", "agent, 1,", 1);
+    let mut src = source(&[(1, "WorkModule::on_flag(agent.module_accessor, *FIGHTER_STATUS_ATTACK_AIR_FLAG_ENABLE_LANDING);"), (12, CLEAR_ALL), (14, &format!("{CLEAR_ALL}\nHitModule::set_status_all(agent.module_accessor, HitStatus(*HIT_STATUS_NORMAL), 0);"))]);
+    let direct =
+        format!("macros::HIT_NODE(agent, Hash40::new(\"flower\"), *HIT_STATUS_XLU);\n{ATTACK}\n{second}");
+    src.body = src.body.replace(
+        "frame(agent.lua_state_agent, 14.0);",
+        &format!("{direct}\nframe(agent.lua_state_agent, 14.0);"),
+    );
+    src
+}
+
+#[test]
+fn ivysaur_flower_hurtbox_site() {
+    use crate::data::ExcuteStmt;
+    let mut script = crate::acmd::parse_acmd_script(&bare_aerial().body);
+    let spans = script.to_hurtboxes().0;
+    assert_eq!(spans[0].target, HurtTarget::Bone("flower".into()));
+    assert_eq!((spans[0].active_start, spans[0].active_end), (12, 13));
+    let stmt = script.hurt_stmt_mut(spans[0].site).expect("flower site inaccessible");
+    *stmt = ExcuteStmt::HitStatus { target: spans[0].target.clone(), status: "HIT_STATUS_OFF".into() };
+    assert_eq!(script.to_hurtboxes().0[0].status, "HIT_STATUS_OFF");
+    let source = bare_aerial();
+    let mut record = edit(&source, |_| {});
+    record.script = script;
+    let rules = collision_rules(&record, &source, 123, &[]).unwrap();
+    assert!(rules.iter().any(|r| r.category == CAT_HURT));
+}
+
+#[test]
+fn ivysaur_duration_keeps_unaffected_bare_and_initial_clear() {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    let src = bare_aerial();
+    let mut rec = edit(&src, |hits| hits[0].active_end += 1);
+    rec.fighter = "pfushigisou".into();
+    let saved: EditRecord = serde_json::from_value(json!(rec)).unwrap();
+    let result = collision_rules(&saved, &src, 123, &[]);
+    let generated = crate::acmd::preview_game_fn(&saved.script, &saved.move_name);
+    let bare_1 = saved.script.stmts.iter().any(|s| {
+        matches!(s,
+        AcmdStmt::Bare(call) if matches!(call.as_ref(), ExcuteStmt::Attack(a) if a.id==1))
+    });
+    assert!(
+        bare_1 && generated.contains("clear_all("),
+        "unchanged ID 1 bare={bare_1}, export_ok={}, generated={generated}",
+        result.is_ok()
+    );
+}
+
+#[test]
+fn ivysaur_old_non_collision_edit_must_not_suppress_live_attacks() {
+    use crate::data::AcmdStmt;
+    let src = bare_aerial();
+    // Reconstruct the legacy representation on main. Non-guarded ATTACK and HIT_NODE are Raw.
+    let old_text = src
+        .body
+        .replace("macros::ATTACK(", "old::ATTACK(")
+        .replace("macros::HIT_NODE(", "old::HIT_NODE(")
+        .replacen("*FIGHTER_STATUS_ATTACK_AIR_FLAG_ENABLE_LANDING", "42", 1);
+    let mut old = crate::acmd::parse_acmd_script(&old_text);
+    for stmt in &mut old.stmts {
+        if let AcmdStmt::Raw(line) = stmt {
+            *line = line.replace("old::", "macros::");
+        }
+    }
+    assert!(old.editor_hitboxes().is_empty());
+    let fighter = "pfushigisou";
+    let name = "attack_air_hi";
+    let record = EditRecord {
+        fighter: fighter.into(),
+        fighter_display: fighter.into(),
+        move_name: name.into(),
+        script: rebuild_script_from_hitboxes(&old, &[]),
+        hitboxes_pristine: vec![],
+        hitboxes: vec![],
+        slot_scope: Some(0),
+        slot_scopes: vec![],
+    };
+    let mut app = crate::app::edit_consistency_tests::editor();
+    app.state.fighters[0].name = fighter.into();
+    app.cancel_base_slots.insert(fighter.into(), vec![0]);
+    app.active_acmd_binding = Some(app.acmd_binding_for_slot(fighter, 0).unwrap());
+    app.state.selected_move.as_mut().unwrap().name = name.into();
+    app.state.selected_move.as_mut().unwrap().hash = VisionaryApp::motion_hash_from_name(name);
+    app.state
+        .edit_log
+        .entries
+        .entry(fighter.into())
+        .or_default()
+        .insert(name.into(), serde_json::from_value(json!(record)).unwrap());
+    app.apply_acmd_body(fighter, name, Ok(src.body), "Saved project source");
+    app.refresh_current_live_rules();
+    let incomplete = app.push_all_saved_hitbox_rules();
+    let key = format!("{fighter}/{name}");
+    let suppress: Vec<_> = app
+        .hitbox_rules_store
+        .get(&key)
+        .into_iter()
+        .flatten()
+        .filter(|rule| rule.category == 0 && rule.suppress)
+        .map(|rule| rule.hitbox_id)
+        .collect();
+    assert!(suppress.is_empty(), "unexpected suppressions {suppress:?}, incomplete={incomplete:?}");
+}
+
+#[test]
+fn ivysaur_reopen_restore_duration_then_change_damage() {
+    let source = bare_aerial();
+    let mut rec = edit(&source, |hits| hits[0].active_end += 1);
+    rec.fighter = "pfushigisou".into();
+    let mut saved: EditRecord = serde_json::from_value(json!(rec)).unwrap();
+    assert!(collision_rules(&saved, &source, 123, &[]).is_ok(), "first export");
+    saved.hitboxes[0].active_end -= 1;
+    saved.hitboxes[0].damage = 18.;
+    saved.script = rebuild_script_from_hitboxes(&saved.script, &saved.hitboxes);
+    let direct = edit(&source, |hits| hits[0].damage = 18.);
+    let ordinary = collision_rules(&direct, &source, 123, &[]).unwrap();
+    assert_eq!(saved.hitboxes, direct.hitboxes);
+    let reopened = collision_rules(&saved, &source, 123, &[]);
+    assert!(reopened.is_ok(), "restore F13 after reload: {:?}", reopened.err());
+    assert_eq!(json!(reopened.unwrap()), json!(ordinary));
+}

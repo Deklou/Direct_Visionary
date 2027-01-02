@@ -446,6 +446,21 @@ pub fn parse_acmd_script(source: &str) -> AcmdScript {
 
 /// Parse statements from a slice of lines starting at `pos`.
 /// Returns (statements, lines_consumed).
+pub(crate) fn bare_collision(line: &str) -> Option<AcmdStmt> {
+    let line = line.trim();
+    let call = if let Some(args) = line.strip_prefix("macros::ATTACK(")
+        .and_then(|tail| tail.trim_end_matches(';').strip_suffix(')'))
+    {
+        if tokenize_args(args).len() != 37 { return None; }
+        ExcuteStmt::Attack(parse_attack_call(line)?)
+    } else if line.starts_with("macros::HIT_NODE(") {
+        parse_hurtbox_call(line)?
+    } else {
+        return None;
+    };
+    Some(AcmdStmt::Bare(Box::new(call)))
+}
+
 fn parse_stmts(lines: &[&str], mut pos: usize) -> (Vec<AcmdStmt>, usize) {
     let mut stmts = Vec::new();
 
@@ -584,28 +599,12 @@ fn parse_stmts(lines: &[&str], mut pos: usize) -> (Vec<AcmdStmt>, usize) {
             continue;
         }
 
-        // Ivysaur creates its aerial hitboxes outside is_excute. Preserve the lack of
-        // a guard and accept only complete ordinary calls, never a partial macro or a comment.
-        if let Some(args) = line.strip_prefix("macros::ATTACK(")
-            .and_then(|tail| tail.trim_end_matches(';').strip_suffix(')'))
-        {
-            if tokenize_args(args).len() == 37 {
-                if let Some(call) = parse_attack_call(line) {
-                    stmts.push(AcmdStmt::Bare(Box::new(ExcuteStmt::Attack(call))));
-                    pos += lines_consumed;
-                    continue;
-                }
-            }
-        }
-        if line.starts_with("macros::HIT_NODE(") {
-            if let Some(call) = parse_hurtbox_call(line) {
-                stmts.push(AcmdStmt::Bare(Box::new(call)));
-                pos += lines_consumed;
-                continue;
-            }
+        if let Some(stmt) = bare_collision(line) {
+            stmts.push(stmt);
+            pos += lines_consumed;
+            continue;
         }
 
-        // A sound played outside every is_excute block.
         if let Some(sound) = parse_sound_call(line) {
             stmts.push(AcmdStmt::Bare(Box::new(sound)));
             pos += lines_consumed;
