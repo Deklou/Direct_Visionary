@@ -129,6 +129,9 @@ pub struct Hitbox {
     pub damage: f32,
     pub angle: i32,
     pub kb_scaling: i32,
+    /// Preserve fractional source values without inventing an integer engine argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_kbg: Option<f32>,
     pub fkb: i32,
     pub kb_base: i32,
     pub size: f32,
@@ -208,6 +211,7 @@ impl Default for Hitbox {
             damage: 10.0,
             angle: 361,
             kb_scaling: 100,
+            native_kbg: None,
             fkb: 0,
             kb_base: 50,
             size: 4.5,
@@ -454,6 +458,7 @@ impl Hitbox {
             damage: self.damage,
             angle: self.angle,
             kb_scaling: self.kb_scaling,
+            native_kbg: self.native_kbg,
             fkb: self.fkb,
             kb_base: self.kb_base,
             size: self.size,
@@ -882,6 +887,9 @@ pub struct AttackCall {
     pub damage: f32,
     pub angle: i32,
     pub kb_scaling: i32,
+    /// Preserve fractional source values without inventing an integer engine argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_kbg: Option<f32>,
     pub fkb: i32,
     pub kb_base: i32,
     pub size: f32,
@@ -927,6 +935,7 @@ impl AttackCall {
             damage: self.damage,
             angle: self.angle,
             kb_scaling: self.kb_scaling,
+            native_kbg: self.native_kbg,
             fkb: self.fkb,
             kb_base: self.kb_base,
             size: self.size,

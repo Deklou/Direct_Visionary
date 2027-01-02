@@ -12,7 +12,7 @@ fn supported(hb: &Hitbox) -> bool {
 }
 
 fn signature(hb: &Hitbox) -> [f32; 5] {
-    [hb.damage, hb.angle as f32, hb.kb_scaling as f32, hb.fkb as f32, hb.kb_base as f32]
+    [hb.damage, hb.angle as f32, hb.native_kbg.unwrap_or(hb.kb_scaling as f32), hb.fkb as f32, hb.kb_base as f32]
 }
 
 fn same_phase(hb: &Hitbox, id: u32, start: u32, end: u32) -> bool {

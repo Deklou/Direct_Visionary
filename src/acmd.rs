@@ -397,6 +397,41 @@ pub fn fetch_script_body_cached(fighter: &str, move_name: &str) -> anyhow::Resul
     Ok(String::new())
 }
 
+/// A suffix of the ACMD function, distinct from a motion whose name ends in nana.
+pub(crate) fn climber_variant_name(motion: &str) -> String {
+    format!("{}_nana", acmd_script_name("game", motion))
+}
+
+pub(crate) fn matches_climber_variant(body: &str, motion: &str) -> bool {
+    extract_function(body, "game_").and_then(|s| declared_fn_name(&s))
+        .is_some_and(|name| name == climber_variant_name(motion))
+}
+
+pub(crate) fn fetch_climber_variant(fighter: &str, motion: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(matches!(fighter, "popo" | "nana"), "Not an Ice Climber");
+    for alias in move_script_aliases(motion) {
+        let pascal = format!("{}_Nana", move_name_to_pascal(&alias));
+        anyhow::ensure!(pascal.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "Unknown motion name");
+        let path = script_cache_path(fighter, &alias).with_file_name(format!("{pascal}.txt"));
+        let local = cached_script_body_at(&path);
+        let body = match &local {
+            Some(body) => body.clone(),
+            None => fetch_dump_file(fighter, fighter, &pascal)?,
+        };
+        if body.is_empty() { continue; }
+        anyhow::ensure!(matches_climber_variant(&body, &alias), "Unexpected partner script");
+        if local.is_none() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+                let _ = std::fs::write(path, &body);
+            }
+        }
+        return Ok(body);
+    }
+    anyhow::bail!("No separate partner attack in the mirror")
+}
+
 /// A vanilla weapon's script for one motion (`game_fly`, `effect_fly`, ... in one file), from the
 /// dump's `<fighter>/<fighter>_<weapon>/<Motion>.txt`, cached like body scripts under
 /// `script-cache/<fighter>_<weapon>/` (a miss is an empty file). Empty when there is none or
@@ -2140,7 +2175,17 @@ fn parse_attack_call(line: &str) -> Option<AttackCall> {
         .parse::<i32>()
         .or_else(|_| t[5].trim().parse::<f32>().map(|f| f as i32))
         .unwrap_or(0);
-    let kb_scaling: i32 = t[6].trim().parse().ok()?;
+    let raw_kbg = t[6].trim();
+    let (kb_scaling, native_kbg) = match raw_kbg.parse::<i32>() {
+        Ok(value) => (value, None),
+        Err(_) => {
+            let value = raw_kbg.parse::<f32>().ok()?;
+            if !value.is_finite() || !(0.0..i32::MAX as f32).contains(&value) {
+                return None;
+            }
+            if value.fract() == 0.0 { (value as i32, None) } else { (0, Some(value)) }
+        }
+    };
     let fkb: i32 = t[7].trim().parse().ok()?;
     let kb_base: i32 = t[8].trim().parse().ok()?;
     let size: f32 = t[9].trim().parse().ok()?;
@@ -2202,6 +2247,7 @@ fn parse_attack_call(line: &str) -> Option<AttackCall> {
         damage,
         angle,
         kb_scaling,
+        native_kbg,
         fkb,
         kb_base,
         size,
@@ -3747,7 +3793,7 @@ fn emit_attack(call: &AttackCall, indent: &str) -> String {
         bone = bone,
         dmg = num(call.damage),
         angle = call.angle,
-        kbs = call.kb_scaling,
+        kbs = call.native_kbg.map_or_else(|| call.kb_scaling.to_string(), |v| v.to_string()),
         fkb = call.fkb,
         kbb = call.kb_base,
         size = num(call.size),
@@ -7651,6 +7697,7 @@ unsafe extern "C" fn expression_bad(agent: &mut L2CAgentBase) {
             damage: 8.0,
             angle: 361,
             kb_scaling: 100,
+            native_kbg: None,
             fkb: 0,
             kb_base: 40,
             size: 4.0,

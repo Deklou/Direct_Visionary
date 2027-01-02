@@ -14,6 +14,7 @@ mod acmd_banks;
 mod standalone_runtime;
 mod node_ranges;
 mod hitbox_lifetime;
+mod climber_scripts;
 mod hitbox_transitions;
 #[cfg(test)]
 mod edit_consistency_tests;
@@ -3406,6 +3407,7 @@ pub struct VisionaryApp {
     /// cache keys without re-hashing labels or rescanning files.
     capture_motion_names: HashMap<(i32, u64), String>,
     fetching_acmd: bool,
+    climber_script: Option<climber_scripts::Comparison>,
     acmd_error: Option<String>,
     show_add_hitbox: bool,
     add_hitbox_category: u8,
@@ -4066,6 +4068,7 @@ impl VisionaryApp {
             move_list: Vec::new(),
             capture_motion_names: HashMap::new(),
             fetching_acmd: false,
+            climber_script: None,
             acmd_error: None,
             show_add_hitbox: false,
             add_hitbox_category: 0,
@@ -11172,6 +11175,7 @@ impl VisionaryApp {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(self.state.selected_move.is_some(), |ui| {
                 ui.menu_button("Move…", |ui| {
+                    self.climber_script_menu(ui);
                     let btn_text = if self.fetching_acmd {
                         "Loading…"
                     } else if self.state.acmd_source.is_empty() {
@@ -11802,13 +11806,17 @@ impl VisionaryApp {
                                         "KB Base",
                                         original.number(|h| Some(h.kb_base)),
                                     );
-                                    wide_slider_i32(
-                                        ui,
-                                        &mut hb.kb_scaling,
-                                        0..=200,
-                                        "KB Scaling",
-                                        original.number(|h| Some(h.kb_scaling)),
-                                    );
+                                    if let Some(value) = hb.native_kbg {
+                                        ui.label(format!("KB Scaling {value} (source, read only)"));
+                                    } else {
+                                        wide_slider_i32(
+                                            ui,
+                                            &mut hb.kb_scaling,
+                                            0..=200,
+                                            "KB Scaling",
+                                            original.number(|h| Some(h.kb_scaling)),
+                                        );
+                                    }
                                     wide_slider_i32(
                                         ui,
                                         &mut hb.fkb,
@@ -23961,7 +23969,8 @@ If you step every basis for a                          type and NONE of them mat
             bone_name,
             damage: f32_at(3).unwrap_or(0.0),
             angle: i64_at(4).unwrap_or(0) as i32,
-            kb_scaling: i64_at(5).unwrap_or(0) as i32,
+            kb_scaling: if f32_at(5).is_some_and(|v| v.fract() != 0.) { 0 } else { i64_at(5).unwrap_or(0) as i32 },
+            native_kbg: f32_at(5).filter(|v| v.is_finite() && v.fract() != 0.),
             fkb: i64_at(6).unwrap_or(0) as i32,
             kb_base: i64_at(7).unwrap_or(0) as i32,
             size: f32_at(8).unwrap_or(1.0),
@@ -29890,7 +29899,7 @@ If you step every basis for a                          type and NONE of them mat
     /// diff, an explicitly edited value can replace a sentinel while every untouched slot keeps
     /// its exact Lua value and type.
     fn attack_source_signature(hit: &crate::data::Hitbox) -> [f32; 5] {
-        [hit.damage, hit.angle as f32, hit.kb_scaling as f32, hit.fkb as f32, hit.kb_base as f32]
+        [hit.damage, hit.angle as f32, hit.native_kbg.unwrap_or(hit.kb_scaling as f32), hit.fkb as f32, hit.kb_base as f32]
     }
 
     /// Preserve the normal frame window; custom playback may identify a distinct native
@@ -30139,7 +30148,7 @@ If you step every basis for a                          type and NONE of them mat
     ) -> Option<Vec<crate::game_link::LuaArgWire>> {
         use crate::game_link::LuaArgWire as A;
         use crate::param_labels as pl;
-        if h.category != 0
+        if h.native_kbg.is_some() || h.category != 0
             || h.id > 7
             || !matches!(h.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
             || h.bone_name.trim().is_empty()
@@ -30210,6 +30219,7 @@ If you step every basis for a                          type and NONE of them mat
         donor: Option<&crate::game_link::CaptureLine>,
     ) -> Option<Vec<crate::game_link::LuaArgWire>> {
         use crate::game_link::LuaArgWire as A;
+        if h.native_kbg.is_some() { return None; }
         let mut args = donor.filter(|d| d.args.len() >= 36)?.args.clone();
         args[0] = A::Int(h.id as i64);
         args[1] = A::Int(h.part as i64);

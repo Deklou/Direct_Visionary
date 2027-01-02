@@ -207,6 +207,37 @@ fn advancing_across_an_earlier_global_clear_protects_only_the_new_window() {
 }
 
 #[test]
+fn climber_partner_decimal_kbg_survives_damage_edits_without_integer_override() {
+    let partner = ATTACK.replace("10.0, 85, 104", "6.75, 70, 154.8");
+    let mut src = source(&[(7, &partner), (12, CLEAR_ALL)]);
+    src.body = src.body.replace("game_attackairhi(", "game_attackairhi_nana(");
+    let record = edit(&src, |hits| {
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].damage, 6.75);
+        hits[0].damage = 8.25;
+    });
+    let saved: EditRecord = serde_json::from_value(json!(record)).unwrap();
+    let text = crate::acmd::preview_game_fn(&saved.script, "attack_air_hi");
+    assert!(text.contains("8.25, 70, 154.8,"));
+    let rules = collision_rules(&saved, &src, 123, &[]).unwrap();
+    assert_eq!(rules.len(), 1);
+    let fields = rules[0].overrides.as_ref().unwrap();
+    assert_eq!(fields.damage, Some(8.25));
+    assert_eq!(fields.kbg, None);
+    assert_eq!(VisionaryApp::attack_source_signature(&saved.hitboxes[0])[2], 154.8);
+    assert!(VisionaryApp::attack_args_from_hitbox(&saved.hitboxes[0]).is_none());
+}
+
+#[test]
+fn climber_partner_never_replaces_the_standard_motion_or_a_nana_named_motion() {
+    assert_eq!(crate::acmd::move_name_to_pascal("attack_air_hi"), "AttackAirHi");
+    assert_eq!(crate::acmd::move_name_to_pascal("entry_l_nana"), "EntryLNana");
+    assert_eq!(crate::acmd::acmd_script_name("game", "entry_l_nana"), "game_entrylnana");
+    let bad = ATTACK.replace("85, 104", "85, NaN");
+    assert!(crate::acmd::parse_acmd_script(&source(&[(7, &bad)]).body).editor_hitboxes().is_empty());
+}
+
+#[test]
 fn missing_or_duplicate_parts_never_validate_as_a_move() {
     let src = source(&[(6, CLEAR_ALL), (7, ATTACK), (10, CLEAR_ALL)]);
     let rec = edit(&src, |hits| hits[0].active_start = 6);

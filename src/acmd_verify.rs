@@ -725,6 +725,7 @@ fn hitbox_differences(want: &Hitbox, got: &Hitbox) -> Vec<String> {
         damage,
         angle,
         kb_scaling,
+        native_kbg,
         fkb,
         kb_base,
         size,
