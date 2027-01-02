@@ -2625,6 +2625,15 @@ mod fighter_index_tests {
         assert_eq!(settings.verified_wire().unwrap().fighters.len(), 2);
         settings.fighters.insert("ice_climber".into(), settings.global);
         assert!(settings.verified_wire().is_none());
+        let root = tempfile::tempdir().unwrap();
+        let mut app = indexed_editor(root.path(), &["popo", "nana"]);
+        app.game_link.connect_test_live(7);
+        app.roster.project.mechanics = settings;
+        app.publish_live_rule_union();
+        assert!(app.game_link.live_rejected());
+        app.roster.project.mechanics.fighters.remove("ice_climber");
+        app.publish_live_rule_union();
+        assert!(!app.game_link.live_rejected());
     }
 
     #[test]
@@ -19710,6 +19719,8 @@ If you step every basis for a                          type and NONE of them mat
             return;
         };
         let Some(snapshot) = self.roster.project.mechanics.verified_wire() else {
+            self.game_link.reject_mechanics_owners();
+            self.last_live_mechanics = None;
             self.state.status = "Mechanics not sent. Remove the duplicate or unknown fighter override.".into();
             return;
         };
@@ -19759,7 +19770,11 @@ If you step every basis for a                          type and NONE of them mat
     /// Project loading calls this only after its all-family send barrier is lifted; ordinary
     /// rebuilds use it after their narrower rule batch ends.
     fn publish_live_rule_union(&self) {
-        self.game_link.send_wavedash_mechanics(&self.roster.project.mechanics.wire());
+        if let Some(snapshot) = self.roster.project.mechanics.verified_wire() {
+            self.game_link.send_wavedash_mechanics(&snapshot);
+        } else {
+            self.game_link.reject_mechanics_owners();
+        }
         self.send_live_hitbox_rules();
         self.send_live_spawn_rules();
         self.send_live_effect_control_rules();
