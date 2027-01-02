@@ -2562,6 +2562,7 @@ pub(crate) fn fighter_kind_id(name: &str) -> Option<i32> {
         "miiswordsman" => 0x49,
         "miigunner" => 0x4a,
         "popo" | "ice_climber" => 0x4b,
+        "nana" => 0x4c,
         "packun" => 0x51,
         "jack" => 0x52,
         "brave" => 0x53,
@@ -2579,8 +2580,7 @@ pub(crate) fn fighter_kind_id(name: &str) -> Option<i32> {
     })
 }
 
-/// Exclude exact manager, sub-fighter and boss directory names, not playable Byleth (`master`).
-/// `element` and `ptrainer` are swap managers rather than standalone playable movesets.
+/// Hide swap managers and off-roster actors. Each form and partner owns its own moveset.
 fn fighter_index_is_excluded(name: &str) -> bool {
     matches!(
         name,
@@ -2588,11 +2588,6 @@ fn fighter_index_is_excluded(name: &str) -> bool {
             | "element"
             | "ptrainer"
             | "ptrainer_low"
-            | "pfushigisou"
-            | "pzenigame"
-            | "plizardon"
-            | "nana"
-            | "popo"
             | "miienemyf"
             | "miienemyg"
             | "miienemys"
@@ -2606,6 +2601,61 @@ fn fighter_index_is_excluded(name: &str) -> bool {
 #[cfg(test)]
 mod fighter_index_tests {
     use super::{fighter_index_is_excluded, fighter_kind_id};
+
+    pub(super) fn indexed_editor(root: &std::path::Path, names: &[&str]) -> super::VisionaryApp {
+        for name in names {
+            let dir = root.join("fighter").join(name).join("motion/body/c00");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("motion_list.bin"), []).unwrap();
+        }
+        let mut app = super::VisionaryApp::initial_state(
+            egui::Context::default(), Default::default(), None, Vec::new(), Default::default(), false,
+        );
+        app.state.data_root = Some(root.to_owned());
+        app.reindex_fighters();
+        app
+    }
+
+    #[test]
+    fn all_playable_sources_are_indexed_with_their_own_kind() {
+        // 13.0.5 kind order, including Nana. Skip Giga Bowser and the three enemy Miis.
+        let sources: [&str; 90] = [
+            "mario", "donkey", "link", "samus", "samusd", "yoshi", "kirby", "fox", "pikachu",
+            "luigi", "ness", "captain", "purin", "peach", "daisy", "koopa", "sheik", "zelda",
+            "mariod", "pichu", "falco", "marth", "lucina", "younglink", "ganon", "mewtwo", "roy",
+            "chrom", "gamewatch", "metaknight", "pit", "pitb", "szerosuit", "wario", "snake",
+            "ike", "pzenigame", "pfushigisou", "plizardon", "diddy", "lucas", "sonic", "dedede",
+            "pikmin", "lucario", "robot", "toonlink", "wolf", "murabito", "rockman", "wiifit",
+            "rosetta", "littlemac", "gekkouga", "palutena", "pacman", "reflet", "shulk", "koopajr",
+            "duckhunt", "ryu", "ken", "cloud", "kamui", "bayonetta", "inkling", "ridley", "simon",
+            "richter", "krool", "shizue", "gaogaen", "miifighter", "miiswordsman", "miigunner",
+            "popo", "nana",
+            "packun", "jack", "brave", "buddy", "dolly", "master", "tantan", "pickel", "edge",
+            "eflame", "elight", "demon", "trail",
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let app = indexed_editor(root.path(), &sources);
+        assert_eq!(app.state.fighters.len(), sources.len());
+        for (name, kind) in sources.into_iter().zip((0..=0x4c).chain(0x51..=0x5d)) {
+            let binding = app.acmd_binding_for_slot(name, 0)
+                .unwrap_or_else(|| panic!("missing ACMD owner for {name}"));
+            assert_eq!(binding.scope.fighter, name);
+            assert_eq!(fighter_kind_id(name), Some(kind), "{name}");
+        }
+    }
+
+    #[test]
+    fn playable_forms_and_partners_keep_distinct_labels() {
+        for (name, label) in [
+            ("pzenigame", "Squirtle"),
+            ("pfushigisou", "Ivysaur"),
+            ("plizardon", "Charizard"),
+            ("popo", "Ice Climbers · Popo"),
+            ("nana", "Ice Climbers · Nana"),
+        ] {
+            assert_eq!(crate::data::fighter_display_name(name), label);
+        }
+    }
 
     #[test]
     fn byleth_is_not_excluded_from_fighter_index() {
@@ -2621,11 +2671,6 @@ mod fighter_index_tests {
             "element",
             "ptrainer",
             "ptrainer_low",
-            "pfushigisou",
-            "pzenigame",
-            "plizardon",
-            "nana",
-            "popo",
             "miienemyf",
             "miienemyg",
             "miienemys",
