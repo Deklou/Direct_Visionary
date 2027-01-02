@@ -73,11 +73,23 @@ fn clone_fighter_moves<V: Clone>(map: &HashMap<String, V>, fighter: &str) -> Has
 }
 
 impl VisionaryApp {
+    // A provider with an alias can expose a second directory for one engine identity.
+    // The wire carries only kind and costume, so neither overlapping bank is safe.
+    pub(super) fn overlaps_kind_alias(&self, fighter: &str, slots: &[u8]) -> bool {
+        let Some(kind) = super::fighter_kind_id(fighter) else { return false };
+        self.state.fighters.iter().any(|other| {
+            !other.name.eq_ignore_ascii_case(fighter)
+                && super::fighter_kind_id(&other.name) == Some(kind)
+                && slots.iter().any(|slot| other.slots.contains(slot))
+        })
+    }
+
     /// Legacy EFF records and fighter_param rows have no logical owner identity.
     /// Only an exclusive, verified base fighter may use these shared mechanisms.
     pub(super) fn exclusive_fighter_slots(&self, fighter: &str) -> Option<Vec<u8>> {
         let entry = self.state.fighters.iter().find(|entry| entry.name.eq_ignore_ascii_case(fighter))?;
         let base = self.cancel_base_slots.get(&entry.name)?;
+        if self.overlaps_kind_alias(fighter, base) { return None; }
         let index = crate::roster::index::RosterIndex::build(
             std::slice::from_ref(entry), &self.roster.library, &self.roster.project, None,
         );

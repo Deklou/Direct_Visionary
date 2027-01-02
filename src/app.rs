@@ -2617,6 +2617,24 @@ mod fighter_index_tests {
     }
 
     #[test]
+    fn ambiguous_kind_cannot_own_two_acmd_banks_for_one_costume() {
+        for (name, alias) in [("popo", "ice_climber"), ("pzenigame", "zenigame")] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = indexed_editor(root.path(), &[name, "mario"]);
+            let old = app.acmd_binding_for_slot(name, 0).unwrap();
+            let dir = root.path().join("fighter").join(alias).join("motion/body/c00");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("motion_list.bin"), []).unwrap();
+            app.reindex_fighters();
+            assert!(app.acmd_binding_for_slot("mario", 0).is_some());
+            assert!(!app.verified_acmd_binding(&old));
+            assert!(app.acmd_binding_for_slot(name, 0).is_none());
+            assert!(app.acmd_binding_for_slot(alias, 0).is_none());
+            assert!(app.exclusive_fighter_slots(name).is_none());
+        }
+    }
+
+    #[test]
     fn all_playable_sources_are_indexed_with_their_own_kind() {
         // 13.0.5 kind order, including Nana. Skip Giga Bowser and the three enemy Miis.
         let sources: [&str; 90] = [
