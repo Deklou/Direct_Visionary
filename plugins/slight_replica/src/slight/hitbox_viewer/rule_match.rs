@@ -355,6 +355,13 @@ fn attack_rule_matches(
     if rule.inject.is_some() || rule.func.as_deref().unwrap_or("ATTACK") != func {
         return false;
     }
+    if matches!(rule.fighter_kind, Some(0x4b | 0x4c)) {
+        if let Some(signature) = rule.overrides.as_ref().and_then(|o| o.source_attack) {
+            return rule.matches(target, CAT_ATTACK, motion, id, frame)
+                && signature.iter().enumerate().all(|(index, expected)|
+                    args.get(index + 3).and_then(numeric_arg_f32) == Some(*expected));
+        }
+    }
     if use_signature {
         if let Some(signature) = rule.overrides.as_ref().and_then(|o| o.source_attack) {
             return target.matches(rule.fighter_kind, rule.costume_slots.as_deref())

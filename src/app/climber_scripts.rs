@@ -66,7 +66,35 @@ fn observed_attacks(
     }
 }
 
+pub(super) fn partner_body(fighter: &str, motion: &str, body: &str) -> bool {
+    matches!(fighter, "popo" | "nana") && crate::acmd::move_script_aliases(motion).iter()
+        .any(|alias| crate::acmd::matches_climber_variant(body, alias))
+}
+
+// A single ID in the loaded script can still have a second version in the other role.
+pub(super) fn scope_attacks(fighter: &str, native: &[Hitbox], rules: &mut [crate::game_link::HitboxRuleWire]) {
+    if !matches!(fighter, "popo" | "nana") { return; }
+    for rule in rules.iter_mut().filter(|r| r.category == 0 && r.inject.is_none()
+        && !r.suppress && r.func.as_deref().is_none_or(|f| f == "ATTACK"))
+    {
+        let Some(fields) = rule.overrides.as_mut() else { continue };
+        let mut candidates = native.iter().filter(|h| h.category == 0 && h.func == "ATTACK"
+            && rule.hitbox_id == Some(h.id.into()) && (rule.frame_start.is_none()
+                || VisionaryApp::rule_frame_window(h.active_start) == (rule.frame_start, rule.frame_end)));
+        let Some(hit) = candidates.next() else { continue };
+        if candidates.next().is_some() { continue; }
+        fields.source_attack = Some(VisionaryApp::attack_source_signature(hit));
+        rule.func = Some("ATTACK".into());
+        (rule.frame_start, rule.frame_end) = VisionaryApp::rule_frame_window(hit.active_start);
+    }
+}
+
 impl VisionaryApp {
+    pub(super) fn loaded_partner(&self) -> bool {
+        self.current_move_key().is_some_and(|key| key.split_once('/').is_some_and(|(fighter, name)|
+            partner_body(fighter, name, &self.state.loaded_body)))
+    }
+
     pub(super) fn climber_script_menu(&mut self, ui: &mut egui::Ui) {
         let Some(fighter) = self
             .state

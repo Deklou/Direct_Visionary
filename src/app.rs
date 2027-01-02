@@ -5855,6 +5855,23 @@ impl VisionaryApp {
         snapshot: Option<crate::mod_project::MoveSourceSnapshot>,
         snapshot_label: &str,
     ) {
+        if let (Some(next), Some(fighter)) = (&snapshot,
+            self.state.selected_fighter.and_then(|i| self.state.fighters.get(i)))
+        {
+            let name = &move_entry.name;
+            let key = Self::move_key(&fighter.name, name);
+            if matches!(fighter.name.as_str(), "popo" | "nana") && self.current_move_key().as_ref() == Some(&key) {
+                let partner = |body: &str| climber_scripts::partner_body(&fighter.name, name, body);
+                if partner(&self.state.loaded_body) != partner(&next.body) {
+                    if self.current_move_has_edits() || self.has_undo() || self.has_redo() {
+                        self.state.status = "Kept the current Ice Climbers script. Reset its edits before changing roles.".into();
+                        return;
+                    }
+                    // Changing the baseline is not an edit that can be undone independently.
+                    self.history_before_frame = None;
+                }
+            }
+        }
         // Dropping the receiver is cancellation: each worker owns only the sender for its own
         // channel, so a result from the previous selection has nowhere to land. Clear the
         // project half of that request at the same boundary.
@@ -6047,6 +6064,13 @@ impl VisionaryApp {
     ) {
         let key = Self::move_key(fighter, move_name);
         if let Some(saved) = self.move_source_cache.get(&key).cloned() {
+            if climber_scripts::partner_body(fighter, move_name, &saved.body)
+                != climber_scripts::partner_body(fighter, move_name, &body)
+                && (self.current_move_has_edits() || self.has_undo() || self.has_redo())
+            {
+                self.state.status = "Reload skipped. The new Ice Climbers script belongs to the other role.".into();
+                return;
+            }
             if saved.body != body {
                 let Some(move_entry) = self
                     .state
@@ -7409,6 +7433,10 @@ impl VisionaryApp {
 
     /// Write the editor's hitbox and effect-spawn edits for the open move back into source.
     fn sync_edits_to_source(&mut self) {
+        if self.loaded_partner() {
+            self.state.status = "The partner attack cannot replace the standard linked script. Use Export mod instead.".into();
+            return;
+        }
         if self.acmd_src.is_none() {
             return;
         }
@@ -8207,6 +8235,10 @@ impl VisionaryApp {
     /// export, and code that will not build or that ships numbers other than the ones on screen
     /// is worse in a source file than in a mod folder — it is the copy the user keeps.
     fn write_generated_into_source(&mut self) {
+        if self.loaded_partner() {
+            self.state.status = "The partner attack cannot replace the standard linked script. Use Export mod instead.".into();
+            return;
+        }
         if self.acmd_src.is_none() {
             return;
         }
@@ -26037,6 +26069,10 @@ If you step every basis for a                          type and NONE of them mat
                 ),
             };
 
+        let mut rules = rules;
+        if let Some((fighter, _)) = mv_key.split_once('/') {
+            climber_scripts::scope_attacks(fighter, &self.state.hitboxes_pristine, &mut rules);
+        }
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&mv_key);
         } else {
@@ -29897,6 +29933,8 @@ If you step every basis for a                          type and NONE of them mat
             let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_with_clears(
                 motion, &record.hitboxes_pristine, &record.hitboxes, &captures, &protect,
             );
+            let mut rules = rules;
+            climber_scripts::scope_attacks(&fighter, &record.hitboxes_pristine, &mut rules);
             if missing_donor || lifetime_error.is_some() || refused_retime {
                 incomplete.insert(key.clone());
             }
