@@ -955,6 +955,12 @@ fn variant_site_compares_native_float_values() {
     let (distinct, notes) = plan(&[pack(1, a.clone()), pack(2, c)]).unwrap();
     assert!(notes.is_empty());
     assert_eq!(distinct[H].as_array().unwrap().len(), 2);
+    let mut same = pack(2, b.clone());
+    same["rules"][H][0]["overrides"]["damage"] = json!(21);
+    let (merged, notes) = plan(&[pack(1, a.clone()), same]).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(merged[H].as_array().unwrap().len(), 1);
+    assert_eq!(merged[H][0]["overrides"]["source_attack"].as_array().unwrap().len(), 5);
     let (duplicate, notes) = plan(&[pack(1, a), pack(2, b)]).unwrap();
     assert!(!notes.is_empty());
     assert!(duplicate[H].as_array().unwrap().len() < 2);

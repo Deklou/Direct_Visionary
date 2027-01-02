@@ -134,6 +134,52 @@ fn variant_attack_does_not_close_a_throw_with_the_same_id() {
 }
 
 #[test]
+fn variant_attack_replacements_close_the_previous_pair() {
+    let pair = alternatives(ATTACK);
+    let mut src = pair.clone();
+    let a = pair.body.find("if powered").unwrap();
+    let b = pair.body.find("frame(agent.lua_state_agent, 13.0);").unwrap();
+    src.body.insert_str(b, &format!("frame(agent.lua_state_agent, 11.0);\n{}", &pair.body[a..b]));
+    let hits = crate::acmd::parse_acmd_script(&src.body).editor_hitboxes();
+    assert!(hits[2..].iter().all(|h| h.transition == crate::data::HitTransition::Automatic));
+    assert_eq!(
+        hits.iter().map(|h| (h.active_start, h.active_end)).collect::<Vec<_>>(),
+        [(9, 10), (9, 10), (11, 12), (11, 12)]
+    );
+}
+#[test]
+fn variant_attack_after_a_loop_stays_in_its_branch() {
+    let mut src = alternatives(ATTACK);
+    src.body = src.body.replace(
+        "frame(agent.lua_state_agent, 9.0);",
+        "for _ in 0..2 {\nwait(agent.lua_state_agent, 1.0);\n}\nframe(agent.lua_state_agent, 9.0);",
+    );
+    let r = edit(&src, |h| h.iter_mut().for_each(|x| x.damage = 18.));
+    collision_rules(&r, &src, 123, &[]).unwrap();
+}
+
+#[test]
+fn variant_attack_migrates_an_unedited_inverted_window_without_losing_another_id() {
+    let extra = ATTACK.replacen("agent, 0,", "agent, 7,", 1);
+    let mut src = alternatives(ATTACK);
+    src.body = src.body.replace("frame(agent.lua_state_agent, 13.0);",
+        &format!("if macros::is_excute(agent) {{\n{extra}\n}}\nframe(agent.lua_state_agent, 13.0);"));
+    let mut old = edit(&src, |hits| hits[2].damage = 12.);
+    old.hitboxes_pristine[0].active_end = 8;
+    old.hitboxes[0].active_end = 8;
+    old.script = rebuild_script_from_hitboxes(&crate::acmd::parse_acmd_script(&src.body), &old.hitboxes);
+    assert!(collision_rules(&old, &src, 123, &[]).is_err());
+    let mut records = std::collections::HashMap::from([(old.move_name.clone(), old)]);
+    let sources = std::collections::HashMap::from([("attack_air_hi".into(), src.clone())]);
+    crate::app::restore_variant_timing(&mut records, &sources);
+    let saved = &records["attack_air_hi"];
+    assert_eq!(saved.hitboxes[0].active_end, 12);
+    let rules = collision_rules(saved, &src, 123, &[]).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].hitbox_id, Some(7));
+}
+
+#[test]
 fn variant_attack_checks_original_arguments_frame_fighter_and_costume() {
     let src = alternatives(&ATTACK.replace("10.0, 85", "6.5, 85"));
     let record = edit(&src, |hits| {

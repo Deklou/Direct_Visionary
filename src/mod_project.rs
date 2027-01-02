@@ -419,6 +419,12 @@ impl ModProjectFile {
                 fighter.effect_calls_full.values_mut().flatten().for_each(swap);
             }
         }
+        for fighter in self.fighters.values_mut() {
+            crate::app::restore_variant_timing(&mut fighter.acmd, &fighter.move_sources);
+            for bank in &mut fighter.scoped_acmd {
+                crate::app::restore_variant_timing(&mut bank.edits.acmd, &bank.edits.move_sources);
+            }
+        }
         if self.version < 17 {
             // Identical V16 costume rules can be consolidated. Different values
             // cannot be widened safely without an explicit decision.

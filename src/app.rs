@@ -16,6 +16,7 @@ mod node_ranges;
 mod hitbox_lifetime;
 mod hitbox_transitions;
 mod attack_variants;
+pub(crate) use attack_variants::restore_variant_timing;
 #[cfg(test)]
 mod edit_consistency_tests;
 /// Main egui application for Visionary.

@@ -6459,9 +6459,8 @@ fn eval_excute_stmt(s: &ExcuteStmt, frame: f32, hitboxes: &mut Vec<Hitbox>, hurt
             {
                 row.transition = HitTransition::Automatic;
             }
-            if let Some(existing) = hitboxes
-                .iter_mut()
-                .find(|h| is_attack_category(h.category) && h.id == call.id && h.active_end == u32::MAX)
+            for existing in hitboxes.iter_mut().filter(|h|
+                is_attack_category(h.category) && h.id == call.id && h.active_end == u32::MAX)
             {
                 existing.active_end = start.saturating_sub(1).max(existing.active_start);
             }
@@ -6874,6 +6873,7 @@ fn eval_stmts(
     // Sibling alternatives start at the same clock. A later arm must not close
     // an earlier arm's hitboxes. Keep both sets for the common clear after the branch.
     let mut branch_start = None;
+    let mut arms = Vec::new();
     for (index, stmt) in stmts.iter().enumerate() {
         match stmt {
             AcmdStmt::Frame(f) => frame = *f,
@@ -7018,13 +7018,37 @@ fn eval_stmts(
                     && has_attack(body)
                     && matches!(&stmts[index + 1], AcmdStmt::RawBlock { body, .. } if has_attack(body))
                 {
-                    branch_start = Some(frame);
+                    branch_start = Some((frame, hitboxes.len()));
+                    arms.clear();
                 }
-                if let Some(start) = branch_start {
+                if let Some((start, prior)) = branch_start {
                     let mut arm = Vec::new();
                     frame = eval_stmts(body, start, &mut arm, hurt);
-                    hitboxes.extend(arm);
-                    if !more { branch_start = None; }
+                    arms.push(arm);
+                    if !more {
+                        // Only end an earlier phase when every path replaces that ID
+                        // at the same time. Sibling alternatives never close each other.
+                        for old in hitboxes[..prior].iter_mut().filter(|h|
+                            is_attack_category(h.category) && h.active_end == u32::MAX)
+                        {
+                            let next = |arm: &Vec<Hitbox>| arm.iter().find(|h|
+                                is_attack_category(h.category) && h.id == old.id).map(|h| h.active_start);
+                            let Some(at) = next(&arms[0]) else { continue };
+                            if at <= old.active_start || !arms.iter().all(|a| next(a) == Some(at)) {
+                                continue;
+                            }
+                            old.active_end = at - 1;
+                            if hurt.remember_replacements {
+                                for h in arms.iter_mut().flatten().filter(|h| h.category == 0
+                                    && h.id == old.id && h.active_start == at && h.part == old.part)
+                                {
+                                    h.transition = HitTransition::Automatic;
+                                }
+                            }
+                        }
+                        hitboxes.extend(arms.drain(..).flatten());
+                        branch_start = None;
+                    }
                 } else {
                     frame = eval_stmts(body, frame, hitboxes, hurt);
                 }

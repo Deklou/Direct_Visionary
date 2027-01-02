@@ -1970,10 +1970,10 @@ impl GameLink {
     /// Send a scoped full replacement only to a plugin that advertised this protocol on the
     /// current socket. An unverified target or legacy plugin receives a clear, never a rule.
     fn send_scoped_acmd_payload<T: Serialize>(&self, family: &str, rules: &[T], valid: bool) -> bool {
-        self.send_scoped_acmd_payload_checked(family, rules, valid, None)
+        self.send_scoped_acmd_payload_checked(family, rules, valid, None, false)
     }
 
-    fn send_scoped_acmd_payload_checked<T: Serialize>(&self, family: &str, rules: &[T], valid: bool, fallback: Option<&[T]>) -> bool {
+    fn send_scoped_acmd_payload_checked<T: Serialize>(&self, family: &str, rules: &[T], valid: bool, fallback: Option<&[T]>, variants: bool) -> bool {
         if self.sends_suppressed() {
             return false;
         }
@@ -1983,6 +1983,9 @@ impl GameLink {
             serde_json::to_string(&serde_json::json!({ (scoped_key.clone()): rules })).ok());
         let clear = format!("<TCP_MESSAGE>{{\"{family}\":[]}}</TCP_MESSAGE>");
         let Ok(mut shared) = self.shared.lock() else { return false; };
+        if variants && !shared.live.enabled && !shared.live.attack_variants {
+            return false;
+        }
         if !valid && shared.live.block_family(&scoped_key) { return false; }
         let supported = valid && shared.status == LinkStatus::Connected
             && shared.client_id.is_some() && if family == "effect_aliases" {
@@ -2529,7 +2532,8 @@ impl GameLink {
                 fighter_kind: *fighter_kind, costume_slots: *costume_slots, rule: *rule,
             }).collect::<Vec<_>>()
         });
-        self.send_scoped_acmd_payload_checked("hitbox_rules", &scoped, valid, fallback.as_deref())
+        let variants = rules.iter().any(|(_, _, r)| r.func.as_deref() == Some("ATTACK_VARIANT"));
+        self.send_scoped_acmd_payload_checked("hitbox_rules", &scoped, valid, fallback.as_deref(), variants)
     }
 
     pub fn supports_native_hurtbox_ranges(&self) -> bool {
@@ -4421,6 +4425,20 @@ mod tests {
             "GiveClientId": { "client_id": 7, "scoped_acmd": true }
         }))]);
         link
+    }
+
+    #[test]
+    fn legacy_scoped_socket_never_receives_variants() {
+        let link = scoped_acmd_link();
+        let rule = HitboxRuleWire {
+            motion: 7, category: 0, hitbox_id: Some(0), suppress: false,
+            frame_start: Some(8.), frame_end: Some(8.5), inject: None,
+            func: Some("ATTACK_VARIANT".into()),
+            overrides: Some(HbOverridesWire { damage: Some(21.), source_attack: Some([1.; 5]),
+                ..Default::default() }),
+        };
+        assert!(!link.send_scoped_hitbox_rules(&[(0, &[0], &rule)]));
+        assert!(link.shared.lock().unwrap().outbox.iter().all(|s| !s.contains("ATTACK_VARIANT")));
     }
 
     #[test]

@@ -135,7 +135,21 @@ pub(super) fn patch(original: &AcmdScript, new: &[Hitbox]) -> Option<AcmdScript>
         for stmt in stmts {
             match stmt {
                 AcmdStmt::RawBlock { body, .. } => visit(body, rows)?,
-                AcmdStmt::Loop { .. } => return None,
+                AcmdStmt::Loop { count, body } => {
+                    // One source call is shared by every iteration. Accept only
+                    // a single consistent rewrite of the entire loop body.
+                    for turn in 0..*count {
+                        if turn == 0 {
+                            visit(body, rows)?;
+                        } else {
+                            let mut check = body.clone();
+                            visit(&mut check, rows)?;
+                            if serde_json::to_value(&check).ok()? != serde_json::to_value(&*body).ok()? {
+                                return None;
+                            }
+                        }
+                    }
+                }
                 AcmdStmt::Excute(block) => {
                     for call in block {
                         if let ExcuteStmt::Attack(attack) = call {
@@ -170,4 +184,41 @@ pub(super) fn patch(original: &AcmdScript, new: &[Hitbox]) -> Option<AcmdScript>
     let mut rows = new.iter().filter(|h| h.category == 0);
     visit(&mut out.stmts, &mut rows)?;
     rows.next().is_none().then_some(out)
+}
+
+// Before the branch clock was separated, an alternative could end before
+// it started. Recover only a verified flat record with unedited native timing.
+pub(crate) fn restore_variant_timing(
+    records: &mut std::collections::HashMap<String, crate::data::EditRecord>,
+    sources: &std::collections::HashMap<String, crate::mod_project::MoveSourceSnapshot>,
+) {
+    for (name, record) in records {
+        let saved = &record.hitboxes_pristine;
+        if !saved.iter().any(|h| h.active_end < h.active_start)
+            || !has_variants(saved) || saved.len() != record.hitboxes.len()
+        { continue; }
+        let Some(source) = sources.get(name) else { continue };
+        let original = crate::acmd::parse_acmd_script(&source.body);
+        let mut native = original.editor_hitboxes();
+        if native.len() != saved.len() { continue; }
+        let mut current = record.hitboxes.clone();
+        let same = native.iter_mut().zip(saved).zip(&mut current).all(|((p, old), edited)| {
+            p.bone_name.clone_from(&old.bone_name);
+            let mut was = old.clone();
+            if was.active_end < was.active_start && edited.active_end == was.active_end {
+                was.active_end = p.active_end;
+                edited.active_end = p.active_end;
+            }
+            let mut expected = was.clone();
+            expected.damage = edited.damage;
+            was == *p && expected == *edited
+        });
+        if !same { continue; }
+        let flat = super::rebuild_script_from_hitboxes(&original, &record.hitboxes);
+        if serde_json::to_value(&flat).ok() != serde_json::to_value(&record.script).ok() { continue; }
+        let Some(script) = patch(&original, &current) else { continue };
+        record.script = script;
+        record.hitboxes_pristine = native;
+        record.hitboxes = current;
+    }
 }

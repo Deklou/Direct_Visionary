@@ -497,6 +497,10 @@ fn attack_float(field: &str, value: &Value) -> Option<f32> {
 }
 
 fn same_field(field: &str, a: &Value, b: &Value) -> bool {
+    if field == "source_attack" {
+        let floats = |v: &Value| serde_json::from_value::<[f32; 5]>(v.clone()).ok();
+        return a == b || floats(a).zip(floats(b)).is_some_and(|(x, y)| x == y);
+    }
     a == b || attack_float(field, a).zip(attack_float(field, b))
         .is_some_and(|(x, y)| x.to_bits() == y.to_bits())
 }
