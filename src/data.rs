@@ -2829,9 +2829,7 @@ pub enum AcmdStmt {
     /// emitting that would *add* an `if macros::is_excute(agent) {` the source never wrote,
     /// which is both a behaviour change and a round-trip failure.
     ///
-    /// Only sound calls are parsed into this today. A bare `ATTACK` in a `game_` script stays
-    /// `Raw`, exactly as it did before, because nothing has measured whether one exists or what
-    /// the timeline should do with it.
+    /// Also used for the unguarded ATTACK and HIT_NODE calls in Ivysaur's aerials.
     Bare(Box<ExcuteStmt>),
     /// `macros::FT_MOTION_RATE(agent, r)` — the animation's playback rate from here on.
     ///
@@ -3349,6 +3347,12 @@ impl AcmdScript {
                             }
                             *seen += 1;
                         }
+                    }
+                    AcmdStmt::Bare(call) if is_hurt_stmt(call) => {
+                        if *seen == site {
+                            return Some(call);
+                        }
+                        *seen += 1;
                     }
                     AcmdStmt::Loop { body, .. } | AcmdStmt::RawBlock { body, .. } => {
                         if let Some(found) = walk(body, site, seen) {

@@ -19512,6 +19512,13 @@ If you step every basis for a                          type and NONE of them mat
             .entries
             .get(fighter)
             .and_then(|moves| moves.get(move_name));
+        let mut restored = record.filter(|r| r.hitboxes_pristine.is_empty() && !hitboxes_pristine.is_empty()).cloned();
+        if let Some(copy) = &mut restored {
+            if !restore_bare_rows(copy, &game_pristine, &hitboxes_pristine) {
+                return None;
+            }
+        }
+        let record = restored.as_ref().or(record);
         let game = record
             .map(|record| record.script.clone())
             .unwrap_or_else(|| game_pristine.clone());
@@ -20235,6 +20242,11 @@ If you step every basis for a                          type and NONE of them mat
         else {
             return false;
         };
+        let mut record = record;
+        if !restore_bare_rows(&mut record, &self.state.script, &self.state.hitboxes_pristine) {
+            self.state.status = format!("Could not verify the saved unguarded attacks for {key}.");
+            return false;
+        }
         if self.state.hitboxes_pristine.is_empty() && !record.hitboxes_pristine.is_empty() {
             self.state.hitboxes_pristine = record.hitboxes_pristine;
         }
@@ -39217,6 +39229,59 @@ fn find_nuanmb(
     None
 }
 
+// Older projects treated unguarded ATTACKs as text. Never interpret their
+// empty collision list as a request to suppress all newly recognized IDs.
+pub(crate) fn restore_bare_rows(
+    record: &mut crate::data::EditRecord,
+    native: &crate::data::AcmdScript,
+    rows: &[Hitbox],
+) -> bool {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    if !record.hitboxes_pristine.is_empty() || !record.hitboxes.is_empty() || rows.is_empty()
+        || !native.stmts.iter().any(|s| matches!(s,
+            AcmdStmt::Bare(call) if matches!(call.as_ref(), ExcuteStmt::Attack(_))))
+    {
+        return true;
+    }
+    let raw: Vec<_> = record.script.stmts.iter().filter_map(|s| match s {
+        AcmdStmt::Raw(line) if crate::acmd::bare_collision(line).is_some() => Some(s.clone()),
+        _ => None,
+    }).collect();
+    if raw.is_empty() { return true; }
+    // Recover the native clears only after checking that re-creating the old
+    // representation preserves all other commands, including edited work flags.
+    let mut recovered = native.clone();
+    for flag in record.script.to_work_flag_events() {
+        let Some(call) = recovered.work_flag_stmt_mut(flag.site) else { return false };
+        *call = flag.call;
+    }
+    for energy in record.script.to_kinetic_energy_events() {
+        let Some(call) = recovered.kinetic_energy_stmt_mut(energy.site) else { return false };
+        *call = energy.call;
+    }
+    let mut old = recovered.clone();
+    let mut lines = raw.into_iter();
+    for stmt in &mut old.stmts {
+        if let AcmdStmt::Bare(call) = stmt {
+            if matches!(call.as_ref(), ExcuteStmt::Attack(_) | ExcuteStmt::HitStatus { .. }) {
+                let Some(AcmdStmt::Raw(line)) = lines.next() else { return false };
+                let Some(parsed) = crate::acmd::bare_collision(&line) else { return false };
+                if serde_json::to_value(&parsed).ok() != serde_json::to_value(&*stmt).ok() { return false; }
+                *stmt = AcmdStmt::Raw(line);
+            }
+        }
+    }
+    if lines.next().is_some() { return false; }
+    let flat = rebuild_script_from_hitboxes(&old, &[]);
+    if serde_json::to_value(&flat).ok() != serde_json::to_value(&record.script).ok() {
+        return false;
+    }
+    record.script = recovered;
+    record.hitboxes = rows.to_vec();
+    record.hitboxes_pristine = rows.to_vec();
+    true
+}
+
 /// Rebuild an ACMD script from the complete edited collision list while retaining every
 /// non-collision statement from the source script.
 ///
@@ -39229,8 +39294,40 @@ fn rebuild_script_from_hitboxes(
     original: &crate::data::AcmdScript,
     hitboxes: &[crate::data::Hitbox],
 ) -> crate::data::AcmdScript {
+    rebuild_collision_timeline(original, hitboxes, true)
+}
+
+fn rebuild_collision_timeline(
+    original: &crate::data::AcmdScript,
+    hitboxes: &[crate::data::Hitbox],
+    preserve_calls: bool,
+) -> crate::data::AcmdScript {
     use crate::data::{AcmdScript, AcmdStmt, ExcuteStmt};
     use std::collections::BTreeMap;
+
+    // For an all-bare attack list, patch values in place. Rebuilding the flat timeline
+    // would introduce an is_excute guard and discard the clear preceding the aerial.
+    let bare_count = original.stmts.iter().filter(|stmt| {
+        matches!(stmt, AcmdStmt::Bare(call) if matches!(call.as_ref(), ExcuteStmt::Attack(_)))
+    }).count();
+    if preserve_calls && bare_count > 0 && bare_count == hitboxes.len() {
+        let native = original.editor_hitboxes();
+        if native.len() == bare_count && native.iter().zip(hitboxes).all(|(p, h)| {
+            p.category == 0 && h.category == 0 && p.func == h.func && p.id == h.id
+                && p.active_start == h.active_start && p.active_end == h.active_end
+        }) {
+            let mut patched = original.clone();
+            let attacks = patched.stmts.iter_mut().filter_map(|stmt| {
+                let AcmdStmt::Bare(call) = stmt else { return None };
+                let ExcuteStmt::Attack(attack) = call.as_mut() else { return None };
+                Some(attack)
+            });
+            for (attack, hit) in attacks.zip(hitboxes) {
+                *attack = hit.to_attack_call();
+            }
+            return patched;
+        }
+    }
 
     /// The statements in one `is_excute` block that the rebuilt script has to carry itself.
     ///
@@ -39484,12 +39581,65 @@ fn rebuild_script_from_hitboxes(
 
     let mut timed = Vec::new();
     retain_non_collisions(&original.stmts, 0.0, &mut timed);
+    let bare_ids: BTreeSet<_> = original.stmts.iter().filter_map(|s| match s {
+        AcmdStmt::Bare(call) => match call.as_ref() {
+            ExcuteStmt::Attack(a) => Some(a.id),
+            _ => None,
+        },
+        _ => None,
+    }).collect();
+    if !bare_ids.is_empty() && !hitboxes.is_empty() {
+        // An ID moved before the setup clear must survive it. On a second edit,
+        // recognize the exact complement emitted previously, even if an earlier
+        // ATTACK is now first in the script.
+        fn setup_clear(rows: &[Hitbox], at: f32) -> Vec<ExcuteStmt> {
+            let protected = |id| rows.iter().any(|h| h.category == 0 && h.id == id
+                && (h.active_start as f32) < at && h.active_end as f32 >= at);
+            if !(0..8).any(protected) { return vec![ExcuteStmt::ClearAll]; }
+            (0..8).filter(|id| !protected(*id)).map(ExcuteStmt::Clear).collect()
+        }
+        let previous = original.editor_hitboxes();
+        let mut at = 0.;
+        let mut before_attack = true;
+        let mut inserted = 0;
+        for (index, stmt) in original.stmts.iter().enumerate() {
+            match stmt {
+                AcmdStmt::Frame(f) => at = *f,
+                AcmdStmt::Wait(f) => at += *f,
+                AcmdStmt::Bare(call) if matches!(call.as_ref(), ExcuteStmt::Attack(_)) => before_attack = false,
+                AcmdStmt::Excute(calls) => {
+                    // An entire hit can also end before this clear. A final
+                    // clear ending the last active hit is rebuilt from its duration.
+                    let setup = matches!(calls.as_slice(), [ExcuteStmt::ClearAll])
+                        && (before_attack || previous.iter().any(|h| h.active_start as f32 >= at)
+                            || !previous.iter().any(|h| h.active_end as f32 + 1. == at));
+                    let split = !before_attack && calls.iter().all(|s| matches!(s, ExcuteStmt::Clear(_)))
+                        && serde_json::to_value(calls).ok() == serde_json::to_value(setup_clear(&previous, at)).ok();
+                    if !setup && !split { continue; }
+                    let mut prefix = Vec::new();
+                    retain_non_collisions(&original.stmts[..index], 0., &mut prefix);
+                    timed.insert(prefix.len() + inserted, (at, AcmdStmt::Excute(setup_clear(hitboxes, at))));
+                    inserted += 1;
+                }
+                _ => {}
+            }
+        }
+    }
     let mut event_frames: Vec<u32> = ends.keys().chain(spawns.keys()).copied().collect();
     event_frames.sort_unstable();
     event_frames.dedup();
     for frame in event_frames {
         let mut events = ends.remove(&frame).unwrap_or_default();
-        events.extend(spawns.remove(&frame).unwrap_or_default());
+        for call in spawns.remove(&frame).unwrap_or_default() {
+            if matches!(&call, ExcuteStmt::Attack(hit) if bare_ids.contains(&hit.id)) {
+                if !events.is_empty() {
+                    timed.push((frame as f32, AcmdStmt::Excute(std::mem::take(&mut events))));
+                }
+                timed.push((frame as f32, AcmdStmt::Bare(Box::new(call))));
+            } else {
+                events.push(call);
+            }
+        }
         events.extend(after.remove(&frame).unwrap_or_default());
         if !events.is_empty() {
             timed.push((frame as f32, AcmdStmt::Excute(events)));

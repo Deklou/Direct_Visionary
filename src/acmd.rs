@@ -446,6 +446,22 @@ pub fn parse_acmd_script(source: &str) -> AcmdScript {
 
 /// Parse statements from a slice of lines starting at `pos`.
 /// Returns (statements, lines_consumed).
+pub(crate) fn bare_collision(line: &str) -> Option<AcmdStmt> {
+    let line = line.trim();
+    let call = if let Some(args) = line.strip_prefix("macros::ATTACK(")
+        .and_then(|tail| tail.trim_end_matches(';').strip_suffix(')'))
+    {
+        let fields = tokenize_args(args);
+        if fields.len() != 37 || fields[5].trim().parse::<i32>().is_err() { return None; }
+        ExcuteStmt::Attack(parse_attack_call(line)?)
+    } else if line.starts_with("macros::HIT_NODE(") {
+        parse_hurtbox_call(line)?
+    } else {
+        return None;
+    };
+    Some(AcmdStmt::Bare(Box::new(call)))
+}
+
 fn parse_stmts(lines: &[&str], mut pos: usize) -> (Vec<AcmdStmt>, usize) {
     let mut stmts = Vec::new();
 
@@ -584,11 +600,12 @@ fn parse_stmts(lines: &[&str], mut pos: usize) -> (Vec<AcmdStmt>, usize) {
             continue;
         }
 
-        // A sound played outside every `is_excute` block. Fifteen corpus `sound_` scripts end
-        // this way, and the D1c oracle found them: they parsed as `Raw`, so a move whose last
-        // footstep is written bare showed one fewer sound than it plays. Only this family is
-        // routed here — a bare collision would need the timeline to decide what an unwrapped
-        // hitbox means, which nothing has measured.
+        if let Some(stmt) = bare_collision(line) {
+            stmts.push(stmt);
+            pos += lines_consumed;
+            continue;
+        }
+
         if let Some(sound) = parse_sound_call(line) {
             stmts.push(AcmdStmt::Bare(Box::new(sound)));
             pos += lines_consumed;

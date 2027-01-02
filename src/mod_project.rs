@@ -439,6 +439,23 @@ impl ModProjectFile {
                 edits.movement = merged;
             }
         }
+        fn restore_bare(
+            records: &mut HashMap<String, EditRecord>,
+            sources: &HashMap<String, MoveSourceSnapshot>,
+        ) {
+            for (name, record) in records {
+                if !record.hitboxes_pristine.is_empty() || !record.hitboxes.is_empty() { continue; }
+                let Some(source) = sources.get(name) else { continue };
+                let script = crate::acmd::parse_acmd_script(&source.body);
+                crate::app::restore_bare_rows(record, &script, &script.editor_hitboxes());
+            }
+        }
+        for fighter in self.fighters.values_mut() {
+            restore_bare(&mut fighter.acmd, &fighter.move_sources);
+            for bank in &mut fighter.scoped_acmd {
+                restore_bare(&mut bank.edits.acmd, &bank.edits.move_sources);
+            }
+        }
         self.version = PROJECT_VERSION;
         Ok(())
     }
