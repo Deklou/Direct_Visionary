@@ -192,7 +192,7 @@ pub(crate) fn restore_variant_timing(
     records: &mut std::collections::HashMap<String, crate::data::EditRecord>,
     sources: &std::collections::HashMap<String, crate::mod_project::MoveSourceSnapshot>,
 ) {
-    for (name, record) in records {
+    'record: for (name, record) in records {
         let saved = &record.hitboxes_pristine;
         if saved.len() != record.hitboxes.len()
             || !(has_variants(saved) || saved.iter().any(|h| h.category == crate::data::CAT_ABS && h.active_end < 9999))
@@ -209,19 +209,37 @@ pub(crate) fn restore_variant_timing(
         for (row, old) in legacy.iter_mut().zip(saved) {
             row.bone_name.clone_from(&old.bone_name);
         }
-        if legacy != *saved || !damage_only(saved, &record.hitboxes) { continue; }
+        if legacy != *saved { continue; }
+        if !has_variants(&native) {
+            // A throw's nominal end is metadata, not a command. Keep the saved
+            // script intact, including camera calls and pre-existing catch order.
+            let mut rows = record.hitboxes.clone();
+            for ((before, after), edit) in saved.iter().zip(&native).zip(&mut rows) {
+                if before == after { continue; }
+                let mut expected = before.clone();
+                expected.active_end = after.active_end;
+                if expected != *after || before.category != crate::data::CAT_ABS
+                    || edit.category != before.category || edit.func != before.func
+                    || edit.id != before.id || edit.active_start != before.active_start
+                    || edit.active_end != before.active_end
+                {
+                    continue 'record;
+                }
+                edit.active_end = after.active_end;
+            }
+            record.hitboxes_pristine = native;
+            record.hitboxes = rows;
+            continue;
+        }
+        if !damage_only(saved, &record.hitboxes) { continue; }
         let flat = super::rebuild_script_from_hitboxes(&original, &record.hitboxes);
         if serde_json::to_value(&flat).ok() != serde_json::to_value(&record.script).ok() { continue; }
         let mut current = native.clone();
         for (row, edit) in current.iter_mut().zip(&record.hitboxes) {
             row.damage = edit.damage;
         }
-        record.script = if has_variants(&native) {
-            let Some(script) = patch(&original, &current) else { continue };
-            script
-        } else {
-            super::rebuild_script_from_hitboxes(&original, &current)
-        };
+        let Some(script) = patch(&original, &current) else { continue };
+        record.script = script;
         record.hitboxes_pristine = native;
         record.hitboxes = current;
     }

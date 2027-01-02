@@ -210,18 +210,33 @@ fn variant_attack_restores_both_legacy_pairs_with_an_independent_edit() {
 #[test]
 fn variant_attack_restores_a_throw_cut_off_by_the_same_id() {
     let abs = r#"macros::ATTACK_ABS(agent, *FIGHTER_ATTACK_ABSOLUTE_KIND_THROW, 0, 3.0, 50, 90, 0, 35, 0.0, 1.0, *ATTACK_LR_CHECK_F, 0.0, true, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_NONE, *ATTACK_REGION_THROW);"#;
-    let src = source(&[(1, abs), (14, ATTACK), (15, CLEAR_ALL)]);
-    let mut old = edit(&src, |hits| hits[1].damage = 12.);
-    assert_eq!(old.hitboxes[0].active_end, 9999);
-    old.hitboxes[0].active_end = 13;
-    old.hitboxes_pristine[0].active_end = 13;
-    old.script = rebuild_script_from_hitboxes(&crate::acmd::parse_acmd_script(&src.body), &old.hitboxes);
-    let mut records = std::collections::HashMap::from([(old.move_name.clone(), old)]);
-    let sources = std::collections::HashMap::from([("attack_air_hi".into(), src.clone())]);
-    crate::app::restore_variant_timing(&mut records, &sources);
-    let saved = &records["attack_air_hi"];
-    assert_eq!(saved.hitboxes[0].active_end, 9999);
-    assert_eq!(collision_rules(saved, &src, 123, &[]).unwrap().len(), 1);
+    use crate::data::{AcmdStmt as St, ExcuteStmt as Ex};
+    let cmd = "AttackModule::set_catch_only_all(agent.module_accessor, true, false);";
+    let src = source(&[(1, abs), (14, &format!("{ATTACK}\n{cmd}")), (15, CLEAR_ALL)]);
+    for index in [0, 1] {
+        let mut old = edit(&src, |hits| hits[index].damage = 12.);
+        assert_eq!(old.hitboxes[0].active_end, 9999);
+        old.hitboxes[0].active_end = 13;
+        old.hitboxes_pristine[0].active_end = 13;
+        // The former editor put the modifier in its own block before the ATTACK.
+        let pos = old.script.stmts.iter().position(|s| matches!(s, St::Frame(14.))).unwrap();
+        old.script.stmts.truncate(pos + 1);
+        old.script.stmts.extend([
+            St::Excute(vec![Ex::Raw(cmd.into())]),
+            St::Excute(vec![Ex::Attack(old.hitboxes[1].to_attack_call())]),
+            St::Frame(15.),
+            St::Excute(vec![Ex::Clear(0)]),
+        ]);
+        let original_script = json!(old.script);
+        let mut records = std::collections::HashMap::from([(old.move_name.clone(), old)]);
+        let sources = std::collections::HashMap::from([("attack_air_hi".into(), src.clone())]);
+        crate::app::restore_variant_timing(&mut records, &sources);
+        let saved = &records["attack_air_hi"];
+        assert_eq!(saved.hitboxes[0].active_end, 9999);
+        assert_eq!(json!(saved.script), original_script);
+        assert_eq!(saved.hitboxes[index].damage, 12.);
+        assert_eq!(collision_rules(saved, &src, 123, &[]).unwrap().len(), 1);
+    }
 }
 
 #[test]
