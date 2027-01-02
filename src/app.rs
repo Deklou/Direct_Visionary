@@ -15,6 +15,7 @@ mod standalone_runtime;
 mod node_ranges;
 mod hitbox_lifetime;
 mod hitbox_transitions;
+mod attack_variants;
 #[cfg(test)]
 mod edit_consistency_tests;
 /// Main egui application for Visionary.
@@ -11622,6 +11623,9 @@ impl VisionaryApp {
                                 .max(FIRST_GAME_FRAME);
                             let mut hitlag = self.attacker_hitlag_controls(idx);
                             let mut hitstun = self.additional_hitstun_controls(idx);
+                            attack_variants::group_ui(
+                                ui, &self.state.hitboxes_pristine, &mut self.state.hitboxes, idx,
+                            );
                             let originals = collision_originals(
                                 &self.state.hitboxes_pristine,
                                 &self.state.hitboxes,
@@ -25728,6 +25732,12 @@ If you step every basis for a                          type and NONE of them mat
         motion: u64, pristine: &[Hitbox], current: &[Hitbox],
         captures: &[crate::game_link::CaptureLine], protect: &BTreeSet<(u32, u32)>,
     ) -> (Vec<crate::game_link::HitboxRuleWire>, bool, Option<&'static str>, bool) {
+        if let Some(result) = attack_variants::plan(motion, pristine, current) {
+            return match result {
+                Ok(rules) => (rules, false, None, false),
+                Err(message) => (Vec::new(), false, Some(message), false),
+            };
+        }
         // Donor capture (for injecting added/retimed collisions) matched by family + id.
         let fam_prefix = |cat: u8| match cat {
             1 => "CATCH",
@@ -39390,6 +39400,10 @@ fn rebuild_script_from_hitboxes(
             }
         }
         frame
+    }
+
+    if let Some(patched) = attack_variants::patch(original, hitboxes) {
+        return patched;
     }
 
     // A continuous replacement must never leave the Part without an active slot.

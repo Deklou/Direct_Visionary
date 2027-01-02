@@ -6862,8 +6862,19 @@ fn eval_stmts(
     hitboxes: &mut Vec<Hitbox>,
     hurt: &mut WalkAccum,
 ) -> f32 {
+    fn has_attack(body: &[AcmdStmt]) -> bool {
+        body.iter().any(|stmt| match stmt {
+            AcmdStmt::Excute(block) => block.iter().any(|s| matches!(s, ExcuteStmt::Attack(_))),
+            AcmdStmt::RawBlock { body, .. } => has_attack(body),
+            _ => false,
+        })
+    }
+
     let mut frame = start_frame;
-    for stmt in stmts {
+    // Sibling alternatives start at the same clock. A later arm must not close
+    // an earlier arm's hitboxes. Keep both sets for the common clear after the branch.
+    let mut branch_start = None;
+    for (index, stmt) in stmts.iter().enumerate() {
         match stmt {
             AcmdStmt::Frame(f) => frame = *f,
             AcmdStmt::Wait(w) => frame += w,
@@ -7000,14 +7011,24 @@ fn eval_stmts(
                 hurt.next_work_module_set_site =
                     work_module_set_site_at_entry + count_work_module_set_stmts(body);
             }
-            // Walked as though the branch always runs, which is what happened before it was a
-            // block at all: its lines used to be parsed as siblings of the branch, so a hitbox
-            // inside an `if` has always shown in the editor unconditionally. Eighteen `game_`
-            // scripts in the corpus place an `ATTACK` this way. Keeping that behaviour is the
-            // point — the fix here is to the *brace*, not to the condition, and changing both
-            // at once would leave neither tested.
-            AcmdStmt::RawBlock { body, .. } => {
-                frame = eval_stmts(body, frame, hitboxes, hurt);
+            AcmdStmt::RawBlock { header, body } => {
+                let more = matches!(stmts.get(index + 1), Some(AcmdStmt::RawBlock { header, .. })
+                    if header.trim_start().starts_with("else"));
+                if hurt.remember_replacements && more && header.trim_start().starts_with("if ")
+                    && has_attack(body)
+                    && matches!(&stmts[index + 1], AcmdStmt::RawBlock { body, .. } if has_attack(body))
+                    && !hitboxes.iter().any(|h| h.active_end == u32::MAX)
+                {
+                    branch_start = Some(frame);
+                }
+                if let Some(start) = branch_start {
+                    let mut arm = Vec::new();
+                    frame = eval_stmts(body, start, &mut arm, hurt);
+                    hitboxes.extend(arm);
+                    if !more { branch_start = None; }
+                } else {
+                    frame = eval_stmts(body, frame, hitboxes, hurt);
+                }
             }
         }
     }

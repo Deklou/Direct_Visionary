@@ -1019,6 +1019,19 @@ fn collision_rules(
             bail!("saved hitbox baseline differs from source");
         }
     }
+    if let Some(plan) = super::attack_variants::plan(motion, pristine, current) {
+        let rules = plan.map_err(anyhow::Error::msg)?;
+        let patched = super::attack_variants::patch(&original, current)
+            .context("unverified conditional ATTACK layout")?;
+        if serde_json::to_value(&record.script)? != serde_json::to_value(&patched)? {
+            bail!("conditional ATTACK edit would change other commands");
+        }
+        for (p, h) in pristine.iter().zip(current).filter(|(p, h)| p != h) {
+            validate_attack_fields(h)?;
+            validate_sparse_edit(p, h)?;
+        }
+        return Ok(rules);
+    }
     let mut script = record.script.clone();
     let rate_rules = motion_rate_edits(&original, &mut script, motion)?;
     let rebuilt = rebuild_script_from_hitboxes(&original, current);

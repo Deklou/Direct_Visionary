@@ -713,6 +713,9 @@ fn distinct_windows(a: &Value, b: &Value) -> bool {
     let before = |x: &Value, y: &Value| x["frame_end"].as_f64().zip(y["frame_start"].as_f64())
         .is_some_and(|(end, start)| (end as f32) < start as f32);
     let source = &a["overrides"]["source_attack"];
+    if a["func"] == "ATTACK_VARIANT" && b["func"] == "ATTACK_VARIANT" {
+        return source != &b["overrides"]["source_attack"] || before(a, b) || before(b, a);
+    }
     (source.is_null() || source != &b["overrides"]["source_attack"]) && (before(a,b) || before(b,a))
 }
 

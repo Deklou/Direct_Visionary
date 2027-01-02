@@ -30,6 +30,92 @@ fn edit(src: &MoveSourceSnapshot, change: impl FnOnce(&mut Vec<Hitbox>)) -> Edit
     }
 }
 
+fn alternatives(second: &str) -> MoveSourceSnapshot {
+    let mut src = source(&[(9, ATTACK), (13, CLEAR_ALL)]);
+    let first = format!("if macros::is_excute(agent) {{\n{ATTACK}\n}}");
+    let other = first.replace(ATTACK, second);
+    src.body = src.body.replacen(&first, &format!("if powered {{\n{first}\n}} else {{\n{other}\n}}"), 1);
+    src
+}
+
+#[test]
+fn variant_attack_checks_original_arguments_frame_fighter_and_costume() {
+    let src = alternatives(&ATTACK.replace("10.0, 85", "6.5, 85"));
+    let record = edit(&src, |hits| {
+        assert_eq!(hits.len(), 2);
+        hits[0].damage = 21.;
+    });
+    let saved: EditRecord = serde_json::from_value(json!(record)).unwrap();
+    let rules = collision_rules(&saved, &src, 123, &[]).unwrap();
+    let (live, missing, error, refused) = VisionaryApp::collision_rules_for(
+        123, &saved.hitboxes_pristine, &saved.hitboxes, &[],
+    );
+    assert!(!missing && error.is_none() && !refused);
+    assert_eq!(json!(live), json!(rules));
+    assert_eq!(rules.len(), 1);
+    let matcher = |index: usize, frame, kind, slot, injected| {
+        let args = VisionaryApp::attack_args_from_hitbox(&saved.hitboxes_pristine[index]).unwrap();
+        test_attack_rule(&rules, 123, 0, frame, &args, "ATTACK", injected, kind, slot)
+    };
+    assert_eq!(matcher(0, 8., 0, 0, false), Some((false, Some(21.))));
+    assert_eq!(matcher(1, 8., 0, 0, false), None);
+    assert_eq!(matcher(0, 9., 0, 0, false), None);
+    assert_eq!(matcher(0, 8., 1, 0, false), None);
+    assert_eq!(matcher(0, 8., 0, 1, false), None);
+    assert_eq!(matcher(0, 8., 0, 0, true), None);
+    assert!(saved.hitboxes.iter().all(|h| (h.active_start,h.active_end) == (9,12)));
+    assert!(crate::acmd::preview_game_fn(&saved.script, "attack_air_n").contains("if powered"));
+    check_package_round_trip(saved, src.clone(), 1);
+    let both = edit(&src, |hits| {
+        hits[0].damage = 14.;
+        hits[1].damage = 12.;
+    });
+    check_package_round_trip(both, src, 2);
+}
+
+#[test]
+fn variant_attack_refuses_one_indistinguishable_call_and_allows_explicit_group_edit() {
+    let src = alternatives(ATTACK);
+    let record = edit(&src, |hits| hits[0].damage = 23.);
+    let (live, _, error, refused) = VisionaryApp::collision_rules_for(
+        123, &record.hitboxes_pristine, &record.hitboxes, &[],
+    );
+    assert!(live.is_empty() && (error.is_some() || refused));
+    assert!(collision_rules(&record, &src, 123, &[]).is_err());
+    let both = edit(&src, |hits| hits.iter_mut().for_each(|h| h.damage = 23.));
+    let rules = collision_rules(&both, &src, 123, &[]).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].overrides.as_ref().unwrap().damage, Some(23.));
+    let moved = edit(&src, |hits| hits[0].active_start += 1);
+    assert!(collision_rules(&moved, &src, 123, &[]).is_err());
+}
+
+#[test]
+fn variant_attack_leaves_an_unrelated_id_on_the_normal_planner() {
+    let source = alternatives(ATTACK);
+    let mut hits = crate::acmd::parse_acmd_script(&source.body).editor_hitboxes();
+    let mut independent = hits[0].clone();
+    independent.id = 7;
+    hits.push(independent);
+    let mut edited = hits.clone();
+    edited[2].damage = 14.;
+    let (rules, missing, error, refused) =
+        VisionaryApp::collision_rules_for(123, &hits, &edited, &[]);
+    assert!(!missing && error.is_none() && !refused);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].hitbox_id, Some(7));
+    assert!(rules[0].frame_start.is_none());
+    assert!(rules[0].overrides.as_ref().unwrap().source_attack.is_none());
+}
+
+#[test]
+fn variant_attack_starts_the_else_arm_at_the_branch_entry() {
+    let mut src = alternatives(&ATTACK.replace("10.0, 85", "6.5, 85"));
+    src.body = src.body.replace("} else {", "frame(agent.lua_state_agent, 17.0);\n} else {");
+    let hits = crate::acmd::parse_acmd_script(&src.body).editor_hitboxes();
+    assert_eq!(hits.iter().map(|h| h.active_start).collect::<Vec<_>>(), [9,9]);
+}
+
 fn preserved(rules: &[HitboxRuleWire], frame: f32, costume: i32) -> Vec<i32> {
     let scoped: Vec<_> = rules.iter().map(|r| (0, &[0u8][..], r)).collect();
     test_preserved_attack_ids(&scoped, 123, frame, 0, costume)
@@ -72,10 +158,10 @@ fn one_frame_advance_keeps_the_five_native_node_ranges_after_reload() {
         assert_eq!(inj.frame, 5.);
         assert_eq!(inj.args[2], crate::game_link::LuaArgWire::Num(11.));
     }
-    check_package_round_trip(saved, src);
+    check_package_round_trip(saved, src, 9);
 }
 
-fn check_package_round_trip(record: EditRecord, source: MoveSourceSnapshot) {
+fn check_package_round_trip(record: EditRecord, source: MoveSourceSnapshot, expected: usize) {
     use crate::mod_project::{AcmdEdits, ScopedAcmdEdits};
     use crate::roster::{edit_scope::EditScope, RosterKey};
     let binding = CancelBinding {
@@ -102,7 +188,7 @@ fn check_package_round_trip(record: EditRecord, source: MoveSourceSnapshot) {
         let mut loaded: ModProjectFile = serde_json::from_slice(&input).unwrap();
         loaded.migrate().unwrap();
         let snapshot = build_snapshot(&loaded, |owner| owner == &binding, Vec::new()).unwrap();
-        assert_eq!(snapshot["hitbox_rules_scoped"].as_array().unwrap().len(), 9);
+        assert_eq!(snapshot["hitbox_rules_scoped"].as_array().unwrap().len(), expected);
         let root = temp.path().join(version.to_string());
         std::fs::create_dir(&root).unwrap();
         let (package, _) = shared_export::package(&path, &root, snapshot, None, &loaded).unwrap();
@@ -114,7 +200,7 @@ fn check_package_round_trip(record: EditRecord, source: MoveSourceSnapshot) {
         previous = Some(bytes);
     }
     let (active, _) = registry.plan().unwrap();
-    assert_eq!(active["hitbox_rules_scoped"].as_array().unwrap().len(), 9);
+    assert_eq!(active["hitbox_rules_scoped"].as_array().unwrap().len(), expected);
 }
 
 #[test]
