@@ -584,11 +584,28 @@ fn parse_stmts(lines: &[&str], mut pos: usize) -> (Vec<AcmdStmt>, usize) {
             continue;
         }
 
-        // A sound played outside every `is_excute` block. Fifteen corpus `sound_` scripts end
-        // this way, and the D1c oracle found them: they parsed as `Raw`, so a move whose last
-        // footstep is written bare showed one fewer sound than it plays. Only this family is
-        // routed here — a bare collision would need the timeline to decide what an unwrapped
-        // hitbox means, which nothing has measured.
+        // Ivysaur creates its aerial hitboxes outside is_excute. Preserve the lack of
+        // a guard and accept only complete ordinary calls, never a partial macro or a comment.
+        if let Some(args) = line.strip_prefix("macros::ATTACK(")
+            .and_then(|tail| tail.trim_end_matches(';').strip_suffix(')'))
+        {
+            if tokenize_args(args).len() == 37 {
+                if let Some(call) = parse_attack_call(line) {
+                    stmts.push(AcmdStmt::Bare(Box::new(ExcuteStmt::Attack(call))));
+                    pos += lines_consumed;
+                    continue;
+                }
+            }
+        }
+        if line.starts_with("macros::HIT_NODE(") {
+            if let Some(call) = parse_hurtbox_call(line) {
+                stmts.push(AcmdStmt::Bare(Box::new(call)));
+                pos += lines_consumed;
+                continue;
+            }
+        }
+
+        // A sound played outside every is_excute block.
         if let Some(sound) = parse_sound_call(line) {
             stmts.push(AcmdStmt::Bare(Box::new(sound)));
             pos += lines_consumed;

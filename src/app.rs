@@ -39232,6 +39232,30 @@ fn rebuild_script_from_hitboxes(
     use crate::data::{AcmdScript, AcmdStmt, ExcuteStmt};
     use std::collections::BTreeMap;
 
+    // For an all-bare attack list, patch values in place. Rebuilding the flat timeline
+    // would introduce an is_excute guard and discard the clear preceding the aerial.
+    let bare_count = original.stmts.iter().filter(|stmt| {
+        matches!(stmt, AcmdStmt::Bare(call) if matches!(call.as_ref(), ExcuteStmt::Attack(_)))
+    }).count();
+    if bare_count > 0 && bare_count == hitboxes.len() {
+        let native = original.editor_hitboxes();
+        if native.len() == bare_count && native.iter().zip(hitboxes).all(|(p, h)| {
+            p.category == 0 && h.category == 0 && p.func == h.func && p.id == h.id
+                && p.active_start == h.active_start && p.active_end == h.active_end
+        }) {
+            let mut patched = original.clone();
+            let attacks = patched.stmts.iter_mut().filter_map(|stmt| {
+                let AcmdStmt::Bare(call) = stmt else { return None };
+                let ExcuteStmt::Attack(attack) = call.as_mut() else { return None };
+                Some(attack)
+            });
+            for (attack, hit) in attacks.zip(hitboxes) {
+                *attack = hit.to_attack_call();
+            }
+            return patched;
+        }
+    }
+
     /// The statements in one `is_excute` block that the rebuilt script has to carry itself.
     ///
     /// Exhaustive rather than `matches!(.., Raw(_))`, so adding a statement kind is a compile

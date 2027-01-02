@@ -386,3 +386,59 @@ fn first_frame_conflict_does_not_link_different_parts() {
     assert_eq!(remaining.len(), expected.len());
     assert!(expected.iter().all(|r| remaining.contains(r)));
 }
+
+#[test]
+fn ivysaur_bare_attacks_keep_their_frame_guard_and_owner_after_edit() {
+    for (frame, count) in [(12, 2), (11, 4)] {
+        let calls = (0..count).map(|id| ATTACK.replacen("agent, 0,", &format!("agent, {id},"), 1))
+            .collect::<Vec<_>>().join("\n");
+        let src = MoveSourceSnapshot {
+            body: format!(r#"unsafe extern "C" fn game_attackairhi(agent: &mut L2CAgentBase) {{
+frame(agent.lua_state_agent, {frame}.0);
+if macros::is_excute(agent) {{
+    {CLEAR_ALL}
+}}
+macros::HIT_NODE(agent, Hash40::new("flower"), *HIT_STATUS_XLU);
+{calls}
+wait(agent.lua_state_agent, 2.0);
+if macros::is_excute(agent) {{
+    {CLEAR_ALL}
+    HitModule::set_status_all(agent.module_accessor, HitStatus(*HIT_STATUS_NORMAL), 0);
+}}
+}}
+"#),
+            captures: vec![],
+        };
+        let mut record = edit(&src, |hits| {
+            assert_eq!(hits.len(), count);
+            for (id, h) in hits.iter().enumerate() {
+                assert_eq!((h.id, h.active_start, h.active_end), (id as u32, frame, frame + 1));
+            }
+            hits[0].damage = 22.25;
+        });
+        record.fighter = "pfushigisou".into();
+        let saved: EditRecord = serde_json::from_value(json!(record)).unwrap();
+        let text = crate::acmd::preview_game_fn(&saved.script, "attack_air_hi");
+        let parsed = crate::acmd::parse_acmd_script(&text);
+        assert_eq!(text.matches("macros::ATTACK(").count(), count);
+        assert_eq!(text.matches("is_excute(").count(), 2);
+        assert_eq!(parsed.editor_hitboxes(), saved.hitboxes);
+        let flower = &parsed.to_hurtboxes().0[0];
+        assert_eq!(flower.target, HurtTarget::Bone("flower".into()));
+        assert_eq!((flower.active_start, flower.active_end), (frame, frame + 1));
+        let rules = collision_rules(&saved, &src, 123, &[]).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].hitbox_id, Some(0));
+        assert_eq!(rules[0].overrides.as_ref().unwrap().damage, Some(22.25));
+    }
+}
+
+#[test]
+fn ivysaur_bare_reader_rejects_truncated_or_commented_out_calls() {
+    let bad = format!("unsafe extern \"C\" fn game_test() {{\n// {ATTACK}\nmacros::ATTACK(agent, 0);\n}}\n");
+    let script = crate::acmd::parse_acmd_script(&bad);
+    assert!(script.editor_hitboxes().is_empty());
+    assert!(crate::acmd::preview_game_fn(&script, "test").contains("macros::ATTACK(agent, 0);"));
+    let guarded = source(&[(8, ATTACK), (10, CLEAR_ALL)]);
+    assert_eq!(crate::acmd::parse_acmd_script(&guarded.body).editor_hitboxes().len(), 1);
+}
