@@ -595,3 +595,51 @@ fn ivysaur_unresolved_angle_stays_raw() {
     let symbolic = ATTACK.replace("10.0, 85", "10.0, MY_ANGLE");
     assert!(crate::acmd::bare_collision(&symbolic).is_none());
 }
+
+#[test]
+fn ivysaur_advancing_then_restoring_one_hit_keeps_the_native_clear() {
+    let source = bare_aerial();
+    let mut record = edit(&source, |hits| hits[0].active_start -= 1);
+    record.hitboxes[0].active_start += 1;
+    record.hitboxes[0].damage += 1.;
+    record.script = rebuild_script_from_hitboxes(&record.script, &record.hitboxes);
+    assert_eq!(record.script.editor_hitboxes(), record.hitboxes);
+    assert_eq!(collision_rules(&record, &source, 123, &[]).unwrap().len(), 1);
+}
+
+#[test]
+fn ivysaur_advancing_the_second_id_survives_resave() {
+    let source = bare_aerial();
+    let mut record = edit(&source, |hits| hits[1].active_start -= 1);
+    for _ in 0..2 {
+        collision_rules(&record, &source, 123, &[]).unwrap();
+        record.script = rebuild_script_from_hitboxes(&record.script, &record.hitboxes);
+    }
+}
+
+#[test]
+fn ivysaur_legacy_energy_edit_keeps_one_set_of_attacks() {
+    use crate::data::AcmdStmt;
+    let mut src = bare_aerial();
+    src.body = src.body.replace("HitModule::set_status_all(",
+        "KineticModule::resume_energy(agent.module_accessor, *FIGHTER_KINETIC_ENERGY_ID_CONTROL);\nHitModule::set_status_all(");
+    let native = crate::acmd::parse_acmd_script(&src.body);
+    let mut old = crate::acmd::parse_acmd_script(&src.body.replace("macros::ATTACK(", "old::ATTACK(")
+        .replace("macros::HIT_NODE(", "old::HIT_NODE("));
+    for stmt in &mut old.stmts {
+        if let AcmdStmt::Raw(line) = stmt {
+            *line = line.replace("old::", "macros::");
+        }
+    }
+    old.kinetic_energy_stmt_mut(0).unwrap().kinetic_energy_id = "2".into();
+    let mut record = edit(&src, |_| {});
+    record.hitboxes.clear();
+    record.hitboxes_pristine.clear();
+    record.script = rebuild_script_from_hitboxes(&old, &[]);
+    crate::app::restore_bare_rows(&mut record, &native, &native.editor_hitboxes());
+    assert_eq!(record.hitboxes_pristine.len(), 2);
+    assert_eq!(record.hitboxes, record.hitboxes_pristine);
+    assert_eq!(record.script.to_kinetic_energy_events()[0].call.kinetic_energy_id, "2");
+    let rebuilt = rebuild_script_from_hitboxes(&record.script, &record.hitboxes);
+    assert_eq!(crate::acmd::preview_game_fn(&rebuilt, "attack_air_lw").matches("macros::ATTACK(").count(), 2);
+}
