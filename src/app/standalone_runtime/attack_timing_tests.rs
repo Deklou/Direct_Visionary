@@ -390,6 +390,24 @@ fn catch_only_keeps_new_hit_clear() {
 }
 
 #[test]
+fn throw_keeps_camera_locals_and_handles_separate_execute_blocks() {
+    let cmd = "AttackModule::set_catch_only_all(agent.module_accessor, true, false);";
+    let camera = "macros::CHECK_FINISH_CAMERA(agent, x, 0);";
+    let inline = format!("let x = 17;\n{ATTACK}\n{cmd}\n{camera}");
+    let other = "macros::CHECK_FINISH_CAMERA(agent, 17, 0);";
+    for src in [source(&[(4,&inline), (7,CLEAR_ALL)]),
+        source(&[(4,&format!("{ATTACK}\n{cmd}")), (4,other), (7,CLEAR_ALL)])]
+    {
+        let r = edit(&src, |hits| hits[0].damage = 15.);
+        let text = crate::acmd::preview_game_fn(&r.script, "throw_b");
+        assert!(text.find("macros::ATTACK(").unwrap() < text.find(cmd).unwrap());
+        if let Some(start) = text.find("let x") {
+            assert!(!text[start..text.find(camera).unwrap()].contains('}'));
+        }
+    }
+}
+
+#[test]
 fn throw_keeps_catch_only_after_its_attack() {
     let modifier = "AttackModule::set_catch_only_all(agent.module_accessor, true, false);";
     let src = source(&[(4, &format!("{ATTACK}\n{modifier}")), (7, CLEAR_ALL)]);

@@ -39517,19 +39517,21 @@ fn rebuild_script_from_hitboxes(
 // affects existing attacks, so keep its trailing camera calls after the same-frame spawn.
 fn order_catch_modifiers(script: &mut crate::data::AcmdScript) {
     use crate::data::{AcmdStmt, ExcuteStmt};
-    for i in (1..script.stmts.len()).rev() {
-        let (before, after) = script.stmts.split_at_mut(i);
-        let (AcmdStmt::Excute(prefix), AcmdStmt::Excute(spawns)) = (&mut before[i - 1], &mut after[0])
-            else { continue };
-        let attack = |c: &ExcuteStmt| matches!(c, ExcuteStmt::Attack(_));
-        if !spawns.iter().any(attack) || prefix.iter().any(attack) { continue; }
-        if let Some(first) = prefix.iter().position(|c| matches!(c, ExcuteStmt::Raw(line)
-            if line.starts_with("AttackModule::set_catch_only_all(")))
-        {
-            spawns.extend(prefix.drain(first..));
-            if prefix.is_empty() {
-                script.stmts.remove(i - 1);
-            }
+    let attack = |c: &ExcuteStmt| matches!(c, ExcuteStmt::Attack(_));
+    for i in (0..script.stmts.len()).rev() {
+        let (before, after) = script.stmts.split_at_mut(i + 1);
+        let AcmdStmt::Excute(prefix) = &mut before[i] else { continue };
+        if prefix.iter().any(attack) { continue; }
+        let Some(first) = prefix.iter().position(|c| matches!(c, ExcuteStmt::Raw(line)
+            if line.starts_with("AttackModule::set_catch_only_all("))) else { continue };
+        // Keep local variables and their uses in the same scope. Do not cross
+        // a frame, a wait or a conditional to look for an attack.
+        for (offset, stmt) in after.iter_mut().enumerate() {
+            let AcmdStmt::Excute(spawns) = stmt else { break };
+            if !spawns.iter().any(attack) { continue; }
+            prefix.splice(first..first, spawns.drain(..));
+            script.stmts.remove(i + 1 + offset);
+            break;
         }
     }
 }
