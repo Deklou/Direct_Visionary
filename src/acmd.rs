@@ -407,7 +407,28 @@ pub(crate) fn matches_climber_variant(body: &str, motion: &str) -> bool {
         .is_some_and(|name| name == climber_variant_name(motion))
 }
 
+// Only the attack script was identified. Keep the other categories on their standard source.
+pub(crate) fn climber_attack_body(standard: &str, partner: &str, motion: &str) -> Option<String> {
+    let game = extract_function(partner, "game_")?;
+    let standard_name = declared_fn_name(&extract_function(standard, "game_")?)?;
+    let partner_name = declared_fn_name(&game)?;
+    if !acmd_script_candidates("game", motion).contains(&standard_name)
+        || partner_name != format!("{standard_name}_nana")
+    {
+        return None;
+    }
+    Some(merge_project_over_mirror_blocked(&game, &["game_"], &[], standard))
+}
+
 pub(crate) fn fetch_climber_variant(fighter: &str, motion: &str) -> anyhow::Result<String> {
+    climber_variant(fighter, motion, true)
+}
+
+pub(crate) fn cached_climber_variant(fighter: &str, motion: &str) -> Option<String> {
+    climber_variant(fighter, motion, false).ok()
+}
+
+fn climber_variant(fighter: &str, motion: &str, fetch: bool) -> anyhow::Result<String> {
     anyhow::ensure!(matches!(fighter, "popo" | "nana"), "Not an Ice Climber");
     for alias in move_script_aliases(motion) {
         let pascal = format!("{}_Nana", move_name_to_pascal(&alias));
@@ -417,7 +438,8 @@ pub(crate) fn fetch_climber_variant(fighter: &str, motion: &str) -> anyhow::Resu
         let local = cached_script_body_at(&path);
         let body = match &local {
             Some(body) => body.clone(),
-            None => fetch_dump_file(fighter, fighter, &pascal)?,
+            None if fetch => fetch_dump_file(fighter, fighter, &pascal)?,
+            None => continue,
         };
         if body.is_empty() { continue; }
         anyhow::ensure!(matches_climber_variant(&body, &alias), "Unexpected partner script");

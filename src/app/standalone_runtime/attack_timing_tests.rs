@@ -208,9 +208,18 @@ fn advancing_across_an_earlier_global_clear_protects_only_the_new_window() {
 
 #[test]
 fn climber_partner_decimal_kbg_survives_damage_edits_without_integer_override() {
-    let partner = ATTACK.replace("10.0, 85, 104", "6.75, 70, 154.8");
-    let mut src = source(&[(7, &partner), (12, CLEAR_ALL)]);
-    src.body = src.body.replace("game_attackairhi(", "game_attackairhi_nana(");
+    let mut standard = source(&[(7, ATTACK), (12, CLEAR_ALL)]);
+    standard.body.push_str("unsafe extern \"C\" fn sound_attackairhi() {}\n");
+    let partner = standard.body.replace("10.0, 85, 104", "6.75, 70, 154.8")
+        .replace("attackairhi(", "attackairhi_nana(");
+    let combined = crate::acmd::climber_attack_body(&standard.body, &partner, "attack_air_hi").unwrap();
+    assert!(combined.contains("game_attackairhi_nana("));
+    assert!(combined.contains("sound_attackairhi("));
+    assert!(!combined.contains("sound_attackairhi_nana("));
+    assert!(crate::acmd::climber_attack_body(&standard.body, &partner, "attack_air_n").is_none());
+    let src: MoveSourceSnapshot = serde_json::from_value(json!(MoveSourceSnapshot {
+        body: combined, captures: Vec::new()
+    })).unwrap();
     let record = edit(&src, |hits| {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].damage, 6.75);
@@ -219,6 +228,8 @@ fn climber_partner_decimal_kbg_survives_damage_edits_without_integer_override() 
     let saved: EditRecord = serde_json::from_value(json!(record)).unwrap();
     let text = crate::acmd::preview_game_fn(&saved.script, "attack_air_hi");
     assert!(text.contains("8.25, 70, 154.8,"));
+    let mismatch = collision_rules(&saved, &standard, 123, &[]).unwrap_err();
+    assert!(mismatch.to_string().contains("saved hitbox baseline differs from source"));
     let rules = collision_rules(&saved, &src, 123, &[]).unwrap();
     assert_eq!(rules.len(), 1);
     let fields = rules[0].overrides.as_ref().unwrap();

@@ -19041,9 +19041,18 @@ If you step every basis for a                          type and NONE of them mat
                 "Project source",
             ));
         }
-        crate::acmd::cached_script_body(fighter, move_name)
-            .filter(|body| !body.is_empty())
-            .map(|body| (body, "GitHub"))
+        let body = crate::acmd::cached_script_body(fighter, move_name).filter(|s| !s.is_empty())?;
+        // Compare a saved partner selection with the same variant, never the default script.
+        if matches!(fighter, "popo" | "nana")
+            && self.move_source_cache.get(&Self::move_key(fighter, move_name)).is_some_and(|saved| {
+                crate::acmd::move_script_aliases(move_name).iter()
+                    .any(|alias| crate::acmd::matches_climber_variant(&saved.body, alias))
+            })
+        {
+            let partner = crate::acmd::cached_climber_variant(fighter, move_name)?;
+            return Some((crate::acmd::climber_attack_body(&body, &partner, move_name)?, "Partner (_Nana)"));
+        }
+        Some((body, "GitHub"))
     }
 
     /// Resolve a local linked body even when the mirror cache is cold. A project that owns only
@@ -23429,6 +23438,16 @@ If you step every basis for a                          type and NONE of them mat
 
         let mut effects = Self::effect_calls_from_captures(&captures, &bone_rev, &eff_rev);
         let hitboxes = Self::hitboxes_from_captures(&captures, &bone_rev, &attr_labels);
+        if !self.rebuilding_project_live && !hitboxes.is_empty()
+            && !self.state.loaded_body.is_empty() && self.state.acmd_source != "Live capture"
+            && self.state.selected_fighter.and_then(|i| self.state.fighters.get(i))
+                .is_some_and(|f| matches!(f.name.as_str(), "popo" | "nana"))
+            && (hitboxes != self.state.hitboxes_pristine || self.current_move_has_edits())
+        {
+            // A raw refresh must not pair one climber's hitboxes with the other script.
+            self.state.status = "Kept the current Ice Climbers source and edits. Compare the partner script before changing attacks.".into();
+            return;
+        }
         // Scrub our own ghosts: live retime/rename/add rules re-fire spawns through the
         // game's EFFECT functions, and captures taken before the plugin's inject guard
         // recorded those replays as if the script contained them. Any captured spawn

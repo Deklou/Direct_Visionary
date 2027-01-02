@@ -22,25 +22,36 @@ fn matches_attack(hit: &Hitbox, observed: &CaptureLine) -> bool {
         && observed.args.len() == 36
         && observed.args[0].as_f32() == Some(hit.id as f32)
         && observed.args[1].as_f32() == Some(hit.part as f32)
-        && observed.args[3].as_f32() == Some(hit.damage)
-        && observed.args[4].as_f32() == Some(hit.angle as f32)
-        && observed.args[6].as_f32() == Some(hit.fkb as f32)
-        && observed.args[7].as_f32() == Some(hit.kb_base as f32)
-        && observed.args[8].as_f32() == Some(hit.size)
+        && observed.args[2].as_hash() == Some(hash40::hash40(&hit.bone_name.to_lowercase()).0)
+        && observed.args[3..8]
+            .iter()
+            .zip(VisionaryApp::attack_source_signature(hit))
+            .all(|(arg, value)| arg.as_f32() == Some(value))
+        && observed.args[8..12]
+            .iter()
+            .zip([hit.size, hit.offset_x, hit.offset_y, hit.offset_z])
+            .all(|(arg, value)| arg.as_f32() == Some(value))
 }
 
-fn variant_matches(
-    candidate: &[Hitbox],
-    other: &[Hitbox],
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attacks {
+    Standard,
+    Partner,
+}
+
+fn observed_attacks(
+    standard: &[Hitbox],
+    partner: &[Hitbox],
     captures: &[CaptureLine],
     kind: i32,
     slot: u8,
     motion: u64,
-) -> bool {
-    if candidate.is_empty() || other.is_empty() {
-        return false;
-    }
+    completed: impl FnOnce(u32) -> bool,
+) -> Option<Attacks> {
     let verified = crate::game_link::verified_saved_captures(captures, kind, motion, &[slot]);
+    if standard.is_empty() || partner.is_empty() || !completed(verified.first()?.run) {
+        return None;
+    }
     let calls: Vec<_> = verified
         .iter()
         .filter(|c| !c.common && c.func == "ATTACK")
@@ -48,7 +59,11 @@ fn variant_matches(
     let matches = |hits: &[Hitbox]| {
         hits.len() == calls.len() && hits.iter().zip(&calls).all(|(h, c)| matches_attack(h, c))
     };
-    matches(candidate) && !matches(other)
+    match (matches(standard), matches(partner)) {
+        (true, false) => Some(Attacks::Standard),
+        (false, true) => Some(Attacks::Partner),
+        _ => None,
+    }
 }
 
 impl VisionaryApp {
@@ -125,10 +140,17 @@ impl VisionaryApp {
                 return;
             }
         };
-        let partner = crate::acmd::parse_acmd_script(body).editor_hitboxes();
-        let base = crate::acmd::cached_script_body(&fighter.name, name)
-            .map(|s| crate::acmd::parse_acmd_script(&s).editor_hitboxes())
-            .unwrap_or_default();
+        let Some(standard_body) = crate::acmd::cached_script_body(&fighter.name, name) else {
+            ui.label("Standard script unavailable");
+            return;
+        };
+        let Some(partner_body) = crate::acmd::climber_attack_body(&standard_body, body, name)
+        else {
+            ui.label("Cannot verify both script names");
+            return;
+        };
+        let partner = crate::acmd::parse_acmd_script(&partner_body).editor_hitboxes();
+        let base = crate::acmd::parse_acmd_script(&standard_body).editor_hitboxes();
         let summary = |hits: &[Hitbox]| match hits.first() {
             Some(h) => format!(
                 "{} hits, first damage {}, KBG {}",
@@ -142,18 +164,34 @@ impl VisionaryApp {
         ui.label(format!("Standard • {}", summary(&base)));
         ui.label(format!("Partner (_Nana) • {}", summary(&partner)));
         let observed = self.selected_scoped_live_captures(motion);
-        let partner_only = variant_matches(&partner, &base, &observed, kind, slot, motion);
-        let standard_only = variant_matches(&base, &partner, &observed, kind, slot, motion);
-        ui.label(if partner_only {
-            "Capture matches partner attacks"
-        } else if standard_only {
-            "Capture matches standard attacks"
-        } else {
-            "Role unverified. Comparing scripts does not switch the active source."
+        let matched = observed_attacks(&base, &partner, &observed, kind, slot, motion, |run| {
+            self.game_link.capture_run_complete(Some(kind), motion, run)
         });
-        if (partner_only || standard_only) && ui.button("Use observed attacks").clicked() {
-            self.load_from_capture();
-            ui.close();
+        ui.label(match matched {
+            Some(Attacks::Partner) => "Capture matches partner attacks",
+            Some(Attacks::Standard) => "Capture matches standard attacks",
+            None => "Role unverified. Comparing scripts does not switch the active source.",
+        });
+        if let Some(variant) = matched {
+            if self.current_move_has_edits() || self.has_undo() || self.has_redo() {
+                ui.label("Source unchanged. This move has edits or undo history.");
+            } else if self.state.loaded_body != standard_body
+                && self.state.loaded_body != partner_body
+            {
+                ui.label("Source unchanged. The loaded script differs from both cached versions.");
+            } else if ui.button("Use observed attacks").clicked() {
+                let (body, label) = match variant {
+                    Attacks::Partner => (partner_body, "Partner (_Nana)"),
+                    Attacks::Standard => (standard_body, "GitHub"),
+                };
+                // Keep the parsed baseline, the saved body and the verified donor together.
+                let snapshot = crate::mod_project::MoveSourceSnapshot {
+                    body,
+                    captures: observed,
+                };
+                self.activate_move(entry.clone(), Some(snapshot), label);
+                ui.close();
+            }
         }
         ui.separator();
     }
@@ -166,79 +204,95 @@ mod tests {
 
     #[test]
     fn climber_partner_requires_a_distinguishable_scoped_performance() {
-        let h = Hitbox {
-            id: 0,
-            func: "ATTACK".into(),
-            active_start: 7,
-            damage: 6.75,
-            angle: 70,
-            size: 4.6,
-            ..Default::default()
+        let motion = hash40::hash40("attack_air_hi").0;
+        let hits = |damage, kb_scaling, native_kbg, offset_x| {
+            [(0, 4.6, 7.), (1, 3.2, 2.2)].map(|(id, size, offset_y)| Hitbox {
+                id,
+                size,
+                damage,
+                kb_scaling,
+                native_kbg,
+                offset_x,
+                offset_y,
+                active_start: 7,
+                angle: 70,
+                kb_base: 20,
+                fkb: 0,
+                func: "ATTACK".into(),
+                bone_name: "havel".into(),
+                ..Default::default()
+            })
         };
-        let mut args = vec![Arg::Nil; 36];
-        args[0] = Arg::Int(0);
-        args[1] = Arg::Int(h.part as i64);
-        args[3] = Arg::Num(6.75);
-        args[4] = Arg::Int(70);
-        args[6] = Arg::Int(h.fkb.into());
-        args[7] = Arg::Int(h.kb_base.into());
-        args[8] = Arg::Num(4.6);
-        let c = CaptureLine {
-            motion: 456,
-            kind: 0x4c,
-            costume: Some(4),
-            run: 2,
-            func: "ATTACK".into(),
-            frame: 6.,
-            common: false,
-            args,
+        let standard = hits(9., 129, None, 0.);
+        let partner = hits(6.75, 0, Some(154.8), 3.);
+        // Only the observed fields are populated. Never infer the variant from the costume.
+        let pair = |kind, slot, run, damage, kbg: Arg, x| {
+            [(0, 4.6, 7.), (1, 3.2, 2.2)].map(|(id, size, y)| {
+                let mut args = vec![Arg::Nil; 36];
+                args[..12].clone_from_slice(&[
+                    Arg::Int(id),
+                    Arg::Int(0),
+                    Arg::Hash(0x5e008fd84),
+                    Arg::Num(damage),
+                    Arg::Int(70),
+                    kbg.clone(),
+                    Arg::Int(0),
+                    Arg::Int(20),
+                    Arg::Num(size),
+                    Arg::Num(x),
+                    Arg::Num(y),
+                    Arg::Num(0.),
+                ]);
+                CaptureLine {
+                    kind,
+                    costume: Some(slot),
+                    motion,
+                    run,
+                    frame: 6.,
+                    func: "ATTACK".into(),
+                    common: false,
+                    args,
+                }
+            })
         };
-        let partner = [h.clone()];
-        let standard = [Hitbox { damage: 9., ..h }];
-        let check =
-            |calls: &[CaptureLine]| variant_matches(&partner, &standard, calls, 0x4c, 4, 456);
-        assert!(check(std::slice::from_ref(&c)));
-        assert!(!check(&[]));
-        assert!(!variant_matches(
-            &partner,
-            &partner,
-            std::slice::from_ref(&c),
-            0x4c,
-            4,
-            456
-        ));
-        for wrong in [
-            CaptureLine {
-                frame: 17.,
-                ..c.clone()
-            },
-            CaptureLine {
-                kind: 0x4b,
-                ..c.clone()
-            },
-            CaptureLine {
-                costume: Some(0),
-                ..c.clone()
-            },
-            CaptureLine {
-                costume: None,
-                ..c.clone()
-            },
-            CaptureLine {
-                common: true,
-                ..c.clone()
-            },
-            CaptureLine {
-                run: 0,
-                ..c.clone()
-            },
-            CaptureLine {
-                motion: 123,
-                ..c.clone()
-            },
-        ] {
-            assert!(!check(&[wrong]));
+        for (slot, first, second) in [(0, 25, 26), (4, 41, 42)] {
+            let lead = pair(0x4b, slot, first, 9., Arg::Int(129), 0.);
+            let other = pair(0x4c, slot, second, 6.75, Arg::Num(154.8), 3.);
+            let check = |rows: &[CaptureLine], kind, completed| {
+                observed_attacks(&standard, &partner, rows, kind, slot, motion, |r| {
+                    Some(r) == completed
+                })
+            };
+            assert_eq!(check(&lead, 0x4b, Some(first)), Some(Attacks::Standard));
+            assert_eq!(check(&other, 0x4c, Some(second)), Some(Attacks::Partner));
+            assert_eq!(check(&other, 0x4c, None), None);
+            assert_eq!(check(&other, 0x4c, Some(second + 1)), None);
+            assert_eq!(check(&other[..1], 0x4c, Some(second)), None);
+            assert_eq!(
+                observed_attacks(&partner, &partner, &other, 0x4c, slot, motion, |_| true),
+                None
+            );
+            let reject = |change: fn(&mut CaptureLine)| {
+                let mut bad = other.clone();
+                change(&mut bad[1]);
+                assert_eq!(check(&bad, 0x4c, Some(second)), None);
+            };
+            reject(|c| c.frame = 6.5);
+            reject(|c| c.kind = 0x4b);
+            reject(|c| c.costume = Some(7));
+            reject(|c| c.costume = None);
+            reject(|c| c.common = true);
+            reject(|c| c.run = 0);
+            reject(|c| c.run += 1);
+            reject(|c| c.motion += 1);
+            reject(|c| c.args[2] = Arg::Hash(0x31ed91fca));
+            reject(|c| c.args[5] = Arg::Int(154));
+            reject(|c| c.args[9] = Arg::Num(0.));
         }
+    }
+
+    #[test]
+    fn climber_partner_name_must_belong_to_the_selected_move() {
         let body = "unsafe extern \"C\" fn game_attackairhi_nana() {\n}\n";
         assert!(crate::acmd::matches_climber_variant(body, "attack_air_hi"));
         assert!(!crate::acmd::matches_climber_variant(body, "attack_air_n"));
