@@ -213,6 +213,49 @@ pub fn raw_trail_line(line: &str) -> Option<MacroSite> {
         .find_map(|(i, _)| scan_raw_trail_site(line, i, line.len()))
 }
 
+/// Preserve line numbers and literal arguments while removing commented-out code.
+pub(crate) fn without_comments(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("//") && !text.contains("/*") {
+        return text.into();
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut start = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if let Some(end) = skip_trivia(text, i) {
+            if text.as_bytes()[i] == b'/' {
+                result.push_str(&text[start..i]);
+                result.push(' ');
+                result.extend(text[i..end].chars().filter(|&ch| ch == '\n'));
+                start = end;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    result.push_str(&text[start..]);
+    result.into()
+}
+
+/// ASCII delimiters in code, ignoring quoted arguments, char literals and comments.
+pub(crate) fn delimiters(text: &str) -> impl Iterator<Item = u8> + '_ {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while let Some(&byte) = text.as_bytes().get(i) {
+            if let Some(end) = skip_trivia(text, i) {
+                i = end;
+            } else {
+                i += 1;
+                if matches!(byte, b'{' | b'}' | b'(' | b')') {
+                    return Some(byte);
+                }
+            }
+        }
+        None
+    })
+}
+
 /// If `i` starts a comment, string, or char literal, the offset just past it.
 ///
 /// The scanners walk byte by byte, so `i` can land inside a multi-byte character — a

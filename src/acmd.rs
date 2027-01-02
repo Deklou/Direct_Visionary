@@ -433,7 +433,8 @@ pub fn parse_acmd_script(source: &str) -> AcmdScript {
         None if holds_acmd_function(source) => return AcmdScript::default(),
         None => source,
     };
-    let lines: Vec<&str> = source.lines().collect();
+    let code = crate::acmd_src::without_comments(source);
+    let lines: Vec<&str> = code.lines().collect();
     // Skip the function signature line and closing brace
     let body_lines = if lines.len() >= 2 {
         &lines[1..lines.len() - 1]
@@ -459,22 +460,32 @@ fn parse_stmts(lines: &[&str], mut pos: usize) -> (Vec<AcmdStmt>, usize) {
             continue;
         }
 
-        // for _ in 0..N { ... }
-        if let Some(count) = parse_for_loop_header(line) {
-            // Find the matching closing brace
+        // A truncated or single-line block has no separate body to slice.
+        let count = parse_for_loop_header(line);
+        let opens = line.ends_with('{');
+        let body_end = if count.is_some() || line.contains("is_excute") || opens {
+            let (end, depth) = find_block_end(lines, pos);
+            if depth != 0 || end < pos + lines_consumed {
+                stmts.push(AcmdStmt::Raw(line.to_string()));
+                pos += lines_consumed;
+                continue;
+            }
+            end
+        } else {
+            pos
+        };
+        if let Some(count) = count {
             let body_start = pos + lines_consumed;
-            let (body_lines_end, _) = find_block_end(lines, pos);
-            let body_slice = &lines[body_start..body_lines_end];
+            let body_slice = &lines[body_start..body_end];
             let (body, _) = parse_stmts(body_slice, 0);
             stmts.push(AcmdStmt::Loop { count, body });
-            pos = body_lines_end + 1;
+            pos = body_end + 1;
             continue;
         }
 
         // if macros::is_excute(agent) { ... }
         if line.contains("is_excute") {
             let body_start = pos + lines_consumed;
-            let (body_end, _) = find_block_end(lines, pos);
             let excute_stmts = parse_excute_block(&lines[body_start..body_end]);
             stmts.push(AcmdStmt::Excute(excute_stmts));
             pos = body_end + 1;
@@ -532,7 +543,6 @@ fn parse_stmts(lines: &[&str], mut pos: usize) -> (Vec<AcmdStmt>, usize) {
             || line.contains("fn visionary_set_air("))
             && line.ends_with('{')
         {
-            let (body_end, _) = find_block_end(lines, pos);
             pos = body_end + 1;
             continue;
         }
@@ -540,9 +550,8 @@ fn parse_stmts(lines: &[&str], mut pos: usize) -> (Vec<AcmdStmt>, usize) {
         // Any other line that opens a block — a runtime branch, its `else`, a `for` whose
         // count could not be read. The body is walked, so a `frame()` or a hitbox inside a
         // branch is still seen; the brace is kept, so the function still closes.
-        if line.ends_with('{') {
+        if opens {
             let body_start = pos + lines_consumed;
-            let (body_end, _) = find_block_end(lines, pos);
             let (body, _) = parse_stmts(&lines[body_start..body_end], 0);
             stmts.push(AcmdStmt::RawBlock {
                 header: line.to_string(),
@@ -552,18 +561,18 @@ fn parse_stmts(lines: &[&str], mut pos: usize) -> (Vec<AcmdStmt>, usize) {
             // one physical line (`} else {`). `find_block_end` stops at the first closing brace,
             // so parse that sibling block here rather than feeding the combined line back into
             // the recursive walker (which would otherwise produce an inverted slice).
-            if let Some(else_header) = combined_else_header(lines[body_end]) {
-                let else_body_start = body_end + 1;
-                let (else_body_end, _) = find_else_block_end(lines, body_end);
-                let (else_body, _) = parse_stmts(&lines[else_body_start..else_body_end], 0);
-                stmts.push(AcmdStmt::RawBlock {
-                    header: else_header,
-                    body: else_body,
-                });
-                pos = else_body_end + 1;
-            } else {
-                pos = body_end + 1;
+            let mut end = body_end;
+            while let Some(header) = combined_else_header(lines[end]) {
+                let (next, depth) = find_else_block_end(lines, end);
+                if depth != 0 || next <= end {
+                    stmts.push(AcmdStmt::Raw(header));
+                    break;
+                }
+                let (body, _) = parse_stmts(&lines[end + 1..next], 0);
+                stmts.push(AcmdStmt::RawBlock { header, body });
+                end = next;
             }
+            pos = end + 1;
             continue;
         }
 
@@ -803,10 +812,10 @@ fn parse_excute_block(lines: &[&str]) -> Vec<ExcuteStmt> {
 fn find_block_end(lines: &[&str], start: usize) -> (usize, i32) {
     let mut depth = 0i32;
     for (i, line) in lines[start..].iter().enumerate() {
-        for ch in line.chars() {
+        for ch in crate::acmd_src::delimiters(line) {
             match ch {
-                '{' => depth += 1,
-                '}' => {
+                b'{' => depth += 1,
+                b'}' => {
                     depth -= 1;
                     if depth == 0 {
                         return (start + i, 0);
@@ -833,10 +842,10 @@ fn combined_else_header(line: &str) -> Option<String> {
 fn find_else_block_end(lines: &[&str], combined_line: usize) -> (usize, i32) {
     let mut depth = 1i32;
     for (i, line) in lines.iter().enumerate().skip(combined_line + 1) {
-        for ch in line.chars() {
+        for ch in crate::acmd_src::delimiters(line) {
             match ch {
-                '{' => depth += 1,
-                '}' => {
+                b'{' => depth += 1,
+                b'}' => {
                     depth -= 1;
                     if depth == 0 {
                         return (i, 0);
@@ -885,71 +894,13 @@ fn logical_lines(lines: &[&str]) -> Vec<String> {
 
 /// Count parentheses that participate in Rust syntax, ignoring strings and comments.
 fn parenthesis_delta(line: &str) -> i32 {
-    let bytes = line.as_bytes();
-    let mut delta = 0;
-    let mut in_string = false;
-    let mut in_char = false;
-    let mut escaped = false;
-    let mut block_comment = false;
-    let mut i = 0;
+    delimiter_delta(line, b'(', b')')
+}
 
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if block_comment {
-            if byte == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_string || in_char {
-            if escaped {
-                escaped = false;
-                i += 1;
-            } else if byte == b'\\' {
-                escaped = true;
-                i += 1;
-            } else if (in_string && byte == b'"') || (in_char && byte == b'\'') {
-                in_string = false;
-                in_char = false;
-                i += 1;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        match byte {
-            b'/' if bytes.get(i + 1) == Some(&b'/') => break,
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                block_comment = true;
-                i += 2;
-            }
-            b'"' => {
-                in_string = true;
-                i += 1;
-            }
-            b'\'' => {
-                // A lifetime has no closing quote, while a character literal does. Treating
-                // both as quoted text is safe for the ACMD source forms this helper sees: a
-                // lifetime never contains parentheses, and a character literal may.
-                in_char = true;
-                i += 1;
-            }
-            b'(' => {
-                delta += 1;
-                i += 1;
-            }
-            b')' => {
-                delta -= 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    delta
+fn delimiter_delta(line: &str, open: u8, close: u8) -> i32 {
+    crate::acmd_src::delimiters(line)
+        .map(|byte| i32::from(byte == open) - i32::from(byte == close))
+        .sum()
 }
 
 /// The four ACMD categories, in the order a dumped script file writes them.
@@ -1016,7 +967,7 @@ fn is_function_header(trimmed: &str, prefix: &str) -> bool {
 /// The question [`parse_acmd_script`] asks to tell a headerless body — a live capture, or text
 /// the user pasted — apart from a real file that simply has no `game_` in it.
 fn holds_acmd_function(source: &str) -> bool {
-    source.lines().any(|line| {
+    crate::acmd_src::without_comments(source).lines().any(|line| {
         let trimmed = line.trim();
         SCRIPT_PREFIXES
             .iter()
@@ -1031,23 +982,16 @@ pub(crate) fn extract_function(source: &str, prefix: &str) -> Option<String> {
     let mut depth: i32 = 0;
     let mut found = false;
 
-    for line in source.lines() {
-        if !in_fn && is_function_header(line.trim(), prefix) {
+    let code = crate::acmd_src::without_comments(source);
+    for (line, syntax) in source.lines().zip(code.lines()) {
+        if !in_fn && is_function_header(syntax.trim(), prefix) {
             in_fn = true;
             found = true;
         }
         if in_fn {
             result.push_str(line);
             result.push('\n');
-            for ch in line.chars() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                    }
-                    _ => {}
-                }
-            }
+            depth += delimiter_delta(syntax, b'{', b'}');
             if depth == 0 {
                 break;
             }
@@ -1480,10 +1424,9 @@ fn color_macro_layout(line: &str) -> Option<(&'static str, bool, bool)> {
 ///
 /// Counted rather than tested with `ends_with('{')` because the dumps write costume checks as
 /// `if(0x2508e0(*FIGHTER_INSTANCE_WORK_ID_INT_COLOR, 3)){` — no space before the brace, and a
-/// closing paren in between. No effect line puts a brace inside a string literal, so counting
-/// characters is safe here.
+/// closing paren in between.
 fn opens_block(line: &str) -> bool {
-    line.chars().filter(|c| *c == '{').count() > line.chars().filter(|c| *c == '}').count()
+    delimiter_delta(line, b'{', b'}') > 0
 }
 
 /// Parse statements from an effect_ function body, producing `EffectStmt`.
@@ -1506,13 +1449,25 @@ fn parse_effect_stmts(lines: &[&str], mut pos: usize) -> (Vec<EffectStmt>, usize
             continue;
         }
 
-        if let Some(count) = parse_for_loop_header(line) {
+        let count = parse_for_loop_header(line);
+        let opens = opens_block(line);
+        let body_end = if count.is_some() || line.contains("is_excute") || opens {
+            let (end, depth) = find_block_end(lines, pos);
+            if depth != 0 || end < pos + lines_consumed {
+                stmts.push(EffectStmt::Raw(line.to_string()));
+                pos += lines_consumed;
+                continue;
+            }
+            end
+        } else {
+            pos
+        };
+        if let Some(count) = count {
             let body_start = pos + lines_consumed;
-            let (body_lines_end, _) = find_block_end(lines, pos);
-            let body_slice = &lines[body_start..body_lines_end];
+            let body_slice = &lines[body_start..body_end];
             let (body, _) = parse_effect_stmts(body_slice, 0);
             stmts.push(EffectStmt::Loop { count, body });
-            pos = body_lines_end + 1;
+            pos = body_end + 1;
             continue;
         }
 
@@ -1523,14 +1478,12 @@ fn parse_effect_stmts(lines: &[&str], mut pos: usize) -> (Vec<EffectStmt>, usize
             || line.contains("fn visionary_last_effect_set_scale_w("))
             && line.ends_with('{')
         {
-            let (body_end, _) = find_block_end(lines, pos);
             pos = body_end + 1;
             continue;
         }
 
         if line.contains("is_excute") {
             let body_start = pos + lines_consumed;
-            let (body_end, _) = find_block_end(lines, pos);
             let effect_macros = parse_excute_block_effects(&lines[body_start..body_end]);
             stmts.push(EffectStmt::Excute(effect_macros));
             pos = body_end + 1;
@@ -1544,8 +1497,7 @@ fn parse_effect_stmts(lines: &[&str], mut pos: usize) -> (Vec<EffectStmt>, usize
         // This used to fall through to `EffectStmt::Raw` below, which kept the header as a
         // dropped line and — worse — parsed the body as siblings of the conditional. Both arms
         // of an `if`/`else` then resolved as unconditional spawns at the same frame.
-        if opens_block(line) {
-            let (body_end, _) = find_block_end(lines, pos);
+        if opens {
             let (body, _) = parse_effect_stmts(&lines[pos + lines_consumed..body_end], 0);
             stmts.push(EffectStmt::Cond {
                 header: line.to_string(),
@@ -1921,7 +1873,8 @@ pub fn parse_effect_script(source: &str) -> crate::data::EffectScript {
         Some(ref s) => s.as_str(),
         None => return EffectScript::default(),
     };
-    let lines: Vec<&str> = effect_fn.lines().collect();
+    let code = crate::acmd_src::without_comments(effect_fn);
+    let lines: Vec<&str> = code.lines().collect();
     let body_lines = if lines.len() >= 2 {
         &lines[1..lines.len() - 1]
     } else {
@@ -1951,7 +1904,8 @@ pub fn parse_sound_script(source: &str) -> AcmdScript {
     let Some(sound_fn) = extract_function(source, "sound_") else {
         return AcmdScript::default();
     };
-    let lines: Vec<&str> = sound_fn.lines().collect();
+    let code = crate::acmd_src::without_comments(&sound_fn);
+    let lines: Vec<&str> = code.lines().collect();
     let body_lines = if lines.len() >= 2 {
         &lines[1..lines.len() - 1]
     } else {
@@ -1966,7 +1920,8 @@ pub fn parse_expression_script(source: &str) -> AcmdScript {
     let Some(expression_fn) = extract_function(source, "expression_") else {
         return AcmdScript::default();
     };
-    let lines: Vec<&str> = expression_fn.lines().collect();
+    let code = crate::acmd_src::without_comments(&expression_fn);
+    let lines: Vec<&str> = code.lines().collect();
     let body_lines = if lines.len() >= 2 {
         &lines[1..lines.len() - 1]
     } else {
@@ -12848,5 +12803,93 @@ unsafe extern "C" fn effect_test(agent: &mut L2CAgentBase) {
             emitted.contains("fn game_attacks3("),
             "expected game_attacks3, got: {emitted}"
         );
+    }
+}
+
+#[cfg(test)]
+mod commented_blocks {
+    use super::*;
+
+    #[test]
+    fn kazuya_camera_comments_do_not_swallow_commands_or_later_functions() {
+        let source = r#"unsafe extern "C" fn game_throwb(agent: &mut L2CAgentBase) {
+    if true { // TODO: if camera() {
+        if true { // TODO: if duel() {
+            if macros::is_excute(agent) {
+                camera_check(agent);
+            }
+        }
+    }
+    frame(agent.lua_state_agent, 11.0);
+    if macros::is_excute(agent) {
+        AttackModule::clear_all(agent.module_accessor);
+    }
+}
+unsafe extern "C" fn effect_throwb(agent: &mut L2CAgentBase) {
+    frame(agent.lua_state_agent, 21.0);
+}
+"#;
+        let game = extract_function(source, "game_").unwrap();
+        assert_eq!(game, source.split_once("unsafe extern \"C\" fn effect_").unwrap().0);
+        let parsed = parse_acmd_script(source);
+        assert!(matches!(&parsed.stmts[..], [AcmdStmt::RawBlock { body, .. },
+            AcmdStmt::Frame(11.0), AcmdStmt::Excute(xs)]
+            if matches!(body.as_slice(), [AcmdStmt::RawBlock { .. }])
+                && matches!(xs.as_slice(), [ExcuteStmt::ClearAll])));
+        assert!(extract_function(source, "effect_").unwrap().contains("21.0"));
+    }
+
+    #[test]
+    fn delimiters_in_comments_and_literals_do_not_end_a_real_branch() {
+        let source = r#"unsafe extern "C" fn game_example(agent: &mut L2CAgentBase) {
+    if flag { // } ignored
+        let value = "https://example.com/}";
+        /* }
+           if macros::is_excute(agent) { */
+        frame(agent.lua_state_agent, 3.0);
+    } else {
+        frame(agent.lua_state_agent, 5.0);
+    }
+    wait(agent.lua_state_agent, 1.0);
+}
+"#;
+        let parsed = parse_acmd_script(source);
+        assert!(matches!(&parsed.stmts[..], [AcmdStmt::RawBlock { body, .. },
+            AcmdStmt::RawBlock { body: other, .. }, AcmdStmt::Wait(1.0)]
+            if matches!(body.last(), Some(AcmdStmt::Frame(3.0)))
+                && matches!(other.as_slice(), [AcmdStmt::Frame(5.0)])));
+        assert!(emit_move_fn(&parsed, "example").1.contains("https://example.com/}"));
+    }
+
+    #[test]
+    fn chained_else_if_keeps_every_sibling_in_order() {
+        let source = r#"unsafe extern "C" fn game_example() {
+    if material_a {
+        frame(agent.lua_state_agent, 1.0);
+    } else if material_b {
+        frame(agent.lua_state_agent, 2.0);
+    } else if material_c {
+        frame(agent.lua_state_agent, 3.0);
+    } else {
+        frame(agent.lua_state_agent, 4.0);
+    }
+}
+"#;
+        let script = parse_acmd_script(source);
+        let frames: Vec<_> = script.stmts.iter().filter_map(|stmt| {
+            let AcmdStmt::RawBlock { body, .. } = stmt else { return None };
+            let [AcmdStmt::Frame(frame)] = body.as_slice() else { return None };
+            Some(*frame)
+        }).collect();
+        assert_eq!(frames, [1., 2., 3., 4.]);
+    }
+
+    #[test]
+    fn incomplete_or_inline_execute_is_not_an_inverted_slice() {
+        for line in ["if macros::is_excute(agent) {", "if macros::is_excute(agent) {}"] {
+            let source = format!("unsafe extern \"C\" fn game_x() {{\n{line}\n}}\n");
+            let parsed = parse_acmd_script(&source);
+            assert!(matches!(&parsed.stmts[..], [AcmdStmt::Raw(raw)] if raw == line));
+        }
     }
 }
