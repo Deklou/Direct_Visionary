@@ -129,9 +129,14 @@ fn check(sd: &Path, candidate: Option<&Value>) -> Result<Vec<String>> {
         unverified_phases.sort();
         // Inspect the rules themselves, including exports predating the declaration.
         for (name, package) in &folders {
-            let commands = phase_commands(&package["rules"]);
+            let mut commands = phase_commands(&package["rules"]);
+            if package["rules"]["hitbox_rules_scoped"].as_array().into_iter().flatten()
+                .any(crate::rule_identity::signed_climber)
+            {
+                commands.push("Ice Climbers role matching");
+            }
             if !commands.is_empty() {
-                notes.push(format!("{name} requires {}. Support unconfirmed in {}. An older engine owning the session may reject this mod. Update Live and re-export older mods.",
+                notes.push(format!("{name} requires {}. Support unconfirmed in {}. An older engine may reject this mod or apply its rules to the wrong role. Update Live and re-export older mods.",
                     commands.join(", "), unverified_phases.join(", ")));
             }
         }
@@ -283,10 +288,16 @@ mod tests {
         old.extend_from_slice(b"Visionary shared planner v2 + attack-phases-v1");
         fs::write(&path, old).unwrap();
         assert!(check(sd.path(), Some(&variants)).unwrap().iter().any(|w| w.contains("ATTACK_VARIANT")));
+        let mut duo = p.clone();
+        duo["rules"]["hitbox_rules_scoped"] = json!([{"fighter_kind":76, "func":"ATTACK",
+            "overrides":{"source_attack":[6.75,70,154.8,0,20]}}]);
+        duo["required_phase_commands"] = json!([]);
+        assert!(check(sd.path(), Some(&duo)).unwrap().iter().any(|w| w.contains("Ice Climbers")));
         let mut current = endpoint_fixture();
         current.extend_from_slice(PHASE_ENGINE.as_bytes());
         fs::write(&path, &current).unwrap();
         assert!(check(sd.path(), Some(&p)).unwrap().is_empty());
+        assert!(check(sd.path(), Some(&duo)).unwrap().is_empty());
         assert!(check(sd.path(), Some(&variants)).unwrap().is_empty());
         assert_eq!(fs::read(path).unwrap(), current);
     }

@@ -2999,12 +2999,17 @@ impl AcmdScript {
 
     /// Flatten the script into display hitboxes with computed frame ranges.
     pub fn to_hitboxes(&self) -> Vec<Hitbox> {
-        self.flatten_hitboxes(false)
+        self.flatten_hitboxes(false, false)
     }
 
     /// Keep source continuity for editing without changing the plain ACMD verifier.
     pub fn editor_hitboxes(&self) -> Vec<Hitbox> {
-        self.flatten_hitboxes(true)
+        self.flatten_hitboxes(true, false)
+    }
+
+    /// Reproduce the input of an old project for comparison only.
+    pub(crate) fn legacy_attack_rows(&self) -> Vec<Hitbox> {
+        self.flatten_hitboxes(true, true)
     }
 
     pub(crate) fn attack_clear_timeline(&self) -> (Vec<Hitbox>, Vec<AttackClear>) {
@@ -3014,9 +3019,9 @@ impl AcmdScript {
         (rows, acc.attack_clears.unwrap_or_default())
     }
 
-    fn flatten_hitboxes(&self, remember_replacements: bool) -> Vec<Hitbox> {
+    fn flatten_hitboxes(&self, remember_replacements: bool, legacy_attacks: bool) -> Vec<Hitbox> {
         let mut hitboxes: Vec<Hitbox> = Vec::new();
-        let mut hurt = WalkAccum { remember_replacements, ..Default::default() };
+        let mut hurt = WalkAccum { remember_replacements, legacy_attacks, ..Default::default() };
         eval_stmts(&self.stmts, 0.0, &mut hitboxes, &mut hurt);
         for hb in hitboxes.iter_mut() {
             if hb.active_end == u32::MAX {
@@ -5468,6 +5473,7 @@ pub(crate) struct AttackClear {
 #[derive(Default)]
 struct WalkAccum {
     remember_replacements: bool,
+    legacy_attacks: bool,
     attack_clears: Option<Vec<AttackClear>>,
     states: Vec<HurtboxState>,
     conditions: Vec<HurtboxConditionState>,
@@ -6459,10 +6465,16 @@ fn eval_excute_stmt(s: &ExcuteStmt, frame: f32, hitboxes: &mut Vec<Hitbox>, hurt
             {
                 row.transition = HitTransition::Automatic;
             }
-            for existing in hitboxes.iter_mut().filter(|h|
-                is_attack_category(h.category) && h.id == call.id && h.active_end == u32::MAX)
-            {
-                existing.active_end = start.saturating_sub(1).max(existing.active_start);
+            if hurt.legacy_attacks {
+                if let Some(old) = hitboxes.iter_mut().find(|h| h.id == call.id && h.active_end == u32::MAX) {
+                    old.active_end = start.saturating_sub(1);
+                }
+            } else {
+                for existing in hitboxes.iter_mut().filter(|h|
+                    is_attack_category(h.category) && h.id == call.id && h.active_end == u32::MAX)
+                {
+                    existing.active_end = start.saturating_sub(1).max(existing.active_start);
+                }
             }
             hitboxes.push(row);
         }
@@ -7014,7 +7026,7 @@ fn eval_stmts(
             AcmdStmt::RawBlock { header, body } => {
                 let more = matches!(stmts.get(index + 1), Some(AcmdStmt::RawBlock { header, .. })
                     if header.trim_start().starts_with("else"));
-                if more && header.trim_start().starts_with("if ")
+                if !hurt.legacy_attacks && more && header.trim_start().starts_with("if ")
                     && has_attack(body)
                     && matches!(&stmts[index + 1], AcmdStmt::RawBlock { body, .. } if has_attack(body))
                 {

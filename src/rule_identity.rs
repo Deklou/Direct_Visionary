@@ -2,6 +2,13 @@
 //! commute. Within a motion, keep authored order even across IDs and slots.
 use serde_json::Value;
 
+// Ice Climbers share a motion between two native scripts. A legacy engine
+// checks this signature only when the animation speed changes.
+pub fn signed_climber(row: &Value) -> bool {
+    matches!(row["fighter_kind"].as_i64(), Some(0x4b | 0x4c))
+        && row["func"] == "ATTACK" && row["overrides"]["source_attack"].is_array()
+}
+
 pub fn order_hits(rows: &mut [Value]) {
     if rows
         .iter()

@@ -136,7 +136,7 @@ impl Live {
             if key == "hitbox_rules_scoped" {
                 self.blocked.remove("attack_variants");
                 if !self.attack_variants && self.rules[key].as_array().is_some_and(|hits|
-                    hits.iter().any(|h| h["func"] == "ATTACK_VARIANT"))
+                    hits.iter().any(|h| h["func"] == "ATTACK_VARIANT" || crate::rule_identity::signed_climber(h)))
                 {
                     self.blocked.insert("attack_variants".into());
                     if self.pending.take().is_some() { self.submitted = None; }
@@ -452,7 +452,7 @@ impl GameLink {
             for key in &live.blocked {
                 let reason = match key.as_str() {
                     REPLACEMENT_ID => "Identity changed, missing or unavailable. Restore the original .visionary-id and retry, or turn off replacement.",
-                    "attack_variants" => "Update the Live plugin to edit conditional attacks.",
+                    "attack_variants" => "Update the Live plugin to target attack variants or Ice Climbers roles.",
                     "hurtbox_geometry_rules_scoped" => "Invalid or overlapping hurtbox owners. Check fighter, costume and capsule index.",
                     "recovery_rules_scoped" => "Invalid, overlapping or excessive recovery rules.",
                     "wavedash_mechanics" => "Invalid mechanics settings.",
@@ -839,6 +839,20 @@ mod tests {
         assert_eq!(unique_attack_sites(&live.rules), (vec![], true));
         assert_eq!(send(&mut live), live.rules[h]);
         assert!(live.native.is_empty());
+    }
+
+    #[test]
+    fn live_staging_guards_signed_climber_attacks_only() {
+        for supported in [false, true] {
+            let mut live = Live { enabled: true, attack_variants: supported, ..Default::default() };
+            for kind in [0x4b, 0x4c, 0] {
+                let frame = format!("<TCP_MESSAGE>{}</TCP_MESSAGE>", json!({"hitbox_rules_scoped":[{
+                    "fighter_kind":kind, "func":"ATTACK", "overrides":{"source_attack":[9,70,129,0,20]}
+                }]}));
+                assert!(live.stage(&frame));
+                assert_eq!(live.blocked.contains("attack_variants"), !supported && kind != 0);
+            }
+        }
     }
 
     #[test]
