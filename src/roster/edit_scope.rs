@@ -158,7 +158,9 @@ pub fn exclusive_fighter(index: &RosterIndex, fighter: &str, base: &[u8], availa
     let mut owners = index.entries.iter().filter(|entry|
         entry.fighter.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(fighter)));
     let Some(entry) = owners.next() else { return false; };
-    if owners.next().is_some() || entry.key != RosterKey::fighter(fighter)
+    let saved_row = entry.name_id.as_deref().is_some_and(|name|
+        entry.key == RosterKey::chara(name));
+    if owners.next().is_some() || (entry.key != RosterKey::fighter(fighter) && !saved_row)
         || entry.origin != EntryOrigin::Vanilla || entry.backing != RosterBacking::Fighter
     {
         return false;

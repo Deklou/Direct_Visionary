@@ -458,6 +458,8 @@ mod tests {
         let index = build(&fighters, &project, Some(&db));
         assert_eq!(index.entries[0].fighter.as_deref(), Some("popo"));
         assert_eq!(index.entries[0].key, key);
+        assert!(crate::roster::edit_scope::exclusive_fighter(&index, "popo", &[0], &[0]));
+        assert!(!crate::roster::edit_scope::exclusive_fighter(&index, "popo", &[0], &[0, 1]));
         assert!(index.stale_overrides.is_empty());
         assert!(index.visible().is_empty());
         assert_eq!(crate::roster::export::resolve_names(&index, &project).0.len(), 1);

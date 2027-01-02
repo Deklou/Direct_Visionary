@@ -2340,6 +2340,11 @@ impl GameLink {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn ignores_capture_kind(&self, kind: i32) -> bool {
+        self.shared.lock().unwrap().ignored_capture_kinds.contains(&kind)
+    }
+
     /// Allow capture collection for a fighter restored to the desktop roster.
     pub fn restore_captures_for_kind(&self, kind: i32) {
         if let Ok(mut s) = self.shared.lock() {

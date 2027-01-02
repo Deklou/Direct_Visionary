@@ -535,6 +535,11 @@ impl MechanicsConfig {
         usize::from(self.ledge_hogging) + usize::from(self.global != Default::default()) + self.fighters.len()
     }
 
+    pub fn verified_wire(&self) -> Option<wavedash_config::Snapshot> {
+        let wire = self.wire();
+        (wire.fighters.len() == self.fighters.len()).then_some(wire)
+    }
+
     pub fn wire(&self) -> wavedash_config::Snapshot {
         wavedash_config::Snapshot {
             ledge_hogging: self.ledge_hogging,

@@ -319,9 +319,13 @@ impl VisionaryApp {
 
     /// Called before an index replacement, while the old selection still identifies its owner.
     pub(super) fn park_acmd_before_reindex(&mut self) {
-        if self.active_acmd_binding.is_none() { return; }
-        self.commit_current_edits();
-        self.park_acmd_workspace();
+        if self.active_acmd_binding.is_some() {
+            self.commit_current_edits();
+            self.park_acmd_workspace();
+        } else if self.state.selected_fighter.is_none() {
+            return;
+        }
+        // Unbound rows can move or disappear too. Never retain their positional index.
         self.state.selected_fighter = None;
         self.state.selected_move = None;
         super::clear_move_state(&mut self.state);

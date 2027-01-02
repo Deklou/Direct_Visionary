@@ -2617,6 +2617,35 @@ mod fighter_index_tests {
     }
 
     #[test]
+    fn duplicate_mechanics_do_not_collapse_to_one_live_fighter() {
+        let mut settings = crate::mod_project::MechanicsConfig::default();
+        for name in ["popo", "nana"] {
+            settings.fighters.insert(name.into(), settings.global);
+        }
+        assert_eq!(settings.verified_wire().unwrap().fighters.len(), 2);
+        settings.fighters.insert("ice_climber".into(), settings.global);
+        assert!(settings.verified_wire().is_none());
+    }
+
+    #[test]
+    fn reindex_drops_unbound_indices_and_keeps_captures_for_visible_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = indexed_editor(root.path(), &["popo", "ice_climber"]);
+        app.state.selected_fighter = Some(1);
+        assert!(app.active_acmd_binding.is_none());
+        app.forgotten_fighters.insert("ice_climber".into());
+        app.game_link.forget_captures_for_kind(0x4b);
+        app.reindex_fighters();
+        assert_eq!(app.state.fighters.len(), 1);
+        assert!(app.state.selected_fighter.is_none());
+        assert!(app.acmd_binding_for_slot("popo", 0).is_some());
+        assert!(!app.game_link.ignores_capture_kind(0x4b));
+        app.forgotten_fighters.insert("popo".into());
+        app.reindex_fighters();
+        assert!(app.game_link.ignores_capture_kind(0x4b));
+    }
+
+    #[test]
     fn ambiguous_kind_cannot_own_two_acmd_banks_for_one_costume() {
         for (name, alias) in [("popo", "ice_climber"), ("pzenigame", "zenigame")] {
             let root = tempfile::tempdir().unwrap();
@@ -4527,6 +4556,15 @@ impl VisionaryApp {
             }
         }
 
+        // The visibility filter is keyed by name, the capture stream by engine kind.
+        for kind in self.forgotten_fighters.iter().filter_map(|name| fighter_kind_id(name)) {
+            if self.state.fighters.iter().any(|f| fighter_kind_id(&f.name) == Some(kind)) {
+                self.game_link.restore_captures_for_kind(kind);
+            } else {
+                self.game_link.forget_captures_for_kind(kind);
+            }
+        }
+
         self.state
             .fighters
             .sort_by(|a, b| a.display_name.cmp(&b.display_name));
@@ -4715,7 +4753,11 @@ impl VisionaryApp {
         self.effect_control_rules_store
             .retain(|key, _| !fighter_key_matches(key, &fighter));
         if let Some(kind) = fighter_kind_id(&fighter) {
-            self.game_link.forget_captures_for_kind(kind);
+            if !self.state.fighters.iter().any(|other| other.name != fighter
+                && fighter_kind_id(&other.name) == Some(kind))
+            {
+                self.game_link.forget_captures_for_kind(kind);
+            }
         }
         let cache_result = crate::acmd::forget_fighter_cache(&fighter);
 
@@ -19667,7 +19709,10 @@ If you step every basis for a                          type and NONE of them mat
             self.last_live_mechanics = None;
             return;
         };
-        let snapshot = self.roster.project.mechanics.wire();
+        let Some(snapshot) = self.roster.project.mechanics.verified_wire() else {
+            self.state.status = "Mechanics not sent. Remove the duplicate or unknown fighter override.".into();
+            return;
+        };
         if self.last_live_mechanics.as_ref() != Some(&(epoch, snapshot.clone()))
             && self.game_link.send_wavedash_mechanics(&snapshot)
         {
