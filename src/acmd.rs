@@ -451,7 +451,8 @@ pub(crate) fn bare_collision(line: &str) -> Option<AcmdStmt> {
     let call = if let Some(args) = line.strip_prefix("macros::ATTACK(")
         .and_then(|tail| tail.trim_end_matches(';').strip_suffix(')'))
     {
-        if tokenize_args(args).len() != 37 { return None; }
+        let fields = tokenize_args(args);
+        if fields.len() != 37 || fields[5].trim().parse::<i32>().is_err() { return None; }
         ExcuteStmt::Attack(parse_attack_call(line)?)
     } else if line.starts_with("macros::HIT_NODE(") {
         parse_hurtbox_call(line)?

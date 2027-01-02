@@ -485,6 +485,7 @@ fn ivysaur_duration_keeps_unaffected_bare_and_initial_clear() {
         matches!(s,
         AcmdStmt::Bare(call) if matches!(call.as_ref(), ExcuteStmt::Attack(a) if a.id==1))
     });
+    assert!(result.is_ok());
     assert!(
         bare_1 && generated.contains("clear_all("),
         "unchanged ID 1 bare={bare_1}, export_ok={}, generated={generated}",
@@ -533,7 +534,14 @@ fn ivysaur_old_non_collision_edit_must_not_suppress_live_attacks() {
         .entry(fighter.into())
         .or_default()
         .insert(name.into(), serde_json::from_value(json!(record)).unwrap());
-    app.apply_acmd_body(fighter, name, Ok(src.body), "Saved project source");
+    let context = app.materialize_move_replay_context(fighter, name, &src).unwrap();
+    app.apply_move_replay_context(context);
+    assert_eq!(app.state.hitboxes.len(), 2);
+    let mut restored = record.clone();
+    let native = crate::acmd::parse_acmd_script(&src.body);
+    crate::app::restore_bare_rows(&mut restored, &native, &native.editor_hitboxes());
+    assert_eq!(restored.hitboxes, restored.hitboxes_pristine);
+    assert_eq!(restored.script.to_work_flag_events(), record.script.to_work_flag_events());
     app.refresh_current_live_rules();
     let incomplete = app.push_all_saved_hitbox_rules();
     let key = format!("{fighter}/{name}");
@@ -564,4 +572,26 @@ fn ivysaur_reopen_restore_duration_then_change_damage() {
     let reopened = collision_rules(&saved, &source, 123, &[]);
     assert!(reopened.is_ok(), "restore F13 after reload: {:?}", reopened.err());
     assert_eq!(json!(reopened.unwrap()), json!(ordinary));
+}
+
+#[test]
+fn ivysaur_initial_clear_does_not_cut_off_an_advanced_hit() {
+    let source = bare_aerial();
+    let mut record = edit(&source, |hits| hits[0].active_start -= 1);
+    let mut expected = record.hitboxes.clone();
+    // ID 1 now starts while the same Part is already active.
+    expected[1].transition = crate::data::HitTransition::Automatic;
+    for _ in 0..2 {
+        assert_eq!(record.script.editor_hitboxes(), expected);
+        record.script = rebuild_script_from_hitboxes(&record.script, &record.hitboxes);
+    }
+    let mut deleted = edit(&source, |hits| hits.clear());
+    deleted.script = rebuild_script_from_hitboxes(&deleted.script, &[]);
+    assert!(collision_rules(&deleted, &source, 123, &[]).is_ok());
+}
+
+#[test]
+fn ivysaur_unresolved_angle_stays_raw() {
+    let symbolic = ATTACK.replace("10.0, 85", "10.0, MY_ANGLE");
+    assert!(crate::acmd::bare_collision(&symbolic).is_none());
 }

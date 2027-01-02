@@ -19512,6 +19512,13 @@ If you step every basis for a                          type and NONE of them mat
             .entries
             .get(fighter)
             .and_then(|moves| moves.get(move_name));
+        let restored = record.filter(|r| r.hitboxes_pristine.is_empty() && !hitboxes_pristine.is_empty())
+            .map(|old| {
+                let mut copy = old.clone();
+                restore_bare_rows(&mut copy, &game_pristine, &hitboxes_pristine);
+                copy
+            });
+        let record = restored.as_ref().or(record);
         let game = record
             .map(|record| record.script.clone())
             .unwrap_or_else(|| game_pristine.clone());
@@ -20236,24 +20243,7 @@ If you step every basis for a                          type and NONE of them mat
             return false;
         };
         let mut record = record;
-        if record.hitboxes_pristine.is_empty() && record.hitboxes.is_empty()
-            && !self.state.hitboxes_pristine.is_empty()
-            && record.script.stmts.iter().any(|s| matches!(s,
-                crate::data::AcmdStmt::Raw(line) if line.trim_start().starts_with("macros::ATTACK(")))
-            && self.state.script.stmts.iter().any(|s| matches!(s,
-                crate::data::AcmdStmt::Bare(call) if matches!(call.as_ref(), crate::data::ExcuteStmt::Attack(_))))
-        {
-            // Before bare ATTACKs were parsed, an unrelated command edit saved zero rows.
-            // Retain the native collisions and the other edits, never synthesize deletions.
-            record.hitboxes = self.state.hitboxes_pristine.clone();
-            for stmt in &mut record.script.stmts {
-                if let crate::data::AcmdStmt::Raw(line) = stmt {
-                    if let Some(bare) = crate::acmd::bare_collision(line) {
-                        *stmt = bare;
-                    }
-                }
-            }
-        }
+        restore_bare_rows(&mut record, &self.state.script, &self.state.hitboxes_pristine);
         if self.state.hitboxes_pristine.is_empty() && !record.hitboxes_pristine.is_empty() {
             self.state.hitboxes_pristine = record.hitboxes_pristine;
         }
@@ -39236,6 +39226,53 @@ fn find_nuanmb(
     None
 }
 
+// Older projects treated unguarded ATTACKs as text. Never interpret their
+// empty collision list as a request to suppress all newly recognized IDs.
+pub(crate) fn restore_bare_rows(
+    record: &mut crate::data::EditRecord,
+    native: &crate::data::AcmdScript,
+    rows: &[Hitbox],
+) {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    if !record.hitboxes_pristine.is_empty() || !record.hitboxes.is_empty() || rows.is_empty()
+        || !native.stmts.iter().any(|s| matches!(s,
+            AcmdStmt::Bare(call) if matches!(call.as_ref(), ExcuteStmt::Attack(_))))
+    {
+        return;
+    }
+    let raw: Vec<_> = record.script.stmts.iter().filter_map(|s| match s {
+        AcmdStmt::Raw(line) if crate::acmd::bare_collision(line).is_some() => Some(s.clone()),
+        _ => None,
+    }).collect();
+    if raw.is_empty() { return; }
+    record.hitboxes = rows.to_vec();
+    // Recover the native clears only after checking that re-creating the old
+    // representation preserves all other commands, including edited work flags.
+    let mut recovered = native.clone();
+    for flag in record.script.to_work_flag_events() {
+        let Some(call) = recovered.work_flag_stmt_mut(flag.site) else { return };
+        *call = flag.call;
+    }
+    let mut old = recovered.clone();
+    let mut lines = raw.into_iter();
+    for stmt in &mut old.stmts {
+        if let AcmdStmt::Bare(call) = stmt {
+            if matches!(call.as_ref(), ExcuteStmt::Attack(_) | ExcuteStmt::HitStatus { .. }) {
+                let Some(AcmdStmt::Raw(line)) = lines.next() else { return };
+                let Some(parsed) = crate::acmd::bare_collision(&line) else { return };
+                if serde_json::to_value(&parsed).ok() != serde_json::to_value(&*stmt).ok() { return; }
+                *stmt = AcmdStmt::Raw(line);
+            }
+        }
+    }
+    if lines.next().is_some() { return; }
+    let flat = rebuild_script_from_hitboxes(&old, &[]);
+    if serde_json::to_value(&flat).ok() == serde_json::to_value(&record.script).ok() {
+        record.script = recovered;
+        record.hitboxes_pristine = rows.to_vec();
+    }
+}
+
 /// Rebuild an ACMD script from the complete edited collision list while retaining every
 /// non-collision statement from the source script.
 ///
@@ -39542,7 +39579,7 @@ fn rebuild_collision_timeline(
         },
         _ => None,
     }).collect();
-    if !bare_ids.is_empty() {
+    if !bare_ids.is_empty() && !hitboxes.is_empty() {
         let mut at = 0.;
         let mut prefix = 0;
         for stmt in &original.stmts {
@@ -39551,7 +39588,15 @@ fn rebuild_collision_timeline(
                 AcmdStmt::Wait(f) => at += *f,
                 AcmdStmt::Bare(call) if matches!(call.as_ref(), ExcuteStmt::Attack(_)) => break,
                 AcmdStmt::Excute(calls) if matches!(calls.as_slice(), [ExcuteStmt::ClearAll]) => {
-                    timed.insert(prefix, (at, stmt.clone()));
+                    // An advanced ID can already be active at the original clear.
+                    let protected = |id| hitboxes.iter().any(|h| h.category == 0 && h.id == id
+                        && (h.active_start as f32) < at && h.active_end as f32 >= at);
+                    let clear = if (0..8).any(protected) {
+                        AcmdStmt::Excute((0..8).filter(|id| !protected(*id)).map(ExcuteStmt::Clear).collect())
+                    } else {
+                        stmt.clone()
+                    };
+                    timed.insert(prefix, (at, clear));
                     prefix += 1;
                 }
                 _ => prefix = (prefix + 1).min(timed.len()),
