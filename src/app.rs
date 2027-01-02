@@ -39608,7 +39608,11 @@ fn rebuild_collision_timeline(
                 AcmdStmt::Wait(f) => at += *f,
                 AcmdStmt::Bare(call) if matches!(call.as_ref(), ExcuteStmt::Attack(_)) => before_attack = false,
                 AcmdStmt::Excute(calls) => {
-                    let setup = before_attack && matches!(calls.as_slice(), [ExcuteStmt::ClearAll]);
+                    // An entire hit can also end before this clear. A final
+                    // clear ending the last active hit is rebuilt from its duration.
+                    let setup = matches!(calls.as_slice(), [ExcuteStmt::ClearAll])
+                        && (before_attack || previous.iter().any(|h| h.active_start as f32 >= at)
+                            || !previous.iter().any(|h| h.active_end as f32 + 1. == at));
                     let split = !before_attack && calls.iter().all(|s| matches!(s, ExcuteStmt::Clear(_)))
                         && serde_json::to_value(calls).ok() == serde_json::to_value(setup_clear(&previous, at)).ok();
                     if !setup && !split { continue; }

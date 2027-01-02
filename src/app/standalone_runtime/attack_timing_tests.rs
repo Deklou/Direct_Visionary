@@ -643,3 +643,16 @@ fn ivysaur_legacy_energy_edit_keeps_one_set_of_attacks() {
     let rebuilt = rebuild_script_from_hitboxes(&record.script, &record.hitboxes);
     assert_eq!(crate::acmd::preview_game_fn(&rebuilt, "attack_air_lw").matches("macros::ATTACK(").count(), 2);
 }
+
+#[test]
+fn ivysaur_advancing_an_entire_window_survives_resave() {
+    let source = bare_aerial();
+    let mut record = edit(&source, |hits| {
+        hits[1].active_start -= 3;
+        hits[1].active_end -= 3;
+    });
+    for _ in 0..2 {
+        collision_rules(&record, &source, 123, &[]).unwrap();
+        record.script = rebuild_script_from_hitboxes(&record.script, &record.hitboxes);
+    }
+}
