@@ -241,13 +241,31 @@ fn climber_reload_must_not_invent_zero_kbg() {
     if let Some(pending) = app.source_mismatch_prompt.take() {
         app.activate_move(pending.move_entry, Some(pending.current), "Current source");
     }
+    app.push_hitbox_rules();
     let key = app.current_move_key().unwrap();
-    assert!(!app.hitbox_rules_store.get(&key).into_iter().flatten().any(|r| r
-        .overrides
-        .as_ref()
-        .and_then(|o| o.kbg)
-        == Some(0)));
+    let rule = &app.hitbox_rules_store[&key][0];
+    assert_eq!(rule.overrides.as_ref().unwrap().kbg, None);
+    assert_eq!(rule.overrides.as_ref().unwrap().damage, Some(8.25));
+    assert_eq!(app.state.hitboxes_pristine[0].native_kbg, Some(154.8));
 }
+#[test]
+fn climber_reopening_from_another_move_keeps_the_saved_role() {
+    let (_root, mut app, entry, base, partner) = climber_setup();
+    app.activate_move(entry.clone(), Some(partner.clone()), "Partner (_Nana)");
+    app.state.hitboxes[0].damage = 8.25;
+    app.commit_current_edits();
+    let mut other = entry.clone();
+    other.name = "attack_11".into();
+    other.hash = VisionaryApp::motion_hash_from_name(&other.name);
+    app.activate_move(other, Some(base.clone()), "Project source");
+    app.activate_move(entry.clone(), Some(base), "Current source");
+    assert!(app.state.status.contains("Role mismatch"));
+    assert_eq!(app.state.selected_move.as_ref().unwrap().name, "attack_11");
+    app.activate_move(entry, Some(partner), "Saved project source");
+    assert_eq!(app.state.hitboxes[0].damage, 8.25);
+    assert_eq!(app.state.hitboxes_pristine[0].native_kbg, Some(154.8));
+}
+
 #[test]
 fn climber_save_generated_must_not_overwrite_standard_game() {
     let (root, mut app, entry, base, partner) = climber_setup();

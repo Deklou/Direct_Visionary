@@ -5860,6 +5860,15 @@ impl VisionaryApp {
         {
             let name = &move_entry.name;
             let key = Self::move_key(&fighter.name, name);
+            if matches!(fighter.name.as_str(), "popo" | "nana")
+                && self.state.edit_log.entries.get(&fighter.name).is_some_and(|moves| moves.contains_key(name))
+                && self.move_source_cache.get(&key).is_some_and(|saved|
+                    climber_scripts::partner_body(&fighter.name, name, &saved.body)
+                        != climber_scripts::partner_body(&fighter.name, name, &next.body))
+            {
+                self.state.status = "Role mismatch. Reopen this move with its saved Ice Climbers script.".into();
+                return;
+            }
             if matches!(fighter.name.as_str(), "popo" | "nana") && self.current_move_key().as_ref() == Some(&key) {
                 let partner = |body: &str| climber_scripts::partner_body(&fighter.name, name, body);
                 if partner(&self.state.loaded_body) != partner(&next.body) {
