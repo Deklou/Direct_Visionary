@@ -213,6 +213,49 @@ pub fn raw_trail_line(line: &str) -> Option<MacroSite> {
         .find_map(|(i, _)| scan_raw_trail_site(line, i, line.len()))
 }
 
+/// Preserve line numbers and literal arguments while removing commented-out code.
+pub(crate) fn without_comments(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("//") && !text.contains("/*") {
+        return text.into();
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut start = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if let Some(end) = skip_trivia(text, i) {
+            if text.as_bytes()[i] == b'/' {
+                result.push_str(&text[start..i]);
+                result.push(' ');
+                result.extend(text[i..end].chars().filter(|&ch| ch == '\n'));
+                start = end;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    result.push_str(&text[start..]);
+    result.into()
+}
+
+/// ASCII delimiters in code, ignoring quoted arguments, char literals and comments.
+pub(crate) fn delimiters(text: &str) -> impl Iterator<Item = u8> + '_ {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while let Some(&byte) = text.as_bytes().get(i) {
+            if let Some(end) = skip_trivia(text, i) {
+                i = end;
+            } else {
+                i += 1;
+                if matches!(byte, b'{' | b'}' | b'(' | b')') {
+                    return Some(byte);
+                }
+            }
+        }
+        None
+    })
+}
+
 /// If `i` starts a comment, string, or char literal, the offset just past it.
 ///
 /// The scanners walk byte by byte, so `i` can land inside a multi-byte character — a
@@ -226,11 +269,30 @@ fn skip_trivia(text: &str, i: usize) -> Option<usize> {
     if let Some(body) = rest.strip_prefix("//") {
         return Some(i + 2 + body.find('\n').map_or(body.len(), |n| n + 1));
     }
-    if let Some(body) = rest.strip_prefix("/*") {
-        return Some(match body.find("*/") {
-            Some(end) => i + 4 + end,
-            None => text.len(),
-        });
+    if rest.starts_with("/*") {
+        let bytes = text.as_bytes();
+        let mut depth = 1;
+        let mut j = i + 2;
+        while j + 1 < bytes.len() {
+            match &bytes[j..j + 2] {
+                b"/*" => depth += 1,
+                b"*/" => {
+                    depth -= 1;
+                    if depth == 0 { return Some(j + 2); }
+                }
+                _ => { j += 1; continue; }
+            }
+            j += 2;
+        }
+        return Some(text.len());
+    }
+    if rest.starts_with("r#") {
+        let hashes = rest[1..].bytes().take_while(|&b| b == b'#').count();
+        let start = hashes + 2;
+        if rest.as_bytes().get(start - 1) == Some(&b'"') {
+            let end = format!("\"{}", &rest[1..start - 1]);
+            return Some(rest[start..].find(&end).map_or(text.len(), |n| i + start + n + end.len()));
+        }
     }
     if rest.starts_with('"') {
         return Some(i + string_literal_len(rest));
@@ -309,12 +371,24 @@ fn split_call_args(text: &str, open: usize, limit: usize) -> Option<(Vec<Range<u
 /// neither is an argument, and numbering them would shift every following slot.
 fn push_arg(text: &str, span: Range<usize>, args: &mut Vec<Range<usize>>) {
     let raw = &text[span.clone()];
-    if raw.trim().is_empty() {
-        return;
+    let mut start = None;
+    let mut end = 0;
+    let mut i = 0;
+    // Comments around a value belong to the source, outside the writable range.
+    while i < raw.len() {
+        let pos = i;
+        let b = raw.as_bytes()[i];
+        let next = skip_trivia(raw, i);
+        i = next.unwrap_or(i + 1);
+        if b.is_ascii_whitespace() || (b == b'/' && next.is_some()) {
+            continue;
+        }
+        start.get_or_insert(pos);
+        end = i;
     }
-    let lead = raw.len() - raw.trim_start().len();
-    let trail = raw.len() - raw.trim_end().len();
-    args.push(span.start + lead..span.end - trail);
+    if let Some(start) = start {
+        args.push(span.start + start..span.start + end);
+    }
 }
 
 // ── Project indexing ──────────────────────────────────────────────────────────

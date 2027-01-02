@@ -1020,6 +1020,31 @@ fn collision_rules(
         }
     }
     let mut script = record.script.clone();
+    // Older projects kept comment-only lines as commands. Ignore those when
+    // comparing the saved game script, without discarding any executable text.
+    fn trim_comments(stmts: &mut Vec<crate::data::AcmdStmt>) {
+        use crate::data::{AcmdStmt, ExcuteStmt};
+        let comment = |s: &str| {
+            let line = s.trim();
+            (line.starts_with("//") || (line.starts_with("/*") && line.ends_with("*/")))
+                && crate::acmd_src::without_comments(line).trim().is_empty()
+        };
+        stmts.retain_mut(|stmt| match stmt {
+            AcmdStmt::Raw(s) => !comment(s),
+            AcmdStmt::Excute(block) => {
+                let size = block.len();
+                block.retain(|call| !matches!(call, ExcuteStmt::Raw(s) if comment(s)));
+                size == 0 || !block.is_empty()
+            }
+            AcmdStmt::Loop { body, .. } | AcmdStmt::RawBlock { body, .. } => {
+                trim_comments(body);
+                true
+            }
+            _ => true,
+        });
+    }
+    trim_comments(&mut script.stmts);
+    super::order_catch_modifiers(&mut script);
     let rate_rules = motion_rate_edits(&original, &mut script, motion)?;
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
     let (structural_rules, structural_changed) =
