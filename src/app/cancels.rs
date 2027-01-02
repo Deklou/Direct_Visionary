@@ -12,7 +12,9 @@ impl VisionaryApp {
             std::slice::from_ref(entry), &self.roster.library, &self.roster.project, None,
         );
         let binding = cancel_rules::resolve_binding(&index, fighter, key, &self.cancel_base_slots)?;
-        if !binding.scope.slots.iter().all(|slot| entry.slots.contains(slot)) {
+        if self.overlaps_kind_alias(fighter, &binding.scope.slots)
+            || !binding.scope.slots.iter().all(|slot| entry.slots.contains(slot))
+        {
             return None;
         }
         if binding.authored_name_id.is_some() {

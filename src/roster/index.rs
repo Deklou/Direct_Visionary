@@ -99,6 +99,15 @@ impl RosterIndex {
             .map(|authored| (authored.name_id.as_str(), authored))
             .collect();
 
+        let has_override = |key: &RosterKey| {
+            project.order.contains_key(key)
+                || project.names.contains_key(key)
+                || project.name_variants.contains_key(key)
+                || project.hidden.contains(key)
+                || project.ui_images.contains_key(key)
+                || project.chara_overrides.contains_key(key)
+        };
+
         // Select screen rows first, so the roster reads in the game's own order.
         for row in db.map(CharaDb::entries).unwrap_or_default() {
             let fighter = by_kind.get(&row.fighter_kind).copied();
@@ -108,7 +117,17 @@ impl RosterIndex {
             let authored = authored_by_name.get(row.name_id.as_str()).copied();
             let key = match (authored, fighter) {
                 (Some(authored), _) => authored.key.clone(),
-                (None, Some(fighter)) => RosterKey::fighter(&fighter.name),
+                (None, Some(fighter)) => {
+                    // A previously unlinked CSS row can acquire a fighter on reindex.
+                    // Keep the project's row key until its last override is removed.
+                    let linked = RosterKey::fighter(&fighter.name);
+                    let previous = RosterKey::chara(&row.name_id);
+                    if has_override(&previous) && !has_override(&linked) {
+                        previous
+                    } else {
+                        linked
+                    }
+                }
                 (None, None) => RosterKey::chara(&row.name_id),
             };
             let backing = match authored {
@@ -426,6 +445,24 @@ mod tests {
         assert_eq!(entry.key, RosterKey::fighter("popo"));
         assert_eq!(entry.css_order, Some(16));
         assert!(entry.on_roster);
+    }
+
+    #[test]
+    fn restoring_popo_keeps_existing_select_screen_overrides() {
+        let db = test_db(&[("ice_climber", 16, fighter_kind_hash("popo"), true)]);
+        let mut project = RosterMod::default();
+        let key = RosterKey::chara("ice_climber");
+        project.hidden.insert(key.clone());
+        project.names.insert(key.clone(), "Duo".into());
+        let fighters = [fighter("popo", FighterSource::DataRoot)];
+        let index = build(&fighters, &project, Some(&db));
+        assert_eq!(index.entries[0].fighter.as_deref(), Some("popo"));
+        assert_eq!(index.entries[0].key, key);
+        assert!(crate::roster::edit_scope::exclusive_fighter(&index, "popo", &[0], &[0]));
+        assert!(!crate::roster::edit_scope::exclusive_fighter(&index, "popo", &[0], &[0, 1]));
+        assert!(index.stale_overrides.is_empty());
+        assert!(index.visible().is_empty());
+        assert_eq!(crate::roster::export::resolve_names(&index, &project).0.len(), 1);
     }
 
     /// Pokémon Trainer is on the select screen with `fighter_kind = 0`. An index that only

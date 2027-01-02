@@ -827,7 +827,12 @@ impl RosterWindow {
             ui.weak("Mechanics unavailable for this fighter. Select a supported fighter or All fighters.");
         } else if let Some(name) = self.mechanics_fighter.as_ref() {
             let mut custom = config.fighters.contains_key(name);
-            if ui.checkbox(&mut custom, "Override global settings").changed() {
+            let conflict = !custom && config.fighters.keys().any(|other|
+                crate::app::fighter_kind_id(other) == crate::app::fighter_kind_id(name));
+            if conflict {
+                ui.label("Another name already owns this fighter's settings.");
+            }
+            if ui.add_enabled(!conflict, egui::Checkbox::new(&mut custom, "Override global settings")).changed() {
                 if custom {
                     config.fighters.insert(name.clone(), config.global);
                 } else {

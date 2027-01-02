@@ -257,6 +257,56 @@ fn native_clear_at_a_boundary_distinguishes_a_retained_spawn_from_an_injection()
 }
 
 #[test]
+fn forms_and_partners_keep_separate_attacks_after_reindex_and_reload() {
+    use crate::app::fighter_index_tests::indexed_editor;
+
+    let names = ["pzenigame", "pfushigisou", "plizardon", "popo", "nana"];
+    let root = tempfile::tempdir().unwrap();
+    let mut app = indexed_editor(root.path(), &names);
+    let motion = "attack_air_hi";
+    let src = source(&[(7, ATTACK), (10, CLEAR_ALL)]);
+    for (i, name) in names.iter().copied().enumerate() {
+        let index = app.state.fighters.iter().position(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing fighter {name}"));
+        app.state.selected_fighter = Some(index);
+        app.open_acmd_workspace(name, 0);
+        app.state.selected_move = Some(crate::data::MoveEntry {
+            name: motion.into(),
+            hash: VisionaryApp::motion_hash_from_name(motion),
+            frame_count: 30,
+            anim_path: None,
+        });
+        app.state.script = crate::acmd::parse_acmd_script(&src.body);
+        app.state.hitboxes_pristine = app.state.script.editor_hitboxes();
+        app.state.hitboxes = app.state.hitboxes_pristine.clone();
+        app.state.hitboxes[0].damage = 11.0 + i as f32;
+        app.move_source_cache.insert(VisionaryApp::move_key(name, motion), src.clone());
+        app.reindex_fighters();
+    }
+
+    let saved: ModProjectFile = serde_json::from_value(json!(app.build_project())).unwrap();
+    let mut reopened = indexed_editor(root.path(), &names);
+    let snapshot = build_snapshot(&saved, |b| reopened.verified_acmd_binding(b), Vec::new()).unwrap();
+    for (name, fighter) in saved.fighters {
+        reopened.scoped_acmd_banks.insert(name, fighter.scoped_acmd);
+    }
+    let report = reopened.rebuild_all_saved_live_rules();
+    assert_eq!(report.replayed_moves, names.len(), "{}", report.status_suffix());
+    let mut live = Vec::new();
+    reopened.send_scoped_acmd_union(&reopened.hitbox_rules_store, |bank| &bank.hitboxes, |rules| {
+        live.extend(rules.iter().map(|(kind, slots, rule)| scoped_wire(*kind, slots, rule).unwrap()));
+    });
+    crate::rule_identity::order_hits(&mut live);
+    assert_eq!(snapshot["hitbox_rules_scoped"], json!(live));
+    assert_eq!(live.len(), names.len());
+    for (i, kind) in [0x24, 0x25, 0x26, 0x4b, 0x4c].into_iter().enumerate() {
+        let rule = live.iter().find(|row| row["fighter_kind"] == kind).unwrap();
+        assert_eq!(rule["costume_slots"], json!([0]));
+        assert_eq!(rule["overrides"]["damage"], 11.0 + i as f64);
+    }
+}
+
+#[test]
 fn live_reopened_bank_and_standalone_agree_on_native_clears() {
     use super::super::edit_consistency_tests::editor;
     for clear in [CLEAR_ALL, CLEAR_ZERO] {

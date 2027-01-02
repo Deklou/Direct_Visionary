@@ -1807,6 +1807,12 @@ impl GameLink {
             && s.client_id.is_some() && s.ledge_hogging_supported)
     }
 
+    pub(crate) fn reject_mechanics_owners(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.live.block_family("wavedash_mechanics");
+        }
+    }
+
     pub fn send_wavedash_mechanics(&self, snapshot: &crate::mod_project::wavedash_config::Snapshot) -> bool {
         if self.sends_suppressed() { return false; }
         let Ok(mut shared) = self.shared.lock() else { return false; };
@@ -2338,6 +2344,11 @@ impl GameLink {
                 .retain(|(capture_kind, _, _)| *capture_kind != kind);
             s.captures_seq += 1;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ignores_capture_kind(&self, kind: i32) -> bool {
+        self.shared.lock().unwrap().ignored_capture_kinds.contains(&kind)
     }
 
     /// Allow capture collection for a fighter restored to the desktop roster.

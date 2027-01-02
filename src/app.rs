@@ -2562,6 +2562,7 @@ pub(crate) fn fighter_kind_id(name: &str) -> Option<i32> {
         "miiswordsman" => 0x49,
         "miigunner" => 0x4a,
         "popo" | "ice_climber" => 0x4b,
+        "nana" => 0x4c,
         "packun" => 0x51,
         "jack" => 0x52,
         "brave" => 0x53,
@@ -2579,8 +2580,7 @@ pub(crate) fn fighter_kind_id(name: &str) -> Option<i32> {
     })
 }
 
-/// Exclude exact manager, sub-fighter and boss directory names, not playable Byleth (`master`).
-/// `element` and `ptrainer` are swap managers rather than standalone playable movesets.
+/// Hide swap managers and off-roster actors. Each form and partner owns its own moveset.
 fn fighter_index_is_excluded(name: &str) -> bool {
     matches!(
         name,
@@ -2588,11 +2588,6 @@ fn fighter_index_is_excluded(name: &str) -> bool {
             | "element"
             | "ptrainer"
             | "ptrainer_low"
-            | "pfushigisou"
-            | "pzenigame"
-            | "plizardon"
-            | "nana"
-            | "popo"
             | "miienemyf"
             | "miienemyg"
             | "miienemys"
@@ -2606,6 +2601,117 @@ fn fighter_index_is_excluded(name: &str) -> bool {
 #[cfg(test)]
 mod fighter_index_tests {
     use super::{fighter_index_is_excluded, fighter_kind_id};
+
+    pub(super) fn indexed_editor(root: &std::path::Path, names: &[&str]) -> super::VisionaryApp {
+        for name in names {
+            let dir = root.join("fighter").join(name).join("motion/body/c00");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("motion_list.bin"), []).unwrap();
+        }
+        let mut app = super::VisionaryApp::initial_state(
+            egui::Context::default(), Default::default(), None, Vec::new(), Default::default(), false,
+        );
+        app.state.data_root = Some(root.to_owned());
+        app.reindex_fighters();
+        app
+    }
+
+    #[test]
+    fn duplicate_mechanics_do_not_collapse_to_one_live_fighter() {
+        let mut settings = crate::mod_project::MechanicsConfig::default();
+        for name in ["popo", "nana"] {
+            settings.fighters.insert(name.into(), settings.global);
+        }
+        assert_eq!(settings.verified_wire().unwrap().fighters.len(), 2);
+        settings.fighters.insert("ice_climber".into(), settings.global);
+        assert!(settings.verified_wire().is_none());
+        let root = tempfile::tempdir().unwrap();
+        let mut app = indexed_editor(root.path(), &["popo", "nana"]);
+        app.game_link.connect_test_live(7);
+        app.roster.project.mechanics = settings;
+        app.publish_live_rule_union();
+        assert!(app.game_link.live_rejected());
+        app.roster.project.mechanics.fighters.remove("ice_climber");
+        app.publish_live_rule_union();
+        assert!(!app.game_link.live_rejected());
+    }
+
+    #[test]
+    fn reindex_drops_unbound_indices_and_keeps_captures_for_visible_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = indexed_editor(root.path(), &["popo", "ice_climber"]);
+        app.state.selected_fighter = Some(1);
+        assert!(app.active_acmd_binding.is_none());
+        app.forgotten_fighters.insert("ice_climber".into());
+        app.game_link.forget_captures_for_kind(0x4b);
+        app.reindex_fighters();
+        assert_eq!(app.state.fighters.len(), 1);
+        assert!(app.state.selected_fighter.is_none());
+        assert!(app.acmd_binding_for_slot("popo", 0).is_some());
+        assert!(!app.game_link.ignores_capture_kind(0x4b));
+        app.forgotten_fighters.insert("popo".into());
+        app.reindex_fighters();
+        assert!(app.game_link.ignores_capture_kind(0x4b));
+    }
+
+    #[test]
+    fn ambiguous_kind_cannot_own_two_acmd_banks_for_one_costume() {
+        for (name, alias) in [("popo", "ice_climber"), ("pzenigame", "zenigame")] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = indexed_editor(root.path(), &[name, "mario"]);
+            let old = app.acmd_binding_for_slot(name, 0).unwrap();
+            let dir = root.path().join("fighter").join(alias).join("motion/body/c00");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("motion_list.bin"), []).unwrap();
+            app.reindex_fighters();
+            assert!(app.acmd_binding_for_slot("mario", 0).is_some());
+            assert!(!app.verified_acmd_binding(&old));
+            assert!(app.acmd_binding_for_slot(name, 0).is_none());
+            assert!(app.acmd_binding_for_slot(alias, 0).is_none());
+            assert!(app.exclusive_fighter_slots(name).is_none());
+        }
+    }
+
+    #[test]
+    fn all_playable_sources_are_indexed_with_their_own_kind() {
+        // 13.0.5 kind order, including Nana. Skip Giga Bowser and the three enemy Miis.
+        let sources: [&str; 90] = [
+            "mario", "donkey", "link", "samus", "samusd", "yoshi", "kirby", "fox", "pikachu",
+            "luigi", "ness", "captain", "purin", "peach", "daisy", "koopa", "sheik", "zelda",
+            "mariod", "pichu", "falco", "marth", "lucina", "younglink", "ganon", "mewtwo", "roy",
+            "chrom", "gamewatch", "metaknight", "pit", "pitb", "szerosuit", "wario", "snake",
+            "ike", "pzenigame", "pfushigisou", "plizardon", "diddy", "lucas", "sonic", "dedede",
+            "pikmin", "lucario", "robot", "toonlink", "wolf", "murabito", "rockman", "wiifit",
+            "rosetta", "littlemac", "gekkouga", "palutena", "pacman", "reflet", "shulk", "koopajr",
+            "duckhunt", "ryu", "ken", "cloud", "kamui", "bayonetta", "inkling", "ridley", "simon",
+            "richter", "krool", "shizue", "gaogaen", "miifighter", "miiswordsman", "miigunner",
+            "popo", "nana",
+            "packun", "jack", "brave", "buddy", "dolly", "master", "tantan", "pickel", "edge",
+            "eflame", "elight", "demon", "trail",
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let app = indexed_editor(root.path(), &sources);
+        assert_eq!(app.state.fighters.len(), sources.len());
+        for (name, kind) in sources.into_iter().zip((0..=0x4c).chain(0x51..=0x5d)) {
+            let binding = app.acmd_binding_for_slot(name, 0)
+                .unwrap_or_else(|| panic!("missing ACMD owner for {name}"));
+            assert_eq!(binding.scope.fighter, name);
+            assert_eq!(fighter_kind_id(name), Some(kind), "{name}");
+        }
+    }
+
+    #[test]
+    fn playable_forms_and_partners_keep_distinct_labels() {
+        for (name, label) in [
+            ("pzenigame", "Squirtle"),
+            ("pfushigisou", "Ivysaur"),
+            ("plizardon", "Charizard"),
+            ("popo", "Ice Climbers · Popo"),
+            ("nana", "Ice Climbers · Nana"),
+        ] {
+            assert_eq!(crate::data::fighter_display_name(name), label);
+        }
+    }
 
     #[test]
     fn byleth_is_not_excluded_from_fighter_index() {
@@ -2621,11 +2727,6 @@ mod fighter_index_tests {
             "element",
             "ptrainer",
             "ptrainer_low",
-            "pfushigisou",
-            "pzenigame",
-            "plizardon",
-            "nana",
-            "popo",
             "miienemyf",
             "miienemyg",
             "miienemys",
@@ -4464,6 +4565,15 @@ impl VisionaryApp {
             }
         }
 
+        // The visibility filter is keyed by name, the capture stream by engine kind.
+        for kind in self.forgotten_fighters.iter().filter_map(|name| fighter_kind_id(name)) {
+            if self.state.fighters.iter().any(|f| fighter_kind_id(&f.name) == Some(kind)) {
+                self.game_link.restore_captures_for_kind(kind);
+            } else {
+                self.game_link.forget_captures_for_kind(kind);
+            }
+        }
+
         self.state
             .fighters
             .sort_by(|a, b| a.display_name.cmp(&b.display_name));
@@ -4652,7 +4762,11 @@ impl VisionaryApp {
         self.effect_control_rules_store
             .retain(|key, _| !fighter_key_matches(key, &fighter));
         if let Some(kind) = fighter_kind_id(&fighter) {
-            self.game_link.forget_captures_for_kind(kind);
+            if !self.state.fighters.iter().any(|other| other.name != fighter
+                && fighter_kind_id(&other.name) == Some(kind))
+            {
+                self.game_link.forget_captures_for_kind(kind);
+            }
         }
         let cache_result = crate::acmd::forget_fighter_cache(&fighter);
 
@@ -19604,7 +19718,12 @@ If you step every basis for a                          type and NONE of them mat
             self.last_live_mechanics = None;
             return;
         };
-        let snapshot = self.roster.project.mechanics.wire();
+        let Some(snapshot) = self.roster.project.mechanics.verified_wire() else {
+            self.game_link.reject_mechanics_owners();
+            self.last_live_mechanics = None;
+            self.state.status = "Mechanics not sent. Remove the duplicate or unknown fighter override.".into();
+            return;
+        };
         if self.last_live_mechanics.as_ref() != Some(&(epoch, snapshot.clone()))
             && self.game_link.send_wavedash_mechanics(&snapshot)
         {
@@ -19651,7 +19770,11 @@ If you step every basis for a                          type and NONE of them mat
     /// Project loading calls this only after its all-family send barrier is lifted; ordinary
     /// rebuilds use it after their narrower rule batch ends.
     fn publish_live_rule_union(&self) {
-        self.game_link.send_wavedash_mechanics(&self.roster.project.mechanics.wire());
+        if let Some(snapshot) = self.roster.project.mechanics.verified_wire() {
+            self.game_link.send_wavedash_mechanics(&snapshot);
+        } else {
+            self.game_link.reject_mechanics_owners();
+        }
         self.send_live_hitbox_rules();
         self.send_live_spawn_rules();
         self.send_live_effect_control_rules();
