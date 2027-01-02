@@ -6461,9 +6461,9 @@ fn eval_excute_stmt(s: &ExcuteStmt, frame: f32, hitboxes: &mut Vec<Hitbox>, hurt
             }
             if let Some(existing) = hitboxes
                 .iter_mut()
-                .find(|h| h.id == call.id && h.active_end == u32::MAX)
+                .find(|h| is_attack_category(h.category) && h.id == call.id && h.active_end == u32::MAX)
             {
-                existing.active_end = (script_frame(frame)).saturating_sub(1);
+                existing.active_end = start.saturating_sub(1).max(existing.active_start);
             }
             hitboxes.push(row);
         }
@@ -7014,10 +7014,9 @@ fn eval_stmts(
             AcmdStmt::RawBlock { header, body } => {
                 let more = matches!(stmts.get(index + 1), Some(AcmdStmt::RawBlock { header, .. })
                     if header.trim_start().starts_with("else"));
-                if hurt.remember_replacements && more && header.trim_start().starts_with("if ")
+                if more && header.trim_start().starts_with("if ")
                     && has_attack(body)
                     && matches!(&stmts[index + 1], AcmdStmt::RawBlock { body, .. } if has_attack(body))
-                    && !hitboxes.iter().any(|h| h.active_end == u32::MAX)
                 {
                     branch_start = Some(frame);
                 }

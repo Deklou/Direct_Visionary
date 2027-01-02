@@ -46,6 +46,7 @@ fn unique_attack_sites(rules: &Value) -> (Vec<(usize, String)>, bool) {
 pub(super) struct Live {
     pub enabled: bool,
     pub(super) partial_attacks: bool,
+    pub(super) attack_variants: bool,
     pub(super) status_supported: bool,
     status: Option<status::Status>,
     last_query: Option<std::time::Instant>,
@@ -131,6 +132,15 @@ impl Live {
                 self.rules[key] = json!([]);
             } else {
                 continue;
+            }
+            if key == "hitbox_rules_scoped" {
+                self.blocked.remove("attack_variants");
+                if !self.attack_variants && self.rules[key].as_array().is_some_and(|hits|
+                    hits.iter().any(|h| h["func"] == "ATTACK_VARIANT"))
+                {
+                    self.blocked.insert("attack_variants".into());
+                    if self.pending.take().is_some() { self.submitted = None; }
+                }
             }
             self.blocked.remove(key);
             self.dirty = true;
@@ -442,6 +452,7 @@ impl GameLink {
             for key in &live.blocked {
                 let reason = match key.as_str() {
                     REPLACEMENT_ID => "Identity changed, missing or unavailable. Restore the original .visionary-id and retry, or turn off replacement.",
+                    "attack_variants" => "Update the Live plugin to edit conditional attacks.",
                     "hurtbox_geometry_rules_scoped" => "Invalid or overlapping hurtbox owners. Check fighter, costume and capsule index.",
                     "recovery_rules_scoped" => "Invalid, overlapping or excessive recovery rules.",
                     "wavedash_mechanics" => "Invalid mechanics settings.",
@@ -606,7 +617,7 @@ impl GameLink {
     pub(crate) fn connect_test_live(&self, client: u64) {
         self.shared.lock().unwrap().status = super::LinkStatus::Connected;
         super::handle_frame(&self.shared, &json!({"header":"GiveClientId","body":{"GiveClientId":{
-            "client_id":client, "nro2_live_v1":true, "nro3_partial_attacks_v1":true,
+            "client_id":client, "nro2_live_v1":true, "nro3_partial_attacks_v1":true, "attack_variants_v1":true,
             "scoped_acmd":true, "scoped_cancels":true, "general_cancels_v3":true,
             "scoped_recovery_v1":true, "wavedash_mechanics_v1":true
         }}}).to_string());
@@ -828,6 +839,19 @@ mod tests {
         assert_eq!(unique_attack_sites(&live.rules), (vec![], true));
         assert_eq!(send(&mut live), live.rules[h]);
         assert!(live.native.is_empty());
+    }
+
+    #[test]
+    fn live_staging_requires_variant_support_only_for_conditional_hits() {
+        for supported in [false, true] {
+            let mut live = Live { enabled: true, attack_variants: supported, ..Default::default() };
+            for func in ["ATTACK", "ATTACK_VARIANT", "ATTACK"] {
+                let frame = format!("<TCP_MESSAGE>{}</TCP_MESSAGE>",
+                    json!({"hitbox_rules_scoped":[{"func":func}]}));
+                assert!(live.stage(&frame));
+                assert_eq!(live.blocked.contains("attack_variants"), !supported && func == "ATTACK_VARIANT");
+            }
+        }
     }
 
     #[test]

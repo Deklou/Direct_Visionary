@@ -23451,6 +23451,16 @@ If you step every basis for a                          type and NONE of them mat
             }
         }
 
+        // A live capture contains only one path through a conditional script.
+        // Replacing its baseline would turn the other path into a new spawn.
+        if !hitboxes.is_empty() && !self.state.loaded_body.is_empty()
+            && attack_variants::has_variants(&self.state.hitboxes_pristine)
+            && hitboxes != self.state.hitboxes_pristine
+        {
+            self.state.status = "Kept both ATTACK branches. A capture only contains the executed path.".into();
+            return;
+        }
+
         // **Built before the empty check, because they are two of the four things this can
         // load.** The check used to be `hitboxes.is_empty() && effects.is_empty()`, written when
         // those were the only families a capture produced. Hurtboxes (B4) and sounds (D1f)

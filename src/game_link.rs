@@ -3241,6 +3241,7 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             s.live = Default::default();
             s.live.enabled = body["GiveClientId"]["nro2_live_v1"] == true;
             s.live.partial_attacks = body["GiveClientId"]["nro3_partial_attacks_v1"] == true;
+            s.live.attack_variants = body["GiveClientId"]["attack_variants_v1"] == true;
             s.live.status_supported = body["GiveClientId"]["nro3_status_v1"] == true;
             s.collision_requests.clear();
             s.movement_native.clear();

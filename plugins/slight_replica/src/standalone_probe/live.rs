@@ -140,15 +140,13 @@ fn validate_attacks(rules: &Value) -> Result<(), String> {
                     return Err("duplicate Live ATTACK spawn".into());
                 }
             } else {
-                native.entry((key,r.hitbox_id)).or_default().push((
-                    r.frame_start.unwrap_or(f32::NEG_INFINITY), r.frame_end.unwrap_or(f32::INFINITY)));
+                let windows = native.entry((key,r.hitbox_id)).or_default();
+                let next = super::attack_window(r);
+                if windows.iter().any(|&w| next.conflicts(w)) {
+                    return Err("overlapping native Live ATTACK rules".into());
+                }
+                windows.push(next);
             }
-        }
-    }
-    for windows in native.values_mut() {
-        windows.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
-        if windows.windows(2).any(|p| p[0].1 >= p[1].0) {
-            return Err("overlapping native Live ATTACK rules".into());
         }
     }
     if !hitbox_viewer::verified_runtime_hooks(&checked.hitbox_rules_scoped) {

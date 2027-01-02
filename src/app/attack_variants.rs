@@ -13,7 +13,7 @@ fn same_slot(a: &Hitbox, b: &Hitbox) -> bool {
     a.category == 0 && b.category == 0 && a.id == b.id && a.active_start == b.active_start
 }
 
-fn has_variants(hits: &[Hitbox]) -> bool {
+pub(super) fn has_variants(hits: &[Hitbox]) -> bool {
     hits.iter()
         .enumerate()
         .any(|(i, a)| hits[..i].iter().any(|b| same_slot(a, b)))
@@ -131,7 +131,7 @@ pub(super) fn plan(
 // Keep the branches and clear commands where they were authored. Loops are not
 // one-to-one with rows, so never guess which iteration owns the edited value.
 pub(super) fn patch(original: &AcmdScript, new: &[Hitbox]) -> Option<AcmdScript> {
-    fn visit(stmts: &mut [AcmdStmt], rows: &mut std::slice::Iter<'_, Hitbox>) -> Option<()> {
+    fn visit(stmts: &mut [AcmdStmt], rows: &mut dyn Iterator<Item = &Hitbox>) -> Option<()> {
         for stmt in stmts {
             match stmt {
                 AcmdStmt::RawBlock { body, .. } => visit(body, rows)?,
@@ -155,15 +155,19 @@ pub(super) fn patch(original: &AcmdScript, new: &[Hitbox]) -> Option<AcmdScript>
     if !has_variants(new) {
         return None;
     }
-    let old = original.editor_hitboxes();
-    if !touches_variants(&old, new)
-        || old.iter().any(|h| h.category != 0)
+    let mut old = original.editor_hitboxes();
+    // Models may resolve a script bone to an equivalent skeleton name. The
+    // planner has its own pristine copy for checking actual changes of bone.
+    for (p, h) in old.iter_mut().zip(new) {
+        p.bone_name.clone_from(&h.bone_name);
+    }
+    if old.iter().any(|h| !matches!(h.category, 0 | crate::data::CAT_ABS))
         || !damage_only(&old, new)
     {
         return None;
     }
     let mut out = original.clone();
-    let mut rows = new.iter();
+    let mut rows = new.iter().filter(|h| h.category == 0);
     visit(&mut out.stmts, &mut rows)?;
     rows.next().is_none().then_some(out)
 }

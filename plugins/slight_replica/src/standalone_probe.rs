@@ -190,6 +190,13 @@ fn valid_window(rule: &HitboxRule) -> bool {
     }
 }
 
+mod attack_window;
+
+fn attack_window(rule: &HitboxRule) -> attack_window::Window {
+    attack_window::Window::new(rule.frame_start, rule.frame_end, rule.func.as_deref(),
+        rule.overrides.as_ref().and_then(|o| o.source_attack))
+}
+
 fn valid_attack_rule(rule: &HitboxRule, raw: &serde_json::Value, live: bool) -> bool {
     if let Some(inj) = &rule.inject {
         return !rule.suppress && rule.hitbox_id.is_none() && rule.overrides.is_none()
@@ -216,7 +223,8 @@ fn valid_attack_rule(rule: &HitboxRule, raw: &serde_json::Value, live: bool) -> 
             && exact_overrides(raw, &["source_attack", "damage"])
             && rule.overrides.as_ref().is_some_and(|o| {
                 o.source_attack.is_some_and(|a| a.iter().all(|v| v.is_finite()))
-                    && o.damage.is_some_and(|v| v.is_finite() && v >= 0.)
+                    && (o.damage.is_some_and(|v| v.is_finite() && v >= 0.)
+                        || (live && raw["overrides"]["damage"].is_null()))
             });
     }
     if !rule.hitbox_id.is_some_and(|id| id < 8) || !valid_window(rule)
@@ -461,7 +469,7 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
     }
     let raw_rules = value["hitbox_rules_scoped"].as_array().ok_or("missing hitbox rules")?;
     let mut seen = HashSet::new();
-    let mut attack_windows: HashMap<(i32, u8, u64, u64), Vec<(f32, f32)>> = HashMap::new();
+    let mut attack_windows: HashMap<(i32, u8, u64, u64), Vec<attack_window::Window>> = HashMap::new();
     let mut attack_injections = HashSet::new();
     let mut attack_slots = std::collections::HashMap::new();
     let mut specialized_ids = HashSet::new();
@@ -502,13 +510,12 @@ fn decode(raw: &str, scripts: bool) -> Result<Snapshot, String> {
                         }
                     } else {
                         let id = rule.hitbox_id.unwrap();
-                        let start = rule.frame_start.unwrap_or(f32::NEG_INFINITY);
-                        let end = rule.frame_end.unwrap_or(f32::INFINITY);
                         let windows = attack_windows.entry((kind, slot, rule.motion, id)).or_default();
-                        if windows.iter().any(|&(a, b)| a <= end && start <= b) {
+                        let next = attack_window(rule);
+                        if windows.iter().any(|w| w.conflicts(next)) {
                             return Err("overlapping native ATTACK rules".into());
                         }
-                        windows.push((start, end));
+                        windows.push(next);
                     }
                 }
             }

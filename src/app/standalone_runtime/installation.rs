@@ -276,10 +276,18 @@ mod tests {
         p["required_phase_commands"] = json!(["ATTACK_NEW"]);
         assert!(packages::supported(&p));
         assert_eq!(check(sd.path(), Some(&p)).unwrap(), warnings);
+        let mut variants = p.clone();
+        variants["rules"]["hitbox_rules_scoped"] = json!([{"func":"ATTACK_VARIANT"}]);
+        variants["required_phase_commands"] = json!(["ATTACK_VARIANT"]);
+        let mut old = endpoint_fixture();
+        old.extend_from_slice(b"Visionary shared planner v2 + attack-phases-v1");
+        fs::write(&path, old).unwrap();
+        assert!(check(sd.path(), Some(&variants)).unwrap().iter().any(|w| w.contains("ATTACK_VARIANT")));
         let mut current = endpoint_fixture();
         current.extend_from_slice(PHASE_ENGINE.as_bytes());
         fs::write(&path, &current).unwrap();
         assert!(check(sd.path(), Some(&p)).unwrap().is_empty());
+        assert!(check(sd.path(), Some(&variants)).unwrap().is_empty());
         assert_eq!(fs::read(path).unwrap(), current);
     }
 

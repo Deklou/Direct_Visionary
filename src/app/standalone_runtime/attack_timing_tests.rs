@@ -39,6 +39,101 @@ fn alternatives(second: &str) -> MoveSourceSnapshot {
 }
 
 #[test]
+fn variant_attack_keeps_branches_on_second_save() {
+    let src = alternatives(&ATTACK.replace("10.0, 85", "6.5, 85"));
+    let mut r = edit(&src, |h| h[0].damage = 21.);
+    assert!(collision_rules(&r, &src, 123, &[]).is_ok());
+    r.script = rebuild_script_from_hitboxes(&r.script, &r.hitboxes);
+    collision_rules(&r, &src, 123, &[]).unwrap();
+}
+#[test]
+fn variant_attack_accepts_normalized_skeleton_name() {
+    let src = alternatives(&ATTACK.replace("10.0, 85", "6.5, 85"));
+    let mut r = edit(&src, |h| h[0].damage = 21.);
+    for h in r.hitboxes_pristine.iter_mut().chain(r.hitboxes.iter_mut()) {
+        h.bone_name = "trans".into();
+    }
+    collision_rules(&r, &src, 123, &[]).unwrap();
+}
+
+#[test]
+fn variant_attack_capture_keeps_variant_selector() {
+    use super::super::edit_consistency_tests::editor;
+    use crate::game_link::CaptureLine;
+    let mut app = editor();
+    let name = "attack_air_hi";
+    let motion = VisionaryApp::motion_hash_from_name(name);
+    let selected = app.state.selected_move.as_mut().unwrap();
+    selected.name = name.into();
+    selected.hash = motion;
+    let key = app.current_move_key().unwrap();
+    let mut src = alternatives(&ATTACK.replace("10.0, 85", "6.5, 85"));
+    app.state.script = crate::acmd::parse_acmd_script(&src.body);
+    app.state.hitboxes_pristine = app.state.script.editor_hitboxes();
+    app.state.hitboxes = app.state.hitboxes_pristine.clone();
+    app.state.loaded_body = src.body.clone();
+    app.state.acmd_source = "GitHub".into();
+    app.state.hitboxes[0].damage = 21.;
+    let args = VisionaryApp::attack_args_from_hitbox(&app.state.hitboxes_pristine[0]).unwrap();
+    let line = |func: &str, frame, args| CaptureLine {
+        kind: 0,
+        costume: Some(0),
+        motion,
+        run: 1,
+        frame,
+        func: func.into(),
+        common: false,
+        args,
+    };
+    src.captures = vec![line("ATTACK", 8., args), line("ATTACK_CLEAR_ALL", 12., vec![])];
+    app.move_source_cache.insert(key.clone(), src);
+    app.commit_current_edits();
+    app.push_hitbox_rules();
+    let before = json!(app.hitbox_rules_store[&key]);
+    assert_eq!(before[0]["func"], "ATTACK_VARIANT");
+    assert_eq!(app.captures_for_selected_fighter(motion).len(), 2);
+    app.load_from_capture();
+    let after = json!(app.hitbox_rules_store.get(&key));
+    assert_eq!(
+        after,
+        before,
+        "pristine={} current={} before={before} after={after}",
+        app.state.hitboxes_pristine.len(),
+        app.state.hitboxes.len()
+    );
+}
+
+#[test]
+fn variant_attack_linked_source_uses_editor_frames() {
+    let mut src = alternatives(&ATTACK.replace("10.0, 85", "6.5, 85"));
+    src.body = src.body.replace("} else {", "frame(agent.lua_state_agent, 12.0);\n} else {");
+    let r = edit(&src, |hits| hits[1].damage = 23.);
+    let (actual, report) =
+        crate::acmd_src::rewrite_hitboxes(&src.body, "case", &r.hitboxes_pristine, &r.hitboxes).unwrap();
+    assert_eq!(report.changed, 1, "{:?}", report.skipped);
+    assert_eq!(crate::acmd::parse_acmd_script(&actual).editor_hitboxes(), r.hitboxes);
+}
+
+#[test]
+fn variant_attack_does_not_close_a_throw_with_the_same_id() {
+    let abs = r#"macros::ATTACK_ABS(agent, *FIGHTER_ATTACK_ABSOLUTE_KIND_THROW, 0, 3.0, 50, 90, 0, 35, 0.0, 1.0, *ATTACK_LR_CHECK_F, 0.0, true, Hash40::new("collision_attr_normal"), *ATTACK_SOUND_LEVEL_S, *COLLISION_SOUND_ATTR_NONE, *ATTACK_REGION_THROW);"#;
+    let mut src = alternatives(ATTACK);
+    src.body =
+        src.body.replacen("if powered", &format!("if macros::is_excute(agent) {{\n{abs}\n}}\nif powered"), 1);
+    let r = edit(&src, |hits| {
+        assert_eq!(hits.len(), 3);
+        assert_eq!((hits[0].category, hits[0].active_end), (crate::data::CAT_ABS, 9999));
+        for h in &mut hits[1..] {
+            assert_eq!((h.active_start, h.active_end), (9, 12));
+            h.damage = 6.;
+        }
+    });
+    let rules = collision_rules(&r, &src, 123, &[]).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].func.as_deref(), Some("ATTACK_VARIANT"));
+}
+
+#[test]
 fn variant_attack_checks_original_arguments_frame_fighter_and_costume() {
     let src = alternatives(&ATTACK.replace("10.0, 85", "6.5, 85"));
     let record = edit(&src, |hits| {
