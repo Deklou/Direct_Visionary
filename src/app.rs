@@ -39300,6 +39300,40 @@ fn rebuild_script_from_hitboxes(
             .collect()
     }
 
+    // A throw can apply set_catch_only_all immediately after creating its hit.
+    // Rebuilding a flat frame would move the modifier ahead of that hit.
+    if original.stmts.iter().any(|stmt| matches!(stmt, AcmdStmt::Excute(block)
+        if block.iter().any(|call| matches!(call, ExcuteStmt::Raw(line)
+            if line.starts_with("AttackModule::set_catch_only_all(")))))
+    {
+        let native = original.editor_hitboxes();
+        if native.len() == hitboxes.len() && native.iter().zip(hitboxes).all(|(p, h)| {
+            p == h || (p.category == 0 && p.func == "ATTACK" && h.category == 0
+                && p.id == h.id && p.func == h.func && p.active_start == h.active_start
+                && p.active_end == h.active_end)
+        }) {
+            let mut out = original.clone();
+            let mut hits = hitboxes.iter().filter(|h| h.category == 0);
+            let mut matched = true;
+            for stmt in &mut out.stmts {
+                if let AcmdStmt::Excute(block) = stmt {
+                    for call in block {
+                        if let ExcuteStmt::Attack(attack) = call {
+                            if let Some(hit) = hits.next().filter(|h| h.id == attack.id && h.func == attack.func) {
+                                *attack = hit.to_attack_call();
+                            } else {
+                                matched = false;
+                            }
+                        }
+                    }
+                }
+            }
+            if matched && hits.next().is_none() {
+                return out;
+            }
+        }
+    }
+
     /// A branch's interior, kept as written but with its collisions taken out.
     ///
     /// The collisions still reach the export through the edited list — `to_hitboxes` walks into

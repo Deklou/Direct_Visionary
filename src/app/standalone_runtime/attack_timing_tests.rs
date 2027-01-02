@@ -307,6 +307,71 @@ fn live_reopened_bank_and_standalone_agree_on_native_clears() {
 }
 
 #[test]
+fn nested_block_comment_ignored() {
+    let src = source(&[(4, &format!("/* inactive\n/* note */\n{ATTACK}\n*/")), (7, CLEAR_ALL)]);
+    assert!(crate::acmd::parse_acmd_script(&src.body).editor_hitboxes().is_empty());
+}
+
+#[test]
+fn old_raw_comment_keeps_export() {
+    use crate::data::{AcmdStmt, ExcuteStmt};
+    let comment = "// old comment";
+    let src = source(&[(4, &format!("{comment}\n{ATTACK}")), (7, CLEAR_ALL)]);
+    let mut legacy = edit(&source(&[(4, ATTACK), (7, CLEAR_ALL)]), |hits| hits[0].damage = 13.);
+    // The main parser retains this ordinary comment as a Raw entry in its original execute block.
+    legacy.script.stmts.insert(1, AcmdStmt::Excute(vec![ExcuteStmt::Raw(comment.into())]));
+    let saved: EditRecord = serde_json::from_value(json!(legacy)).unwrap();
+    let result = collision_rules(&saved, &src, 123, &[]);
+    assert!(result.is_ok(), "old export failed after parser change: {:?}", result.err());
+}
+
+#[test]
+fn commented_damage_rewrites_literal_or_reports() {
+    let line = ATTACK.replace("10.0, 85", "/* damage */ 10.0, 85");
+    let src = source(&[(4, &line), (7, CLEAR_ALL)]);
+    let rec = edit(&src, |hits| hits[0].damage = 12.);
+    let (actual, report) =
+        crate::acmd_src::rewrite_hitboxes(&src.body, "linked", &rec.hitboxes_pristine, &rec.hitboxes)
+            .unwrap();
+    assert!(
+        actual.contains("/* damage */ 12.0") || !report.skipped.is_empty(),
+        "edit silently lost, changed={}, skipped={:?}",
+        report.changed,
+        report.skipped
+    );
+}
+
+#[test]
+fn commented_capsule_keeps_disable_hitlag_in_slot_27() {
+    for comment in ["", "/* x2 */ "] {
+        let line = ATTACK.replacen("None,", &format!("{comment}None,"), 1);
+        let src = source(&[(4, &line), (7, CLEAR_ALL)]);
+        let rec = edit(&src, |hits| hits[0].is_absorbable = true);
+        let (actual, report) =
+            crate::acmd_src::rewrite_hitboxes(&src.body, "linked", &rec.hitboxes_pristine, &rec.hitboxes)
+                .unwrap();
+        let hits = crate::acmd::parse_acmd_script(&actual).editor_hitboxes();
+        assert_eq!(
+            (hits[0].is_mtk, hits[0].is_absorbable),
+            (false, true),
+            "comment={comment}, changed={}, skipped={:?}",
+            report.changed,
+            report.skipped
+        );
+    }
+}
+
+#[test]
+fn throw_keeps_catch_only_after_its_attack() {
+    let modifier = "AttackModule::set_catch_only_all(agent.module_accessor, true, false);";
+    let src = source(&[(4, &format!("{ATTACK}\n{modifier}")), (7, CLEAR_ALL)]);
+    let rec = edit(&src, |hits| hits[0].damage = 15.);
+    let preview = crate::acmd::preview_game_fn(&rec.script, "throw_b");
+    assert!(preview.find("macros::ATTACK(").unwrap() < preview.find(modifier).unwrap());
+    assert_eq!(crate::acmd::parse_acmd_script(&preview).editor_hitboxes()[0].damage, 15.);
+}
+
+#[test]
 fn raw_single_slot_clears_are_checked_without_rewriting_the_source() {
     for call in [
         "AttackModule::clear(agent.module_accessor, 0x0, false);",

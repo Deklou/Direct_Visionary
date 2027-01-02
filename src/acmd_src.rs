@@ -269,11 +269,30 @@ fn skip_trivia(text: &str, i: usize) -> Option<usize> {
     if let Some(body) = rest.strip_prefix("//") {
         return Some(i + 2 + body.find('\n').map_or(body.len(), |n| n + 1));
     }
-    if let Some(body) = rest.strip_prefix("/*") {
-        return Some(match body.find("*/") {
-            Some(end) => i + 4 + end,
-            None => text.len(),
-        });
+    if rest.starts_with("/*") {
+        let bytes = text.as_bytes();
+        let mut depth = 1;
+        let mut j = i + 2;
+        while j + 1 < bytes.len() {
+            match &bytes[j..j + 2] {
+                b"/*" => depth += 1,
+                b"*/" => {
+                    depth -= 1;
+                    if depth == 0 { return Some(j + 2); }
+                }
+                _ => { j += 1; continue; }
+            }
+            j += 2;
+        }
+        return Some(text.len());
+    }
+    if rest.starts_with("r#") {
+        let hashes = rest[1..].bytes().take_while(|&b| b == b'#').count();
+        let start = hashes + 2;
+        if rest.as_bytes().get(start - 1) == Some(&b'"') {
+            let end = format!("\"{}", &rest[1..start - 1]);
+            return Some(rest[start..].find(&end).map_or(text.len(), |n| i + start + n + end.len()));
+        }
     }
     if rest.starts_with('"') {
         return Some(i + string_literal_len(rest));
@@ -352,12 +371,24 @@ fn split_call_args(text: &str, open: usize, limit: usize) -> Option<(Vec<Range<u
 /// neither is an argument, and numbering them would shift every following slot.
 fn push_arg(text: &str, span: Range<usize>, args: &mut Vec<Range<usize>>) {
     let raw = &text[span.clone()];
-    if raw.trim().is_empty() {
-        return;
+    let mut start = None;
+    let mut end = 0;
+    let mut i = 0;
+    // Comments around a value belong to the source, outside the writable range.
+    while i < raw.len() {
+        let pos = i;
+        let b = raw.as_bytes()[i];
+        let next = skip_trivia(raw, i);
+        i = next.unwrap_or(i + 1);
+        if b.is_ascii_whitespace() || (b == b'/' && next.is_some()) {
+            continue;
+        }
+        start.get_or_insert(pos);
+        end = i;
     }
-    let lead = raw.len() - raw.trim_start().len();
-    let trail = raw.len() - raw.trim_end().len();
-    args.push(span.start + lead..span.end - trail);
+    if let Some(start) = start {
+        args.push(span.start + start..span.start + end);
+    }
 }
 
 // ── Project indexing ──────────────────────────────────────────────────────────
