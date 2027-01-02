@@ -1024,7 +1024,11 @@ fn collision_rules(
     // comparing the saved game script, without discarding any executable text.
     fn trim_comments(stmts: &mut Vec<crate::data::AcmdStmt>) {
         use crate::data::{AcmdStmt, ExcuteStmt};
-        let comment = |s: &str| s.trim_start().starts_with("//") && crate::acmd_src::without_comments(s).trim().is_empty();
+        let comment = |s: &str| {
+            let line = s.trim();
+            (line.starts_with("//") || (line.starts_with("/*") && line.ends_with("*/")))
+                && crate::acmd_src::without_comments(line).trim().is_empty()
+        };
         stmts.retain_mut(|stmt| match stmt {
             AcmdStmt::Raw(s) => !comment(s),
             AcmdStmt::Excute(block) => {
@@ -1040,6 +1044,7 @@ fn collision_rules(
         });
     }
     trim_comments(&mut script.stmts);
+    super::order_catch_modifiers(&mut script);
     let rate_rules = motion_rate_edits(&original, &mut script, motion)?;
     let rebuilt = rebuild_script_from_hitboxes(&original, current);
     let (structural_rules, structural_changed) =

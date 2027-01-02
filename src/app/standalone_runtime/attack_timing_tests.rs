@@ -362,6 +362,34 @@ fn commented_capsule_keeps_disable_hitlag_in_slot_27() {
 }
 
 #[test]
+fn saved_flat_pummel_keeps_its_damage() {
+    use crate::data::{AcmdStmt as St, ExcuteStmt as Ex};
+    let cmd = "AttackModule::set_catch_only_all(agent.module_accessor, true, false);";
+    let src = source(&[(4, &format!("{ATTACK}\n{cmd}")), (7, CLEAR_ALL)]);
+    let mut r = edit(&src, |hits| hits[0].damage = 12.);
+    r.script.stmts = vec![
+        St::Frame(4.),
+        St::Excute(vec![Ex::Raw(cmd.into())]),
+        St::Excute(vec![Ex::Attack(r.hitboxes[0].to_attack_call())]),
+        St::Frame(7.),
+        St::Excute(vec![Ex::Clear(0)]),
+    ];
+    let rules = collision_rules(&r, &src, 123, &[]).unwrap();
+    assert_eq!(rules.len(), 1);
+}
+#[test]
+fn catch_only_keeps_new_hit_clear() {
+    let cmd = "AttackModule::set_catch_only_all(agent.module_accessor, true, false);";
+    let src = source(&[(4, &format!("{ATTACK}\n{cmd}")), (5, ATTACK), (7, CLEAR_ALL)]);
+    let rec = edit(&src, |h| h[1].transition = crate::data::HitTransition::NewHit);
+    let preview = crate::acmd::preview_game_fn(&rec.script, "throw_b");
+    assert!(
+        preview.find("AttackModule::clear(").is_some_and(|i| i < preview.rfind("macros::ATTACK(").unwrap()),
+        "{preview}"
+    );
+}
+
+#[test]
 fn throw_keeps_catch_only_after_its_attack() {
     let modifier = "AttackModule::set_catch_only_all(agent.module_accessor, true, false);";
     let src = source(&[(4, &format!("{ATTACK}\n{modifier}")), (7, CLEAR_ALL)]);
