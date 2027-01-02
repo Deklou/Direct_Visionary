@@ -14,6 +14,7 @@ mod acmd_banks;
 mod standalone_runtime;
 mod node_ranges;
 mod hitbox_lifetime;
+mod climber_scripts;
 mod hitbox_transitions;
 #[cfg(test)]
 mod edit_consistency_tests;
@@ -3406,6 +3407,7 @@ pub struct VisionaryApp {
     /// cache keys without re-hashing labels or rescanning files.
     capture_motion_names: HashMap<(i32, u64), String>,
     fetching_acmd: bool,
+    climber_script: Option<climber_scripts::Comparison>,
     acmd_error: Option<String>,
     show_add_hitbox: bool,
     add_hitbox_category: u8,
@@ -4066,6 +4068,7 @@ impl VisionaryApp {
             move_list: Vec::new(),
             capture_motion_names: HashMap::new(),
             fetching_acmd: false,
+            climber_script: None,
             acmd_error: None,
             show_add_hitbox: false,
             add_hitbox_category: 0,
@@ -5852,6 +5855,32 @@ impl VisionaryApp {
         snapshot: Option<crate::mod_project::MoveSourceSnapshot>,
         snapshot_label: &str,
     ) {
+        if let (Some(next), Some(fighter)) = (&snapshot,
+            self.state.selected_fighter.and_then(|i| self.state.fighters.get(i)))
+        {
+            let name = &move_entry.name;
+            let key = Self::move_key(&fighter.name, name);
+            if matches!(fighter.name.as_str(), "popo" | "nana")
+                && self.state.edit_log.entries.get(&fighter.name).is_some_and(|moves| moves.contains_key(name))
+                && self.move_source_cache.get(&key).is_some_and(|saved|
+                    climber_scripts::partner_body(&fighter.name, name, &saved.body)
+                        != climber_scripts::partner_body(&fighter.name, name, &next.body))
+            {
+                self.state.status = "Role mismatch. Reopen this move with its saved Ice Climbers script.".into();
+                return;
+            }
+            if matches!(fighter.name.as_str(), "popo" | "nana") && self.current_move_key().as_ref() == Some(&key) {
+                let partner = |body: &str| climber_scripts::partner_body(&fighter.name, name, body);
+                if partner(&self.state.loaded_body) != partner(&next.body) {
+                    if self.current_move_has_edits() || self.has_undo() || self.has_redo() {
+                        self.state.status = "Kept the current Ice Climbers script. Reset its edits before changing roles.".into();
+                        return;
+                    }
+                    // Changing the baseline is not an edit that can be undone independently.
+                    self.history_before_frame = None;
+                }
+            }
+        }
         // Dropping the receiver is cancellation: each worker owns only the sender for its own
         // channel, so a result from the previous selection has nowhere to land. Clear the
         // project half of that request at the same boundary.
@@ -6044,6 +6073,13 @@ impl VisionaryApp {
     ) {
         let key = Self::move_key(fighter, move_name);
         if let Some(saved) = self.move_source_cache.get(&key).cloned() {
+            if climber_scripts::partner_body(fighter, move_name, &saved.body)
+                != climber_scripts::partner_body(fighter, move_name, &body)
+                && (self.current_move_has_edits() || self.has_undo() || self.has_redo())
+            {
+                self.state.status = "Reload skipped. The new Ice Climbers script belongs to the other role.".into();
+                return;
+            }
             if saved.body != body {
                 let Some(move_entry) = self
                     .state
@@ -7406,6 +7442,10 @@ impl VisionaryApp {
 
     /// Write the editor's hitbox and effect-spawn edits for the open move back into source.
     fn sync_edits_to_source(&mut self) {
+        if self.loaded_partner() {
+            self.state.status = "The partner attack cannot replace the standard linked script. Use Export mod instead.".into();
+            return;
+        }
         if self.acmd_src.is_none() {
             return;
         }
@@ -8204,6 +8244,10 @@ impl VisionaryApp {
     /// export, and code that will not build or that ships numbers other than the ones on screen
     /// is worse in a source file than in a mod folder — it is the copy the user keeps.
     fn write_generated_into_source(&mut self) {
+        if self.loaded_partner() {
+            self.state.status = "The partner attack cannot replace the standard linked script. Use Export mod instead.".into();
+            return;
+        }
         if self.acmd_src.is_none() {
             return;
         }
@@ -11172,6 +11216,7 @@ impl VisionaryApp {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(self.state.selected_move.is_some(), |ui| {
                 ui.menu_button("Move…", |ui| {
+                    self.climber_script_menu(ui);
                     let btn_text = if self.fetching_acmd {
                         "Loading…"
                     } else if self.state.acmd_source.is_empty() {
@@ -11802,13 +11847,17 @@ impl VisionaryApp {
                                         "KB Base",
                                         original.number(|h| Some(h.kb_base)),
                                     );
-                                    wide_slider_i32(
-                                        ui,
-                                        &mut hb.kb_scaling,
-                                        0..=200,
-                                        "KB Scaling",
-                                        original.number(|h| Some(h.kb_scaling)),
-                                    );
+                                    if let Some(value) = hb.native_kbg {
+                                        ui.label(format!("KB Scaling {value} (source, read only)"));
+                                    } else {
+                                        wide_slider_i32(
+                                            ui,
+                                            &mut hb.kb_scaling,
+                                            0..=200,
+                                            "KB Scaling",
+                                            original.number(|h| Some(h.kb_scaling)),
+                                        );
+                                    }
                                     wide_slider_i32(
                                         ui,
                                         &mut hb.fkb,
@@ -19033,9 +19082,18 @@ If you step every basis for a                          type and NONE of them mat
                 "Project source",
             ));
         }
-        crate::acmd::cached_script_body(fighter, move_name)
-            .filter(|body| !body.is_empty())
-            .map(|body| (body, "GitHub"))
+        let body = crate::acmd::cached_script_body(fighter, move_name).filter(|s| !s.is_empty())?;
+        // Compare a saved partner selection with the same variant, never the default script.
+        if matches!(fighter, "popo" | "nana")
+            && self.move_source_cache.get(&Self::move_key(fighter, move_name)).is_some_and(|saved| {
+                crate::acmd::move_script_aliases(move_name).iter()
+                    .any(|alias| crate::acmd::matches_climber_variant(&saved.body, alias))
+            })
+        {
+            let partner = crate::acmd::cached_climber_variant(fighter, move_name)?;
+            return Some((crate::acmd::climber_attack_body(&body, &partner, move_name)?, "Partner (_Nana)"));
+        }
+        Some((body, "GitHub"))
     }
 
     /// Resolve a local linked body even when the mirror cache is cold. A project that owns only
@@ -23421,6 +23479,16 @@ If you step every basis for a                          type and NONE of them mat
 
         let mut effects = Self::effect_calls_from_captures(&captures, &bone_rev, &eff_rev);
         let hitboxes = Self::hitboxes_from_captures(&captures, &bone_rev, &attr_labels);
+        if !self.rebuilding_project_live && !hitboxes.is_empty()
+            && !self.state.loaded_body.is_empty() && self.state.acmd_source != "Live capture"
+            && self.state.selected_fighter.and_then(|i| self.state.fighters.get(i))
+                .is_some_and(|f| matches!(f.name.as_str(), "popo" | "nana"))
+            && (hitboxes != self.state.hitboxes_pristine || self.current_move_has_edits())
+        {
+            // A raw refresh must not pair one climber's hitboxes with the other script.
+            self.state.status = "Kept the current Ice Climbers source and edits. Compare the partner script before changing attacks.".into();
+            return;
+        }
         // Scrub our own ghosts: live retime/rename/add rules re-fire spawns through the
         // game's EFFECT functions, and captures taken before the plugin's inject guard
         // recorded those replays as if the script contained them. Any captured spawn
@@ -23961,7 +24029,8 @@ If you step every basis for a                          type and NONE of them mat
             bone_name,
             damage: f32_at(3).unwrap_or(0.0),
             angle: i64_at(4).unwrap_or(0) as i32,
-            kb_scaling: i64_at(5).unwrap_or(0) as i32,
+            kb_scaling: if f32_at(5).is_some_and(|v| v.fract() != 0.) { 0 } else { i64_at(5).unwrap_or(0) as i32 },
+            native_kbg: f32_at(5).filter(|v| v.is_finite() && v.fract() != 0.),
             fkb: i64_at(6).unwrap_or(0) as i32,
             kb_base: i64_at(7).unwrap_or(0) as i32,
             size: f32_at(8).unwrap_or(1.0),
@@ -26009,6 +26078,10 @@ If you step every basis for a                          type and NONE of them mat
                 ),
             };
 
+        let mut rules = rules;
+        if let Some((fighter, _)) = mv_key.split_once('/') {
+            climber_scripts::scope_attacks(fighter, &self.state.hitboxes_pristine, &mut rules);
+        }
         if rules.is_empty() {
             self.hitbox_rules_store.remove(&mv_key);
         } else {
@@ -29869,6 +29942,8 @@ If you step every basis for a                          type and NONE of them mat
             let (rules, missing_donor, lifetime_error, refused_retime) = Self::collision_rules_with_clears(
                 motion, &record.hitboxes_pristine, &record.hitboxes, &captures, &protect,
             );
+            let mut rules = rules;
+            climber_scripts::scope_attacks(&fighter, &record.hitboxes_pristine, &mut rules);
             if missing_donor || lifetime_error.is_some() || refused_retime {
                 incomplete.insert(key.clone());
             }
@@ -29890,7 +29965,7 @@ If you step every basis for a                          type and NONE of them mat
     /// diff, an explicitly edited value can replace a sentinel while every untouched slot keeps
     /// its exact Lua value and type.
     fn attack_source_signature(hit: &crate::data::Hitbox) -> [f32; 5] {
-        [hit.damage, hit.angle as f32, hit.kb_scaling as f32, hit.fkb as f32, hit.kb_base as f32]
+        [hit.damage, hit.angle as f32, hit.native_kbg.unwrap_or(hit.kb_scaling as f32), hit.fkb as f32, hit.kb_base as f32]
     }
 
     /// Preserve the normal frame window; custom playback may identify a distinct native
@@ -30139,7 +30214,7 @@ If you step every basis for a                          type and NONE of them mat
     ) -> Option<Vec<crate::game_link::LuaArgWire>> {
         use crate::game_link::LuaArgWire as A;
         use crate::param_labels as pl;
-        if h.category != 0
+        if h.native_kbg.is_some() || h.category != 0
             || h.id > 7
             || !matches!(h.func.as_str(), "ATTACK" | "ATTACK_IGNORE_THROW")
             || h.bone_name.trim().is_empty()
@@ -30210,6 +30285,7 @@ If you step every basis for a                          type and NONE of them mat
         donor: Option<&crate::game_link::CaptureLine>,
     ) -> Option<Vec<crate::game_link::LuaArgWire>> {
         use crate::game_link::LuaArgWire as A;
+        if h.native_kbg.is_some() { return None; }
         let mut args = donor.filter(|d| d.args.len() >= 36)?.args.clone();
         args[0] = A::Int(h.id as i64);
         args[1] = A::Int(h.part as i64);

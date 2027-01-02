@@ -1205,6 +1205,7 @@ fn collision_rules(
         bail!("unsupported or incomplete collision rule");
     }
     let mut rules = rules;
+    super::climber_scripts::scope_attacks(&record.fighter, pristine, &mut rules);
     rules.extend(hurt_rules);
     rules.extend(rate_rules);
     rules.extend(structural_rules);

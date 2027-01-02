@@ -3351,8 +3351,16 @@ pub(crate) fn test_attack_rule(
     rules: &[HitboxRuleWire], motion: u64, id: u64, frame: f32,
     args: &[LuaArgWire], func: &str, injected: bool, fighter_kind: i32, costume: i32,
 ) -> Option<(bool, Option<f32>)> {
+    test_scoped_attack_rule(0, rules, motion, id, frame, args, func, injected, fighter_kind, costume)
+}
+
+#[cfg(test)]
+pub(crate) fn test_scoped_attack_rule(
+    owner: i32, rules: &[HitboxRuleWire], motion: u64, id: u64, frame: f32,
+    args: &[LuaArgWire], func: &str, injected: bool, fighter_kind: i32, costume: i32,
+) -> Option<(bool, Option<f32>)> {
     let scoped: Vec<_> = rules.iter().map(|rule| ScopedHitboxRuleWire {
-        fighter_kind: 0, costume_slots: &[0], rule,
+        fighter_kind: owner, costume_slots: &[0], rule,
     }).collect();
     let payload = serde_json::json!({"hitbox_rules_scoped": scoped});
     let received: Vec<plugin_hitbox_rules::HitboxRule> = serde_json::from_value(

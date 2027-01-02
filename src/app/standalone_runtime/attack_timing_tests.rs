@@ -145,6 +145,154 @@ fn one_frame_moves_suppress_only_the_native_attack_and_clear_once() {
     }
 }
 
+fn climber_setup(
+) -> (tempfile::TempDir, VisionaryApp, crate::data::MoveEntry, MoveSourceSnapshot, MoveSourceSnapshot) {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = crate::app::edit_consistency_tests::editor();
+    app.state.fighters[0].name = "nana".into();
+    app.cancel_base_slots.insert("nana".into(), vec![0]);
+    app.active_acmd_binding = Some(app.acmd_binding_for_slot("nana", 0).unwrap());
+    let motion = "attack_air_hi";
+    let entry = crate::data::MoveEntry {
+        name: motion.into(),
+        hash: VisionaryApp::motion_hash_from_name(motion),
+        frame_count: 45,
+        anim_path: None,
+    };
+    let mut base = source(&[(7, ATTACK), (12, CLEAR_ALL)]);
+    base.body = base.body.replace("10.0, 85, 104", "9.0, 70, 129");
+    for category in ["effect", "sound", "expression"] {
+        base.body.push_str(&format!(
+            "unsafe extern \"C\" fn {category}_attackairhi(agent: &mut L2CAgentBase) {{}}\n"
+        ));
+    }
+    let other = base
+        .body
+        .replace("9.0, 70, 129", "6.75, 70, 154.8")
+        .replace("0.0, 8.0, 0.0", "3.0, 8.0, 0.0")
+        .replace("game_attackairhi(", "game_attackairhi_nana(");
+    let body = crate::acmd::climber_attack_body(&base.body, &other, motion).unwrap();
+    let partner = MoveSourceSnapshot { body, captures: Vec::new() };
+    app.activate_move(entry.clone(), Some(base.clone()), "GitHub");
+    app.begin_history_frame();
+    app.finish_history_frame();
+    assert_eq!(app.state.hitboxes[0].damage, 9.0);
+    assert!(!app.current_move_has_edits() && !app.has_undo() && !app.has_redo());
+    (root, app, entry, base, partner)
+}
+
+#[test]
+fn climber_undo_source_change_should_not_publish_a_move_edit() {
+    let (_root, mut app, entry, _, partner) = climber_setup();
+    app.begin_history_frame();
+    app.activate_move(entry, Some(partner), "Partner (_Nana)");
+    app.finish_history_frame();
+    assert_eq!(app.state.hitboxes[0].damage, 6.75);
+    if app.has_undo() {
+        app.apply_history_action(crate::app::HistoryAction::Undo);
+    }
+    assert_eq!(app.state.hitboxes, app.state.hitboxes_pristine);
+    assert!(!app.current_move_has_edits());
+}
+
+#[test]
+fn climber_role_must_survive_routing() {
+    use crate::game_link::LuaArgWire;
+    let (_root, mut app, entry, _, partner) = climber_setup();
+    let base_args = VisionaryApp::attack_args_from_hitbox(&app.state.hitboxes[0]).unwrap();
+    app.activate_move(entry, Some(partner.clone()), "Partner (_Nana)");
+    let mut partner_args = base_args.clone();
+    partner_args[3] = LuaArgWire::Num(6.75);
+    partner_args[5] = LuaArgWire::Num(154.8);
+    partner_args[9] = LuaArgWire::Num(3.);
+    app.state.hitboxes[0].damage = 8.25;
+    app.push_hitbox_rules();
+    app.commit_current_edits();
+    let record = &app.state.edit_log.entries["nana"]["attack_air_hi"];
+    let rules = &app.hitbox_rules_store[&app.current_move_key().unwrap()];
+    let standalone = collision_rules(record, &partner, rules[0].motion, &[]).unwrap();
+    assert_eq!(json!(standalone), json!(rules));
+    assert_eq!(rules.len(), 1);
+    let check = |args: &[LuaArgWire]| {
+        crate::game_link::test_scoped_attack_rule(
+            0x4c,
+            rules,
+            rules[0].motion,
+            0,
+            6.,
+            args,
+            "ATTACK",
+            false,
+            0x4c,
+            0,
+        )
+    };
+    assert_eq!(check(&partner_args), Some((false, Some(8.25))));
+    assert_eq!(check(&base_args), None);
+}
+
+#[test]
+fn climber_reload_must_not_invent_zero_kbg() {
+    let (_root, mut app, entry, base, partner) = climber_setup();
+    app.activate_move(entry, Some(partner), "Partner (_Nana)");
+    app.state.hitboxes[0].damage = 8.25;
+    app.commit_current_edits();
+    app.apply_fetched_body_with_mismatch("nana", "attack_air_hi", base.body, "GitHub");
+    if let Some(pending) = app.source_mismatch_prompt.take() {
+        app.activate_move(pending.move_entry, Some(pending.current), "Current source");
+    }
+    app.push_hitbox_rules();
+    let key = app.current_move_key().unwrap();
+    let rule = &app.hitbox_rules_store[&key][0];
+    assert_eq!(rule.overrides.as_ref().unwrap().kbg, None);
+    assert_eq!(rule.overrides.as_ref().unwrap().damage, Some(8.25));
+    assert_eq!(app.state.hitboxes_pristine[0].native_kbg, Some(154.8));
+}
+#[test]
+fn climber_reopening_from_another_move_keeps_the_saved_role() {
+    let (_root, mut app, entry, base, partner) = climber_setup();
+    app.activate_move(entry.clone(), Some(partner.clone()), "Partner (_Nana)");
+    app.state.hitboxes[0].damage = 8.25;
+    app.commit_current_edits();
+    let mut other = entry.clone();
+    other.name = "attack_11".into();
+    other.hash = VisionaryApp::motion_hash_from_name(&other.name);
+    app.activate_move(other, Some(base.clone()), "Project source");
+    app.activate_move(entry.clone(), Some(base), "Current source");
+    assert!(app.state.status.contains("Role mismatch"));
+    assert_eq!(app.state.selected_move.as_ref().unwrap().name, "attack_11");
+    app.activate_move(entry, Some(partner), "Saved project source");
+    assert_eq!(app.state.hitboxes[0].damage, 8.25);
+    assert_eq!(app.state.hitboxes_pristine[0].native_kbg, Some(154.8));
+}
+
+#[test]
+fn climber_save_generated_must_not_overwrite_standard_game() {
+    let (root, mut app, entry, base, partner) = climber_setup();
+    let dir = root.path().join("dummy_source");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mod.rs");
+    let game = crate::acmd::extract_function(&partner.body, "game_").unwrap();
+    let contents =
+        format!("{}\n{}\npub fn install() {{ Agent::new(\"nana\").install(); }}\n", base.body, game);
+    std::fs::write(&file, &contents).unwrap();
+    let index = crate::acmd_src::SourceIndex::build(&dir).unwrap();
+    let loaded = index.script_source("nana", "attack_air_hi").unwrap();
+    assert!(!loaded.needs_mirror());
+    assert!(index.script("nana", "game_attackairhi_nana").is_some());
+    app.acmd_src = Some(index);
+    // Equivalent to "Use saved project data" when the linked project has the standard script.
+    app.activate_move(entry, Some(partner), "Saved project source");
+    app.state.hitboxes[0].damage = 8.25;
+    app.write_generated_into_source();
+    let updated = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(contents, updated);
+    assert!(app.state.status.contains("partner"));
+    let src = crate::acmd::extract_function(&updated, "game_").unwrap();
+    let damage = crate::acmd::parse_acmd_script(&src).editor_hitboxes()[0].damage;
+    assert_eq!(damage, 9.0);
+}
+
 #[test]
 fn deleting_either_adjacent_phase_never_reinjects_the_other() {
     let late = ATTACK.replace("10.0, 85", "5.0, 85");
@@ -204,6 +352,48 @@ fn advancing_across_an_earlier_global_clear_protects_only_the_new_window() {
     assert!(preserved(&rules, 9., 0).is_empty()); // no occupant at the native clear
     assert_eq!(preserved(&rules, 11., 0), [0]);
     assert!(preserved(&rules, 13., 0).is_empty());
+}
+
+#[test]
+fn climber_partner_decimal_kbg_survives_damage_edits_without_integer_override() {
+    let mut standard = source(&[(7, ATTACK), (12, CLEAR_ALL)]);
+    standard.body.push_str("unsafe extern \"C\" fn sound_attackairhi() {}\n");
+    let partner = standard.body.replace("10.0, 85, 104", "6.75, 70, 154.8")
+        .replace("attackairhi(", "attackairhi_nana(");
+    let combined = crate::acmd::climber_attack_body(&standard.body, &partner, "attack_air_hi").unwrap();
+    assert!(combined.contains("game_attackairhi_nana("));
+    assert!(combined.contains("sound_attackairhi("));
+    assert!(!combined.contains("sound_attackairhi_nana("));
+    assert!(crate::acmd::climber_attack_body(&standard.body, &partner, "attack_air_n").is_none());
+    let src: MoveSourceSnapshot = serde_json::from_value(json!(MoveSourceSnapshot {
+        body: combined, captures: Vec::new()
+    })).unwrap();
+    let record = edit(&src, |hits| {
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].damage, 6.75);
+        hits[0].damage = 8.25;
+    });
+    let saved: EditRecord = serde_json::from_value(json!(record)).unwrap();
+    let text = crate::acmd::preview_game_fn(&saved.script, "attack_air_hi");
+    assert!(text.contains("8.25, 70, 154.8,"));
+    let mismatch = collision_rules(&saved, &standard, 123, &[]).unwrap_err();
+    assert!(mismatch.to_string().contains("saved hitbox baseline differs from source"));
+    let rules = collision_rules(&saved, &src, 123, &[]).unwrap();
+    assert_eq!(rules.len(), 1);
+    let fields = rules[0].overrides.as_ref().unwrap();
+    assert_eq!(fields.damage, Some(8.25));
+    assert_eq!(fields.kbg, None);
+    assert_eq!(VisionaryApp::attack_source_signature(&saved.hitboxes[0])[2], 154.8);
+    assert!(VisionaryApp::attack_args_from_hitbox(&saved.hitboxes[0]).is_none());
+}
+
+#[test]
+fn climber_partner_never_replaces_the_standard_motion_or_a_nana_named_motion() {
+    assert_eq!(crate::acmd::move_name_to_pascal("attack_air_hi"), "AttackAirHi");
+    assert_eq!(crate::acmd::move_name_to_pascal("entry_l_nana"), "EntryLNana");
+    assert_eq!(crate::acmd::acmd_script_name("game", "entry_l_nana"), "game_entrylnana");
+    let bad = ATTACK.replace("85, 104", "85, NaN");
+    assert!(crate::acmd::parse_acmd_script(&source(&[(7, &bad)]).body).editor_hitboxes().is_empty());
 }
 
 #[test]
