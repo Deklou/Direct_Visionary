@@ -32,11 +32,14 @@ impl ScriptGroup {
 }
 
 // Older v1 engines may accept only ATTACK. The endpoint alone cannot tell.
-pub const PHASE_ENGINE: &str = "Visionary shared planner v2 + attack-phases-v1";
+pub const PHASE_ENGINE: &str = "Visionary shared planner v2 + attack-phases-v1 + attack-variants-v1";
 
 pub fn phase_commands(rules: &serde_json::Value) -> Vec<&'static str> {
     let mut commands = std::collections::BTreeSet::new();
     for row in rules["hitbox_rules_scoped"].as_array().into_iter().flatten() {
+        if row["func"] == "ATTACK_VARIANT" {
+            commands.insert("ATTACK_VARIANT");
+        }
         match row["inject"]["command"].as_str() {
             Some("ATTACK_NEW") => { commands.insert("ATTACK_NEW"); }
             Some("ATTACK_PHASE") => { commands.insert("ATTACK_PHASE"); }

@@ -933,3 +933,35 @@ fn work_on_flag_only_notifies_after_the_effective_write() {
         }
     }
 }
+
+#[path = "../plugins/slight_replica/src/standalone_probe/attack_window.rs"]
+mod attack_window;
+
+#[test]
+fn variant_site_compares_native_float_values() {
+    let row = |damage: Value| json!({"func":"ATTACK_VARIANT","frame_start":8,"frame_end":9,
+        "overrides":{"source_attack":[damage,50,70,0,30]}});
+    let a = row(json!(9.775));
+    let b = row(json!(9.774999618530273));
+    let c = row(json!(8.5));
+    let pack = |id, mut rule: Value| {
+        let mut p = fixture(id, 50, 123, 1, 21.);
+        let original = &mut p["rules"][H][0];
+        original.as_object_mut().unwrap().append(rule.as_object_mut().unwrap());
+        original["costume_slots"] = json!([0]);
+        original["overrides"]["damage"] = json!(20 + id);
+        p
+    };
+    let (distinct, notes) = plan(&[pack(1, a.clone()), pack(2, c)]).unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(distinct[H].as_array().unwrap().len(), 2);
+    let mut same = pack(2, b.clone());
+    same["rules"][H][0]["overrides"]["damage"] = json!(21);
+    let (merged, notes) = plan(&[pack(1, a.clone()), same]).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(merged[H].as_array().unwrap().len(), 1);
+    assert_eq!(merged[H][0]["overrides"]["source_attack"].as_array().unwrap().len(), 5);
+    let (duplicate, notes) = plan(&[pack(1, a), pack(2, b)]).unwrap();
+    assert!(!notes.is_empty());
+    assert!(duplicate[H].as_array().unwrap().len() < 2);
+}

@@ -2,6 +2,13 @@
 //! commute. Within a motion, keep authored order even across IDs and slots.
 use serde_json::Value;
 
+// Ice Climbers share a motion between two native scripts. A legacy engine
+// checks this signature only when the animation speed changes.
+pub fn signed_climber(row: &Value) -> bool {
+    matches!(row["fighter_kind"].as_i64(), Some(0x4b | 0x4c))
+        && row["func"] == "ATTACK" && row["overrides"]["source_attack"].is_array()
+}
+
 pub fn order_hits(rows: &mut [Value]) {
     if rows
         .iter()
@@ -13,13 +20,23 @@ pub fn order_hits(rows: &mut [Value]) {
 
 // Callers have already selected the fighter, motion, ID and overlapping
 // costume. This is the legacy wire discriminator, not proof of source lineage.
-pub fn attack_site(row: &Value) -> [&Value; 4] {
-    [
-        &row["func"],
-        &row["frame_start"],
-        &row["frame_end"],
-        &row["overrides"]["source_attack"],
-    ]
+pub fn attack_site(row: &Value) -> [Value; 4] {
+    let source = &row["overrides"]["source_attack"];
+    let mut site = [row["func"].clone(), row["frame_start"].clone(), row["frame_end"].clone(), source.clone()];
+    // The hook compares f32 values, including both spellings of zero.
+    if row["func"] == "ATTACK_VARIANT" {
+        let canonical = |v: &mut Value| {
+            if let Some(x) = v.as_f64().map(|n| n as f32).filter(|n| n.is_finite()) {
+                *v = Value::from(if x == 0. { 0. } else { x });
+            }
+        };
+        canonical(&mut site[1]);
+        canonical(&mut site[2]);
+        if let Some(args) = site[3].as_array_mut() {
+            args.iter_mut().for_each(canonical);
+        }
+    }
+    site
 }
 
 /// Stable key for a point call whose payload is a fixed list of numeric `ToF32` arguments.

@@ -1970,10 +1970,10 @@ impl GameLink {
     /// Send a scoped full replacement only to a plugin that advertised this protocol on the
     /// current socket. An unverified target or legacy plugin receives a clear, never a rule.
     fn send_scoped_acmd_payload<T: Serialize>(&self, family: &str, rules: &[T], valid: bool) -> bool {
-        self.send_scoped_acmd_payload_checked(family, rules, valid, None)
+        self.send_scoped_acmd_payload_checked(family, rules, valid, None, false)
     }
 
-    fn send_scoped_acmd_payload_checked<T: Serialize>(&self, family: &str, rules: &[T], valid: bool, fallback: Option<&[T]>) -> bool {
+    fn send_scoped_acmd_payload_checked<T: Serialize>(&self, family: &str, rules: &[T], valid: bool, fallback: Option<&[T]>, variants: bool) -> bool {
         if self.sends_suppressed() {
             return false;
         }
@@ -1983,6 +1983,12 @@ impl GameLink {
             serde_json::to_string(&serde_json::json!({ (scoped_key.clone()): rules })).ok());
         let clear = format!("<TCP_MESSAGE>{{\"{family}\":[]}}</TCP_MESSAGE>");
         let Ok(mut shared) = self.shared.lock() else { return false; };
+        if variants && !shared.live.enabled && !shared.live.attack_variants {
+            // A legacy socket has no atomic rejection. Retire the previous snapshot.
+            shared.queue_rules(clear);
+            shared.edits_tx += 1;
+            return false;
+        }
         if !valid && shared.live.block_family(&scoped_key) { return false; }
         let supported = valid && shared.status == LinkStatus::Connected
             && shared.client_id.is_some() && if family == "effect_aliases" {
@@ -2529,7 +2535,12 @@ impl GameLink {
                 fighter_kind: *fighter_kind, costume_slots: *costume_slots, rule: *rule,
             }).collect::<Vec<_>>()
         });
-        self.send_scoped_acmd_payload_checked("hitbox_rules", &scoped, valid, fallback.as_deref())
+        let variants = rules.iter().any(|(kind, _, r)| {
+            r.func.as_deref() == Some("ATTACK_VARIANT")
+                || (matches!(*kind, 0x4b | 0x4c) && r.func.as_deref() == Some("ATTACK")
+                    && r.overrides.as_ref().is_some_and(|o| o.source_attack.is_some()))
+        });
+        self.send_scoped_acmd_payload_checked("hitbox_rules", &scoped, valid, fallback.as_deref(), variants)
     }
 
     pub fn supports_native_hurtbox_ranges(&self) -> bool {
@@ -3241,6 +3252,7 @@ fn handle_frame(shared: &Arc<Mutex<Shared>>, payload: &str) {
             s.live = Default::default();
             s.live.enabled = body["GiveClientId"]["nro2_live_v1"] == true;
             s.live.partial_attacks = body["GiveClientId"]["nro3_partial_attacks_v1"] == true;
+            s.live.attack_variants = body["GiveClientId"]["attack_variants_v1"] == true;
             s.live.status_supported = body["GiveClientId"]["nro3_status_v1"] == true;
             s.collision_requests.clear();
             s.movement_native.clear();
@@ -4420,6 +4432,40 @@ mod tests {
             "GiveClientId": { "client_id": 7, "scoped_acmd": true }
         }))]);
         link
+    }
+
+    #[test]
+    fn scoped_climber_signatures_also_need_the_new_matcher() {
+        let link = scoped_acmd_link();
+        let hit = HitboxRuleWire {
+            motion: 7, category: 0, hitbox_id: Some(0), suppress: false,
+            frame_start: Some(5.5), frame_end: Some(6.5), inject: None,
+            func: Some("ATTACK".into()),
+            overrides: Some(HbOverridesWire { damage: Some(8.25),
+                source_attack: Some([6.75, 70., 154.8, 0., 20.]), ..Default::default() }),
+        };
+        assert!(link.send_scoped_hitbox_rules(&[(0, &[0], &hit)]));
+        assert!(!link.send_scoped_hitbox_rules(&[(0x4c, &[0], &hit)]));
+        assert!(link.shared.lock().unwrap().outbox[0].contains(r#""hitbox_rules":[]"#));
+    }
+
+    #[test]
+    fn legacy_scoped_socket_never_receives_variants() {
+        let link = scoped_acmd_link();
+        let rule = HitboxRuleWire {
+            motion: 7, category: 0, hitbox_id: Some(0), suppress: false,
+            frame_start: Some(8.), frame_end: Some(8.5), inject: None,
+            func: Some("ATTACK_VARIANT".into()),
+            overrides: Some(HbOverridesWire { damage: Some(21.), source_attack: Some([1.; 5]),
+                ..Default::default() }),
+        };
+        let ordinary = HitboxRuleWire { func: Some("ATTACK".into()), ..rule.clone() };
+        assert!(link.send_scoped_hitbox_rules(&[(0, &[0], &ordinary)]));
+        assert!(!link.send_scoped_hitbox_rules(&[(0, &[0], &rule)]));
+        let shared = link.shared.lock().unwrap();
+        assert_eq!(shared.outbox.len(), 1);
+        assert!(shared.outbox.iter().all(|s| !s.contains("ATTACK_VARIANT")));
+        assert!(shared.outbox.last().is_some_and(|s| s.contains(r#""hitbox_rules":[]"#)));
     }
 
     #[test]

@@ -497,6 +497,10 @@ fn attack_float(field: &str, value: &Value) -> Option<f32> {
 }
 
 fn same_field(field: &str, a: &Value, b: &Value) -> bool {
+    if field == "source_attack" {
+        let floats = |v: &Value| serde_json::from_value::<[f32; 5]>(v.clone()).ok();
+        return a == b || floats(a).zip(floats(b)).is_some_and(|(x, y)| x == y);
+    }
     a == b || attack_float(field, a).zip(attack_float(field, b))
         .is_some_and(|(x, y)| x.to_bits() == y.to_bits())
 }
@@ -713,6 +717,9 @@ fn distinct_windows(a: &Value, b: &Value) -> bool {
     let before = |x: &Value, y: &Value| x["frame_end"].as_f64().zip(y["frame_start"].as_f64())
         .is_some_and(|(end, start)| (end as f32) < start as f32);
     let source = &a["overrides"]["source_attack"];
+    if a["func"] == "ATTACK_VARIANT" && b["func"] == "ATTACK_VARIANT" {
+        return attack_site(a)[3] != attack_site(b)[3] || before(a, b) || before(b, a);
+    }
     (source.is_null() || source != &b["overrides"]["source_attack"]) && (before(a,b) || before(b,a))
 }
 

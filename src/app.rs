@@ -15,6 +15,8 @@ mod standalone_runtime;
 mod node_ranges;
 mod hitbox_lifetime;
 mod hitbox_transitions;
+mod attack_variants;
+pub(crate) use attack_variants::restore_variant_timing;
 #[cfg(test)]
 mod edit_consistency_tests;
 /// Main egui application for Visionary.
@@ -11622,6 +11624,9 @@ impl VisionaryApp {
                                 .max(FIRST_GAME_FRAME);
                             let mut hitlag = self.attacker_hitlag_controls(idx);
                             let mut hitstun = self.additional_hitstun_controls(idx);
+                            attack_variants::group_ui(
+                                ui, &self.state.hitboxes_pristine, &mut self.state.hitboxes, idx,
+                            );
                             let originals = collision_originals(
                                 &self.state.hitboxes_pristine,
                                 &self.state.hitboxes,
@@ -23447,6 +23452,16 @@ If you step every basis for a                          type and NONE of them mat
             }
         }
 
+        // A live capture contains only one path through a conditional script.
+        // Replacing its baseline would turn the other path into a new spawn.
+        if !hitboxes.is_empty() && !self.state.loaded_body.is_empty()
+            && attack_variants::has_variants(&self.state.hitboxes_pristine)
+            && hitboxes != self.state.hitboxes_pristine
+        {
+            self.state.status = "Kept both ATTACK branches. A capture only contains the executed path.".into();
+            return;
+        }
+
         // **Built before the empty check, because they are two of the four things this can
         // load.** The check used to be `hitboxes.is_empty() && effects.is_empty()`, written when
         // those were the only families a capture produced. Hurtboxes (B4) and sounds (D1f)
@@ -25728,6 +25743,12 @@ If you step every basis for a                          type and NONE of them mat
         motion: u64, pristine: &[Hitbox], current: &[Hitbox],
         captures: &[crate::game_link::CaptureLine], protect: &BTreeSet<(u32, u32)>,
     ) -> (Vec<crate::game_link::HitboxRuleWire>, bool, Option<&'static str>, bool) {
+        if let Some(result) = attack_variants::plan(motion, pristine, current) {
+            return match result {
+                Ok(rules) => (rules, false, None, false),
+                Err(message) => (Vec::new(), false, Some(message), false),
+            };
+        }
         // Donor capture (for injecting added/retimed collisions) matched by family + id.
         let fam_prefix = |cat: u8| match cat {
             1 => "CATCH",
@@ -39390,6 +39411,10 @@ fn rebuild_script_from_hitboxes(
             }
         }
         frame
+    }
+
+    if let Some(patched) = attack_variants::patch(original, hitboxes) {
+        return patched;
     }
 
     // A continuous replacement must never leave the Part without an active slot.

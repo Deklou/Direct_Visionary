@@ -350,10 +350,25 @@ fn attack_rule_matches(
     rule: &HitboxRule, target: RuntimeTarget, motion: u64, id: u64, frame: f32,
     args: &[LuaArg], func: &str, use_signature: bool,
 ) -> bool {
+    if rule.func.as_deref() == Some("ATTACK_VARIANT") {
+        return func == "ATTACK" && rule.inject.is_none() && !rule.suppress
+            && rule.frame_start.is_some() && rule.frame_end.is_some()
+            && rule.matches(target, CAT_ATTACK, motion, id, frame)
+            && rule.overrides.as_ref().and_then(|o| o.source_attack).is_some_and(|signature|
+                signature.iter().enumerate().all(|(index, expected)|
+                    args.get(index + 3).and_then(numeric_arg_f32) == Some(*expected)));
+    }
     // The editor omits the function for ordinary ATTACKs without a
     // signature. A throw-piercing native call must be named explicitly.
     if rule.inject.is_some() || rule.func.as_deref().unwrap_or("ATTACK") != func {
         return false;
+    }
+    if matches!(rule.fighter_kind, Some(0x4b | 0x4c)) {
+        if let Some(signature) = rule.overrides.as_ref().and_then(|o| o.source_attack) {
+            return rule.matches(target, CAT_ATTACK, motion, id, frame)
+                && signature.iter().enumerate().all(|(index, expected)|
+                    args.get(index + 3).and_then(numeric_arg_f32) == Some(*expected));
+        }
     }
     if use_signature {
         if let Some(signature) = rule.overrides.as_ref().and_then(|o| o.source_attack) {
@@ -440,6 +455,7 @@ pub(super) fn select_attack_rule<'a>(
     }
     rules.iter()
         .find(|r| {
+            if injected && r.func.as_deref() == Some("ATTACK_VARIANT") { return false; }
             if injected && r.suppress && r.overrides.as_ref().is_some_and(|o| o.source_attack.is_some()) {
                 return false;
             }

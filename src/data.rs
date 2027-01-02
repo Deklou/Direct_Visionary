@@ -2999,12 +2999,17 @@ impl AcmdScript {
 
     /// Flatten the script into display hitboxes with computed frame ranges.
     pub fn to_hitboxes(&self) -> Vec<Hitbox> {
-        self.flatten_hitboxes(false)
+        self.flatten_hitboxes(false, false)
     }
 
     /// Keep source continuity for editing without changing the plain ACMD verifier.
     pub fn editor_hitboxes(&self) -> Vec<Hitbox> {
-        self.flatten_hitboxes(true)
+        self.flatten_hitboxes(true, false)
+    }
+
+    /// Reproduce the input of an old project for comparison only.
+    pub(crate) fn legacy_attack_rows(&self) -> Vec<Hitbox> {
+        self.flatten_hitboxes(true, true)
     }
 
     pub(crate) fn attack_clear_timeline(&self) -> (Vec<Hitbox>, Vec<AttackClear>) {
@@ -3014,9 +3019,9 @@ impl AcmdScript {
         (rows, acc.attack_clears.unwrap_or_default())
     }
 
-    fn flatten_hitboxes(&self, remember_replacements: bool) -> Vec<Hitbox> {
+    fn flatten_hitboxes(&self, remember_replacements: bool, legacy_attacks: bool) -> Vec<Hitbox> {
         let mut hitboxes: Vec<Hitbox> = Vec::new();
-        let mut hurt = WalkAccum { remember_replacements, ..Default::default() };
+        let mut hurt = WalkAccum { remember_replacements, legacy_attacks, ..Default::default() };
         eval_stmts(&self.stmts, 0.0, &mut hitboxes, &mut hurt);
         for hb in hitboxes.iter_mut() {
             if hb.active_end == u32::MAX {
@@ -5468,6 +5473,7 @@ pub(crate) struct AttackClear {
 #[derive(Default)]
 struct WalkAccum {
     remember_replacements: bool,
+    legacy_attacks: bool,
     attack_clears: Option<Vec<AttackClear>>,
     states: Vec<HurtboxState>,
     conditions: Vec<HurtboxConditionState>,
@@ -6459,11 +6465,16 @@ fn eval_excute_stmt(s: &ExcuteStmt, frame: f32, hitboxes: &mut Vec<Hitbox>, hurt
             {
                 row.transition = HitTransition::Automatic;
             }
-            if let Some(existing) = hitboxes
-                .iter_mut()
-                .find(|h| h.id == call.id && h.active_end == u32::MAX)
-            {
-                existing.active_end = (script_frame(frame)).saturating_sub(1);
+            if hurt.legacy_attacks {
+                if let Some(old) = hitboxes.iter_mut().find(|h| h.id == call.id && h.active_end == u32::MAX) {
+                    old.active_end = start.saturating_sub(1);
+                }
+            } else {
+                for existing in hitboxes.iter_mut().filter(|h|
+                    is_attack_category(h.category) && h.id == call.id && h.active_end == u32::MAX)
+                {
+                    existing.active_end = start.saturating_sub(1).max(existing.active_start);
+                }
             }
             hitboxes.push(row);
         }
@@ -6862,8 +6873,20 @@ fn eval_stmts(
     hitboxes: &mut Vec<Hitbox>,
     hurt: &mut WalkAccum,
 ) -> f32 {
+    fn has_attack(body: &[AcmdStmt]) -> bool {
+        body.iter().any(|stmt| match stmt {
+            AcmdStmt::Excute(block) => block.iter().any(|s| matches!(s, ExcuteStmt::Attack(_))),
+            AcmdStmt::RawBlock { body, .. } => has_attack(body),
+            _ => false,
+        })
+    }
+
     let mut frame = start_frame;
-    for stmt in stmts {
+    // Sibling alternatives start at the same clock. A later arm must not close
+    // an earlier arm's hitboxes. Keep both sets for the common clear after the branch.
+    let mut branch_start = None;
+    let mut arms = Vec::new();
+    for (index, stmt) in stmts.iter().enumerate() {
         match stmt {
             AcmdStmt::Frame(f) => frame = *f,
             AcmdStmt::Wait(w) => frame += w,
@@ -7000,14 +7023,47 @@ fn eval_stmts(
                 hurt.next_work_module_set_site =
                     work_module_set_site_at_entry + count_work_module_set_stmts(body);
             }
-            // Walked as though the branch always runs, which is what happened before it was a
-            // block at all: its lines used to be parsed as siblings of the branch, so a hitbox
-            // inside an `if` has always shown in the editor unconditionally. Eighteen `game_`
-            // scripts in the corpus place an `ATTACK` this way. Keeping that behaviour is the
-            // point — the fix here is to the *brace*, not to the condition, and changing both
-            // at once would leave neither tested.
-            AcmdStmt::RawBlock { body, .. } => {
-                frame = eval_stmts(body, frame, hitboxes, hurt);
+            AcmdStmt::RawBlock { header, body } => {
+                let more = matches!(stmts.get(index + 1), Some(AcmdStmt::RawBlock { header, .. })
+                    if header.trim_start().starts_with("else"));
+                if !hurt.legacy_attacks && more && header.trim_start().starts_with("if ")
+                    && has_attack(body)
+                    && matches!(&stmts[index + 1], AcmdStmt::RawBlock { body, .. } if has_attack(body))
+                {
+                    branch_start = Some((frame, hitboxes.len()));
+                    arms.clear();
+                }
+                if let Some((start, prior)) = branch_start {
+                    let mut arm = Vec::new();
+                    frame = eval_stmts(body, start, &mut arm, hurt);
+                    arms.push(arm);
+                    if !more {
+                        // Only end an earlier phase when every path replaces that ID
+                        // at the same time. Sibling alternatives never close each other.
+                        for old in hitboxes[..prior].iter_mut().filter(|h|
+                            is_attack_category(h.category) && h.active_end == u32::MAX)
+                        {
+                            let next = |arm: &Vec<Hitbox>| arm.iter().find(|h|
+                                is_attack_category(h.category) && h.id == old.id).map(|h| h.active_start);
+                            let Some(at) = next(&arms[0]) else { continue };
+                            if at <= old.active_start || !arms.iter().all(|a| next(a) == Some(at)) {
+                                continue;
+                            }
+                            old.active_end = at - 1;
+                            if hurt.remember_replacements {
+                                for h in arms.iter_mut().flatten().filter(|h| h.category == 0
+                                    && h.id == old.id && h.active_start == at && h.part == old.part)
+                                {
+                                    h.transition = HitTransition::Automatic;
+                                }
+                            }
+                        }
+                        hitboxes.extend(arms.drain(..).flatten());
+                        branch_start = None;
+                    }
+                } else {
+                    frame = eval_stmts(body, frame, hitboxes, hurt);
+                }
             }
         }
     }
